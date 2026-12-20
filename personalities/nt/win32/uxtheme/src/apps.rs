@@ -9,7 +9,6 @@ poly_win32_rt::fail_exports!(
     hresult,
     [
         BufferedPaintRenderAnimation,
-        BufferedPaintSetAlpha,
         BufferedPaintStopAllAnimations,
         EndBufferedAnimation,
         EndPanningFeedback,

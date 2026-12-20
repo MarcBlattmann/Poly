@@ -17,6 +17,7 @@ mod controls_tree;
 mod icons;
 mod imagelist;
 mod subclass;
+mod taskdialog;
 
 use poly_win32_gui as _;
 use poly_win32_rt as _;

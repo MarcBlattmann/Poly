@@ -15,9 +15,10 @@ pub mod theme;
 
 pub use store::{BufferedPaintEntry, ThemeHandle, ThemeStore, WindowOverride};
 pub use theme::{
-    BackgroundStyle, Margins, Rect, Size, ThemeClass, background_extent, background_style, color, content_margins,
-    content_rect, default_sys_color, int_prop, is_partially_transparent, metric, parse_class_list, part_defined,
-    part_size,
+    BackgroundStyle, DrawTextOptions, Margins, Rect, Size, ThemeClass, background_extent, background_style,
+    background_style_themed, clip_rect, color, color_themed, content_margins, content_margins_for_dpi, content_rect,
+    default_sys_color, default_sys_color_themed, int_prop, is_partially_transparent, metric, parse_class_list,
+    parse_class_list_with_dark, parse_dttopts, part_defined, part_size, part_size_for_dpi, scale_for_dpi,
 };
 
 /// HRESULT codes (`winerror.h`).

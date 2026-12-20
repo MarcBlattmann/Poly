@@ -1,6 +1,6 @@
 [package]
 name = "dbghelp"
-description = "Our dbghelp.dll (ADR 0155): symbol handler calls that find no symbols, a stack walk that ends at once, and MiniDumpWriteDump that fails"
+description = "Our dbghelp.dll (ADR 0155): symbol sessions, export-backed lookups, MSVC undecoration, StackWalk64, and valid MDMP MiniDumpWriteDump"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 [dependencies]
 poly-win32-rt = { path = "../rt" }
 poly-win32-netrt = { path = "../netrt" }
+poly-backtrace = { path = "../../../../crates/poly-backtrace" }
 
 [lints]
 workspace = true
