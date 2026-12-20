@@ -1,4 +1,4 @@
-# 0263: Remote macOS test oracle via ephemeral Limrun cloud macOS VMs (`mac remote`)
+# 0264: Remote macOS test oracle via ephemeral Limrun cloud macOS VMs (`mac remote`)
 
 **Status:** Accepted. Builds on [ADR 0182](0182-macos-test-oracle.md) (the macOS test oracle: C tests, `poly-macho` executable checks, `poly-macbuild/1`, `poly-macrun/1`, `macos.json`) and follows the remote-oracle pattern of [ADR 0097](0097-oracle-machine-over-ssh-and-wine-test-seeds.md) (`win remote`).
 
