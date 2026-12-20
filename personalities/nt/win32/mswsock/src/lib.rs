@@ -42,6 +42,7 @@ unsafe extern "system" {
 #[cfg_attr(not(target_arch = "x86"), link(name = "kernel32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn SetLastError(e: u32);
+    fn SetEvent(h: Handle) -> i32;
 }
 
 /// `OVERLAPPED` (`minwinbase.h`); `Internal` and `InternalHigh` are the status block of the request.
@@ -204,6 +205,9 @@ pub unsafe extern "system" fn DisconnectEx(s: usize, ov: *mut Overlapped, _flags
         if !ov.is_null() {
             (*ov).internal = 0;
             (*ov).internal_high = 0;
+            if (*ov).event != 0 {
+                SetEvent((*ov).event);
+            }
         }
     }
     1

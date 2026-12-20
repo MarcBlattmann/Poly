@@ -35,7 +35,10 @@ extern crate alloc;
 pub mod adapters;
 pub mod dhcp;
 pub mod ifrow;
+pub mod luid;
 pub mod oldapi;
+pub mod routes;
+pub mod tables;
 pub mod wire;
 
 use alloc::string::String;

@@ -397,9 +397,22 @@ impl NetInfo {
 /// matches `poly_iphlp::wire`).
 pub const IF_LIST_MAX_BYTES: usize = 8 + 8 * 72;
 
-/// Decode the interface addresses from an [`IF_LIST`] reply (`poly_iphlp::wire` format):
-/// returns `(is_loopback, ip)` for every up interface.
-pub fn decode_if_addrs(b: &[u8]) -> alloc::vec::Vec<(bool, core::net::IpAddr)> {
+/// Size of a Windows `INTERFACE_INFO` record (`ws2ipdef.h`):
+/// `ULONG iiFlags` (4) + three `sockaddr_gen` (24 each) = 76 bytes.
+pub const INTERFACE_INFO_SIZE: usize = 76;
+
+/// One decoded interface from an [`IF_LIST`] reply (`poly_iphlp::wire` format).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IfRecord {
+    pub index: u32,
+    pub is_loopback: bool,
+    pub up: bool,
+    pub ipv4: Option<([u8; 4], u8)>,
+    pub ipv6: Option<([u8; 16], u8)>,
+}
+
+/// Decode all interface records from an [`IF_LIST`] reply (`poly_iphlp::wire` format).
+pub fn decode_if_list(b: &[u8]) -> alloc::vec::Vec<IfRecord> {
     const HEADER: usize = 8;
     const RECORD: usize = 72;
     const MAX_IF: usize = 8;
@@ -413,22 +426,66 @@ pub fn decode_if_addrs(b: &[u8]) -> alloc::vec::Vec<(bool, core::net::IpAddr)> {
     if count > MAX_IF || b.len() < HEADER + count * RECORD {
         return alloc::vec::Vec::new();
     }
-    let mut out = alloc::vec::Vec::new();
+    let mut out = alloc::vec::Vec::with_capacity(count);
     for i in 0..count {
         let r = &b[HEADER + i * RECORD..HEADER + (i + 1) * RECORD];
+        let index = u32_at(r, 0).unwrap_or(0);
         let kind = u32_at(r, 4).unwrap_or(0);
         let flags = u32_at(r, 8).unwrap_or(0);
-        if flags & UP == 0 {
-            continue;
-        }
-        let is_loopback = kind == 0;
-        if flags & HAS_V6 != 0 {
+        let ipv4 = (flags & HAS_V4 != 0).then(|| ([r[32], r[33], r[34], r[35]], r[36]));
+        let ipv6 = (flags & HAS_V6 != 0).then(|| {
             let mut a = [0u8; 16];
             a.copy_from_slice(&r[56..72]);
-            out.push((is_loopback, core::net::IpAddr::V6(core::net::Ipv6Addr::from(a))));
+            (a, r[38])
+        });
+        out.push(IfRecord { index, is_loopback: kind == 0, up: flags & UP != 0, ipv4, ipv6 });
+    }
+    out
+}
+
+/// Encode IPv4 interfaces into `INTERFACE_INFO` entries for `SIO_GET_INTERFACE_LIST`.
+pub fn encode_interface_list(records: &[IfRecord]) -> alloc::vec::Vec<u8> {
+    use crate::consts::{AF_INET, IFF_BROADCAST, IFF_LOOPBACK, IFF_MULTICAST, IFF_UP};
+    let mut out = alloc::vec::Vec::new();
+    for r in records {
+        let Some((ip, plen)) = r.ipv4 else { continue };
+        let mut entry = [0u8; INTERFACE_INFO_SIZE];
+        let mut flags = 0u32;
+        if r.up {
+            flags |= IFF_UP;
         }
-        if flags & HAS_V4 != 0 {
-            out.push((is_loopback, core::net::IpAddr::V4(core::net::Ipv4Addr::new(r[32], r[33], r[34], r[35]))));
+        if r.is_loopback {
+            flags |= IFF_LOOPBACK;
+        } else {
+            flags |= IFF_BROADCAST | IFF_MULTICAST;
+        }
+        entry[0..4].copy_from_slice(&flags.to_le_bytes());
+        let mask_u32 = if plen == 0 { 0 } else { u32::MAX << (32 - u32::from(plen.min(32))) };
+        let mask = mask_u32.to_be_bytes();
+        let bcast = if r.is_loopback { [0u8; 4] } else { (u32::from_be_bytes(ip) | !mask_u32).to_be_bytes() };
+        // iiAddress (offset 4), iiBroadcastAddress (offset 28), iiNetmask (offset 52).
+        for (off, addr) in [(4usize, ip), (28, bcast), (52, mask)] {
+            entry[off..off + 2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+            entry[off + 4..off + 8].copy_from_slice(&addr);
+        }
+        out.extend_from_slice(&entry);
+    }
+    out
+}
+
+/// Decode the interface addresses from an [`IF_LIST`] reply (`poly_iphlp::wire` format):
+/// returns `(is_loopback, ip)` for every up interface.
+pub fn decode_if_addrs(b: &[u8]) -> alloc::vec::Vec<(bool, core::net::IpAddr)> {
+    let mut out = alloc::vec::Vec::new();
+    for r in decode_if_list(b) {
+        if !r.up {
+            continue;
+        }
+        if let Some((a, _)) = r.ipv6 {
+            out.push((r.is_loopback, core::net::IpAddr::V6(core::net::Ipv6Addr::from(a))));
+        }
+        if let Some((a, _)) = r.ipv4 {
+            out.push((r.is_loopback, core::net::IpAddr::V4(core::net::Ipv4Addr::from(a))));
         }
     }
     out
@@ -649,6 +706,23 @@ mod tests {
             ]
         );
         assert!(decode_if_addrs(&buf[..10]).is_empty());
+        // Full records and SIO_GET_INTERFACE_LIST encoding.
+        buf[8 + 36] = 8;
+        buf[80 + 36] = 24;
+        let recs = decode_if_list(&buf);
+        assert_eq!(recs.len(), 2);
+        let il = encode_interface_list(&recs);
+        assert_eq!(il.len(), 2 * INTERFACE_INFO_SIZE);
+        // Loopback: IFF_UP | IFF_LOOPBACK, 127.0.0.1, mask 255.0.0.0.
+        assert_eq!(read_u32(&il, 0), Some(0x5));
+        assert_eq!(&il[8..12], &[127, 0, 0, 1]);
+        assert_eq!(&il[56..60], &[255, 0, 0, 0]);
+        // Ethernet: IFF_UP | IFF_BROADCAST | IFF_MULTICAST, 10.0.2.15, bcast 10.0.2.255, mask 255.255.255.0.
+        let e = INTERFACE_INFO_SIZE;
+        assert_eq!(read_u32(&il, e), Some(0x13));
+        assert_eq!(&il[e + 8..e + 12], &[10, 0, 2, 15]);
+        assert_eq!(&il[e + 32..e + 36], &[10, 0, 2, 255]);
+        assert_eq!(&il[e + 56..e + 60], &[255, 255, 255, 0]);
     }
 
     #[test]

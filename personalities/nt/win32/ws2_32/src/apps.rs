@@ -22,7 +22,3 @@ poly_win32_rt::fail_exports!(
         ord_51,
     ]
 );
-
-poly_win32_rt::fail_exports!("ws2_32", value(0), [FreeAddrInfoExW,]);
-
-poly_win32_rt::fail_exports!("ws2_32", value(10045), [GetAddrInfoExCancel, GetAddrInfoExW,]);

@@ -17,7 +17,7 @@
 
 use crate::consts::*;
 use alloc::string::{String, ToString};
-use core::net::{Ipv4Addr, Ipv6Addr};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 /// `inet_pton` for `AF_INET`: the four address bytes.
 pub fn pton4(s: &str) -> Option<[u8; 4]> {
@@ -96,6 +96,46 @@ pub fn ntoa(bytes: [u8; 4]) -> String {
     Ipv4Addr::from(bytes).to_string()
 }
 
+/// Format a socket address for `WSAAddressToStringA` / `WSAAddressToStringW`:
+/// `a.b.c.d[:port]`, `v6[%scope]`, or `[v6[%scope]]:port` (the port is omitted
+/// when 0; an IPv6 address without a port has no brackets).
+pub fn address_text(a: &SocketAddr) -> String {
+    match (a, a.port()) {
+        (SocketAddr::V4(v), 0) => alloc::format!("{}", v.ip()),
+        (SocketAddr::V6(v), 0) if v.scope_id() == 0 => alloc::format!("{}", v.ip()),
+        (SocketAddr::V6(v), 0) => alloc::format!("{}%{}", v.ip(), v.scope_id()),
+        _ => alloc::format!("{a}"),
+    }
+}
+
+/// Parse an address string for `WSAStringToAddressA` / `WSAStringToAddressW`:
+/// accepts `a.b.c.d[:port]`, `v6`, `v6%scope`, `[v6]:port`, and `[v6%scope]:port`,
+/// requiring the address family to match `af`.
+pub fn parse_address(s: &str, af: i32) -> Option<SocketAddr> {
+    let a = if let Some(rest) = s.strip_prefix('[') {
+        let (inner, after) = rest.split_once(']')?;
+        let port = if after.is_empty() { 0 } else { after.strip_prefix(':')?.parse::<u16>().ok()? };
+        if let Some((ip_str, scope_str)) = inner.split_once('%') {
+            let ip: Ipv6Addr = ip_str.parse().ok()?;
+            let scope: u32 = scope_str.parse().ok()?;
+            SocketAddr::V6(SocketAddrV6::new(ip, port, 0, scope))
+        } else {
+            let ip: Ipv6Addr = inner.parse().ok()?;
+            SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0))
+        }
+    } else if let Some((ip_str, scope_str)) = s.split_once('%') {
+        let ip: Ipv6Addr = ip_str.parse().ok()?;
+        let scope: u32 = scope_str.parse().ok()?;
+        SocketAddr::V6(SocketAddrV6::new(ip, 0, 0, scope))
+    } else {
+        s.parse::<SocketAddr>().ok().or_else(|| {
+            let ip: IpAddr = s.parse().ok()?;
+            Some(SocketAddr::new(ip, 0))
+        })?
+    };
+    (crate::addr::af_of(&a) == af).then_some(a)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,5 +183,29 @@ mod tests {
         assert_eq!(inet_addr("08.1.1.1"), None);
         assert_eq!(inet_addr("host"), None);
         assert_eq!(ntoa([192, 0, 2, 7]), "192.0.2.7");
+    }
+
+    #[test]
+    fn address_string_round_trips() {
+        let v4: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        assert_eq!(address_text(&v4), "127.0.0.1:8080");
+        assert_eq!(parse_address("127.0.0.1:8080", AF_INET), Some(v4));
+        assert_eq!(parse_address("127.0.0.1:8080", AF_INET6), None);
+
+        let v4_nop: SocketAddr = "10.0.2.15:0".parse().unwrap();
+        assert_eq!(address_text(&v4_nop), "10.0.2.15");
+        assert_eq!(parse_address("10.0.2.15", AF_INET), Some(v4_nop));
+
+        let v6_scoped = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 443, 0, 3));
+        assert_eq!(address_text(&v6_scoped), "[fe80::1%3]:443");
+        assert_eq!(parse_address("[fe80::1%3]:443", AF_INET6), Some(v6_scoped));
+
+        let v6_scoped_nop = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 0, 0, 5));
+        assert_eq!(address_text(&v6_scoped_nop), "fe80::1%5");
+        assert_eq!(parse_address("fe80::1%5", AF_INET6), Some(v6_scoped_nop));
+        assert_eq!(parse_address("[::1]:80", AF_INET), None);
+        assert_eq!(parse_address("[::1", AF_INET6), None);
+        assert_eq!(parse_address("fe80::1%abc", AF_INET6), None);
+        assert_eq!(parse_address("not-an-addr", AF_INET), None);
     }
 }

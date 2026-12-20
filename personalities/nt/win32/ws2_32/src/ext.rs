@@ -16,23 +16,6 @@ unsafe extern "system" {
     fn GetProcAddress(module: Handle, name: *const u8) -> usize;
 }
 
-/// `WSAID_*` (`mswsock.h`, `ws2def.h`): `Data1`, `Data2`, `Data3`, `Data4` as in memory.
-const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
-    let a = d1.to_le_bytes();
-    let b = d2.to_le_bytes();
-    let c = d3.to_le_bytes();
-    [a[0], a[1], a[2], a[3], b[0], b[1], c[0], c[1], d4[0], d4[1], d4[2], d4[3], d4[4], d4[5], d4[6], d4[7]]
-}
-
-const ACCEPTEX: [u8; 16] = guid(0xB536_7DF1, 0xCBAC, 0x11CF, [0x95, 0xCA, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92]);
-const GETACCEPTEXSOCKADDRS: [u8; 16] =
-    guid(0xB536_7DF2, 0xCBAC, 0x11CF, [0x95, 0xCA, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92]);
-const TRANSMITFILE: [u8; 16] = guid(0xB536_7DF0, 0xCBAC, 0x11CF, [0x95, 0xCA, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92]);
-const CONNECTEX: [u8; 16] = guid(0x25A2_07B9, 0xDDF3, 0x4660, [0x8E, 0xE9, 0x76, 0xE5, 0x8C, 0x74, 0x06, 0x3E]);
-const DISCONNECTEX: [u8; 16] = guid(0x7FDA_2E11, 0x8630, 0x436F, [0xA0, 0x31, 0xF5, 0x36, 0xA6, 0xEE, 0xC1, 0x57]);
-const WSARECVMSG: [u8; 16] = guid(0xF689_D7C8, 0x6F1F, 0x436B, [0x8A, 0x53, 0xE5, 0x4F, 0xE3, 0x51, 0xC3, 0x22]);
-const WSASENDMSG: [u8; 16] = guid(0xA441_E712, 0x754F, 0x43CA, [0x84, 0xA7, 0x0D, 0xEE, 0x44, 0xCF, 0x60, 0x6D]);
-
 /// `mswsock.dll`'s export `name` (loaded on first use).
 fn mswsock(name: &core::ffi::CStr) -> Option<usize> {
     let dll: [u16; 12] = [109, 115, 119, 115, 111, 99, 107, 46, 100, 108, 108, 0];
@@ -49,23 +32,14 @@ fn mswsock(name: &core::ffi::CStr) -> Option<usize> {
 
 /// The function a GUID names, or `None` for one Poly does not know.
 pub fn pointer(guid: &[u8]) -> Option<usize> {
-    let g: &[u8; 16] = guid.get(..16)?.try_into().ok()?;
-    if *g == WSARECVMSG {
-        Some(WSARecvMsg as *const () as usize)
-    } else if *g == WSASENDMSG {
-        Some(WSASendMsg as *const () as usize)
-    } else if *g == ACCEPTEX {
-        mswsock(c"AcceptEx")
-    } else if *g == GETACCEPTEXSOCKADDRS {
-        mswsock(c"GetAcceptExSockaddrs")
-    } else if *g == CONNECTEX {
-        mswsock(c"ConnectEx")
-    } else if *g == DISCONNECTEX {
-        mswsock(c"DisconnectEx")
-    } else if *g == TRANSMITFILE {
-        mswsock(c"TransmitFile")
-    } else {
-        None
+    match extension_by_guid(guid)? {
+        Extension::WsaRecvMsg => Some(WSARecvMsg as *const () as usize),
+        Extension::WsaSendMsg => Some(WSASendMsg as *const () as usize),
+        Extension::AcceptEx => mswsock(c"AcceptEx"),
+        Extension::GetAcceptExSockaddrs => mswsock(c"GetAcceptExSockaddrs"),
+        Extension::ConnectEx => mswsock(c"ConnectEx"),
+        Extension::DisconnectEx => mswsock(c"DisconnectEx"),
+        Extension::TransmitFile => mswsock(c"TransmitFile"),
     }
 }
 

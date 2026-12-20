@@ -466,6 +466,9 @@ pub unsafe extern "system" fn WSADuplicateSocketW(s: Socket, pid: u32, info: *mu
         } else {
             let t = open_process(PROCESS_DUP_HANDLE, pid);
             if t == 0 {
+                if cloned {
+                    afd::close(source);
+                }
                 return fail(WSAEINVAL);
             }
             (t, true)
