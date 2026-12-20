@@ -24,6 +24,7 @@ dependencies = [
 name = "audioses"
 version = "0.0.1"
 dependencies = [
+ "poly-audio",
  "poly-win32-rt",
 ]
 

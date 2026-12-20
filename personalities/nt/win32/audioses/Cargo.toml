@@ -12,6 +12,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 poly-win32-rt = { path = "../rt" }
+poly-audio = { path = "../../../../crates/poly-audio" }
 
 [lints]
 workspace = true

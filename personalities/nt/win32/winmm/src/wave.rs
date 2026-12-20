@@ -316,9 +316,10 @@ fn is_device_id(id: usize) -> bool {
 }
 
 fn set_gain(h: Handle, volume: u32) {
+    let (left, right) = poly_audio::waveout::volume_to_gains(volume);
     let mut g = [0u8; 8];
-    g[..4].copy_from_slice(&wo::gain(volume as u16).to_le_bytes());
-    g[4..].copy_from_slice(&wo::gain((volume >> 16) as u16).to_le_bytes());
+    g[..4].copy_from_slice(&left.to_le_bytes());
+    g[4..].copy_from_slice(&right.to_le_bytes());
     ioctl(h, wire::SET_GAIN, &g, &mut []);
 }
 

@@ -19,7 +19,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use poly_d3d::dcomp::{self as rules, DeviceIid, DeviceVersion};
 use poly_win32_rt as _;
 
@@ -173,7 +173,10 @@ impl<T> Lock<T> {
 // ----- surface handles & active window targets
 
 static SURFACE_HANDLES: Lock<Vec<usize>> = Lock::new(Vec::new());
-static ACTIVE_TARGETS: Lock<Vec<(usize, bool)>> = Lock::new(Vec::new());
+/// `(hwnd, topmost, committed)` entries for active window targets.
+static ACTIVE_TARGETS: Lock<Vec<(usize, bool, bool)>> = Lock::new(Vec::new());
+/// Total successful `Commit()` calls across this process (for `dwmapi` timing info).
+static COMMIT_COUNT: AtomicU64 = AtomicU64::new(0);
 
 fn handle_is_open(h: usize) -> bool {
     let mut flags = 0u32;
@@ -192,6 +195,20 @@ pub unsafe extern "system" fn PolyDCompIsSurfaceHandle(handle: usize) -> i32 {
         v.contains(&handle)
     });
     i32::from(found)
+}
+
+/// For `dwmapi.dll`: whether `hwnd` (or any window if `hwnd == 0`) has a committed DirectComposition
+/// target in this process.
+#[unsafe(no_mangle)]
+pub extern "system" fn PolyDCompHasActiveTarget(hwnd: usize) -> i32 {
+    let active = ACTIVE_TARGETS.with(|v| v.iter().any(|&(h, _, committed)| committed && (hwnd == 0 || h == hwnd)));
+    i32::from(active)
+}
+
+/// For `dwmapi.dll`: monotonic count of committed DirectComposition frames in this process.
+#[unsafe(no_mangle)]
+pub extern "system" fn PolyDCompGetCommitCount() -> u64 {
+    COMMIT_COUNT.load(Ordering::Acquire)
 }
 
 // ----- base COM object header (with hidden reference count in upper bits)
@@ -388,6 +405,7 @@ struct Device {
     poisoned: AtomicBool,
     removed: AtomicBool,
     targets: Lock<Vec<*mut c_void>>,
+    scene: Lock<rules::DCompDevice>,
 }
 
 // SAFETY: `targets` is protected by `Lock`.
@@ -569,8 +587,20 @@ pub fn device_d3d11(dev: *mut c_void) -> *mut c_void {
 pub fn mark_device_poisoned(dev: *mut c_void) {
     if !dev.is_null() {
         // SAFETY: live device of this DLL.
-        unsafe { (*(dev as *const Device)).poisoned.store(true, Ordering::Release) };
+        unsafe {
+            let d = &*(dev as *const Device);
+            d.poisoned.store(true, Ordering::Release);
+            d.scene.with(|s| s.mark_poisoned());
+        }
     }
+}
+
+pub fn with_device_scene<R>(dev: *mut c_void, f: impl FnOnce(&mut rules::DCompDevice) -> R) -> Option<R> {
+    if dev.is_null() {
+        return None;
+    }
+    // SAFETY: live device of this DLL.
+    Some(unsafe { (*(dev as *const Device)).scene.with(f) })
 }
 
 unsafe fn device_more(p: *mut c_void, iid: &Guid) -> *mut c_void {
@@ -625,6 +655,7 @@ fn new_device(version: DeviceVersion, dxgi_device: *mut c_void, d3d11_device: *m
         poisoned: AtomicBool::new(false),
         removed: AtomicBool::new(false),
         targets: Lock::new(Vec::new()),
+        scene: Lock::new(rules::DCompDevice::new()),
     });
     // SAFETY: newly allocated `Device`.
     unsafe {
@@ -659,8 +690,8 @@ fn classify_device_iid(iid: &Guid) -> DeviceIid {
     }
 }
 
-/// `Commit`: binds every swap chain in every target's visual tree to its window (guarding against
-/// visual cycles).
+/// `Commit`: commits the `poly_d3d::dcomp::DCompDevice` scene graph and binds every swap chain in
+/// every target's visual tree to its window (guarding against visual cycles).
 unsafe extern "system" fn commit(this: *mut c_void) -> HRESULT {
     // SAFETY: live device.
     let d = unsafe { dev_ref(this) };
@@ -668,13 +699,29 @@ unsafe extern "system" fn commit(this: *mut c_void) -> HRESULT {
         d.removed.store(true, Ordering::Release);
         return DXGI_ERROR_DEVICE_REMOVED;
     }
+    let commit_res = d.scene.with(|scene| scene.commit());
+    if let Err(hr) = commit_res {
+        if hr == DXGI_ERROR_DEVICE_REMOVED {
+            d.removed.store(true, Ordering::Release);
+        }
+        return hr;
+    }
+    COMMIT_COUNT.fetch_add(1, Ordering::Release);
     let targets = d.targets.with(|v| v.clone());
     let mut visited = Vec::new();
     for t in targets {
         // SAFETY: live target held by the device.
-        let root = unsafe { (*(t as *const Target)).root.with(|r| *r) };
-        let hwnd = unsafe { (*(t as *const Target)).hwnd };
-        if !root.is_null() {
+        let (root, hwnd, topmost) = unsafe {
+            let tr = &*(t as *const Target);
+            (tr.root.with(|r| *r), tr.hwnd, tr.topmost)
+        };
+        let has_root = !root.is_null();
+        ACTIVE_TARGETS.with(|v| {
+            if let Some(entry) = v.iter_mut().find(|e| e.0 == hwnd && e.1 == topmost) {
+                entry.2 = has_root;
+            }
+        });
+        if has_root {
             visited.clear();
             // SAFETY: live visual of this DLL.
             unsafe { bind_tree(root, hwnd, &mut visited) };
@@ -701,13 +748,18 @@ unsafe fn bind_tree(v: *mut c_void, hwnd: usize, visited: &mut Vec<usize>) {
     }
 }
 
-unsafe extern "system" fn wait_for_commit_completion(_: *mut c_void) -> HRESULT {
+unsafe extern "system" fn wait_for_commit_completion(this: *mut c_void) -> HRESULT {
+    // SAFETY: live device.
+    let d = unsafe { dev_ref(this) };
+    d.scene.with(|scene| {
+        scene.wait_for_commit_completion();
+    });
     S_OK
 }
 
 /// `GetFrameStatistics`: 40-byte `DCOMPOSITION_FRAME_STATISTICS` with real QPF/QPC and a monotonic
 /// `currentTime` (`IDCompositionDevice.Commit.yaml` `frame_statistics`).
-unsafe extern "system" fn get_frame_statistics(_: *mut c_void, out: *mut u8) -> HRESULT {
+unsafe extern "system" fn get_frame_statistics(this: *mut c_void, out: *mut u8) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -718,21 +770,14 @@ unsafe extern "system" fn get_frame_statistics(_: *mut c_void, out: *mut u8) -> 
         QueryPerformanceFrequency(&mut freq);
         QueryPerformanceCounter(&mut now);
     }
-    if freq <= 0 {
-        freq = 10_000_000;
-    }
     static LAST_TIME: AtomicI64 = AtomicI64::new(0);
-    let current = LAST_TIME.fetch_max(now, Ordering::Relaxed).max(now);
-    let frame_step = (freq / 60).max(1);
+    let prev = LAST_TIME.fetch_max(now, Ordering::Relaxed).max(now);
+    // SAFETY: live device.
+    let stats = unsafe { dev_ref(this) }.scene.with(|scene| scene.frame_statistics(prev, freq));
+    let bytes = stats.to_bytes();
     // SAFETY: caller's DCOMPOSITION_FRAME_STATISTICS (40 bytes).
     unsafe {
-        core::ptr::write_bytes(out, 0, 40);
-        (out as *mut i64).write(current);
-        (out.add(8) as *mut u32).write(60);
-        (out.add(12) as *mut u32).write(1);
-        (out.add(16) as *mut i64).write(current);
-        (out.add(24) as *mut i64).write(freq);
-        (out.add(32) as *mut i64).write(current.saturating_add(frame_step));
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
     }
     S_OK
 }
@@ -765,10 +810,10 @@ unsafe extern "system" fn create_target_for_hwnd(
     }
     let top = topmost != 0;
     let duplicate = ACTIVE_TARGETS.with(|v| {
-        if v.contains(&(hwnd, top)) {
+        if v.iter().any(|&(h, tp, _)| h == hwnd && tp == top) {
             true
         } else {
-            v.push((hwnd, top));
+            v.push((hwnd, top, false));
             false
         }
     });
@@ -778,11 +823,20 @@ unsafe extern "system" fn create_target_for_hwnd(
     // SAFETY: live device.
     let dev = unsafe { dev_ptr(this) };
     // SAFETY: live device.
+    let target_id = match unsafe { dev_ref(dev) }.scene.with(|s| s.create_target(hwnd, top)) {
+        Ok(id) => id,
+        Err(hr) => {
+            ACTIVE_TARGETS.with(|v| v.retain(|&(h, tp, _)| !(h == hwnd && tp == top)));
+            return hr;
+        }
+    };
+    // SAFETY: live device.
     unsafe { add_ref(dev) };
     let t = into_raw(Target {
         obj: Obj::new(TARGET_VTBL.ptr(), &TARGET_IIDS, drop_target, "IDCompositionTarget"),
         hwnd,
         topmost: top,
+        target_id,
         root: Lock::new(core::ptr::null_mut()),
         device: dev,
     });
@@ -802,12 +856,14 @@ unsafe extern "system" fn create_visual(this: *mut c_void, out: *mut *mut c_void
     // SAFETY: live device.
     let dev = unsafe { dev_ptr(this) };
     let is_v1 = unsafe { dev_ref(dev) }.version == DeviceVersion::V1;
+    let visual_id = unsafe { dev_ref(dev) }.scene.with(|s| s.create_visual());
     // SAFETY: live device.
     unsafe { add_ref(dev) };
     let iids: &'static [Guid] = if is_v1 { &VISUAL1_IIDS } else { &VISUAL3_IIDS };
     let v = into_raw(Visual {
         obj: Obj::new(VISUAL_VTBL.ptr(), iids, drop_visual, "IDCompositionVisual"),
         device: dev,
+        visual_id,
         is_v1,
         parent: core::sync::atomic::AtomicUsize::new(0),
         state: Lock::new(VisualState { content: core::ptr::null_mut(), children: Vec::new() }),
@@ -838,8 +894,13 @@ unsafe fn make_surface(
         Ok(h) => h,
         Err(hr) => return hr,
     };
+    let surface_id = match unsafe { dev_ref(dev) }.scene.with(|s| s.create_surface(w, h, format, alpha, desktop, virt))
+    {
+        Ok(id) => id,
+        Err(hr) => return hr,
+    };
     // SAFETY: caller's output.
-    unsafe { *out = objects::new_surface(dev, w, h, format, virt, huge) };
+    unsafe { *out = objects::new_surface(dev, surface_id, w, h, format, virt, huge) };
     S_OK
 }
 
@@ -1031,6 +1092,7 @@ struct Target {
     obj: Obj,
     hwnd: usize,
     topmost: bool,
+    target_id: rules::TargetId,
     root: Lock<*mut c_void>,
     device: *mut c_void,
 }
@@ -1049,7 +1111,10 @@ static TARGET_VTBL: Vt<4> = Vt([
 unsafe fn drop_target(p: *mut c_void) {
     // SAFETY: made by `create_target_for_hwnd`.
     let t = unsafe { Box::from_raw(p as *mut Target) };
-    ACTIVE_TARGETS.with(|v| v.retain(|&pair| pair != (t.hwnd, t.topmost)));
+    ACTIVE_TARGETS.with(|v| v.retain(|&(h, tp, _)| !(h == t.hwnd && tp == t.topmost)));
+    if !t.device.is_null() {
+        with_device_scene(t.device, |s| s.drop_target(t.target_id));
+    }
     let root = t.root.with(|r| core::mem::replace(r, core::ptr::null_mut()));
     if !root.is_null() {
         // SAFETY: reference taken by `set_root`.
@@ -1064,10 +1129,18 @@ unsafe fn drop_target(p: *mut c_void) {
 unsafe extern "system" fn set_root(this: *mut c_void, visual: *mut c_void) -> HRESULT {
     // SAFETY: live target.
     let t = unsafe { &*(this as *const Target) };
-    if !visual.is_null() {
+    let root_id = if !visual.is_null() {
         // SAFETY: caller's visual of this DLL.
-        unsafe { add_ref(visual) };
-    }
+        unsafe {
+            add_ref(visual);
+            Some((*(visual as *const Visual)).visual_id)
+        }
+    } else {
+        None
+    };
+    with_device_scene(t.device, |s| {
+        let _ = s.set_root(t.target_id, root_id);
+    });
     let old = t.root.with(|r| core::mem::replace(r, visual));
     if !old.is_null() {
         // SAFETY: previous root's reference.
@@ -1090,6 +1163,7 @@ unsafe impl Send for VisualState {}
 struct Visual {
     obj: Obj,
     device: *mut c_void,
+    visual_id: rules::VisualId,
     is_v1: bool,
     parent: core::sync::atomic::AtomicUsize,
     state: Lock<VisualState>,
@@ -1104,17 +1178,17 @@ static VISUAL_VTBL: Vt<34> = Vt([
     release as *const c_void,
     // IDCompositionVisual (reversed overload order per dcomp.h)
     anim_nonnull as *const c_void,         // 3: SetOffsetX(animation)
-    finite_float as *const c_void,         // 4: SetOffsetX(float)
+    set_offset_x as *const c_void,         // 4: SetOffsetX(float)
     anim_nonnull as *const c_void,         // 5: SetOffsetY(animation)
-    finite_float as *const c_void,         // 6: SetOffsetY(float)
+    set_offset_y as *const c_void,         // 6: SetOffsetY(float)
     set_transform_obj as *const c_void,    // 7: SetTransform(IDCompositionTransform*)
-    accept as *const c_void,               // 8: SetTransform(D2D_MATRIX_3X2_F&)
+    set_transform_mat as *const c_void,    // 8: SetTransform(D2D_MATRIX_3X2_F&)
     set_transform_parent as *const c_void, // 9: SetTransformParent
     set_effect as *const c_void,           // 10: SetEffect
     set_interp_mode as *const c_void,      // 11: SetBitmapInterpolationMode
     set_border_mode as *const c_void,      // 12: SetBorderMode
     set_clip_obj as *const c_void,         // 13: SetClip(IDCompositionClip*)
-    accept as *const c_void,               // 14: SetClip(D2D_RECT_F&)
+    set_clip_rect as *const c_void,        // 14: SetClip(D2D_RECT_F&)
     set_content as *const c_void,          // 15: SetContent
     add_visual as *const c_void,           // 16: AddVisual
     remove_visual as *const c_void,        // 17: RemoveVisual
@@ -1131,12 +1205,12 @@ static VISUAL_VTBL: Vt<34> = Vt([
     // IDCompositionVisual3
     set_depth_mode as *const c_void,       // 26: SetDepthMode
     anim_nonnull as *const c_void,         // 27: SetOffsetZ(animation)
-    finite_float as *const c_void,         // 28: SetOffsetZ(float)
+    set_offset_z as *const c_void,         // 28: SetOffsetZ(float)
     anim_nonnull as *const c_void,         // 29: SetOpacity(animation)
-    finite_float as *const c_void,         // 30: SetOpacity(float)
+    set_opacity as *const c_void,          // 30: SetOpacity(float)
     set_transform_3d_obj as *const c_void, // 31: SetTransform(IDCompositionTransform3D*)
     accept as *const c_void,               // 32: SetTransform(D2D_MATRIX_4X4_F&)
-    accept as *const c_void,               // 33: SetVisible
+    set_visible as *const c_void,          // 33: SetVisible
 ]);
 
 unsafe fn is_visual(p: *mut c_void) -> bool {
@@ -1147,6 +1221,9 @@ unsafe fn is_visual(p: *mut c_void) -> bool {
 unsafe fn drop_visual(p: *mut c_void) {
     // SAFETY: made by `create_visual`.
     let v = unsafe { Box::from_raw(p as *mut Visual) };
+    if !v.device.is_null() {
+        with_device_scene(v.device, |s| s.drop_visual(v.visual_id));
+    }
     let (content, children) = v.state.with(|s| {
         let c = core::mem::replace(&mut s.content, core::ptr::null_mut());
         (c, core::mem::take(&mut s.children))
@@ -1172,20 +1249,93 @@ unsafe extern "system" fn anim_nonnull(_: *mut c_void, anim: *mut c_void) -> HRE
     if anim.is_null() { E_INVALIDARG } else { S_OK }
 }
 
-unsafe extern "system" fn finite_float(_: *mut c_void, val: f32) -> HRESULT {
-    rules::check_finite(val).map_or_else(|hr| hr, |()| S_OK)
+unsafe extern "system" fn set_offset_x(this: *mut c_void, val: f32) -> HRESULT {
+    if let Err(hr) = rules::check_finite(val) {
+        return hr;
+    }
+    // SAFETY: live visual.
+    let v = unsafe { &*(this as *const Visual) };
+    with_device_scene(v.device, |s| {
+        let _ = s.set_offset_x(v.visual_id, val);
+    });
+    S_OK
 }
 
-unsafe extern "system" fn set_interp_mode(_: *mut c_void, mode: i32) -> HRESULT {
-    rules::check_interp_mode(mode).map_or_else(|hr| hr, |()| S_OK)
+unsafe extern "system" fn set_offset_y(this: *mut c_void, val: f32) -> HRESULT {
+    if let Err(hr) = rules::check_finite(val) {
+        return hr;
+    }
+    // SAFETY: live visual.
+    let v = unsafe { &*(this as *const Visual) };
+    with_device_scene(v.device, |s| {
+        let _ = s.set_offset_y(v.visual_id, val);
+    });
+    S_OK
+}
+
+unsafe extern "system" fn set_offset_z(this: *mut c_void, val: f32) -> HRESULT {
+    if let Err(hr) = rules::check_finite(val) {
+        return hr;
+    }
+    // SAFETY: live visual.
+    let v = unsafe { &*(this as *const Visual) };
+    with_device_scene(v.device, |s| {
+        let _ = s.set_offset_z(v.visual_id, val);
+    });
+    S_OK
+}
+
+unsafe extern "system" fn set_opacity(this: *mut c_void, val: f32) -> HRESULT {
+    if let Err(hr) = rules::check_finite(val) {
+        return hr;
+    }
+    // SAFETY: live visual.
+    let v = unsafe { &*(this as *const Visual) };
+    with_device_scene(v.device, |s| {
+        let _ = s.set_opacity(v.visual_id, val);
+    });
+    S_OK
+}
+
+unsafe extern "system" fn set_visible(this: *mut c_void, visible: i32) -> HRESULT {
+    // SAFETY: live visual.
+    let v = unsafe { &*(this as *const Visual) };
+    with_device_scene(v.device, |s| {
+        let _ = s.set_visible(v.visual_id, visible != 0);
+    });
+    S_OK
+}
+
+unsafe extern "system" fn set_interp_mode(this: *mut c_void, mode: i32) -> HRESULT {
+    if let Err(hr) = rules::check_interp_mode(mode) {
+        return hr;
+    }
+    // SAFETY: live visual.
+    let v = unsafe { &*(this as *const Visual) };
+    if let Some(m) = rules::InterpMode::from_i32(mode) {
+        with_device_scene(v.device, |s| {
+            let _ = s.set_interp_mode(v.visual_id, m);
+        });
+    }
+    S_OK
 }
 
 unsafe extern "system" fn set_border_mode(_: *mut c_void, mode: i32) -> HRESULT {
     rules::check_border_mode(mode).map_or_else(|hr| hr, |()| S_OK)
 }
 
-unsafe extern "system" fn set_composite_mode(_: *mut c_void, mode: i32) -> HRESULT {
-    rules::check_composite_mode(mode).map_or_else(|hr| hr, |()| S_OK)
+unsafe extern "system" fn set_composite_mode(this: *mut c_void, mode: i32) -> HRESULT {
+    if let Err(hr) = rules::check_composite_mode(mode) {
+        return hr;
+    }
+    // SAFETY: live visual.
+    let v = unsafe { &*(this as *const Visual) };
+    if let Some(m) = rules::CompositeMode::from_i32(mode) {
+        with_device_scene(v.device, |s| {
+            let _ = s.set_composite_mode(v.visual_id, m);
+        });
+    }
+    S_OK
 }
 
 unsafe extern "system" fn set_opacity_mode(_: *mut c_void, mode: i32) -> HRESULT {
@@ -1201,13 +1351,33 @@ unsafe extern "system" fn set_depth_mode(_: *mut c_void, mode: i32) -> HRESULT {
 }
 
 unsafe extern "system" fn set_transform_obj(this: *mut c_void, tr: *mut c_void) -> HRESULT {
+    // SAFETY: live visual.
+    let v = unsafe { &*(this as *const Visual) };
     if tr.is_null() {
+        with_device_scene(v.device, |s| {
+            let _ = s.set_transform(v.visual_id, rules::Matrix3x2::IDENTITY);
+        });
         return S_OK;
     }
-    // SAFETY: live visual; probe caller's transform object.
-    let v = unsafe { &*(this as *const Visual) };
+    // SAFETY: probe caller's transform object.
     if !unsafe { objects::is_transform(tr) } || unsafe { objects::child_device(tr) } != v.device {
         return E_INVALIDARG;
+    }
+    // SAFETY: verified transform object of this DLL.
+    let m = unsafe { objects::transform_matrix(tr) };
+    with_device_scene(v.device, |s| {
+        let _ = s.set_transform(v.visual_id, m);
+    });
+    S_OK
+}
+
+unsafe extern "system" fn set_transform_mat(this: *mut c_void, matrix: *const [f32; 6]) -> HRESULT {
+    if !matrix.is_null() {
+        // SAFETY: live visual and caller's D2D_MATRIX_3X2_F pointer.
+        let (v, m) = unsafe { (&*(this as *const Visual), rules::Matrix3x2::from_array(*matrix)) };
+        with_device_scene(v.device, |s| {
+            let _ = s.set_transform(v.visual_id, m);
+        });
     }
     S_OK
 }
@@ -1249,30 +1419,62 @@ unsafe extern "system" fn set_effect(this: *mut c_void, eff: *mut c_void) -> HRE
 }
 
 unsafe extern "system" fn set_clip_obj(this: *mut c_void, clip: *mut c_void) -> HRESULT {
+    // SAFETY: live visual.
+    let v = unsafe { &*(this as *const Visual) };
     if clip.is_null() {
+        with_device_scene(v.device, |s| {
+            let _ = s.set_clip(v.visual_id, None);
+        });
         return S_OK;
     }
-    // SAFETY: live visual; probe caller's clip object.
-    let v = unsafe { &*(this as *const Visual) };
+    // SAFETY: probe caller's clip object.
     if !unsafe { objects::is_clip(clip) } || unsafe { objects::child_device(clip) } != v.device {
         return E_INVALIDARG;
+    }
+    // SAFETY: verified clip object of this DLL.
+    let r = unsafe { objects::clip_rect(clip) };
+    with_device_scene(v.device, |s| {
+        let _ = s.set_clip(v.visual_id, r);
+    });
+    S_OK
+}
+
+unsafe extern "system" fn set_clip_rect(this: *mut c_void, rect: *const [f32; 4]) -> HRESULT {
+    if !rect.is_null() {
+        // SAFETY: live visual and caller's D2D_RECT_F pointer.
+        let (v, r) = unsafe { (&*(this as *const Visual), rules::RectF::from_array(*rect)) };
+        with_device_scene(v.device, |s| {
+            let _ = s.set_clip(v.visual_id, Some(r));
+        });
     }
     S_OK
 }
 
 /// `SetContent(content)`: accepts NULL, a `d3d11.dll` swap chain, or a composition surface.
 unsafe extern "system" fn set_content(this: *mut c_void, content: *mut c_void) -> HRESULT {
-    if !content.is_null() {
+    let scene_content = if !content.is_null() {
         // SAFETY: probe whether `content` is a composition surface or swap chain.
-        let ok = unsafe { objects::is_surface(content) } || is_d3d11_swap_chain(content);
-        if !ok {
+        let is_surf = unsafe { objects::is_surface(content) };
+        if !is_surf && !is_d3d11_swap_chain(content) {
             return E_INVALIDARG;
         }
         // SAFETY: caller's live COM object.
         unsafe { com_add_ref(content) };
-    }
+        if is_surf {
+            // SAFETY: verified surface pointer above.
+            unsafe { objects::surface_id(content) }.map_or(rules::DCompContent::None, rules::DCompContent::Surface)
+        } else {
+            rules::DCompContent::SwapChain(rules::SwapChainId(content as usize as u64))
+        }
+    } else {
+        rules::DCompContent::None
+    };
     // SAFETY: live visual.
-    let old = unsafe { &*(this as *const Visual) }.state.with(|s| core::mem::replace(&mut s.content, content));
+    let v = unsafe { &*(this as *const Visual) };
+    with_device_scene(v.device, |s| {
+        let _ = s.set_content(v.visual_id, scene_content);
+    });
+    let old = v.state.with(|s| core::mem::replace(&mut s.content, content));
     // SAFETY: previous content reference.
     unsafe { com_release(old) };
     S_OK
@@ -1281,7 +1483,12 @@ unsafe extern "system" fn set_content(this: *mut c_void, content: *mut c_void) -
 /// `AddVisual(child, insertAbove, referenceVisual)`: enforces single-parent rule and
 /// `referenceVisual` membership; allows cycles and other-device visuals; does NOT change `child`'s
 /// public reference count (`IDCompositionVisual.AddVisual.yaml`).
-unsafe extern "system" fn add_visual(this: *mut c_void, child: *mut c_void, _: i32, ref_vis: *mut c_void) -> HRESULT {
+unsafe extern "system" fn add_visual(
+    this: *mut c_void,
+    child: *mut c_void,
+    insert_above: i32,
+    ref_vis: *mut c_void,
+) -> HRESULT {
     // SAFETY: `child` is checked non-null before probing its vtable pointer.
     if child.is_null() || !unsafe { is_visual(child) } {
         return E_INVALIDARG;
@@ -1293,17 +1500,39 @@ unsafe extern "system" fn add_visual(this: *mut c_void, child: *mut c_void, _: i
     }
     // SAFETY: live parent visual.
     let v = unsafe { &*(this as *const Visual) };
+    let above = insert_above != 0;
     let ok = v.state.with(|s| {
-        if !ref_vis.is_null() && !s.children.contains(&ref_vis) {
-            return false;
-        }
+        let insert_at = if !ref_vis.is_null() {
+            let Some(pos) = s.children.iter().position(|&x| x == ref_vis) else {
+                return false;
+            };
+            if above { pos + 1 } else { pos }
+        } else if above {
+            s.children.len()
+        } else {
+            0
+        };
         // SAFETY: live child visual; hidden ref does not show in public AddRef/Release counts.
         unsafe { hold(child) };
         c.parent.store(this as usize, Ordering::Release);
-        s.children.push(child);
+        s.children.insert(insert_at, child);
         true
     });
-    if ok { S_OK } else { E_INVALIDARG }
+    if !ok {
+        return E_INVALIDARG;
+    }
+    if c.device == v.device {
+        let ref_id = if !ref_vis.is_null() && unsafe { is_visual(ref_vis) } {
+            // SAFETY: checked `is_visual(ref_vis)`.
+            Some(unsafe { (*(ref_vis as *const Visual)).visual_id })
+        } else {
+            None
+        };
+        with_device_scene(v.device, |s| {
+            let _ = s.add_visual(v.visual_id, c.visual_id, above, ref_id);
+        });
+    }
+    S_OK
 }
 
 unsafe extern "system" fn remove_visual(this: *mut c_void, child: *mut c_void) -> HRESULT {
@@ -1325,7 +1554,13 @@ unsafe extern "system" fn remove_visual(this: *mut c_void, child: *mut c_void) -
     }
     // SAFETY: live child visual removed above.
     unsafe {
-        (*(child as *const Visual)).parent.store(0, Ordering::Release);
+        let c = &*(child as *const Visual);
+        if c.device == v.device {
+            with_device_scene(v.device, |s| {
+                let _ = s.remove_visual(v.visual_id, c.visual_id);
+            });
+        }
+        c.parent.store(0, Ordering::Release);
         unhold(child);
     }
     S_OK
@@ -1333,7 +1568,11 @@ unsafe extern "system" fn remove_visual(this: *mut c_void, child: *mut c_void) -
 
 unsafe extern "system" fn remove_all_visuals(this: *mut c_void) -> HRESULT {
     // SAFETY: live visual.
-    let children = unsafe { &*(this as *const Visual) }.state.with(|s| core::mem::take(&mut s.children));
+    let v = unsafe { &*(this as *const Visual) };
+    let children = v.state.with(|s| core::mem::take(&mut s.children));
+    with_device_scene(v.device, |s| {
+        let _ = s.remove_all_visuals(v.visual_id);
+    });
     for c in children {
         // SAFETY: live child visual removed above.
         unsafe {

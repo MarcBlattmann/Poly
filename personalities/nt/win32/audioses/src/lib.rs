@@ -6,14 +6,15 @@
 #![allow(clippy::missing_safety_doc)]
 
 use core::ffi::c_void;
+use poly_audio::wasapi as pwa;
 use poly_win32_rt as _;
 
 /// `REGDB_E_CLASSNOTREG` (`winerror.h`).
 const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154_u32 as i32;
 /// `E_POINTER` (`winerror.h`).
-const E_POINTER: i32 = 0x8000_4003_u32 as i32;
+const E_POINTER: i32 = pwa::E_POINTER as i32;
 /// `S_FALSE` (`winerror.h`).
-const S_FALSE: i32 = 1;
+const S_FALSE: i32 = pwa::S_FALSE as i32;
 
 /// `DllGetClassObject` (Learn): no class is served yet; the out pointer is cleared.
 #[unsafe(no_mangle)]
