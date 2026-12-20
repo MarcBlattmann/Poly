@@ -4,6 +4,9 @@
 #![no_std]
 #![allow(non_snake_case, non_upper_case_globals)]
 
+extern crate alloc;
+
+use alloc::boxed::Box;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::c_void;
 use core::ptr;
@@ -134,6 +137,32 @@ struct List<const N: usize> {
     entries: [Entry; N],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CgRectAbi {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CgAffineAbi {
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    tx: f64,
+    ty: f64,
+}
+
+#[repr(C)]
+struct CiImageObj {
+    isa: *const ClassObj,
+    image: CiImage,
+}
+
 fn alloc_obj(cls: &ClassObj) -> u64 {
     // SAFETY: allocates an 8-byte ObjC object header initialized with `cls`.
     unsafe {
@@ -146,6 +175,18 @@ fn alloc_obj(cls: &ClassObj) -> u64 {
     }
 }
 
+fn alloc_ci_image(image: CiImage) -> u64 {
+    Box::into_raw(Box::new(CiImageObj { isa: &raw const CIIMAGE_CLASS.0, image })) as u64
+}
+
+unsafe fn ci_image_ref(this: u64) -> Option<&'static CiImage> {
+    if this == 0 {
+        return None;
+    }
+    // SAFETY: caller passes a live `CIImage` instance created by `alloc_ci_image`.
+    unsafe { Some(&(*(this as *const CiImageObj)).image) }
+}
+
 extern "C" fn detector_of_type(_cls: u64, _cmd: u64, _ty: u64, _ctx: u64, _opts: u64) -> u64 {
     alloc_obj(&CIDETECTOR_CLASS.0)
 }
@@ -153,7 +194,49 @@ extern "C" fn detector_features(_this: u64, _cmd: u64, _image: u64) -> u64 {
     0
 }
 extern "C" fn image_with_cg(_cls: u64, _cmd: u64, _cg: u64) -> u64 {
-    alloc_obj(&CIIMAGE_CLASS.0)
+    alloc_ci_image(CiImage::empty())
+}
+extern "C" fn image_empty(_cls: u64, _cmd: u64) -> u64 {
+    alloc_ci_image(CiImage::empty())
+}
+extern "C" fn image_extent(this: u64, _cmd: u64) -> CgRectAbi {
+    // SAFETY: `this` is a CIImage instance.
+    let ext = unsafe { ci_image_ref(this) }.map(CiImage::extent).unwrap_or(ImageExtent::ZERO);
+    CgRectAbi { x: ext.x, y: ext.y, width: ext.width, height: ext.height }
+}
+extern "C" fn image_gaussian_blur(this: u64, _cmd: u64, sigma: f64) -> u64 {
+    // SAFETY: `this` is a CIImage instance.
+    let Some(img) = (unsafe { ci_image_ref(this) }) else {
+        return 0;
+    };
+    let out = CiContext::new().apply_filter(&CiFilter::GaussianBlur { radius: sigma }, img);
+    alloc_ci_image(out)
+}
+extern "C" fn image_crop(this: u64, _cmd: u64, rect: CgRectAbi) -> u64 {
+    // SAFETY: `this` is a CIImage instance.
+    let Some(img) = (unsafe { ci_image_ref(this) }) else {
+        return 0;
+    };
+    let ext = ImageExtent::new(rect.x, rect.y, rect.width, rect.height);
+    let out = CiContext::new().apply_filter(&CiFilter::Crop { rect: ext }, img);
+    alloc_ci_image(out)
+}
+extern "C" fn image_affine(this: u64, _cmd: u64, t: CgAffineAbi) -> u64 {
+    // SAFETY: `this` is a CIImage instance.
+    let Some(img) = (unsafe { ci_image_ref(this) }) else {
+        return 0;
+    };
+    let xform = CiAffineTransform { a: t.a, b: t.b, c: t.c, d: t.d, tx: t.tx, ty: t.ty };
+    let out = CiContext::new().apply_filter(&CiFilter::AffineTransform { transform: xform }, img);
+    alloc_ci_image(out)
+}
+extern "C" fn image_composited_over(this: u64, _cmd: u64, background: u64) -> u64 {
+    // SAFETY: `this` and `background` are CIImage instances.
+    let (Some(fg), Some(bg)) = (unsafe { (ci_image_ref(this), ci_image_ref(background)) }) else {
+        return 0;
+    };
+    let out = CiContext::new().apply_filter(&CiFilter::SourceOverCompositing { background: bg.clone() }, fg);
+    alloc_ci_image(out)
 }
 
 static DET_CLS_M: Shared<List<1>> = Shared(List {
@@ -174,14 +257,48 @@ static DET_INST_M: Shared<List<1>> = Shared(List {
         imp: detector_features as *const (),
     }],
 });
-static IMG_CLS_M: Shared<List<1>> = Shared(List {
+static IMG_CLS_M: Shared<List<2>> = Shared(List {
     entsize: 24,
-    count: 1,
-    entries: [Entry {
-        name: b"imageWithCGImage:\0".as_ptr(),
-        types: b"@24@0:8^v16\0".as_ptr(),
-        imp: image_with_cg as *const (),
-    }],
+    count: 2,
+    entries: [
+        Entry {
+            name: b"imageWithCGImage:\0".as_ptr(),
+            types: b"@24@0:8^v16\0".as_ptr(),
+            imp: image_with_cg as *const (),
+        },
+        Entry { name: b"emptyImage\0".as_ptr(), types: b"@16@0:8\0".as_ptr(), imp: image_empty as *const () },
+    ],
+});
+static IMG_INST_M: Shared<List<5>> = Shared(List {
+    entsize: 24,
+    count: 5,
+    entries: [
+        Entry {
+            name: b"extent\0".as_ptr(),
+            types: b"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8\0".as_ptr(),
+            imp: image_extent as *const (),
+        },
+        Entry {
+            name: b"imageByApplyingGaussianBlurWithSigma:\0".as_ptr(),
+            types: b"@24@0:8d16\0".as_ptr(),
+            imp: image_gaussian_blur as *const (),
+        },
+        Entry {
+            name: b"imageByCroppingToRect:\0".as_ptr(),
+            types: b"@48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16\0".as_ptr(),
+            imp: image_crop as *const (),
+        },
+        Entry {
+            name: b"imageByApplyingTransform:\0".as_ptr(),
+            types: b"@64@0:8{CGAffineTransform=dddddd}16\0".as_ptr(),
+            imp: image_affine as *const (),
+        },
+        Entry {
+            name: b"imageByCompositingOverImage:\0".as_ptr(),
+            types: b"@24@0:8@16\0".as_ptr(),
+            imp: image_composited_over as *const (),
+        },
+    ],
 });
 
 macro_rules! define_cls {
@@ -246,7 +363,7 @@ define_cls!(
     CIIMAGE_META,
     CIIMAGE_RO,
     CIIMAGE_META_RO,
-    ptr::null(),
+    &raw const IMG_INST_M.0 as *const u8,
     &raw const IMG_CLS_M.0 as *const u8
 );
 

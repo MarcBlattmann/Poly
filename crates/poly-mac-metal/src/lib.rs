@@ -13,6 +13,7 @@ extern crate alloc;
 
 pub mod cgl;
 pub mod metal;
+pub mod software;
 
 pub use cgl::{
     CGL_BAD_ADDRESS, CGL_BAD_ATTRIBUTE, CGL_BAD_MATCH, CGL_BAD_RENDERER_INFO, CGL_NO_ERROR, CGL_PFA_ACCELERATED,
@@ -22,5 +23,11 @@ pub use cgl::{
 };
 pub use metal::{
     MTL_COMMON_COUNTER_SET_TIMESTAMP, MTL_COMMON_COUNTER_TIMESTAMP, MTL_DEVICE_REMOVAL_REQUESTED_NOTIFICATION,
-    MTL_DEVICE_WAS_REMOVED_NOTIFICATION, MetalRuntime,
+    MTL_DEVICE_WAS_REMOVED_NOTIFICATION, MetalRuntime, MtlPixelFormat, TextureDescriptor,
+};
+pub use software::{
+    BufferId, DrawableId, MtlBlitCommandEncoder, MtlBlitOp, MtlBuffer, MtlClearColor, MtlCommand, MtlCommandBuffer,
+    MtlCommandBufferStatus, MtlCommandQueue, MtlDevice, MtlDrawable, MtlError, MtlLoadAction, MtlOrigin, MtlRegion,
+    MtlRenderCommandEncoder, MtlRenderOp, MtlRenderPassColorAttachment, MtlRenderPassDescriptor, MtlScissorRect,
+    MtlSize, MtlStoreAction, MtlTexture, MtlViewport, QueueId, TextureId,
 };

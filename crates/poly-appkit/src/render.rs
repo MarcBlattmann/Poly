@@ -20,7 +20,8 @@ use crate::event::Menu;
 use crate::geometry::Rect;
 use crate::math;
 use crate::view::{
-    BorderType, BoxType, BoxView, Button, ControlStateValue, ScrollView, TextAlignment, TextField, ViewId, ViewTree,
+    BorderType, BoxType, BoxView, Button, ControlStateValue, GlassEffectView, ScrollView, TextAlignment, TextField,
+    ViewId, ViewTree, VisualEffectView,
 };
 use crate::window::Window;
 use crate::window_server::{BackingStore, DamageRect, PixelFormat};
@@ -29,12 +30,35 @@ use alloc::vec;
 use alloc::vec::Vec;
 use poly_cg::ca_layer::LayerTree;
 use poly_cg::color::{clamp01, to_u8};
+use poly_cg::glass::{GlassMaterial, apply_liquid_glass};
 use poly_cg::{Image, Rect as CgRect, Rgba};
 use poly_ct::{CtFont, CtLine};
 
 /// Height in points of the in-window `NSMenu` bar strip rendered under Poly's
 /// neutral window title bar (ADR 0107).
 pub const IN_WINDOW_MENU_BAR_HEIGHT: f64 = 24.0;
+
+/// Desktop or behind-window premultiplied BGRA8 backdrop sampled by
+/// [`ControlKind::VisualEffect`] and [`ControlKind::GlassEffect`] views.
+#[derive(Clone, Copy, Debug)]
+pub struct GlassBackdrop<'a> {
+    pub pixels: &'a [u32],
+    pub width: usize,
+    pub height: usize,
+    /// Origin of the window content area inside `pixels` (in backing pixels).
+    pub window_origin: (i32, i32),
+}
+
+impl<'a> GlassBackdrop<'a> {
+    pub const fn new(pixels: &'a [u32], width: usize, height: usize) -> Self {
+        Self { pixels, width, height, window_origin: (0, 0) }
+    }
+
+    pub const fn with_window_origin(mut self, x: i32, y: i32) -> Self {
+        self.window_origin = (x, y);
+        self
+    }
+}
 
 /// Core control payload attached to a [`ViewId`] for frame rendering.
 #[derive(Clone, Debug)]
@@ -44,6 +68,8 @@ pub enum ControlKind<'a> {
     Box(&'a BoxView),
     ScrollView(&'a ScrollView),
     Image(&'a Image),
+    VisualEffect(&'a VisualEffectView),
+    GlassEffect(&'a GlassEffectView),
 }
 
 /// Complete render description for one `NSWindow` content frame.
@@ -55,11 +81,12 @@ pub struct WindowRenderScene<'a> {
     pub controls: &'a [(ViewId, ControlKind<'a>)],
     pub font: Option<&'a CtFont>,
     pub dark: bool,
+    pub backdrop: Option<GlassBackdrop<'a>>,
 }
 
 impl<'a> WindowRenderScene<'a> {
     pub fn new(views: &'a ViewTree, root_view: Option<ViewId>) -> Self {
-        Self { views, root_view, menu_bar: None, controls: &[], font: None, dark: false }
+        Self { views, root_view, menu_bar: None, controls: &[], font: None, dark: false, backdrop: None }
     }
 
     pub fn with_menu_bar(mut self, menu: &'a Menu) -> Self {
@@ -79,6 +106,11 @@ impl<'a> WindowRenderScene<'a> {
 
     pub fn with_dark(mut self, dark: bool) -> Self {
         self.dark = dark;
+        self
+    }
+
+    pub fn with_backdrop(mut self, backdrop: GlassBackdrop<'a>) -> Self {
+        self.backdrop = Some(backdrop);
         self
     }
 
@@ -165,7 +197,9 @@ pub fn render_window_frame(window: &Window, scene: &WindowRenderScene<'_>) -> Op
             scene.views,
             root_id,
             None,
+            (0.0, 0.0),
             scene,
+            win_bg,
             scale,
             content_h,
             &mut layer_count,
@@ -209,7 +243,9 @@ fn build_view_layer(
     views: &ViewTree,
     view_id: ViewId,
     parent_view: Option<(bool, Rect)>,
+    parent_abs_pt: (f64, f64),
     scene: &WindowRenderScene<'_>,
+    win_bg: Rgba,
     scale: f64,
     root_content_h: f64,
     layer_count: &mut usize,
@@ -237,6 +273,7 @@ fn build_view_layer(
             (lx, ly, math::max(0.0, view.frame.size.width), math::max(0.0, view.frame.size.height))
         }
     };
+    let abs_pt = (parent_abs_pt.0 + x, parent_abs_pt.1 + y);
 
     let layer_id = tree.create_layer();
     *layer_count += 1;
@@ -278,6 +315,18 @@ fn build_view_layer(
             ControlKind::Image(img) => {
                 tree.set_contents_image(layer_id, (*img).clone());
             }
+            ControlKind::VisualEffect(ve) => {
+                let mat = ve.to_glass_material(scene.dark, scale);
+                if let Some(img) = render_glass_image(abs_pt.0, abs_pt.1, w, h, scale, &mat, scene.backdrop, win_bg) {
+                    tree.set_contents_image(layer_id, img);
+                }
+            }
+            ControlKind::GlassEffect(ge) => {
+                let mat = ge.to_glass_material(scene.dark, scale);
+                if let Some(img) = render_glass_image(abs_pt.0, abs_pt.1, w, h, scale, &mat, scene.backdrop, win_bg) {
+                    tree.set_contents_image(layer_id, img);
+                }
+            }
         }
     }
 
@@ -290,7 +339,9 @@ fn build_view_layer(
             views,
             sub,
             Some((view.flipped, view.bounds)),
+            abs_pt,
             scene,
+            win_bg,
             scale,
             root_content_h,
             layer_count,
@@ -645,5 +696,70 @@ fn render_scroll_view_chrome(sv: &ScrollView, w_pt: f64, h_pt: f64, scale: f64, 
             thumb,
         );
     }
+    canvas.into_image()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_glass_image(
+    abs_x_pt: f64,
+    abs_y_pt: f64,
+    w_pt: f64,
+    h_pt: f64,
+    scale: f64,
+    material: &GlassMaterial,
+    backdrop: Option<GlassBackdrop<'_>>,
+    fallback_bg: Rgba,
+) -> Option<Image> {
+    let px_w = math::ceil(w_pt * scale) as usize;
+    let px_h = math::ceil(h_pt * scale) as usize;
+    if px_w == 0 || px_h == 0 {
+        return None;
+    }
+
+    let len = px_w.checked_mul(px_h)?;
+    let mut patch = Vec::with_capacity(len);
+    let mut out = vec![0u32; len];
+
+    if let Some(bg) = backdrop
+        && bg.width > 0
+        && bg.height > 0
+        && bg.pixels.len() >= bg.width.saturating_mul(bg.height)
+    {
+        let origin_x = bg.window_origin.0 as f64 + abs_x_pt * scale;
+        let origin_y = bg.window_origin.1 as f64 + abs_y_pt * scale;
+        let margin = material.blur_radius.saturating_mul(3) as isize
+            + math::ceil(math::max(0.0, material.refraction_strength)) as isize
+            + 2;
+        let pad_w = px_w.checked_add((margin as usize).saturating_mul(2))?;
+        let pad_h = px_h.checked_add((margin as usize).saturating_mul(2))?;
+        let pad_len = pad_w.checked_mul(pad_h)?;
+        let mut pad_bg = Vec::with_capacity(pad_len);
+        let max_bx = (bg.width - 1) as isize;
+        let max_by = (bg.height - 1) as isize;
+        let base_x = math::floor(origin_x) as isize - margin;
+        let base_y = math::floor(origin_y) as isize - margin;
+        for ly in 0..pad_h {
+            let sy = (base_y + ly as isize).clamp(0, max_by) as usize;
+            let row = sy * bg.width;
+            for lx in 0..pad_w {
+                let sx = (base_x + lx as isize).clamp(0, max_bx) as usize;
+                pad_bg.push(bg.pixels[row + sx]);
+            }
+        }
+        let mut pad_out = vec![0u32; pad_len];
+        let local_rect = CgRect::new(margin as f64, margin as f64, px_w as f64, px_h as f64);
+        apply_liquid_glass(&pad_bg, pad_w, pad_h, local_rect, material, &mut pad_out);
+        for ly in 0..px_h {
+            let src_start = (ly + margin as usize) * pad_w + margin as usize;
+            let dst_start = ly * px_w;
+            out[dst_start..dst_start + px_w].copy_from_slice(&pad_out[src_start..src_start + px_w]);
+        }
+    } else {
+        patch.resize(len, pack_premul_bgra8(fallback_bg));
+        let local_rect = CgRect::new(0.0, 0.0, px_w as f64, px_h as f64);
+        apply_liquid_glass(&patch, px_w, px_h, local_rect, material, &mut out);
+    }
+
+    let canvas = Canvas { width: px_w, height: px_h, pixels: out };
     canvas.into_image()
 }

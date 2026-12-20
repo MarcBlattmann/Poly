@@ -1111,3 +1111,126 @@ impl ScrollView {
         )
     }
 }
+
+/// `NSVisualEffectMaterial` subset (`<AppKit/NSVisualEffectView.h>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(i64)]
+pub enum VisualEffectMaterial {
+    #[default]
+    WindowBackground = 12,
+    Sidebar = 7,
+    Popover = 6,
+    HudWindow = 13,
+    UnderWindowBackground = 21,
+}
+
+/// `NSVisualEffectBlendingMode` (`<AppKit/NSVisualEffectView.h>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(i64)]
+pub enum VisualEffectBlendingMode {
+    #[default]
+    BehindWindow = 0,
+    WithinWindow = 1,
+}
+
+/// `NSVisualEffectView` model backed by `poly_cg::glass::GlassMaterial`.
+#[derive(Debug, Clone)]
+pub struct VisualEffectView {
+    pub frame: Rect,
+    pub material: VisualEffectMaterial,
+    pub blending_mode: VisualEffectBlendingMode,
+    pub emphasized: bool,
+    pub active: bool,
+    pub corner_radius: f64,
+}
+
+impl VisualEffectView {
+    pub fn new(frame: Rect, material: VisualEffectMaterial) -> Self {
+        Self {
+            frame: frame.standardize(),
+            material,
+            blending_mode: VisualEffectBlendingMode::BehindWindow,
+            emphasized: false,
+            active: true,
+            corner_radius: 10.0,
+        }
+    }
+
+    pub fn to_glass_material(&self, dark: bool, scale: f64) -> poly_cg::glass::GlassMaterial {
+        use poly_cg::glass::GlassMaterial;
+        let mut mat = match self.material {
+            VisualEffectMaterial::Sidebar => GlassMaterial::sidebar(dark),
+            VisualEffectMaterial::Popover => GlassMaterial::popover(dark),
+            VisualEffectMaterial::HudWindow => GlassMaterial::hud(dark),
+            VisualEffectMaterial::WindowBackground | VisualEffectMaterial::UnderWindowBackground => {
+                GlassMaterial::regular(dark)
+            }
+        };
+        mat.corner_radius = self.corner_radius.max(0.0) * scale;
+        mat.blur_radius = crate::math::round(mat.blur_radius as f64 * scale).max(0.0) as usize;
+        mat.refraction_strength *= scale;
+        if !self.active {
+            mat.tint_rgba.a = (mat.tint_rgba.a + 0.18).min(0.92);
+            mat.saturation = 1.0;
+        } else if self.emphasized {
+            mat.saturation = (mat.saturation + 0.1).min(1.5);
+        }
+        mat
+    }
+}
+
+/// `NSGlassEffectViewStyle` (macOS Liquid Glass surface style).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(i64)]
+pub enum GlassEffectStyle {
+    #[default]
+    Regular = 0,
+    Clear = 1,
+    Sidebar = 2,
+    Hud = 3,
+    Popover = 4,
+}
+
+/// `NSGlassEffectView` model backed by `poly_cg::glass::GlassMaterial`.
+#[derive(Debug, Clone)]
+pub struct GlassEffectView {
+    pub frame: Rect,
+    pub style: GlassEffectStyle,
+    pub corner_radius: f64,
+    pub tint_color: Option<Color>,
+    pub blur_radius_override: Option<usize>,
+    pub refraction_strength_override: Option<f64>,
+}
+
+impl GlassEffectView {
+    pub fn new(frame: Rect, style: GlassEffectStyle) -> Self {
+        Self {
+            frame: frame.standardize(),
+            style,
+            corner_radius: 14.0,
+            tint_color: None,
+            blur_radius_override: None,
+            refraction_strength_override: None,
+        }
+    }
+
+    pub fn to_glass_material(&self, dark: bool, scale: f64) -> poly_cg::glass::GlassMaterial {
+        use poly_cg::glass::GlassMaterial;
+        let mut mat = match self.style {
+            GlassEffectStyle::Regular => GlassMaterial::regular(dark),
+            GlassEffectStyle::Clear => GlassMaterial::clear(dark),
+            GlassEffectStyle::Sidebar => GlassMaterial::sidebar(dark),
+            GlassEffectStyle::Hud => GlassMaterial::hud(dark),
+            GlassEffectStyle::Popover => GlassMaterial::popover(dark),
+        };
+        mat.corner_radius = self.corner_radius.max(0.0) * scale;
+        let base_blur = self.blur_radius_override.unwrap_or(mat.blur_radius);
+        mat.blur_radius = crate::math::round(base_blur as f64 * scale).max(0.0) as usize;
+        let base_refr = self.refraction_strength_override.unwrap_or(mat.refraction_strength);
+        mat.refraction_strength = base_refr * scale;
+        if let Some(tint) = self.tint_color {
+            mat.tint_rgba = crate::render::color_to_cg(tint, dark);
+        }
+        mat
+    }
+}

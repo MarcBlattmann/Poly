@@ -14,9 +14,11 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::c_void;
-use poly_mac_metal::metal::MetalRuntime;
+use poly_mac_metal::metal::{CompileOptions, MetalRuntime, TextureDescriptor};
+use poly_mac_metal::software::{MtlClearColor, MtlLoadAction, MtlRenderPassDescriptor, MtlStoreAction};
 
 type Ref = *const c_void;
 
@@ -176,6 +178,34 @@ pub extern "C" fn MTLCopyAllDevicesWithObserver(observer: *mut *mut c_void, _han
     MTLCopyAllDevices()
 }
 
+// Real descriptor object layouts backed by `poly_mac_metal`.
+#[repr(C)]
+struct MtlTextureDescObj {
+    isa: *const ClassObj,
+    desc: TextureDescriptor,
+}
+
+#[repr(C)]
+struct MtlCompileOptsObj {
+    isa: *const ClassObj,
+    opts: CompileOptions,
+}
+
+#[repr(C)]
+struct MtlRenderPassDescObj {
+    isa: *const ClassObj,
+    desc: MtlRenderPassDescriptor,
+}
+
+#[repr(C)]
+struct MtlColorAttachmentObj {
+    isa: *const ClassObj,
+    pixel_format: u64,
+    load_action: MtlLoadAction,
+    store_action: MtlStoreAction,
+    clear_color: MtlClearColor,
+}
+
 // Minimal class methods for descriptor factories frequently queried on nil/no-GPU fallback.
 extern "C" fn mtl_return_nil(_this: u64, _cmd: u64) -> u64 {
     0
@@ -183,6 +213,125 @@ extern "C" fn mtl_return_nil(_this: u64, _cmd: u64) -> u64 {
 
 extern "C" fn mtl_return_self(this: u64, _cmd: u64) -> u64 {
     this
+}
+
+extern "C" fn tex_desc_2d(_cls: u64, _cmd: u64, pixel_format: u64, width: u64, height: u64, mipmapped: u8) -> u64 {
+    let desc = TextureDescriptor::texture_2d(pixel_format, width, height, mipmapped != 0);
+    Box::into_raw(Box::new(MtlTextureDescObj { isa: &raw const C_TEX.0, desc })) as u64
+}
+
+extern "C" fn tex_desc_alloc(_cls: u64, _cmd: u64) -> u64 {
+    Box::into_raw(Box::new(MtlTextureDescObj { isa: &raw const C_TEX.0, desc: TextureDescriptor::default() })) as u64
+}
+
+extern "C" fn tex_desc_pixel_format(this: u64, _cmd: u64) -> u64 {
+    if this == 0 {
+        return 0;
+    }
+    // SAFETY: `this` is an `MtlTextureDescObj`.
+    unsafe { (*(this as *const MtlTextureDescObj)).desc.pixel_format }
+}
+
+extern "C" fn tex_desc_set_pixel_format(this: u64, _cmd: u64, val: u64) {
+    if this != 0 {
+        // SAFETY: `this` is a live `MtlTextureDescObj`.
+        unsafe { (*(this as *mut MtlTextureDescObj)).desc.pixel_format = val };
+    }
+}
+
+extern "C" fn tex_desc_width(this: u64, _cmd: u64) -> u64 {
+    if this == 0 {
+        return 0;
+    }
+    // SAFETY: `this` is an `MtlTextureDescObj`.
+    unsafe { (*(this as *const MtlTextureDescObj)).desc.width }
+}
+
+extern "C" fn tex_desc_set_width(this: u64, _cmd: u64, val: u64) {
+    if this != 0 {
+        // SAFETY: `this` is a live `MtlTextureDescObj`.
+        unsafe { (*(this as *mut MtlTextureDescObj)).desc.width = val.max(1) };
+    }
+}
+
+extern "C" fn tex_desc_height(this: u64, _cmd: u64) -> u64 {
+    if this == 0 {
+        return 0;
+    }
+    // SAFETY: `this` is an `MtlTextureDescObj`.
+    unsafe { (*(this as *const MtlTextureDescObj)).desc.height }
+}
+
+extern "C" fn tex_desc_set_height(this: u64, _cmd: u64, val: u64) {
+    if this != 0 {
+        // SAFETY: `this` is a live `MtlTextureDescObj`.
+        unsafe { (*(this as *mut MtlTextureDescObj)).desc.height = val.max(1) };
+    }
+}
+
+extern "C" fn tex_desc_mipmap_levels(this: u64, _cmd: u64) -> u64 {
+    if this == 0 {
+        return 0;
+    }
+    // SAFETY: `this` is an `MtlTextureDescObj`.
+    unsafe { (*(this as *const MtlTextureDescObj)).desc.mipmap_level_count }
+}
+
+extern "C" fn compile_opts_alloc(_cls: u64, _cmd: u64) -> u64 {
+    Box::into_raw(Box::new(MtlCompileOptsObj { isa: &raw const C_COMP.0, opts: CompileOptions::default() })) as u64
+}
+
+extern "C" fn compile_opts_fast_math(this: u64, _cmd: u64) -> u8 {
+    if this == 0 {
+        return 0;
+    }
+    // SAFETY: `this` is an `MtlCompileOptsObj`.
+    unsafe { u8::from((*(this as *const MtlCompileOptsObj)).opts.fast_math_enabled) }
+}
+
+extern "C" fn compile_opts_set_fast_math(this: u64, _cmd: u64, val: u8) {
+    if this != 0 {
+        // SAFETY: `this` is a live `MtlCompileOptsObj`.
+        unsafe { (*(this as *mut MtlCompileOptsObj)).opts.fast_math_enabled = val != 0 };
+    }
+}
+
+extern "C" fn compile_opts_lang_version(this: u64, _cmd: u64) -> u64 {
+    if this == 0 {
+        return 0;
+    }
+    // SAFETY: `this` is an `MtlCompileOptsObj`.
+    unsafe { (*(this as *const MtlCompileOptsObj)).opts.language_version }
+}
+
+extern "C" fn rp_desc_factory(_cls: u64, _cmd: u64) -> u64 {
+    Box::into_raw(Box::new(MtlRenderPassDescObj { isa: &raw const C_RP.0, desc: MtlRenderPassDescriptor::new() }))
+        as u64
+}
+
+extern "C" fn rpca_alloc(_cls: u64, _cmd: u64) -> u64 {
+    Box::into_raw(Box::new(MtlColorAttachmentObj {
+        isa: &raw const C_RPCA.0,
+        pixel_format: 0,
+        load_action: MtlLoadAction::DontCare,
+        store_action: MtlStoreAction::DontCare,
+        clear_color: MtlClearColor::CLEAR,
+    })) as u64
+}
+
+extern "C" fn rpca_pixel_format(this: u64, _cmd: u64) -> u64 {
+    if this == 0 {
+        return 0;
+    }
+    // SAFETY: `this` is an `MtlColorAttachmentObj`.
+    unsafe { (*(this as *const MtlColorAttachmentObj)).pixel_format }
+}
+
+extern "C" fn rpca_set_pixel_format(this: u64, _cmd: u64, val: u64) {
+    if this != 0 {
+        // SAFETY: `this` is a live `MtlColorAttachmentObj`.
+        unsafe { (*(this as *mut MtlColorAttachmentObj)).pixel_format = val };
+    }
 }
 
 macro_rules! m {
@@ -196,6 +345,63 @@ static SHARED_CAPTURE_METHODS: Shared<List<1>> =
 
 static INIT_METHODS: Shared<List<1>> =
     Shared(List { entsize: 24, count: 1, entries: [m!("init", "@16@0:8", mtl_return_self)] });
+
+static TEX_CLS_METHODS: Shared<List<2>> = Shared(List {
+    entsize: 24,
+    count: 2,
+    entries: [
+        m!("alloc", "@16@0:8", tex_desc_alloc),
+        m!("texture2DDescriptorWithPixelFormat:width:height:mipmapped:", "@44@0:8Q16Q24Q32B40", tex_desc_2d),
+    ],
+});
+
+static TEX_INST_METHODS: Shared<List<8>> = Shared(List {
+    entsize: 24,
+    count: 8,
+    entries: [
+        m!("init", "@16@0:8", mtl_return_self),
+        m!("pixelFormat", "Q16@0:8", tex_desc_pixel_format),
+        m!("setPixelFormat:", "v24@0:8Q16", tex_desc_set_pixel_format),
+        m!("width", "Q16@0:8", tex_desc_width),
+        m!("setWidth:", "v24@0:8Q16", tex_desc_set_width),
+        m!("height", "Q16@0:8", tex_desc_height),
+        m!("setHeight:", "v24@0:8Q16", tex_desc_set_height),
+        m!("mipmapLevelCount", "Q16@0:8", tex_desc_mipmap_levels),
+    ],
+});
+
+static COMP_CLS_METHODS: Shared<List<1>> =
+    Shared(List { entsize: 24, count: 1, entries: [m!("alloc", "@16@0:8", compile_opts_alloc)] });
+
+static COMP_INST_METHODS: Shared<List<4>> = Shared(List {
+    entsize: 24,
+    count: 4,
+    entries: [
+        m!("init", "@16@0:8", mtl_return_self),
+        m!("fastMathEnabled", "B16@0:8", compile_opts_fast_math),
+        m!("setFastMathEnabled:", "v20@0:8B16", compile_opts_set_fast_math),
+        m!("languageVersion", "Q16@0:8", compile_opts_lang_version),
+    ],
+});
+
+static RP_CLS_METHODS: Shared<List<2>> = Shared(List {
+    entsize: 24,
+    count: 2,
+    entries: [m!("alloc", "@16@0:8", rp_desc_factory), m!("renderPassDescriptor", "@16@0:8", rp_desc_factory)],
+});
+
+static RPCA_CLS_METHODS: Shared<List<1>> =
+    Shared(List { entsize: 24, count: 1, entries: [m!("alloc", "@16@0:8", rpca_alloc)] });
+
+static RPCA_INST_METHODS: Shared<List<3>> = Shared(List {
+    entsize: 24,
+    count: 3,
+    entries: [
+        m!("init", "@16@0:8", mtl_return_self),
+        m!("pixelFormat", "Q16@0:8", rpca_pixel_format),
+        m!("setPixelFormat:", "v24@0:8Q16", rpca_set_pixel_format),
+    ],
+});
 
 macro_rules! define_mtl_class {
     ($name:literal, $cls_sym:ident, $meta_sym:ident, $cls_export:literal, $meta_export:literal,
@@ -308,14 +514,16 @@ define_mtl_desc!(
     RO_CQ,
     MRO_CQ
 );
-define_mtl_desc!(
+define_mtl_class!(
     "MTLCompileOptions",
-    "OBJC_CLASS_$_MTLCompileOptions",
-    "OBJC_METACLASS_$_MTLCompileOptions",
     C_COMP,
     M_COMP,
+    "OBJC_CLASS_$_MTLCompileOptions",
+    "OBJC_METACLASS_$_MTLCompileOptions",
     RO_COMP,
-    MRO_COMP
+    MRO_COMP,
+    &raw const COMP_INST_METHODS.0 as *const u8,
+    &raw const COMP_CLS_METHODS.0 as *const u8
 );
 define_mtl_desc!(
     "MTLComputePassDescriptor",
@@ -380,23 +588,27 @@ define_mtl_desc!(
     RO_LS,
     MRO_LS
 );
-define_mtl_desc!(
+define_mtl_class!(
     "MTLRenderPassDescriptor",
-    "OBJC_CLASS_$_MTLRenderPassDescriptor",
-    "OBJC_METACLASS_$_MTLRenderPassDescriptor",
     C_RP,
     M_RP,
+    "OBJC_CLASS_$_MTLRenderPassDescriptor",
+    "OBJC_METACLASS_$_MTLRenderPassDescriptor",
     RO_RP,
-    MRO_RP
+    MRO_RP,
+    &raw const INIT_METHODS.0 as *const u8,
+    &raw const RP_CLS_METHODS.0 as *const u8
 );
-define_mtl_desc!(
+define_mtl_class!(
     "MTLRenderPipelineColorAttachmentDescriptor",
-    "OBJC_CLASS_$_MTLRenderPipelineColorAttachmentDescriptor",
-    "OBJC_METACLASS_$_MTLRenderPipelineColorAttachmentDescriptor",
     C_RPCA,
     M_RPCA,
+    "OBJC_CLASS_$_MTLRenderPipelineColorAttachmentDescriptor",
+    "OBJC_METACLASS_$_MTLRenderPipelineColorAttachmentDescriptor",
     RO_RPCA,
-    MRO_RPCA
+    MRO_RPCA,
+    &raw const RPCA_INST_METHODS.0 as *const u8,
+    &raw const RPCA_CLS_METHODS.0 as *const u8
 );
 define_mtl_desc!(
     "MTLRenderPipelineDescriptor",
@@ -434,14 +646,16 @@ define_mtl_desc!(
     RO_ST,
     MRO_ST
 );
-define_mtl_desc!(
+define_mtl_class!(
     "MTLTextureDescriptor",
-    "OBJC_CLASS_$_MTLTextureDescriptor",
-    "OBJC_METACLASS_$_MTLTextureDescriptor",
     C_TEX,
     M_TEX,
+    "OBJC_CLASS_$_MTLTextureDescriptor",
+    "OBJC_METACLASS_$_MTLTextureDescriptor",
     RO_TEX,
-    MRO_TEX
+    MRO_TEX,
+    &raw const TEX_INST_METHODS.0 as *const u8,
+    &raw const TEX_CLS_METHODS.0 as *const u8
 );
 define_mtl_desc!(
     "MTLVertexAttributeDescriptor",
