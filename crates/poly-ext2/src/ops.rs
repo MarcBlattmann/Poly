@@ -779,15 +779,10 @@ impl<D: BlockIo> Ctx<'_, D> {
                 Lookup::Hole { until } => (Run::Zeros, until.saturating_sub(lblk).clamp(1, max)),
             });
         }
-        let Some(p) = self.bmap(i, lblk)? else { return Ok((Run::Zeros, 1)) };
-        let mut n = 1;
-        while n < max {
-            match self.bmap(i, lblk + n)? {
-                Some(q) if q == p + n => n += 1,
-                _ => break,
-            }
+        match self.bmap_run(i, lblk, max)? {
+            (Some(p), n) => Ok((Run::Data(p), n)),
+            (None, n) => Ok((Run::Zeros, n)),
         }
-        Ok((Run::Data(p), n))
     }
 
     pub fn read(&mut self, ino: u32, offset: u64, buf: &mut [u8]) -> Result<usize> {
@@ -807,6 +802,7 @@ impl<D: BlockIo> Ctx<'_, D> {
         }
         let bs = self.geo.bs;
         let mut done = 0;
+        let mut partial = [0u8; 4096];
         while done < n {
             let pos = offset + done as u64;
             let lblk = pos / bs as u64;
@@ -814,7 +810,7 @@ impl<D: BlockIo> Ctx<'_, D> {
             let chunk = (bs - in_blk).min(n - done);
             if chunk == bs {
                 // Whole blocks: a physically contiguous run at once.
-                let whole = ((n - done) / bs).min(64) as u64;
+                let whole = ((n - done) / bs).min(256) as u64;
                 let (run, count) = self.run(&i, lblk, whole)?;
                 let len = count as usize * bs;
                 match run {
@@ -827,8 +823,9 @@ impl<D: BlockIo> Ctx<'_, D> {
             match self.run(&i, lblk, 1)?.0 {
                 Run::Zeros => buf[done..done + chunk].fill(0),
                 Run::Data(p) => {
-                    let data = self.read_block(p)?;
-                    buf[done..done + chunk].copy_from_slice(&data[in_blk..in_blk + chunk]);
+                    let block_buf = &mut partial[..bs];
+                    self.disk.read(p, block_buf)?;
+                    buf[done..done + chunk].copy_from_slice(&block_buf[in_blk..in_blk + chunk]);
                 }
             }
             done += chunk;

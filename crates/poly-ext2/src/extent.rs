@@ -79,6 +79,13 @@ pub(crate) struct ExtCache {
     nodes: Vec<Node>,
 }
 
+impl ExtCache {
+    #[inline]
+    pub fn invalidate(&mut self, block: u64) {
+        self.nodes.retain(|n| n.block != block);
+    }
+}
+
 /// What a logical block maps to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Mapped {
@@ -137,17 +144,6 @@ pub fn empty_root() -> [u8; 60] {
 }
 
 impl<D: BlockIo> Ctx<'_, D> {
-    /// Whether `[start, start + len)` holds no fixed metadata and is inside
-    /// the volume.
-    fn run_ok(&self, start: u64, len: u64) -> bool {
-        let geo = self.geo;
-        if start < geo.first_data || len == 0 || start.checked_add(len).is_none_or(|e| e > geo.blocks) {
-            return false;
-        }
-        let i = geo.fixed.partition_point(|r| r.1 <= start);
-        geo.fixed.get(i).is_none_or(|r| r.0 >= start + len)
-    }
-
     /// Decodes and checks a node from `raw` (header, entries).
     fn decode(&self, raw: &[u8], block: u64, depth: Option<u16>) -> Result<Node> {
         let room = (raw.len() - 12) / 12;
@@ -199,7 +195,7 @@ impl<D: BlockIo> Ctx<'_, D> {
 
     /// Tree block `block`, expected at `depth`.
     fn load(&mut self, inode: &Inode, block: u64, depth: u16) -> Result<Node> {
-        if let Some(n) = self.ext.nodes.iter().find(|n| n.block == block) {
+        if let Some(n) = self.st.ext_cache.nodes.iter().find(|n| n.block == block) {
             if n.depth != depth {
                 return Err(self.corrupt());
             }
@@ -221,11 +217,11 @@ impl<D: BlockIo> Ctx<'_, D> {
     }
 
     fn cache_node(&mut self, node: &Node) {
-        self.ext.nodes.retain(|n| n.block != node.block);
-        if self.ext.nodes.len() >= CACHE {
-            self.ext.nodes.remove(0);
+        self.st.ext_cache.nodes.retain(|n| n.block != node.block);
+        if self.st.ext_cache.nodes.len() >= CACHE {
+            self.st.ext_cache.nodes.remove(0);
         }
-        self.ext.nodes.push(node.clone());
+        self.st.ext_cache.nodes.push(node.clone());
     }
 
     /// Writes a node: the root into the inode, others to their block.
@@ -243,8 +239,11 @@ impl<D: BlockIo> Ctx<'_, D> {
             let c = csum::extent_block(seed, &raw, tail);
             put32(&mut raw, tail, c);
         }
-        self.cache_node(node);
-        if fresh { self.write_fresh(node.block, &raw) } else { self.write_meta(node.block, &raw) }
+        let res = if fresh { self.write_fresh(node.block, &raw) } else { self.write_meta(node.block, &raw) };
+        if res.is_ok() {
+            self.cache_node(node);
+        }
+        res
     }
 
     /// The entry of `node` to follow for `lblk`: the last whose key is at
@@ -520,7 +519,7 @@ impl<D: BlockIo> Ctx<'_, D> {
 
     /// Frees a tree block of the file.
     fn drop_node(&mut self, inode: &mut Inode, block: u64, freed: &mut Vec<u64>) {
-        self.ext.nodes.retain(|n| n.block != block);
+        self.st.ext_cache.invalidate(block);
         self.drop_run(inode, block, 1, freed);
     }
 

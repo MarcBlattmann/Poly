@@ -399,3 +399,64 @@ fn listing_a_removed_open_directory_is_enoent() {
     fs.release(d);
     fs.unmount().unwrap();
 }
+
+#[test]
+fn double_indirect_reads_batch_and_cache_metadata() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    struct CountingIo<D> {
+        inner: D,
+        reads: AtomicUsize,
+    }
+    impl<D: BlockIo> BlockIo for CountingIo<D> {
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+        fn blocks(&self) -> u64 {
+            self.inner.blocks()
+        }
+        fn read_only(&self) -> bool {
+            self.inner.read_only()
+        }
+        fn read(&self, first: u64, buf: &mut [u8]) -> core::result::Result<(), poly_block::IoError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read(first, buf)
+        }
+        fn write(&self, first: u64, buf: &[u8]) -> core::result::Result<(), poly_block::IoError> {
+            self.inner.write(first, buf)
+        }
+        fn flush(&self) -> core::result::Result<(), poly_block::IoError> {
+            self.inner.flush()
+        }
+    }
+
+    // 1 KiB FS blocks: direct = 12 KiB, single-indirect = 256 KiB, double-indirect > 268 KiB.
+    // A 400 KiB file spans direct + single-indirect + double-indirect blocks.
+    let mut mem = formatted(2 << 20, 512, &k1());
+    let io = CountingIo { inner: DeviceIo::new(RamDisk::new(&mut mem, 512).unwrap()), reads: AtomicUsize::new(0) };
+    let fs = Ext2::mount(&io, clock(), MountOptions { read_only: false, ordered: false }).unwrap();
+    let ino = fs.create(fs.root(), b"big", &REG).unwrap();
+    let payload = data(0x5A, 400 * 1024);
+    fs.write(ino, 0, &payload).unwrap();
+
+    // First full read warms indirect + double-indirect metadata blocks.
+    assert_eq!(read_all(&fs, ino), payload);
+
+    // Second full sequential read should hit cached metadata (no indirect/inode block reads),
+    // batching contiguous data runs into very few BlockIo::read calls.
+    io.reads.store(0, Ordering::Relaxed);
+    assert_eq!(read_all(&fs, ino), payload);
+    let seq_reads = io.reads.load(Ordering::Relaxed);
+    assert!(seq_reads <= 16, "expected batched sequential reads with cached metadata, got {seq_reads}");
+
+    // 50 random 1 KiB reads inside the double-indirect region should require exactly 50 data
+    // block reads (0 extra inode/double-indirect/single-indirect reads).
+    io.reads.store(0, Ordering::Relaxed);
+    let mut page = [0u8; 1024];
+    for i in 0..50usize {
+        let blk = 280 + ((i * 17) % 110);
+        let off = (blk * 1024) as u64;
+        assert_eq!(fs.read(ino, off, &mut page).unwrap(), 1024);
+        assert_eq!(&page[..], &payload[blk * 1024..(blk + 1) * 1024]);
+    }
+    assert_eq!(io.reads.load(Ordering::Relaxed), 50, "random reads should hit cached double-indirect metadata");
+}
