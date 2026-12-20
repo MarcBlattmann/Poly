@@ -52,7 +52,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use poly_ntobj::NtStatus;
-use poly_pe::{ExportTarget, ForwardTarget, ImportSymbol, Pe};
+use poly_pe::{ExportDir, ExportTarget, Exports, ForwardTarget, ImportSymbol, Pe};
 
 /// Most forwarders followed for one symbol.
 pub const MAX_FORWARDS: usize = 16;
@@ -183,6 +183,13 @@ struct TlsInfo {
     index: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ExportCache {
+    None,
+    Valid(ExportDir),
+    Malformed,
+}
+
 #[derive(Clone, Debug)]
 struct Module {
     base: u64,
@@ -207,6 +214,7 @@ struct Module {
     exception: (u32, u32),
     time_date_stamp: u32,
     protections: Vec<(u32, u32, u32)>,
+    exports: ExportCache,
 }
 
 #[derive(Clone, Debug)]
@@ -218,14 +226,35 @@ struct ThreadTls {
     blocks: Vec<(u64, u64)>,
 }
 
-/// An import of one DLL, read out of an image.
+/// An import of one DLL, read out of an image. All symbol names are packed into one contiguous
+/// `names` buffer so gathering imports avoids a heap allocation per symbol.
 #[derive(Clone, Debug)]
 struct DllImports {
     name: Vec<u8>,
     stamp: u32,
     forwarder_chain: u32,
-    symbols: Vec<Sym>,
+    names: Vec<u8>,
+    symbols: Vec<PackedSym>,
     iat_rva: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PackedSym {
+    Name { hint: u16, start: u32, len: u32 },
+    Ordinal(u16),
+}
+
+impl DllImports {
+    #[inline]
+    fn sym(&self, index: usize) -> SymRef<'_> {
+        match self.symbols[index] {
+            PackedSym::Name { hint, start, len } => {
+                let s = start as usize;
+                SymRef::Name { hint, name: &self.names[s..s + len as usize] }
+            }
+            PackedSym::Ordinal(o) => SymRef::Ordinal(o),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,18 +272,35 @@ impl core::fmt::Display for Sym {
     }
 }
 
-impl Sym {
-    fn from(s: ImportSymbol<'_>) -> Sym {
-        match s {
-            ImportSymbol::Name { hint, name } => Sym::Name { hint, name: name.to_vec() },
-            ImportSymbol::Ordinal(o) => Sym::Ordinal(o),
+#[derive(Clone, Copy, Debug)]
+enum SymRef<'a> {
+    Name { hint: u16, name: &'a [u8] },
+    Ordinal(u16),
+}
+
+impl core::fmt::Display for SymRef<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            SymRef::Name { name, .. } => f.write_str(&String::from_utf8_lossy(name)),
+            SymRef::Ordinal(o) => write!(f, "#{o}"),
         }
     }
+}
 
-    fn missing(&self) -> NtStatus {
+impl SymRef<'_> {
+    fn missing(self) -> NtStatus {
         match self {
-            Sym::Name { .. } => STATUS_ENTRYPOINT_NOT_FOUND,
-            Sym::Ordinal(_) => STATUS_ORDINAL_NOT_FOUND,
+            SymRef::Name { .. } => STATUS_ENTRYPOINT_NOT_FOUND,
+            SymRef::Ordinal(_) => STATUS_ORDINAL_NOT_FOUND,
+        }
+    }
+}
+
+impl Sym {
+    fn as_ref(&self) -> SymRef<'_> {
+        match self {
+            Sym::Name { hint, name } => SymRef::Name { hint: *hint, name },
+            Sym::Ordinal(o) => SymRef::Ordinal(*o),
         }
     }
 }
@@ -277,16 +323,24 @@ fn image_protections(img: &[u8]) -> Result<Vec<(u32, u32, u32)>, NtStatus> {
     let pe = Pe::parse_mapped(img).map_err(bad)?;
     let plan = pe.load_plan().map_err(bad)?;
     let pages = (plan.size_of_image as u64).div_ceil(PAGE_SIZE) as usize;
-    let mut rights = vec![(false, false, false); pages];
+    if pages == 0 {
+        return Ok(Vec::new());
+    }
+    let mut regions: Vec<(usize, usize, (bool, bool, bool))> = Vec::new();
+    let mut bounds: Vec<usize> = Vec::new();
+    bounds.push(0);
+    bounds.push(pages);
     for region in plan.regions() {
         let first = (u64::from(region.rva) / PAGE_SIZE) as usize;
         let last = (u64::from(region.rva) + u64::from(region.size)).div_ceil(PAGE_SIZE).min(pages as u64) as usize;
-        for r in rights.iter_mut().take(last).skip(first) {
-            r.0 |= region.protection.read;
-            r.1 |= region.protection.write;
-            r.2 |= region.protection.execute;
+        if first < last {
+            regions.push((first, last, (region.protection.read, region.protection.write, region.protection.execute)));
+            bounds.push(first);
+            bounds.push(last);
         }
     }
+    bounds.sort_unstable();
+    bounds.dedup();
     let prot = |(r, w, x): (bool, bool, bool)| match (r || w, w, x) {
         (_, true, true) => page::EXECUTE_READWRITE,
         (true, false, true) => page::EXECUTE_READ,
@@ -296,12 +350,22 @@ fn image_protections(img: &[u8]) -> Result<Vec<(u32, u32, u32)>, NtStatus> {
         (false, false, false) => page::NOACCESS,
     };
     let mut out: Vec<(u32, u32, u32)> = Vec::new();
-    for (i, &r) in rights.iter().enumerate() {
-        let p = prot(r);
-        let rva = (i as u64 * PAGE_SIZE) as u32;
+    for w in bounds.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let mut rights = (false, false, false);
+        for &(first, last, r) in &regions {
+            if first <= a && b <= last {
+                rights.0 |= r.0;
+                rights.1 |= r.1;
+                rights.2 |= r.2;
+            }
+        }
+        let p = prot(rights);
+        let rva = (a as u64 * PAGE_SIZE) as u32;
+        let len = ((b - a) as u64 * PAGE_SIZE) as u32;
         match out.last_mut() {
-            Some(last) if last.2 == p && last.0 + last.1 == rva => last.1 += PAGE_SIZE as u32,
-            _ => out.push((rva, PAGE_SIZE as u32, p)),
+            Some(last) if last.2 == p && last.0 + last.1 == rva => last.1 += len,
+            _ => out.push((rva, len, p)),
         }
     }
     Ok(out)
@@ -314,17 +378,33 @@ type BoundEntry = (Vec<u8>, u32, usize);
 fn gather_imports(img: &[u8]) -> Result<(Vec<DllImports>, Vec<BoundEntry>), NtStatus> {
     let pe = Pe::parse_mapped(img).map_err(bad)?;
     let mut out = Vec::new();
+    let mut total = 0usize;
     if let Some(descs) = pe.imports().map_err(bad)? {
         for d in descs {
             let d = d.map_err(bad)?;
+            let mut names = Vec::new();
             let mut symbols = Vec::new();
             for e in d.entries().map_err(bad)? {
-                symbols.push(Sym::from(e.map_err(bad)?.symbol));
+                total += 1;
+                if total > poly_pe::MAX_BIND_ENTRIES {
+                    return Err(STATUS_INVALID_IMAGE_FORMAT);
+                }
+                let ps = match e.map_err(bad)?.symbol {
+                    ImportSymbol::Name { hint, name } => {
+                        let start = names.len() as u32;
+                        let len = name.len() as u32;
+                        names.extend_from_slice(name);
+                        PackedSym::Name { hint, start, len }
+                    }
+                    ImportSymbol::Ordinal(o) => PackedSym::Ordinal(o),
+                };
+                symbols.push(ps);
             }
             out.push(DllImports {
                 name: d.dll_name().map_err(bad)?.to_vec(),
                 stamp: d.time_date_stamp,
                 forwarder_chain: d.forwarder_chain,
+                names,
                 symbols,
                 iat_rva: d.first_thunk,
             });
@@ -428,13 +508,15 @@ impl Loader {
         p: &mut dyn Process,
         importer: ModuleId,
         dll: &[u8],
-        sym: &Sym,
+        sym: SymRef<'_>,
         op: &mut LoadOp,
     ) -> Option<u64> {
         let stub = self.stub_module(p, op)?;
         let key = crate::stub_key(dll, &format!("{sym}"));
-        let wanted = Sym::Name { hint: 0, name: key.into_bytes() };
-        let addr = self.export_address(p, importer, stub, &wanted, op, 0).ok().flatten()?;
+        let addr = self
+            .export_address(p, importer, stub, SymRef::Name { hint: 0, name: key.as_bytes() }, op, 0)
+            .ok()
+            .flatten()?;
         self.add_edge(Some(importer), stub, op);
         let line = format!("{}: {}!{sym}", self.name_of(importer), String::from_utf8_lossy(dll));
         self.stubbed.push(line);
@@ -573,6 +655,11 @@ impl Loader {
             rva => base + u64::from(rva),
         };
         let exception = info.directory(poly_pe::dir::EXCEPTION).map_or((0, 0), |d| (d.virtual_address, d.size));
+        let exports = match pe.exports() {
+            Ok(Some(ex)) => ExportCache::Valid(ex.dir()),
+            Ok(None) => ExportCache::None,
+            Err(_) => ExportCache::Malformed,
+        };
         Ok(Module {
             base,
             size: img.len() as u64,
@@ -593,6 +680,7 @@ impl Loader {
             exception,
             time_date_stamp: info.file_header.time_date_stamp,
             protections: Vec::new(),
+            exports,
         })
     }
 
@@ -793,8 +881,6 @@ impl Loader {
         self.check_format(&info)?;
         let plan = pe.load_plan().map_err(bad)?;
         let size = u64::from(plan.size_of_image).div_ceil(PAGE_SIZE) * PAGE_SIZE;
-        let mut image = vec![0u8; size as usize];
-        plan.map_into(&mut image).map_err(bad)?;
         let base = match p.allocate(Some(plan.image_base), size) {
             Ok(b) => b,
             Err(_) if plan.relocatable => p.allocate(None, size)?,
@@ -806,18 +892,17 @@ impl Loader {
             return Err(STATUS_NO_MEMORY);
         }
         let mapped = (|| -> Result<(), NtStatus> {
-            if base != plan.image_base {
-                poly_pe::relocate(&mut image, &info, base).map_err(bad)?;
-            }
             let mem = p.memory(base, size as usize)?;
-            mem.copy_from_slice(&image);
+            plan.map_into(mem).map_err(bad)?;
+            if base != plan.image_base {
+                poly_pe::relocate(mem, &info, base).map_err(bad)?;
+            }
             Ok(())
         })();
         if let Err(e) = mapped {
             p.free(base);
             return Err(e);
         }
-        drop(image);
         let described = self.describe(p.memory(base, size as usize)?, base, path);
         let mut m = match described {
             Ok(m) => m,
@@ -871,7 +956,8 @@ impl Loader {
                     // The DLL is missing: each of its imports binds to a
                     // stub (ADR 0155).
                     let mut v = Vec::new();
-                    for s in &dll.symbols {
+                    for j in 0..dll.symbols.len() {
+                        let s = dll.sym(j);
                         match self.stub_for(p, id, &dll.name, s, op) {
                             Some(addr) => v.push(addr),
                             None => {
@@ -901,19 +987,76 @@ impl Loader {
                 addrs.push(v);
                 continue;
             }
-            let mut v = Vec::new();
-            for s in &dll.symbols {
-                // Poly lacks the function: a stub stands in (ADR 0155).
-                let found = match self.export_address(p, id, dep, s, op, 0)? {
-                    Some(addr) => Some(addr),
-                    None => self.stub_for(p, id, &dll.name, s, op),
-                };
-                match found {
-                    Some(addr) => v.push(addr),
-                    None => {
-                        let (importer, from) = (self.name_of(id), String::from_utf8_lossy(&dll.name).into_owned());
-                        self.note_failure(format!("{importer}: {from}!{s} not found ({:#x})", s.missing().0));
-                        return Err(s.missing());
+            let mut v = vec![0u64; dll.symbols.len()];
+            // Fast path: resolve every direct (non-forwarded) symbol against `dep`'s cached
+            // export directory in a single borrow of `dep`'s memory, skipping per-symbol
+            // `Pe::parse_mapped` overhead.
+            enum Pending {
+                Forward(usize, Vec<u8>, Sym),
+                Missing(usize),
+            }
+            let mut pending: Vec<Pending> = Vec::new();
+            let (dep_base, dep_size, dep_exports) = (self.m(dep).base, self.m(dep).size, self.m(dep).exports);
+            match dep_exports {
+                ExportCache::Valid(dir) => {
+                    let dep_img = p.memory(dep_base, dep_size as usize)?;
+                    let ex = Exports::from_mapped_dir(dep_img, dir).map_err(bad)?;
+                    for (j, slot) in v.iter_mut().enumerate() {
+                        let t = match dll.sym(j) {
+                            SymRef::Name { hint, name } => ex.by_name_with_hint(name, hint),
+                            SymRef::Ordinal(o) => ex.by_ordinal(u32::from(o)),
+                        };
+                        match t.map_err(bad)? {
+                            Some(ExportTarget::Rva(r)) => *slot = dep_base + u64::from(r),
+                            Some(ExportTarget::Forwarder(f)) => {
+                                let next = match f.target {
+                                    ForwardTarget::Name(n) => Sym::Name { hint: 0, name: n.to_vec() },
+                                    ForwardTarget::Ordinal(o) => Sym::Ordinal(o),
+                                };
+                                pending.push(Pending::Forward(j, f.dll.to_vec(), next));
+                            }
+                            None => pending.push(Pending::Missing(j)),
+                        }
+                    }
+                }
+                ExportCache::None => {
+                    for j in 0..dll.symbols.len() {
+                        pending.push(Pending::Missing(j));
+                    }
+                }
+                ExportCache::Malformed => return Err(STATUS_INVALID_IMAGE_FORMAT),
+            }
+            for item in pending {
+                match item {
+                    Pending::Forward(j, fwd_dll, next) => {
+                        let fdep = self.dependency(p, &ascii_wide(&fwd_dll), op)?;
+                        self.add_edge(Some(id), fdep, op);
+                        let s = dll.sym(j);
+                        let found = match self.export_address(p, id, fdep, next.as_ref(), op, 1)? {
+                            Some(addr) => Some(addr),
+                            None => self.stub_for(p, id, &dll.name, s, op),
+                        };
+                        match found {
+                            Some(addr) => v[j] = addr,
+                            None => {
+                                let (importer, from) =
+                                    (self.name_of(id), String::from_utf8_lossy(&dll.name).into_owned());
+                                self.note_failure(format!("{importer}: {from}!{s} not found ({:#x})", s.missing().0));
+                                return Err(s.missing());
+                            }
+                        }
+                    }
+                    Pending::Missing(j) => {
+                        let s = dll.sym(j);
+                        match self.stub_for(p, id, &dll.name, s, op) {
+                            Some(addr) => v[j] = addr,
+                            None => {
+                                let (importer, from) =
+                                    (self.name_of(id), String::from_utf8_lossy(&dll.name).into_owned());
+                                self.note_failure(format!("{importer}: {from}!{s} not found ({:#x})", s.missing().0));
+                                return Err(s.missing());
+                            }
+                        }
                     }
                 }
             }
@@ -922,12 +1065,22 @@ impl Loader {
         if imports.is_empty() {
             return Ok(());
         }
+        let w = self.ptr_size() as usize;
         let img = p.memory(base, size as usize)?;
-        let info = *Pe::parse_mapped(img).map_err(bad)?.info();
-        poly_pe::bind_imports(img, &info, |req| {
-            addrs.get(req.module_index).and_then(|v| v.get(req.index)).copied().ok_or(())
-        })
-        .map_err(|_| STATUS_INVALID_IMAGE_FORMAT)?;
+        for (dll, v) in imports.iter().zip(&addrs) {
+            for (j, &addr) in v.iter().enumerate() {
+                let at = (dll.iat_rva as usize)
+                    .checked_add(j.checked_mul(w).ok_or(STATUS_INVALID_IMAGE_FORMAT)?)
+                    .ok_or(STATUS_INVALID_IMAGE_FORMAT)?;
+                let slot = img.get_mut(at..at + w).ok_or(STATUS_INVALID_IMAGE_FORMAT)?;
+                if w == 8 {
+                    slot.copy_from_slice(&addr.to_le_bytes());
+                } else {
+                    let a32 = u32::try_from(addr).map_err(|_| STATUS_INVALID_IMAGE_FORMAT)?;
+                    slot.copy_from_slice(&a32.to_le_bytes());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -956,21 +1109,25 @@ impl Loader {
         p: &mut dyn Process,
         importer: ModuleId,
         m: ModuleId,
-        sym: &Sym,
+        sym: SymRef<'_>,
         op: &mut LoadOp,
         depth: usize,
     ) -> Result<Option<u64>, NtStatus> {
         if depth > MAX_FORWARDS {
             return Err(STATUS_ENTRYPOINT_NOT_FOUND);
         }
-        let (base, size) = (self.m(m).base, self.m(m).size);
+        let (base, size, cached) = (self.m(m).base, self.m(m).size, self.m(m).exports);
+        let dir = match cached {
+            ExportCache::Valid(dir) => dir,
+            ExportCache::None => return Ok(None),
+            ExportCache::Malformed => return Err(STATUS_INVALID_IMAGE_FORMAT),
+        };
         let target = {
             let img = p.memory(base, size as usize)?;
-            let pe = Pe::parse_mapped(img).map_err(bad)?;
-            let Some(ex) = pe.exports().map_err(bad)? else { return Ok(None) };
+            let ex = Exports::from_mapped_dir(img, dir).map_err(bad)?;
             let t = match sym {
-                Sym::Name { hint, name } => ex.by_name_with_hint(name, *hint),
-                Sym::Ordinal(o) => ex.by_ordinal(u32::from(*o)),
+                SymRef::Name { hint, name } => ex.by_name_with_hint(name, hint),
+                SymRef::Ordinal(o) => ex.by_ordinal(u32::from(o)),
             };
             match t.map_err(bad)? {
                 None => return Ok(None),
@@ -987,7 +1144,7 @@ impl Loader {
         let (dll, next) = target;
         let dep = self.dependency(p, &ascii_wide(&dll), op)?;
         self.add_edge(Some(importer), dep, op);
-        self.export_address(p, importer, dep, &next, op, depth + 1)
+        self.export_address(p, importer, dep, next.as_ref(), op, depth + 1)
     }
 
     // ----- TLS -------------------------------------------------------------
@@ -1348,11 +1505,11 @@ impl Loader {
     ) -> Result<(u64, LoadOp), NtStatus> {
         let id = self.by_base(base).ok_or(STATUS_DLL_NOT_FOUND)?;
         let sym = match name {
-            Some(n) => Sym::Name { hint: 0, name: n.to_vec() },
-            None => Sym::Ordinal(ordinal),
+            Some(n) => SymRef::Name { hint: 0, name: n },
+            None => SymRef::Ordinal(ordinal),
         };
         let mut op = LoadOp::default();
-        match self.export_address(p, id, id, &sym, &mut op, 0) {
+        match self.export_address(p, id, id, sym, &mut op, 0) {
             Ok(Some(a)) => {
                 self.attach(p, &mut op, 0)?;
                 Ok((a, op))
@@ -1462,7 +1619,7 @@ impl Loader {
                     // The DLL is missing: this function becomes a stub
                     // (ADR 0155). The DLL's handle slot stays empty, so
                     // another function of it asks again.
-                    if let Some(a) = self.stub_for(p, pid, &dll, &sym, &mut op) {
+                    if let Some(a) = self.stub_for(p, pid, &dll, sym.as_ref(), &mut op) {
                         if self.attach(p, &mut op, 0).is_err() {
                             return Err(fail(STATUS_NO_MEMORY, dll, Some(&sym), op, false));
                         }
@@ -1480,9 +1637,9 @@ impl Loader {
                 }
             },
         };
-        let mut resolved = self.export_address(p, pid, dep, &sym, &mut op, 0);
+        let mut resolved = self.export_address(p, pid, dep, sym.as_ref(), &mut op, 0);
         if matches!(resolved, Ok(None)) {
-            resolved = Ok(self.stub_for(p, pid, &dll, &sym, &mut op));
+            resolved = Ok(self.stub_for(p, pid, &dll, sym.as_ref(), &mut op));
         }
         if self.attach(p, &mut op, 0).is_err() {
             return Err(fail(STATUS_NO_MEMORY, dll, Some(&sym), op, false));

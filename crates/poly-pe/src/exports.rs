@@ -76,6 +76,19 @@ pub struct Export<'a> {
     pub target: ExportTarget<'a>,
 }
 
+/// Compact, validated export directory header cached by loaders so repeated export lookups
+/// on a mapped image skip re-parsing the DOS/NT/section headers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportDir {
+    pub range: DataDirectory,
+    pub ordinal_base: u32,
+    pub number_of_functions: u32,
+    pub number_of_names: u32,
+    pub address_of_functions: u32,
+    pub address_of_names: u32,
+    pub address_of_name_ordinals: u32,
+}
+
 /// The export directory (spec "Export Directory Table").
 #[derive(Clone, Copy, Debug)]
 pub struct Exports<'a> {
@@ -132,6 +145,44 @@ impl<'a> Exports<'a> {
         })
     }
 
+    /// Extract the compact metadata needed to reopen this export directory directly from a
+    /// mapped image via [`Exports::from_mapped_dir`].
+    pub fn dir(&self) -> ExportDir {
+        ExportDir {
+            range: self.range,
+            ordinal_base: self.ordinal_base,
+            number_of_functions: self.number_of_functions,
+            number_of_names: self.number_of_names,
+            address_of_functions: self.address_of_functions,
+            address_of_names: self.address_of_names,
+            address_of_name_ordinals: self.address_of_name_ordinals,
+        }
+    }
+
+    /// Reconstruct [`Exports`] directly over a mapped image using cached [`ExportDir`] metadata,
+    /// skipping full PE header parsing.
+    pub fn from_mapped_dir(image: &'a [u8], dir: ExportDir) -> Result<Self, Error> {
+        let view = View::mapped(image);
+        Ok(Exports {
+            characteristics: 0,
+            time_date_stamp: 0,
+            major_version: 0,
+            minor_version: 0,
+            name_rva: 0,
+            ordinal_base: dir.ordinal_base,
+            number_of_functions: dir.number_of_functions,
+            number_of_names: dir.number_of_names,
+            address_of_functions: dir.address_of_functions,
+            address_of_names: dir.address_of_names,
+            address_of_name_ordinals: dir.address_of_name_ordinals,
+            view,
+            range: dir.range,
+            functions: table(&view, dir.address_of_functions, dir.number_of_functions, 4)?,
+            names: table(&view, dir.address_of_names, dir.number_of_names, 4)?,
+            ordinals: table(&view, dir.address_of_name_ordinals, dir.number_of_names, 2)?,
+        })
+    }
+
     /// The DLL's own name as the linker recorded it.
     pub fn dll_name(&self) -> Result<&'a [u8], Error> {
         self.view.cstr(self.name_rva)
@@ -171,12 +222,38 @@ impl<'a> Exports<'a> {
         Ok(usize::from(u16_at(self.ordinals, index.checked_mul(2).ok_or(Error::Truncated)?).ok_or(Error::Truncated)?))
     }
 
+    /// Compare the NUL-terminated export name at `index` against `target` in a single pass,
+    /// stopping at the first differing byte instead of scanning to NUL first.
+    #[inline]
+    fn cmp_name(&self, index: usize, target: &[u8]) -> Result<Ordering, Error> {
+        let rva = u32_at(self.names, index.checked_mul(4).ok_or(Error::Truncated)?).ok_or(Error::Truncated)?;
+        let rest = self.view.rest(rva)?;
+        let limit = rest.len().min(crate::MAX_NAME_LEN + 1);
+        let window = &rest[..limit];
+        for (i, &tb) in target.iter().enumerate() {
+            if i >= limit {
+                return Err(Error::BadString);
+            }
+            let sb = window[i];
+            if sb == 0 {
+                return Ok(Ordering::Less);
+            }
+            if sb != tb {
+                return Ok(sb.cmp(&tb));
+            }
+        }
+        if target.len() >= limit {
+            return Err(Error::BadString);
+        }
+        if window[target.len()] == 0 { Ok(Ordering::Equal) } else { Ok(Ordering::Greater) }
+    }
+
     /// Binary search of the (lexically sorted) name pointer table.
     fn find_name(&self, name: &[u8]) -> Result<Option<usize>, Error> {
         let (mut lo, mut hi) = (0usize, self.number_of_names as usize);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            match self.name(mid)?.cmp(name) {
+            match self.cmp_name(mid, name)? {
                 Ordering::Equal => return Ok(Some(mid)),
                 Ordering::Less => lo = mid + 1,
                 Ordering::Greater => hi = mid,
@@ -204,7 +281,7 @@ impl<'a> Exports<'a> {
     /// in the name pointer table) first.
     pub fn by_name_with_hint(&self, name: &[u8], hint: u16) -> Result<Option<ExportTarget<'a>>, Error> {
         let hint = usize::from(hint);
-        if hint < self.number_of_names as usize && self.name(hint).is_ok_and(|n| n == name) {
+        if hint < self.number_of_names as usize && self.cmp_name(hint, name).is_ok_and(|o| o == Ordering::Equal) {
             return self.by_index(self.name_ordinal(hint)?);
         }
         self.by_name(name)

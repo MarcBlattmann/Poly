@@ -197,7 +197,7 @@ fn ms_of(ms: Option<u64>) -> u32 {
 
 /// One request to the kernel's window manager (`PolyUserCall`), and its reply.
 fn ask_kernel(req: &Request) -> Reply {
-    let bytes = wire::encode(req);
+    let bytes = wire::encode_small(req);
     let retry = matches!(
         req,
         Request::GetText { .. }
@@ -3404,7 +3404,7 @@ pub extern "system" fn GetUpdateRgn(hwnd: H, rgn: H, erase: i32) -> i32 {
 pub extern "system" fn user32_main(_module: *mut u8, reason: u32, _reserved: *mut u8) -> i32 {
     const DLL_PROCESS_ATTACH: u32 = 1;
     if reason == DLL_PROCESS_ATTACH {
-        let bytes = wire::encode(&Request::Winsta { op: poly_win32k::winsta::WinstaOp::Connect {} });
+        let bytes = wire::encode_small(&Request::Winsta { op: poly_win32k::winsta::WinstaOp::Connect {} });
         let mut out = [0u8; 256];
         let mut len = 0usize;
         // SAFETY: the buffers are ours and sized as passed.

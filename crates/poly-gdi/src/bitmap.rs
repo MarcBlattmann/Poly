@@ -205,7 +205,7 @@ impl Bitmap {
     }
 
     /// The bytes of logical row `y` (inside the bitmap), `stride` of them.
-    fn row_ptr(&self, y: i32) -> *mut u8 {
+    pub(crate) fn row_ptr(&self, y: i32) -> *mut u8 {
         // SAFETY: the row is inside the bitmap's `stride * height` bytes.
         unsafe { self.base().add(self.row_offset(y)) }
     }

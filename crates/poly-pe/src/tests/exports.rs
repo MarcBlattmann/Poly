@@ -202,3 +202,23 @@ fn unsorted_names_never_panic() {
         let _ = e.by_name(name.as_bytes()).unwrap();
     }
 }
+
+#[test]
+fn mapped_export_dir_and_cmp_name_edge_cases() {
+    let s = sample_dll(Bits::Pe32Plus);
+    let image = map(&s.file);
+    let pe = Pe::parse_mapped(&image).unwrap();
+    let exports_full = pe.exports().unwrap().unwrap();
+    let dir = exports_full.dir();
+    let exports_fast = Exports::from_mapped_dir(&image, dir).unwrap();
+
+    for (name, _) in &s.names {
+        let bytes = name.as_bytes();
+        assert_eq!(exports_fast.by_name(bytes).unwrap(), exports_full.by_name(bytes).unwrap());
+    }
+    // Prefix, superstring, empty, and non-existent names.
+    for missing in [b"".as_slice(), b"Func", b"Func123_", b"Func123_AA", b"Func123_A\0", b"zzzzzz"] {
+        assert_eq!(exports_fast.by_name(missing).unwrap(), None);
+        assert_eq!(exports_full.by_name(missing).unwrap(), None);
+    }
+}

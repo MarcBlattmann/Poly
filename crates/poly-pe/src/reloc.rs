@@ -196,54 +196,125 @@ pub fn relocate(image: &mut [u8], info: &ImageInfo, new_base: u64) -> Result<Rel
             return Err(Error::BadRva(d.virtual_address));
         }
         // Pass 1: every entry is a type we apply, inside the image, and a
-        // HIGHADJ has its second slot.
+        // HIGHADJ has its second slot. Also detect whether any fix-up overlaps
+        // the relocation table itself (virtually never in real PEs).
+        let mut overlaps_table = false;
+        let is_64 = matches!(machine, machine::AMD64 | machine::ARM64);
         for block in RelocBlocks::new(&image[start..end]) {
-            let mut entries = block?.entries();
-            while let Some(r) = entries.next() {
-                check(image.len(), machine, r)?;
-                if r.kind == reloc_kind::HIGHADJ && entries.next().is_none() {
-                    return Err(Error::Malformed("HIGHADJ without its low half"));
+            let block = block?;
+            let page = block.page_rva as usize;
+            let block_fits = is_64 && page.saturating_add(0x1008) <= image.len();
+            let page_touches_table = page.saturating_add(0x1008) > start && page < end;
+            if block_fits && !page_touches_table {
+                for chunk in block.entries.chunks_exact(2) {
+                    let entry = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    let kind = (entry >> 12) as u8;
+                    if !matches!(kind, reloc_kind::DIR64 | reloc_kind::ABSOLUTE | reloc_kind::HIGHLOW) {
+                        let r = decode(block.page_rva, entry);
+                        return Err(Error::UnsupportedRelocation { kind: r.kind, rva: r.rva });
+                    }
+                }
+            } else {
+                let mut entries = block.entries();
+                while let Some(r) = entries.next() {
+                    let w = check(image.len(), machine, r)?;
+                    if w > 0 {
+                        let at = r.rva as usize;
+                        if at + w > start && at < end {
+                            overlaps_table = true;
+                        }
+                    }
+                    if r.kind == reloc_kind::HIGHADJ && entries.next().is_none() {
+                        return Err(Error::Malformed("HIGHADJ without its low half"));
+                    }
                 }
             }
         }
-        // Pass 2: apply. The table is read back from `image` as we go (an
-        // entry could patch the table itself), so everything is checked
-        // again; that can only fail on such a self-modifying table.
-        let mut pos = start;
-        while let Some(b) = block_at(&image[..end], pos)? {
-            let mut i = 0;
-            while i < b.count {
-                let entry = u16_at(image, b.entries + 2 * i).ok_or(Error::Truncated)?;
-                i += 1;
-                let r = decode(b.page_rva, entry);
-                let at = r.rva as usize;
-                let ok = match (check(image.len(), machine, r)?, r.kind) {
-                    (0, _) => {
-                        stats.skipped += 1;
-                        continue;
+        // Pass 2: apply. When no relocation modifies the relocation table itself
+        // (verified in Pass 1), apply AMD64/ARM64 blocks directly using split
+        // slices without per-entry bounds/type re-validation.
+        if !overlaps_table && is_64 {
+            let mut pos = start;
+            while pos + BLOCK_HEADER <= end {
+                let page_rva = u32::from_le_bytes([image[pos], image[pos + 1], image[pos + 2], image[pos + 3]]);
+                let size =
+                    u32::from_le_bytes([image[pos + 4], image[pos + 5], image[pos + 6], image[pos + 7]]) as usize;
+                let entries_start = pos + BLOCK_HEADER;
+                let entries_end = entries_start + ((size - BLOCK_HEADER) / 2) * 2;
+                let page = page_rva as usize;
+                if page.saturating_add(0x1008) <= start {
+                    let (before, table_part) = image.split_at_mut(start);
+                    let page_slice = &mut before[page..page + 0x1008];
+                    let rel_entries = &table_part[entries_start - start..entries_end - start];
+                    apply_block64(page_slice, rel_entries, delta, &mut stats);
+                } else if page >= end && page.saturating_add(0x1008) <= image.len() {
+                    let (table_part, after) = image.split_at_mut(end);
+                    let rel_entries = &table_part[entries_start..entries_end];
+                    let page_slice = &mut after[page - end..page - end + 0x1008];
+                    apply_block64(page_slice, rel_entries, delta, &mut stats);
+                } else {
+                    let mut off = entries_start;
+                    while off < entries_end {
+                        let entry = u16::from_le_bytes([image[off], image[off + 1]]);
+                        off += 2;
+                        let kind = (entry >> 12) as u8;
+                        let at = page + (entry & 0xfff) as usize;
+                        match kind {
+                            reloc_kind::DIR64 => {
+                                let v = u64::from_le_bytes(image[at..at + 8].try_into().expect("8"));
+                                image[at..at + 8].copy_from_slice(&v.wrapping_add(delta).to_le_bytes());
+                                stats.applied += 1;
+                            }
+                            reloc_kind::HIGHLOW => {
+                                let v = u32::from_le_bytes(image[at..at + 4].try_into().expect("4"));
+                                image[at..at + 4].copy_from_slice(&v.wrapping_add(delta as u32).to_le_bytes());
+                                stats.applied += 1;
+                            }
+                            _ => stats.skipped += 1,
+                        }
                     }
-                    (_, reloc_kind::HIGHADJ) => {
-                        let low =
-                            u16_at(image, b.entries + 2 * i).ok_or(Error::Malformed("HIGHADJ without its low half"))?;
-                        i += 1;
-                        u16_at(image, at).and_then(|high| {
-                            let full = (u32::from(high) << 16 | u32::from(low)).wrapping_add(delta as u32);
-                            put_u16(image, at, (full >> 16) as u16)
-                        })
-                    }
-                    (_, reloc_kind::DIR64) => u64_at(image, at).and_then(|v| put_u64(image, at, v.wrapping_add(delta))),
-                    (_, reloc_kind::HIGHLOW) => {
-                        u32_at(image, at).and_then(|v| put_u32(image, at, v.wrapping_add(delta as u32)))
-                    }
-                    (_, reloc_kind::HIGH) => {
-                        u16_at(image, at).and_then(|v| put_u16(image, at, v.wrapping_add((delta >> 16) as u16)))
-                    }
-                    _ => u16_at(image, at).and_then(|v| put_u16(image, at, v.wrapping_add(delta as u16))),
-                };
-                ok.ok_or(Error::BadRva(r.rva))?;
-                stats.applied += 1;
+                }
+                pos += size;
             }
-            pos = b.next;
+        } else {
+            let mut pos = start;
+            while let Some(b) = block_at(&image[..end], pos)? {
+                let mut i = 0;
+                while i < b.count {
+                    let entry = u16_at(image, b.entries + 2 * i).ok_or(Error::Truncated)?;
+                    i += 1;
+                    let r = decode(b.page_rva, entry);
+                    let at = r.rva as usize;
+                    let ok = match (check(image.len(), machine, r)?, r.kind) {
+                        (0, _) => {
+                            stats.skipped += 1;
+                            continue;
+                        }
+                        (_, reloc_kind::HIGHADJ) => {
+                            let low = u16_at(image, b.entries + 2 * i)
+                                .ok_or(Error::Malformed("HIGHADJ without its low half"))?;
+                            i += 1;
+                            u16_at(image, at).and_then(|high| {
+                                let full = (u32::from(high) << 16 | u32::from(low)).wrapping_add(delta as u32);
+                                put_u16(image, at, (full >> 16) as u16)
+                            })
+                        }
+                        (_, reloc_kind::DIR64) => {
+                            u64_at(image, at).and_then(|v| put_u64(image, at, v.wrapping_add(delta)))
+                        }
+                        (_, reloc_kind::HIGHLOW) => {
+                            u32_at(image, at).and_then(|v| put_u32(image, at, v.wrapping_add(delta as u32)))
+                        }
+                        (_, reloc_kind::HIGH) => {
+                            u16_at(image, at).and_then(|v| put_u16(image, at, v.wrapping_add((delta >> 16) as u16)))
+                        }
+                        _ => u16_at(image, at).and_then(|v| put_u16(image, at, v.wrapping_add(delta as u16))),
+                    };
+                    ok.ok_or(Error::BadRva(r.rva))?;
+                    stats.applied += 1;
+                }
+                pos = b.next;
+            }
         }
     }
 
@@ -253,6 +324,33 @@ pub fn relocate(image: &mut [u8], info: &ImageInfo, new_base: u64) -> Result<Rel
     };
     stored.ok_or(Error::Truncated)?;
     Ok(stats)
+}
+
+/// Apply one validated AMD64/ARM64 relocation block to a 4104-byte (`0x1008`) page slice.
+#[inline]
+fn apply_block64(page_slice: &mut [u8], entries: &[u8], delta: u64, stats: &mut RelocStats) {
+    let mut applied = 0usize;
+    let mut skipped = 0usize;
+    for chunk in entries.chunks_exact(2) {
+        let entry = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let kind = (entry >> 12) as u8;
+        let off = (entry & 0xfff) as usize;
+        if kind == reloc_kind::DIR64 {
+            let slot = &mut page_slice[off..off + 8];
+            let v = u64::from_le_bytes([slot[0], slot[1], slot[2], slot[3], slot[4], slot[5], slot[6], slot[7]]);
+            slot.copy_from_slice(&v.wrapping_add(delta).to_le_bytes());
+            applied += 1;
+        } else if kind == reloc_kind::ABSOLUTE {
+            skipped += 1;
+        } else {
+            let slot = &mut page_slice[off..off + 4];
+            let v = u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
+            slot.copy_from_slice(&v.wrapping_add(delta as u32).to_le_bytes());
+            applied += 1;
+        }
+    }
+    stats.applied += applied;
+    stats.skipped += skipped;
 }
 
 /// Checks one relocation and returns how many bytes it changes.

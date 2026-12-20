@@ -217,3 +217,81 @@ fn info_counts_and_maxima() {
     assert_eq!((i.subkeys, i.max_name_len, i.max_class_len), (2, 6, 10));
     assert_eq!((i.values, i.max_value_name_len, i.max_value_data_len), (2, 18, 30));
 }
+
+#[test]
+fn resolve_cache_invalidates_on_mutations_and_preserves_missing_case() {
+    let (mut r, root) = with_hive();
+    let app = create(&mut r, root, "App");
+    let sub = create(&mut r, app, "Sub");
+
+    // Warm cache on Found and Missing.
+    assert_eq!(r.resolve_cached(root, &wide("app\\sub"), false), Ok(Resolved::Found(sub)));
+    assert_eq!(r.resolve_cached(root, &wide("App\\Sub"), false), Ok(Resolved::Found(sub)));
+    assert_eq!(
+        r.resolve_cached(root, &wide("App\\NewLeaf"), false),
+        Ok(Resolved::Missing { parent: app, name: wide("NewLeaf") })
+    );
+    // Different caller casing for the same cached Missing path must preserve caller's casing.
+    assert_eq!(
+        r.resolve_cached(root, &wide("app\\newleaf"), false),
+        Ok(Resolved::Missing { parent: app, name: wide("newleaf") })
+    );
+
+    // Creating the missing key invalidates the cached Missing entry.
+    let leaf = create(&mut r, app, "NewLeaf");
+    assert_eq!(r.resolve_cached(root, &wide("App\\NewLeaf"), false), Ok(Resolved::Found(leaf)));
+
+    // Deleting the key invalidates the cached Found entry.
+    r.delete_key(leaf, T0).unwrap();
+    assert_eq!(
+        r.resolve_cached(root, &wide("App\\NewLeaf"), false),
+        Ok(Resolved::Missing { parent: app, name: wide("NewLeaf") })
+    );
+
+    // Updating a symlink's target invalidates cached lookups through it.
+    let (link, _) = r.create_key(root, &wide("Sym"), CreateOptions { link: true, ..Default::default() }, T0).unwrap();
+    r.set_value(link, &wide("SymbolicLinkValue"), REG_LINK, &link_data("\\REGISTRY\\MACHINE\\TEST\\App"), T0).unwrap();
+    assert_eq!(
+        r.resolve_cached(root, &wide("Sym\\Sub"), false),
+        Ok(Resolved::Reparse(wide("\\REGISTRY\\MACHINE\\TEST\\App\\Sub")))
+    );
+    r.set_value(link, &wide("SymbolicLinkValue"), REG_LINK, &link_data("\\REGISTRY\\MACHINE\\TEST\\Other"), T0)
+        .unwrap();
+    assert_eq!(
+        r.resolve_cached(root, &wide("Sym\\Sub"), false),
+        Ok(Resolved::Reparse(wide("\\REGISTRY\\MACHINE\\TEST\\Other\\Sub")))
+    );
+}
+
+#[test]
+fn large_value_index_stays_consistent_across_set_overwrite_and_delete() {
+    let (mut r, root) = with_hive();
+    let k = create(&mut r, root, "Big");
+    for i in 0..48u32 {
+        let name = wide(&alloc::format!("Val_{i:02}"));
+        r.set_value(k, &name, REG_DWORD, &i.to_le_bytes(), T0).unwrap();
+    }
+    // Lookup case-insensitively across all 48 values (index active >= 16).
+    for i in 0..48u32 {
+        let name = wide(&alloc::format!("val_{i:02}"));
+        let v = r.value(k, &name).expect("present");
+        assert_eq!(v.data, i.to_le_bytes());
+    }
+    assert_eq!(r.value(k, &wide("Val_99")), Err(STATUS_OBJECT_NAME_NOT_FOUND));
+
+    // Overwrite and delete middle + first + last entries, checking indices stay valid.
+    r.set_value(k, &wide("VAL_20"), REG_DWORD, &999u32.to_le_bytes(), T0).unwrap();
+    assert_eq!(r.value(k, &wide("Val_20")).unwrap().data, 999u32.to_le_bytes());
+    for gone in [0u32, 15, 21, 47] {
+        r.delete_value(k, &wide(&alloc::format!("Val_{gone:02}")), T0).unwrap();
+        assert_eq!(r.value(k, &wide(&alloc::format!("Val_{gone:02}"))), Err(STATUS_OBJECT_NAME_NOT_FOUND));
+    }
+    for i in 0..48u32 {
+        if [0, 15, 21, 47].contains(&i) {
+            continue;
+        }
+        let want = if i == 20 { 999 } else { i };
+        let v = r.value(k, &wide(&alloc::format!("vAl_{i:02}"))).expect("remaining");
+        assert_eq!(v.data, want.to_le_bytes());
+    }
+}

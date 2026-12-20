@@ -365,7 +365,7 @@ impl ParseHook for KeyParse<'_> {
             Ok(k) => k,
             Err(e) => return Parsed::Fail(e),
         };
-        let resolved = match self.reg.resolve(start, request.remaining, self.open_link) {
+        let resolved = match self.reg.resolve_cached(start, request.remaining, self.open_link) {
             Ok(r) => r,
             Err(e) => return Parsed::Fail(e),
         };
@@ -419,57 +419,74 @@ pub const fn key_access(desired: u64) -> AccessMask {
 /// key of that view ([`wow64::x86_target`]): when that is another path, the name becomes it,
 /// absolute, and the root handle is dropped. A root that is no key, or whose name does not
 /// resolve, is left to the object manager as it is.
+/// Returns `(chosen_view, redirected)`.
 pub fn apply_view(
     sys: &mut crate::system::NtSystem,
     caller: &Caller,
     wow64: bool,
     access: u64,
     attrs: &mut crate::abi::Attributes,
-) -> Option<View> {
+) -> (Option<View>, bool) {
     let default = view_of(wow64, 0);
-    let name = attrs.name.clone().unwrap_or_default();
+    let view_bits = access as u32 & KEY_WOW64_RES;
     let sep = u16::from(b'\\');
     let (base, base_view) = match attrs.root {
         Some(h) => {
+            let name = attrs.name.as_deref().unwrap_or(&[]);
             if name.first() == Some(&sep) {
-                return None;
+                return (None, false);
             }
-            let Ok((_, open, key)) = key_of_handle(sys, caller, h, 0) else { return None };
-            let Ok(path) = sys.registry.reg.full_path(key) else { return None };
-            (Some(path), sys.registry.views.get(&open.to_bits()).copied())
+            let Ok((_, open, key)) = key_of_handle(sys, caller, h, 0) else { return (None, false) };
+            let base_view = sys.registry.views.get(&open.to_bits()).copied();
+            if name.iter().all(|&c| c == sep) {
+                // The open key itself again, in its view (`RegCreateKeyExW.yaml` `empty_subkey`).
+                return (base_view, false);
+            }
+            // Fast path: native 64-bit view with no 32-bit view bit and non-X86 root never redirects
+            // and never needs `full_path(key)` or a name clone.
+            if view_bits != KEY_WOW64_32KEY && base_view.unwrap_or(default) == View::Native {
+                let chosen = if view_bits == KEY_WOW64_64KEY { Some(View::Native) } else { base_view };
+                return (chosen, false);
+            }
+            let Ok(path) = sys.registry.reg.full_path(key) else { return (None, false) };
+            (Some(path), base_view)
         }
-        None => (None, None),
+        None => {
+            if view_bits != KEY_WOW64_32KEY && default == View::Native {
+                let chosen = if view_bits == KEY_WOW64_64KEY { Some(View::Native) } else { None };
+                return (chosen, false);
+            }
+            (None, None)
+        }
     };
-    if base.is_some() && name.iter().all(|&c| c == sep) {
-        // The open key itself again, in its view (`RegCreateKeyExW.yaml` `empty_subkey`).
-        return base_view;
-    }
     // An open key of the 32-bit view that lies below a `Wow6432Node` keeps its keys there; one
     // opened in the native view at a path naming the node is a plain physical key
     // (`RegistryDefaults.Wow6432Node.yaml` `one_key_64`: `KEY_WOW64_64KEY` below
     // `Classes\Wow6432Node` opened with it makes the key there).
     let inside = base.as_deref().is_some_and(wow64::has_node) && base_view.unwrap_or(default) == View::X86;
-    let chosen = match access as u32 & KEY_WOW64_RES {
+    let chosen = match view_bits {
         KEY_WOW64_32KEY => Some(View::X86),
         KEY_WOW64_64KEY if inside => Some(View::X86),
         KEY_WOW64_64KEY => Some(View::Native),
         _ => base_view,
     };
     if chosen.unwrap_or(default) == View::Native {
-        return chosen;
+        return (chosen, false);
     }
-    let mut full = Vec::new();
+    let name = attrs.name.as_deref().unwrap_or(&[]);
+    let mut full = Vec::with_capacity(base.as_ref().map_or(0, |b| b.len() + 1) + name.len());
     if let Some(b) = &base {
         full.extend_from_slice(b);
         full.push(sep);
     }
-    full.extend_from_slice(&name);
+    full.extend_from_slice(name);
     let target = wow64::x86_target(&full);
-    if target != full {
+    let redirected = target != full;
+    if redirected {
         attrs.root = None;
         attrs.name = Some(target);
     }
-    chosen
+    (chosen, redirected)
 }
 
 /// Before a create whose name [`apply_view`] moved into the 32-bit view: the `Wow6432Node` key

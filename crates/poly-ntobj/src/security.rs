@@ -102,10 +102,34 @@ fn sddl(s: &str) -> Vec<u8> {
 /// (which volume or hive), then the components of `path` (a UTF-16 string
 /// with backslashes) upper-cased, joined by backslashes.
 pub fn path_key(prefix: &str, path: &[u16]) -> String {
-    let mut out = String::from(prefix);
-    for comp in String::from_utf16_lossy(path).split('\\').filter(|c| !c.is_empty()) {
+    let mut out = String::with_capacity(prefix.len() + path.len() + 1);
+    out.push_str(prefix);
+    let mut i = 0;
+    while i < path.len() {
+        while i < path.len() && path[i] == b'\\' as u16 {
+            i += 1;
+        }
+        if i >= path.len() {
+            break;
+        }
         out.push('\\');
-        out.push_str(&comp.to_uppercase());
+        let start = i;
+        while i < path.len() && path[i] != b'\\' as u16 {
+            i += 1;
+        }
+        let comp = &path[start..i];
+        if comp.iter().all(|&u| u < 0x80) {
+            for &u in comp {
+                out.push((u as u8).to_ascii_uppercase() as char);
+            }
+        } else {
+            for ch in char::decode_utf16(comp.iter().copied()) {
+                let c = ch.unwrap_or(char::REPLACEMENT_CHARACTER);
+                for up in c.to_uppercase() {
+                    out.push(up);
+                }
+            }
+        }
     }
     out
 }
