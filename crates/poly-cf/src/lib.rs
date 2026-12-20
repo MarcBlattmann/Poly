@@ -16,11 +16,15 @@
 
 extern crate alloc;
 
+pub mod attr_string;
 pub mod bundle;
+pub mod charset;
 pub mod compare;
 pub mod encoding;
 pub mod format;
+pub mod locale;
 pub mod number;
 pub mod plist;
 pub mod text;
 pub mod url;
+pub mod uuid;

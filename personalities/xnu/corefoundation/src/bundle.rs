@@ -27,6 +27,22 @@ static EXECUTABLE_KEY: ConstStr = cfstr!("CFBundleExecutable");
 static INFO_VERSION_KEY: ConstStr = cfstr!("CFBundleInfoDictionaryVersion");
 static LOCALIZATIONS_KEY: ConstStr = cfstr!("CFBundleLocalizations");
 static DEVELOPMENT_REGION_KEY: ConstStr = cfstr!("CFBundleDevelopmentRegion");
+static NUMERIC_VERSION_KEY: ConstStr = cfstr!("CFBundleNumericVersion");
+static SYS_VER_PRODUCT_NAME_KEY: ConstStr = cfstr!("ProductName");
+static SYS_VER_PRODUCT_VERSION_KEY: ConstStr = cfstr!("ProductVersion");
+static SYS_VER_PRODUCT_EXTRA_KEY: ConstStr = cfstr!("ProductVersionExtra");
+static SYS_VER_BUILD_VERSION_KEY: ConstStr = cfstr!("ProductBuildVersion");
+
+#[unsafe(no_mangle)]
+pub static _kCFBundleNumericVersionKey: Shared<ConstStr> = Shared(&NUMERIC_VERSION_KEY);
+#[unsafe(no_mangle)]
+pub static _kCFSystemVersionProductNameKey: Shared<ConstStr> = Shared(&SYS_VER_PRODUCT_NAME_KEY);
+#[unsafe(no_mangle)]
+pub static _kCFSystemVersionProductVersionKey: Shared<ConstStr> = Shared(&SYS_VER_PRODUCT_VERSION_KEY);
+#[unsafe(no_mangle)]
+pub static _kCFSystemVersionProductVersionExtraKey: Shared<ConstStr> = Shared(&SYS_VER_PRODUCT_EXTRA_KEY);
+#[unsafe(no_mangle)]
+pub static _kCFSystemVersionBuildVersionKey: Shared<ConstStr> = Shared(&SYS_VER_BUILD_VERSION_KEY);
 
 #[unsafe(no_mangle)]
 pub static kCFBundleIdentifierKey: Shared<ConstStr> = Shared(&IDENTIFIER_KEY);
@@ -375,4 +391,35 @@ pub extern "C" fn CFBundleGetDevelopmentRegion(b: Ref) -> Ref {
 #[unsafe(no_mangle)]
 pub extern "C" fn CFBundleIsExecutableLoaded(b: Ref) -> Boolean {
     (registry().main == b) as Boolean
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CFBundleGetFunctionPointerForName(_b: Ref, _function_name: Ref) -> *mut core::ffi::c_void {
+    // Dynamic symbol lookup across loaded Mach-O images requires dyld `dlsym`.
+    core::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _CFCopySystemVersionDictionary() -> Ref {
+    let keys = [
+        string::constant(&SYS_VER_PRODUCT_NAME_KEY),
+        string::constant(&SYS_VER_PRODUCT_VERSION_KEY),
+        string::constant(&SYS_VER_BUILD_VERSION_KEY),
+    ];
+    let name = string::from_str("macOS");
+    let ver = string::from_str("14.0");
+    let build = string::from_str("23A344");
+    let vals = [name, ver, build];
+    let d = crate::dict::dictionary(
+        core::ptr::null(),
+        &keys,
+        &vals,
+        &crate::dict::TYPE_KEYS,
+        &crate::dict::TYPE_VALUES,
+        false,
+    );
+    for v in vals {
+        base::release(v);
+    }
+    d
 }
