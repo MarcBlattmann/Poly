@@ -244,11 +244,11 @@ impl InstallerApp {
             cx.redraw();
             return;
         }
-        // The program and what it is asked to do (the apt-get verb).
+        // The program and what it is asked to do (the apt-get / dnf / flatpak verb).
         let verb = argv
             .iter()
             .skip(1)
-            .find(|a| matches!(a.as_str(), "update" | "install" | "remove" | "autoremove"))
+            .find(|a| matches!(a.as_str(), "update" | "install" | "remove" | "autoremove" | "remote-add" | "uninstall"))
             .map_or("", String::as_str);
         self.host.report(alloc::format!("running {} {verb}", argv[0]).trim_end());
         if let Err(why) = self.host.start(&argv) {
@@ -474,19 +474,22 @@ impl InstallerApp {
                 self.host.report(&alloc::format!("uninstalled {}: {}", self.model.name(), apps.join(", ")));
             }
             Phase::Done => {
-                let version = match (
-                    &self.model.package,
-                    &self.model.image,
-                    &self.model.program,
-                    &self.model.msi,
-                    &self.model.mac,
-                ) {
-                    (Some(p), _, _, _, _) => p.version.as_str(),
-                    (None, Some(i), _, _, _) => i.version.as_str(),
-                    (None, None, Some(w), _, _) => w.version.as_str(),
-                    (None, None, None, Some(m), _) => m.version.as_str(),
-                    (None, None, None, None, Some(mac)) => mac.version.as_str(),
-                    _ => "",
+                let version = if let Some(p) = &self.model.package {
+                    p.version.clone()
+                } else if let Some(i) = &self.model.image {
+                    i.version.clone()
+                } else if let Some(w) = &self.model.program {
+                    w.version.clone()
+                } else if let Some(m) = &self.model.msi {
+                    m.version.clone()
+                } else if let Some(mac) = &self.model.mac {
+                    mac.version.clone()
+                } else if let Some(r) = &self.model.rpm {
+                    r.full_version()
+                } else if let Some(fp) = &self.model.flatpak {
+                    fp.branch.clone()
+                } else {
+                    String::new()
                 };
                 let apps: Vec<String> =
                     self.model.apps.iter().map(|(id, name)| alloc::format!("{name} ({id})")).collect();
@@ -526,8 +529,23 @@ impl InstallerApp {
         }
         let text_x = icon.right() + 16;
         let right = w - MARGIN;
-        let name = ui.fit(self.model.name(), TITLE, right - text_x);
-        ui.text(fb, clip, text_x, icon.y + 3, 28, right, &name, TITLE, p.ink_primary);
+        let name_right = match self.model.base_badge() {
+            Some(badge) => {
+                let bw = ui.measure(badge, SMALL) + 16;
+                let bh = 22;
+                let bx = right - bw;
+                let by = icon.y + 6;
+                let pill = Rect::new(bx, by, bw, bh);
+                ui.round(fb, clip, pill, bh / 2, p.s2, 255);
+                ui.border(fb, clip, pill, bh / 2, p.line, 255);
+                let tw = ui.measure(badge, SMALL);
+                ui.text(fb, clip, bx + (bw - tw) / 2, by, bh, pill.right(), badge, SMALL, p.quiet);
+                (bx - 10).max(text_x)
+            }
+            None => right,
+        };
+        let name = ui.fit(self.model.name(), TITLE, name_right - text_x);
+        ui.text(fb, clip, text_x, icon.y + 3, 28, name_right, &name, TITLE, p.ink_primary);
         let summary = match self.model.summary() {
             "" => poly_pkg::installer::file_name(&self.model.path).to_string(),
             s => s.to_string(),

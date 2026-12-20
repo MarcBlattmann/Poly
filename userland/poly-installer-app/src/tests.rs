@@ -81,8 +81,18 @@ impl Host for FakeHost {
     }
 
     fn apps_of(&mut self, name: &str) -> Vec<(String, String, Option<String>)> {
-        assert_eq!(name, "galculator");
-        alloc::vec![("galculator.desktop".into(), "Galculator".into(), Some("galculator".into()))]
+        match name {
+            "galculator" => {
+                alloc::vec![("galculator.desktop".into(), "Galculator".into(), Some("galculator".into()))]
+            }
+            "neocalc" => {
+                alloc::vec![(poly_pkg::rpm::desktop_id(name), "NeoCalc".into(), None)]
+            }
+            "org.example.Editor" => {
+                alloc::vec![(poly_pkg::flatpak::desktop_id(name), "Example Editor".into(), None)]
+            }
+            other => panic!("unexpected apps_of({other})"),
+        }
     }
 
     fn place_image(&mut self, path: &str, image: &poly_pkg::appimage::Image) -> Result<crate::view::Placed, String> {
@@ -894,4 +904,131 @@ fn a_macos_app_is_uninstalled_via_receipt_and_desktop_entry() {
     app.tick(&mut cx);
     assert_eq!(app.model.phase, Phase::Failed("The app's files could not be removed: receipt missing.".into()));
     assert_eq!(fake.borrow().changed, 0);
+}
+
+#[test]
+fn ubuntu_deb_renders_badge_and_routes_to_ubuntu_lts_base() {
+    let _theme = THEME.lock().unwrap_or_else(|e| e.into_inner());
+    let ctrl = b"Package: ubuntu-app\nVersion: 3.1-0ubuntu1\nArchitecture: amd64\n\
+Maintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\n\
+Depends: libc6 (>= 2.39)\nDescription: Ubuntu demo app\n Built for Ubuntu LTS.\n";
+    let pkg = deb::build(&[("control", ctrl)], &[]);
+    let member = deb::control_member(&pkg).unwrap();
+    let control = ar::data(&pkg, &member).unwrap();
+    let mut model = Installer::new("/home/poly/Downloads/ubuntu-app.deb", Ok(&pkg), Some(control));
+    model.base_root(None, true, true, 0);
+    assert_eq!(model.base_badge(), Some("Ubuntu LTS"));
+    assert!(model.facts().contains(&("Base", "Ubuntu LTS (/var/lib/poly/bases/ubuntu-lts)".to_string())));
+
+    let mut app = InstallerApp::new(model, Box::new(FakeHost(Rc::default())));
+    let mut fb = MemoryFramebuffer::new(SIZE.0 as u32, SIZE.1 as u32);
+    poly_shell::theme::set_light(false);
+    app.draw(&mut fb, &ui(), true);
+    let p = poly_shell::theme::pal();
+    // Right edge of the header pill badge is drawn with p.s2 background.
+    assert_eq!(fb.pixel((SIZE.0 - crate::view::MARGIN - 8) as u32, 42), Some(p.s2));
+}
+
+#[test]
+fn rpm_package_installs_via_dnf_and_uninstalls_via_rpm() {
+    let info = poly_pkg::rpm::read_info(&poly_pkg::rpm::build(
+        3,
+        "neocalc-1.4.2-1.fc41",
+        &[],
+        &[
+            (poly_pkg::rpm::RPMTAG_NAME, poly_pkg::rpm::TagValue::String("neocalc")),
+            (poly_pkg::rpm::RPMTAG_VERSION, poly_pkg::rpm::TagValue::String("1.4.2")),
+            (poly_pkg::rpm::RPMTAG_RELEASE, poly_pkg::rpm::TagValue::String("1.fc41")),
+            (poly_pkg::rpm::RPMTAG_SUMMARY, poly_pkg::rpm::TagValue::I18nString("Scientific calculator")),
+            (poly_pkg::rpm::RPMTAG_ARCH, poly_pkg::rpm::TagValue::String("x86_64")),
+        ],
+    ))
+    .unwrap();
+    let model = Installer::for_rpm("/home/poly/Downloads/neocalc.rpm", Ok(info));
+    let fake = Rc::new(RefCell::new(Fake::default()));
+    let mut app = InstallerApp::new(model, Box::new(FakeHost(Rc::clone(&fake))));
+    assert_eq!(app.title(), "Install neocalc");
+    assert_eq!(app.model.base_badge(), Some("Fedora base"));
+    click(&mut app, Action::Install);
+    assert_eq!(app.model.phase, Phase::Working(Step::Install));
+    assert_eq!(fake.borrow().started[0], ["/usr/bin/dnf", "install", "-y", "--", "/home/poly/Downloads/neocalc.rpm"]);
+    fake.borrow_mut().script.push(ended(true, &["Complete!"]));
+    app.tick(&mut Cx::default());
+    assert_eq!(app.model.phase, Phase::Done);
+    assert_eq!(fake.borrow().changed, 1);
+
+    let id = poly_pkg::rpm::desktop_id("neocalc");
+    let plan = Plan {
+        app: "NeoCalc".into(),
+        removal: Removal::Rpm {
+            name: "neocalc".into(),
+            version: "1.4.2-1.fc41".into(),
+            base_root: poly_pkg::rpm::FEDORA_BASE_ROOT.into(),
+        },
+        package: None,
+        apps: alloc::vec![(id.clone(), "NeoCalc".into())],
+    };
+    let (mut rem, fake) = uninstall_app(Ok(plan));
+    click(&mut rem, Action::Uninstall);
+    assert_eq!(fake.borrow().started[0], ["/usr/bin/rpm", "-e", "--", "neocalc"]);
+    fake.borrow_mut().script.push(ended(true, &[]));
+    rem.tick(&mut Cx::default());
+    assert_eq!(rem.model.phase, Phase::Done);
+    assert_eq!(fake.borrow().changed, 1);
+}
+
+#[test]
+fn flatpakref_adds_flathub_then_installs_and_uninstalls() {
+    let ref_text = "\
+[Flatpak Ref]
+Title=Example Editor
+Name=org.example.Editor
+Branch=stable
+RuntimeRepo=https://dl.flathub.org/repo/flathub.flatpakrepo
+SuggestRemoteName=flathub
+Comment=Fast editor
+";
+    let info = poly_pkg::flatpak::inspect(ref_text.as_bytes()).unwrap();
+    let model = Installer::for_flatpak("/home/poly/Downloads/editor.flatpakref", Ok(info));
+    let fake = Rc::new(RefCell::new(Fake::default()));
+    let mut app = InstallerApp::new(model, Box::new(FakeHost(Rc::clone(&fake))));
+    assert_eq!(app.title(), "Install Example Editor");
+    assert_eq!(app.model.base_badge(), Some("Flatpak sandbox"));
+    click(&mut app, Action::Install);
+    assert_eq!(app.model.phase, Phase::Working(Step::RemoteAdd));
+    assert_eq!(
+        fake.borrow().started[0],
+        ["/usr/bin/flatpak", "remote-add", "--if-not-exists", "flathub", poly_pkg::flatpak::FLATHUB_REPO_URL,]
+    );
+    fake.borrow_mut().script.push(ended(true, &[]));
+    app.tick(&mut Cx::default());
+    assert_eq!(app.model.phase, Phase::Working(Step::Install));
+    assert_eq!(
+        fake.borrow().started[1],
+        ["/usr/bin/flatpak", "install", "-y", "--from", "/home/poly/Downloads/editor.flatpakref"]
+    );
+    fake.borrow_mut().script.push(ended(true, &[]));
+    app.tick(&mut Cx::default());
+    assert_eq!(app.model.phase, Phase::Done);
+    assert_eq!(fake.borrow().changed, 1);
+    assert!(fake.borrow().reports.iter().any(|r| r.contains("running /usr/bin/flatpak remote-add")));
+
+    let id = poly_pkg::flatpak::desktop_id("org.example.Editor");
+    let plan = Plan {
+        app: "Example Editor".into(),
+        removal: Removal::Flatpak {
+            app_id: "org.example.Editor".into(),
+            remote: "flathub".into(),
+            branch: "stable".into(),
+        },
+        package: None,
+        apps: alloc::vec![(id, "Example Editor".into())],
+    };
+    let (mut rem, fake) = uninstall_app(Ok(plan));
+    click(&mut rem, Action::Uninstall);
+    assert_eq!(fake.borrow().started[0], ["/usr/bin/flatpak", "uninstall", "-y", "org.example.Editor"]);
+    fake.borrow_mut().script.push(ended(true, &[]));
+    rem.tick(&mut Cx::default());
+    assert_eq!(rem.model.phase, Phase::Done);
+    assert_eq!(fake.borrow().changed, 1);
 }
