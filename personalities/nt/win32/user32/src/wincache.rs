@@ -58,8 +58,9 @@ impl Slot {
     }
 }
 
-/// The window-state generation now, if the process has the page.
-fn generation() -> Option<u64> {
+/// The shared-page generation for `asked`, if the process has the page:
+/// slot 0 = `Window` (offset 0), slot 1 = `KeyboardState` (offset 8), slot 2 = `Desktop` (offset 16).
+fn generation(asked: Asked) -> Option<u64> {
     let mut page = PAGE.load(Ordering::Acquire);
     if page == 0 {
         page = match crate::call(Request::SharedPage {}) {
@@ -72,9 +73,21 @@ fn generation() -> Option<u64> {
     if page == 1 {
         return None;
     }
-    // SAFETY: the kernel mapped the page there, read-only, for the life of the process; its
-    // first eight bytes are an aligned 64-bit counter.
-    Some(unsafe { (*(page as *const AtomicU64)).load(Ordering::Acquire) })
+    let idx = match asked {
+        Asked::Window(_) => 0usize,
+        Asked::KeyboardState => 1,
+        Asked::Desktop => 2,
+    };
+    // SAFETY: the kernel mapped the 4 KiB page there, read-only, for the life of the process;
+    // its first 24 bytes are three aligned 64-bit counters `[window, key, desktop]`.
+    let g = unsafe { (&*(page as *const [AtomicU64; 3]))[idx].load(Ordering::Acquire) };
+    // Older kernels only populated slot 0; if slot 1/2 is still 0, fall back to slot 0.
+    Some(if g != 0 {
+        g
+    } else {
+        // SAFETY: slot 0 is always initialized to >= 1 when the page is mapped.
+        unsafe { (&*(page as *const [AtomicU64; 3]))[0].load(Ordering::Acquire) }
+    })
 }
 
 /// What `req` asks, if its reply can be kept: `Window` (the window's record), `Desktop` (the
@@ -99,7 +112,7 @@ pub fn cacheable(req: &Request) -> bool {
 /// the window state is unchanged.
 pub fn reply(req: &Request, fetch: impl FnOnce() -> Reply) -> Reply {
     let Some(asked) = asked(req) else { return fetch() };
-    let Some(generation) = generation() else { return fetch() };
+    let Some(generation) = generation(asked) else { return fetch() };
     // SAFETY: no preconditions.
     let tid = unsafe { crate::GetCurrentThreadId() };
     let h = match asked {
@@ -121,4 +134,38 @@ pub fn reply(req: &Request, fetch: impl FnOnce() -> Reply) -> Reply {
         slot.with(|e| *e = Some(Entry { asked, tid, generation, reply: r.clone() }));
     }
     r
+}
+
+/// Read a single virtual-key state byte from the cached `KeyboardState` reply without
+/// cloning the 256-byte `Vec<u8>` on every `GetKeyState` hit.
+pub fn key_byte(vk: usize, fetch: impl FnOnce() -> Reply) -> u8 {
+    let Some(generation) = generation(Asked::KeyboardState) else {
+        return match fetch() {
+            Reply::Keys { keys } => keys.get(vk).copied().unwrap_or(0),
+            _ => 0,
+        };
+    };
+    // SAFETY: no preconditions.
+    let tid = unsafe { crate::GetCurrentThreadId() };
+    let slot = &CACHE[(1usize ^ (tid as usize).wrapping_mul(0x9E37)) % SLOTS];
+    let hit = slot.with(|e| match e {
+        Some(Entry { asked: Asked::KeyboardState, tid: t, generation: g, reply: Reply::Keys { keys } })
+            if *t == tid && *g == generation =>
+        {
+            Some(keys.get(vk).copied().unwrap_or(0))
+        }
+        _ => None,
+    });
+    if let Some(Some(b)) = hit {
+        return b;
+    }
+    let r = fetch();
+    let b = match &r {
+        Reply::Keys { keys } => keys.get(vk).copied().unwrap_or(0),
+        _ => 0,
+    };
+    if !matches!(r, Reply::Error { code } if code == crate::ERROR_INVALID_PARAMETER) {
+        slot.with(|e| *e = Some(Entry { asked: Asked::KeyboardState, tid, generation, reply: r }));
+    }
+    b
 }

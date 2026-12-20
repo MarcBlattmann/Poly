@@ -321,9 +321,16 @@ fn call<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtStatus, NtStatus
     if req_len == 0 || req_len > MAX_REQUEST {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let mut bytes = vec![0u8; req_len as usize];
-    abi::read(k, req_ptr, &mut bytes)?;
-    let req: Request = wire::decode(&bytes).ok_or(STATUS_INVALID_PARAMETER)?;
+    let mut stack_buf = [0u8; 256];
+    let mut heap_buf;
+    let bytes: &mut [u8] = if req_len as usize <= stack_buf.len() {
+        &mut stack_buf[..req_len as usize]
+    } else {
+        heap_buf = vec![0u8; req_len as usize];
+        &mut heap_buf
+    };
+    abi::read(k, req_ptr, bytes)?;
+    let req: Request = wire::decode(bytes).ok_or(STATUS_INVALID_PARAMETER)?;
     let caller = k.caller();
     let ctx = Ctx { pid: caller.process.0, tid: caller.thread.0 as u32, now: k.monotonic_100ns() / 10_000 };
     // Window stations and desktops make handles and read the caller's descriptors: the NT side's.
@@ -366,13 +373,11 @@ fn call_wm<K: NtKernel>(k: &mut K, caller: &poly_ntobj::Caller, ctx: Ctx, req: R
             // A layered window passes the hit through where it shows nothing.
             Request::WindowFromPoint { x, y, below } => {
                 let mut below = below;
-                let mut fx = Effects::default();
                 // The caller's units to physical pixels (ADR 0231).
                 let u = sys.win32k.wm.units_of((ctx.pid, ctx.tid));
                 let (x, y) = (u.to_phys(x), u.to_phys(y));
                 loop {
-                    let r = sys.win32k.wm.mutate().handle_phys(ctx, Request::WindowFromPoint { x, y, below }, &mut fx);
-                    let Reply::Handle { hwnd } = r else { return r };
+                    let hwnd = sys.win32k.wm.window_from_point_read(x, y, below);
                     let w = &sys.win32k;
                     let mut top = hwnd;
                     while let Some(i) = w.wm.info(top) {
@@ -385,7 +390,7 @@ fn call_wm<K: NtKernel>(k: &mut K, caller: &poly_ntobj::Caller, ctx: Ctx, req: R
                         below = top;
                         continue;
                     }
-                    return r;
+                    return Reply::Handle { hwnd };
                 }
             }
             Request::ScreenPixel { x, y } => {
@@ -439,12 +444,121 @@ fn call_wm<K: NtKernel>(k: &mut K, caller: &poly_ntobj::Caller, ctx: Ctx, req: R
             }
             _ => {}
         }
+        let gen_mask = request_gen_mask(&req);
+        let needs_sync = request_needs_sync(&req);
         let mut fx = Effects::default();
-        let reply = sys.win32k.wm.mutate().handle(ctx, req, &mut fx);
+        let reply = sys.win32k.wm.mutate_mask(gen_mask).handle(ctx, req, &mut fx);
         sys.win32k.wake(&mut sys.objects, &fx);
-        sys.win32k.sync();
+        if needs_sync {
+            sys.win32k.sync();
+        }
         reply
     })
+}
+
+/// Which shared-page generations (`wmgen::GEN_*`) a mutating `Request` can affect.
+fn request_gen_mask(req: &Request) -> u8 {
+    use crate::wmgen::{GEN_ALL, GEN_DESKTOP, GEN_KEY, GEN_WINDOW};
+    match req {
+        // Pure queue, timer, focus, send/reply, clipboard, caret, cursor, paint-invalidation,
+        // and class-registration calls never alter `WinInfo`, `Desktop`, or synchronous key state.
+        Request::Post { .. }
+        | Request::PostThread { .. }
+        | Request::PostQuit { .. }
+        | Request::QueueStatus { .. }
+        | Request::SetTimer { .. }
+        | Request::KillTimer { .. }
+        | Request::AsyncKeyState { .. }
+        | Request::InputIdle { .. }
+        | Request::SendStart { .. }
+        | Request::SendCopy { .. }
+        | Request::SendWait { .. }
+        | Request::SendDone { .. }
+        | Request::Reply { .. }
+        | Request::Cursor { .. }
+        | Request::TrackMouse { .. }
+        | Request::RegisterMessage { .. }
+        | Request::RegisterClass { .. }
+        | Request::UnregisterClass { .. }
+        | Request::Caret { .. }
+        | Request::Clip { .. }
+        | Request::Ime { .. }
+        | Request::Queue {}
+        | Request::Redraw { .. }
+        | Request::Painted { .. }
+        | Request::SetInput { .. }
+        | Request::GiveForeground { .. }
+        | Request::NextActive { .. } => 0,
+        // Input retrieval and keyboard state changes affect only `GEN_KEY`.
+        Request::Peek { .. }
+        | Request::SetKeyboardState { .. }
+        | Request::SendInput { .. }
+        | Request::AttachInput { .. } => GEN_KEY,
+        // Window geometry/style/hierarchy/title/layered/class-long changes affect only `GEN_WINDOW`.
+        Request::CreateWindow { .. }
+        | Request::SetRects { .. }
+        | Request::FinishCreate { .. }
+        | Request::Free { .. }
+        | Request::SetLong { .. }
+        | Request::SetStyle { .. }
+        | Request::SetText { .. }
+        | Request::ZOrder { .. }
+        | Request::ZReport { .. }
+        | Request::SetParent { .. }
+        | Request::SetState { .. }
+        | Request::SetDc { .. }
+        | Request::SetClassLong { .. }
+        | Request::Layered { .. }
+        | Request::LayeredChildren {}
+        | Request::WindowRgn { .. }
+        | Request::SetMinPos { .. }
+        | Request::MenuBar { .. }
+        | Request::ImeAssoc { .. }
+        | Request::DpiFrame { .. } => GEN_WINDOW,
+        // Display/DPI changes affect window coordinates and desktop metrics.
+        Request::Dpi { set: true, .. } | Request::SetScale { .. } => GEN_WINDOW | GEN_DESKTOP,
+        Request::Dpi { set: false, .. } => 0,
+        _ => GEN_ALL,
+    }
+}
+
+/// Whether `req` can change top-level surfaces, foreground activation, or the clipboard bridge
+/// (`Win32k::sync`). Skipping `sync()` on message-pump and timer traffic avoids walking every
+/// top-level window and allocating UTF-8 titles under `STATE` on every `PeekMessage`/`PostMessage`.
+fn request_needs_sync(req: &Request) -> bool {
+    !matches!(
+        req,
+        Request::Peek { .. }
+            | Request::Post { .. }
+            | Request::PostThread { .. }
+            | Request::PostQuit { .. }
+            | Request::QueueStatus { .. }
+            | Request::SetTimer { .. }
+            | Request::KillTimer { .. }
+            | Request::AsyncKeyState { .. }
+            | Request::InputIdle { .. }
+            | Request::SetKeyboardState { .. }
+            | Request::SendInput { .. }
+            | Request::AttachInput { .. }
+            | Request::SendStart { .. }
+            | Request::SendCopy { .. }
+            | Request::SendWait { .. }
+            | Request::SendDone { .. }
+            | Request::Reply { .. }
+            | Request::Cursor { .. }
+            | Request::TrackMouse { .. }
+            | Request::RegisterMessage { .. }
+            | Request::RegisterClass { .. }
+            | Request::UnregisterClass { .. }
+            | Request::SetDc { .. }
+            | Request::Caret { .. }
+            | Request::Ime { .. }
+            | Request::ImeAssoc { .. }
+            | Request::Queue {}
+            | Request::Redraw { .. }
+            | Request::Painted { .. }
+            | Request::Dpi { set: false, .. }
+    )
 }
 
 /// Map the window-state page into `proc` on its first ask (ADR 0249): its address, 0 if the kernel
