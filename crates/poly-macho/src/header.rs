@@ -202,4 +202,10 @@ impl Header {
     pub const fn is_two_level(&self) -> bool {
         self.flags & MH_TWOLEVEL != 0
     }
+
+    /// Total bytes occupied by the 64-bit header and its load commands
+    /// (`MACH_HEADER_64_SIZE + sizeofcmds`), or `None` on overflow.
+    pub const fn header_and_commands_size(&self) -> Option<u64> {
+        (MACH_HEADER_64_SIZE as u64).checked_add(self.sizeofcmds as u64)
+    }
 }
