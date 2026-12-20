@@ -998,3 +998,63 @@ pub extern "system" fn DrawIconEx(
         }
     }
 }
+
+/// `LookupIconIdFromDirectoryEx` (`winuser.h`): pick the best `RT_ICON` / `RT_CURSOR` resource ID
+/// from a `GRPICONDIR` / `GRPCURSORDIR` header (`NewHeader` + `ResDir[]`).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn LookupIconIdFromDirectoryEx(
+    presbits: *const u8,
+    f_icon: i32,
+    cx_desired: i32,
+    cy_desired: i32,
+    flags: u32,
+) -> i32 {
+    if presbits.is_null() {
+        return 0;
+    }
+    let is_icon = f_icon != 0;
+    // SAFETY: caller passes a `GRPICONDIR` / `GRPCURSORDIR` header (6 bytes) followed by `idCount`
+    // 14-byte `GRPICONDIRENTRY` records.
+    let hdr = unsafe { core::slice::from_raw_parts(presbits, 6) };
+    let reserved = u16::from_le_bytes([hdr[0], hdr[1]]);
+    let res_type = u16::from_le_bytes([hdr[2], hdr[3]]);
+    let count = usize::from(u16::from_le_bytes([hdr[4], hdr[5]]));
+    if reserved != 0 || count == 0 || res_type != if is_icon { 1 } else { 2 } {
+        return 0;
+    }
+    let want_w = if cx_desired == 0 && (flags & LR_DEFAULTSIZE != 0) { 32 } else { cx_desired };
+    let want_h = if cy_desired == 0 && (flags & LR_DEFAULTSIZE != 0) { 32 } else { cy_desired };
+    let mono = flags & LR_MONOCHROME != 0;
+
+    let mut best_id = 0i32;
+    let mut best_score = (i32::MAX, i32::MAX);
+    // SAFETY: `count` entries of 14 bytes immediately follow the 6-byte header.
+    let entries = unsafe { core::slice::from_raw_parts(presbits.add(6), count * 14) };
+    for entry in entries.chunks_exact(14) {
+        let (w, h) = if is_icon {
+            let bw = if entry[0] == 0 { 256 } else { i32::from(entry[0]) };
+            let bh = if entry[1] == 0 { 256 } else { i32::from(entry[1]) };
+            (bw, bh)
+        } else {
+            let cw = i32::from(u16::from_le_bytes([entry[0], entry[1]]));
+            let ch = i32::from(u16::from_le_bytes([entry[2], entry[3]])) / 2;
+            (cw, ch)
+        };
+        let bpp = u16::from_le_bytes([entry[6], entry[7]]);
+        let id = i32::from(u16::from_le_bytes([entry[12], entry[13]]));
+        let size_diff = if want_w > 0 || want_h > 0 {
+            let dw = if want_w > 0 { (w - want_w).abs() } else { 0 };
+            let dh = if want_h > 0 { (h - want_h).abs() } else { 0 };
+            dw + dh
+        } else {
+            0
+        };
+        let depth_penalty = if mono { i32::from(bpp != 1) } else { -i32::from(bpp) };
+        let score = (size_diff, depth_penalty);
+        if score < best_score {
+            best_score = score;
+            best_id = id;
+        }
+    }
+    best_id
+}
