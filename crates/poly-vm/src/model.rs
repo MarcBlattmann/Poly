@@ -348,7 +348,8 @@ fn pages_of(regions: &[Vma<u32>]) -> Vec<(u64, Page)> {
 fn check(m: &VmMap<u32>, model: &Model, what: &str) {
     let l = m.layout();
     let mut prev: Option<&Vma<u32>> = None;
-    for (k, v) in &m.vmas {
+    assert_eq!(m.starts.len(), m.vmas.len(), "{what}: starts/vmas length mismatch");
+    for (k, v) in m.starts.iter().zip(&m.vmas) {
         assert_eq!(*k, v.start, "{what}: key");
         assert!(v.start < v.end, "{what}: empty region {v:?}");
         assert!(is_page_aligned(v.start) && is_page_aligned(v.end), "{what}: unaligned {v:?}");

@@ -554,43 +554,206 @@ impl<M: PhysMemory> PageTables<M> {
             _ => return Err(Error::InvalidPhysical),
         }
 
-        // Pages of the range are disjoint, so mapping one never makes another
-        // one's slot busy: checking them all up front is enough.
-        let mut off = 0;
-        while off < len {
-            let size = largest_fit(virt + off, phys + off, len - off, largest);
-            self.probe(virt + off, size)?;
-            off += size.bytes();
-        }
+        // Validate the entire range level-by-level (skipping empty subtrees in O(1)).
+        self.probe_range_table(self.root, 4, virt, phys, len, largest)?;
 
-        let mut off = 0;
+        // Map the range table-by-table, filling contiguous leaf runs without
+        // re-walking PML4 -> PDPT -> PD on every page.
+        let mut off = 0u64;
+        let user = flags.contains(PageFlags::USER);
         while off < len {
-            let size = largest_fit(virt + off, phys + off, len - off, largest);
-            let res = match self.probe(virt + off, size) {
-                Ok(probe) => self.apply(virt + off, phys + off, size, flags, probe, frames),
-                Err(e) => Err(e),
-            };
-            if let Err(e) = res {
-                self.unmap_first(virt, phys, off, largest);
-                return Err(e);
+            let v = virt + off;
+            let p = phys + off;
+            let rem = len - off;
+            let size = largest_fit(v, p, rem, largest);
+            let target = size.level();
+            let step = size.bytes();
+
+            // How many consecutive pages of this `size` fit in the same leaf table
+            // without upgrading to a larger page size mid-run?
+            let table_span = step * ENTRIES as u64;
+            let in_table = table_span - (v & (table_span - 1));
+            let mut run_bytes = rem.min(in_table);
+            // If `largest` permits a bigger page size, stop before any boundary where
+            // a larger page would become aligned and fit.
+            if size < largest {
+                let next_size = match size {
+                    PageSize::Size4K => PageSize::Size2M,
+                    PageSize::Size2M | PageSize::Size1G => PageSize::Size1G,
+                };
+                let next_bytes = next_size.bytes();
+                let mask = next_bytes - 1;
+                // Only possible if `v` and `p` have the same low alignment bits.
+                if (v & mask) == (p & mask) && (v & mask) != 0 {
+                    let to_next = next_bytes - (v & mask);
+                    if to_next < run_bytes && rem - to_next >= next_bytes {
+                        run_bytes = to_next;
+                    }
+                }
             }
-            off += size.bytes();
+            let pages = (run_bytes / step) as usize;
+            debug_assert!(pages >= 1);
+
+            let leaf_table = match self.ensure_leaf_table(v, target, user, frames) {
+                Ok(t) => t,
+                Err(e) => {
+                    self.unmap_first(virt, phys, off, largest);
+                    return Err(e);
+                }
+            };
+            let start_idx = index(v, target);
+            let leaf_bits = leaf_entry(0, size, flags);
+            let mut cur_phys = p;
+            for idx in start_idx..start_idx + pages {
+                self.mem.write_entry(leaf_table, idx, cur_phys | leaf_bits);
+                cur_phys += step;
+            }
+            off += pages as u64 * step;
         }
         Ok(())
     }
 
+    /// Recursive level-aware validation for [`PageTables::map_range`].
+    fn probe_range_table(
+        &self,
+        table: u64,
+        level: usize,
+        virt: u64,
+        phys: u64,
+        len: u64,
+        largest: PageSize,
+    ) -> Result<(), Error> {
+        let span = 1u64 << (12 + 9 * (level - 1));
+        let mask = span - 1;
+        let mut off = 0u64;
+        while off < len {
+            let v = virt + off;
+            let p = phys + off;
+            let rem = len - off;
+            let in_slot = span - (v & mask);
+            let chunk = rem.min(in_slot);
+            let entry = self.mem.read_entry(table, index(v, level));
+            if entry & PageFlags::PRESENT.0 == 0 {
+                off += chunk;
+                continue;
+            }
+            if level == 1 {
+                return Err(Error::AlreadyMapped);
+            }
+            let size = largest_fit(v, p, rem, largest);
+            if level <= 3 && entry & PageFlags::HUGE.0 != 0 {
+                return if size.level() == level { Err(Error::AlreadyMapped) } else { Err(Error::HugePageConflict) };
+            }
+            if size.level() == level {
+                return Err(Error::AlreadyMapped);
+            }
+            self.probe_range_table(entry & ADDR_MASK, level - 1, v, p, chunk, largest)?;
+            off += chunk;
+        }
+        Ok(())
+    }
+
+    /// Walk to (and create/relax as needed) the table at `target` level for `virt`.
+    /// Returns the physical address of the table at `target` level.
+    fn ensure_leaf_table(
+        &mut self,
+        virt: u64,
+        target: usize,
+        user: bool,
+        frames: &mut impl FrameAllocator,
+    ) -> Result<u64, Error> {
+        let mut path = [self.root, 0, 0, 0];
+        let mut level = 4usize;
+        while level > target {
+            let entry = self.mem.read_entry(path[4 - level], index(virt, level));
+            if entry & PageFlags::PRESENT.0 == 0 {
+                break;
+            }
+            level -= 1;
+            path[4 - level] = entry & ADDR_MASK;
+        }
+        let missing = level - target;
+        let mut new = [0u64; 3];
+        for i in 0..missing {
+            match frames.allocate_frame() {
+                Some(frame) => {
+                    debug_assert!(frame & !ADDR_MASK == 0, "frame allocator returned a bad frame {frame:#x}");
+                    new[i] = frame;
+                }
+                None => {
+                    for &frame in &new[..i] {
+                        frames.deallocate_frame(frame);
+                    }
+                    return Err(Error::OutOfFrames);
+                }
+            }
+        }
+        self.make_path_permissive(virt, &path, level + 1, user);
+        if missing == 0 {
+            return Ok(path[4 - target]);
+        }
+        let table_flags = TABLE_FLAGS | if user { PageFlags::USER.0 } else { 0 };
+        for &table in &new[..missing] {
+            self.mem.zero_table(table);
+        }
+        // Link bottom-up so every table is initialized before becoming reachable.
+        for i in (1..missing).rev() {
+            let parent = new[i - 1];
+            let parent_level = level - i;
+            self.mem.write_entry(parent, index(virt, parent_level), new[i] | table_flags);
+        }
+        self.mem.write_entry(path[4 - level], index(virt, level), new[0] | table_flags);
+        Ok(new[missing - 1])
+    }
+
     /// Where `virt` leads, if anywhere.
+    #[inline]
     pub fn translate(&self, virt: u64) -> Result<Translation, Error> {
         if !is_canonical(virt) {
             return Err(Error::NonCanonical);
         }
-        let leaf = self.find(virt)?;
-        let frame = leaf.frame();
+        let e4 = self.mem.read_entry(self.root, ((virt >> 39) & 0x1ff) as usize);
+        if e4 & PageFlags::PRESENT.0 == 0 {
+            return Err(Error::NotMapped);
+        }
+        let e3 = self.mem.read_entry(e4 & ADDR_MASK, ((virt >> 30) & 0x1ff) as usize);
+        if e3 & PageFlags::PRESENT.0 == 0 {
+            return Err(Error::NotMapped);
+        }
+        if e3 & PageFlags::HUGE.0 != 0 {
+            let mask = PageSize::Size1G.bytes() - 1;
+            let frame = e3 & ADDR_MASK & !mask;
+            return Ok(Translation {
+                phys: frame + (virt & mask),
+                frame,
+                size: PageSize::Size1G,
+                flags: PageFlags::from_bits(e3).difference(PageFlags::HUGE),
+            });
+        }
+        let e2 = self.mem.read_entry(e3 & ADDR_MASK, ((virt >> 21) & 0x1ff) as usize);
+        if e2 & PageFlags::PRESENT.0 == 0 {
+            return Err(Error::NotMapped);
+        }
+        if e2 & PageFlags::HUGE.0 != 0 {
+            let mask = PageSize::Size2M.bytes() - 1;
+            let frame = e2 & ADDR_MASK & !mask;
+            return Ok(Translation {
+                phys: frame + (virt & mask),
+                frame,
+                size: PageSize::Size2M,
+                flags: PageFlags::from_bits(e2).difference(PageFlags::HUGE),
+            });
+        }
+        let e1 = self.mem.read_entry(e2 & ADDR_MASK, ((virt >> 12) & 0x1ff) as usize);
+        if e1 & PageFlags::PRESENT.0 == 0 {
+            return Err(Error::NotMapped);
+        }
+        let frame = e1 & ADDR_MASK;
         Ok(Translation {
-            phys: frame + (virt & (leaf.size().bytes() - 1)),
+            phys: frame + (virt & 0xfff),
             frame,
-            size: leaf.size(),
-            flags: leaf.flags(),
+            size: PageSize::Size4K,
+            flags: PageFlags::from_bits(e1).difference(PageFlags::HUGE),
         })
     }
 
@@ -617,10 +780,25 @@ impl<M: PhysMemory> PageTables<M> {
         end: u64,
         visit: &mut impl FnMut(u64, Translation),
     ) {
-        let span = 1u64 << (12 + 9 * (level - 1));
-        let first = if start > base { ((start - base) / span) as usize } else { 0 };
+        if level == 1 {
+            let first = if start > base { ((start - base) >> 12) as usize } else { 0 };
+            let last = ((end - base).div_ceil(FRAME_SIZE) as usize).min(ENTRIES);
+            let mut virt = base + (first as u64) * FRAME_SIZE;
+            for i in first..last {
+                let entry = self.mem.read_entry(table, i);
+                if entry & PageFlags::PRESENT.0 != 0 && virt >= start {
+                    let frame = entry & ADDR_MASK;
+                    let flags = PageFlags::from_bits(entry).difference(PageFlags::HUGE);
+                    visit(virt, Translation { phys: frame, frame, size: PageSize::Size4K, flags });
+                }
+                virt += FRAME_SIZE;
+            }
+            return;
+        }
+        let shift = 12 + 9 * (level - 1);
+        let first = if start > base { ((start - base) >> shift) as usize } else { 0 };
         for i in first..ENTRIES {
-            let virt = base + i as u64 * span;
+            let virt = base + ((i as u64) << shift);
             if virt >= end {
                 break;
             }
@@ -628,11 +806,12 @@ impl<M: PhysMemory> PageTables<M> {
             if entry & PageFlags::PRESENT.0 == 0 {
                 continue;
             }
-            if level == 1 || (level <= 3 && entry & PageFlags::HUGE.0 != 0) {
+            if level <= 3 && entry & PageFlags::HUGE.0 != 0 {
                 if virt >= start {
-                    let leaf = Leaf { path: [0; 4], level, entry };
-                    let frame = leaf.frame();
-                    visit(virt, Translation { phys: frame, frame, size: leaf.size(), flags: leaf.flags() });
+                    let size = PageSize::from_level(level);
+                    let frame = entry & ADDR_MASK & !(size.bytes() - 1);
+                    let flags = PageFlags::from_bits(entry).difference(PageFlags::HUGE);
+                    visit(virt, Translation { phys: frame, frame, size, flags });
                 }
                 continue;
             }
@@ -674,8 +853,27 @@ impl<M: PhysMemory> PageTables<M> {
         while level < 4 {
             let table = leaf.path[4 - level];
             let at = index(virt, level);
-            let near = [at + 1, at.wrapping_sub(1)].into_iter().filter(|&i| i < ENTRIES);
-            if near.chain(0..ENTRIES).any(|i| self.mem.read_entry(table, i) != 0) {
+            if (at + 1 < ENTRIES && self.mem.read_entry(table, at + 1) != 0)
+                || (at > 0 && self.mem.read_entry(table, at - 1) != 0)
+            {
+                break;
+            }
+            let mut non_empty = false;
+            for i in 0..at.saturating_sub(1) {
+                if self.mem.read_entry(table, i) != 0 {
+                    non_empty = true;
+                    break;
+                }
+            }
+            if !non_empty {
+                for i in (at + 2)..ENTRIES {
+                    if self.mem.read_entry(table, i) != 0 {
+                        non_empty = true;
+                        break;
+                    }
+                }
+            }
+            if non_empty {
                 break;
             }
             self.mem.write_entry(leaf.path[4 - level - 1], index(virt, level + 1), 0);
@@ -745,6 +943,27 @@ impl<M: PhysMemory> PageTables<M> {
             return;
         }
         let child = entry & ADDR_MASK;
+        if level == 2 {
+            // Fast path: clear all 512 leaf 4 KiB entries in the PT directly without recursion.
+            let mut page_virt = virt;
+            for j in 0..ENTRIES {
+                let pte = self.mem.read_entry(child, j);
+                if pte != 0 {
+                    self.mem.write_entry(child, j, 0);
+                    if pte & PageFlags::PRESENT.0 != 0 {
+                        let frame = pte & ADDR_MASK;
+                        let flags = PageFlags::from_bits(pte).difference(PageFlags::HUGE);
+                        visit(Cleared::Page {
+                            virt: page_virt,
+                            page: Unmapped { frame, size: PageSize::Size4K, flags },
+                        });
+                    }
+                }
+                page_virt += FRAME_SIZE;
+            }
+            visit(Cleared::Table(child));
+            return;
+        }
         let step = 1u64 << (12 + 9 * (level - 2));
         for j in 0..ENTRIES {
             self.clear_entry(child, j, level - 1, virt + j as u64 * step, visit);
@@ -840,20 +1059,34 @@ impl<M: PhysMemory> PageTables<M> {
     }
 
     /// The present leaf covering `virt`.
+    #[inline]
     fn find(&self, virt: u64) -> Result<Leaf, Error> {
-        let mut path = [self.root, 0, 0, 0];
-        let mut level = 4;
-        loop {
-            let entry = self.mem.read_entry(path[4 - level], index(virt, level));
-            if entry & PageFlags::PRESENT.0 == 0 {
-                return Err(Error::NotMapped);
-            }
-            if level == 1 || (level <= 3 && entry & PageFlags::HUGE.0 != 0) {
-                return Ok(Leaf { path, level, entry });
-            }
-            level -= 1;
-            path[4 - level] = entry & ADDR_MASK;
+        let e4 = self.mem.read_entry(self.root, ((virt >> 39) & 0x1ff) as usize);
+        if e4 & PageFlags::PRESENT.0 == 0 {
+            return Err(Error::NotMapped);
         }
+        let t3 = e4 & ADDR_MASK;
+        let e3 = self.mem.read_entry(t3, ((virt >> 30) & 0x1ff) as usize);
+        if e3 & PageFlags::PRESENT.0 == 0 {
+            return Err(Error::NotMapped);
+        }
+        if e3 & PageFlags::HUGE.0 != 0 {
+            return Ok(Leaf { path: [self.root, t3, 0, 0], level: 3, entry: e3 });
+        }
+        let t2 = e3 & ADDR_MASK;
+        let e2 = self.mem.read_entry(t2, ((virt >> 21) & 0x1ff) as usize);
+        if e2 & PageFlags::PRESENT.0 == 0 {
+            return Err(Error::NotMapped);
+        }
+        if e2 & PageFlags::HUGE.0 != 0 {
+            return Ok(Leaf { path: [self.root, t3, t2, 0], level: 2, entry: e2 });
+        }
+        let t1 = e2 & ADDR_MASK;
+        let e1 = self.mem.read_entry(t1, ((virt >> 12) & 0x1ff) as usize);
+        if e1 & PageFlags::PRESENT.0 == 0 {
+            return Err(Error::NotMapped);
+        }
+        Ok(Leaf { path: [self.root, t3, t2, t1], level: 1, entry: e1 })
     }
 
     /// The present leaf whose page starts exactly at `virt`.

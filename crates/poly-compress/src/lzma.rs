@@ -336,11 +336,7 @@ impl State {
             if out.len() + total > limit.min(max_out) {
                 return Err(if out.len() + total > max_out { Error::TooLarge } else { Error::Corrupt });
             }
-            let from = out.len() - dist;
-            for k in 0..total {
-                let b = out[from + k];
-                out.push(b);
-            }
+            crate::copy_match(out, dist, total);
         }
     }
 }

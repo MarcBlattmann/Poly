@@ -138,14 +138,22 @@ impl<F: Clone + PartialEq> VmMap<F> {
         if addr < self.layout.min_addr || addr >= self.layout.max_addr {
             return FaultAction::Segv(SegvCode::MapErr);
         }
-        let key = match self.find(addr) {
-            Some(v) => v.start,
-            None => match self.grow_stack(page_addr, access) {
-                Ok(key) => key,
+        let hint = *self.last_idx.get_mut();
+        let idx = if hint < self.vmas.len() && self.vmas[hint].contains(addr) {
+            hint
+        } else if let Some(idx) = self.find_idx_uncached(addr) {
+            *self.last_idx.get_mut() = idx;
+            idx
+        } else {
+            match self.grow_stack(page_addr, access) {
+                Ok(idx) => {
+                    *self.last_idx.get_mut() = idx;
+                    idx
+                }
                 Err(code) => return FaultAction::Segv(code),
-            },
+            }
         };
-        let vma = &self.vmas[&key];
+        let vma = &self.vmas[idx];
         if !vma.prot.allows(access) {
             return FaultAction::Segv(SegvCode::AccErr);
         }
@@ -210,33 +218,31 @@ impl<F: Clone + PartialEq> VmMap<F> {
     }
 
     /// Grow the stack region above `page` down to it, if the rules allow.
-    /// Returns the region's new start (its key).
-    pub(super) fn grow_stack(&mut self, page: u64, access: Access) -> Result<u64, SegvCode> {
-        let above = self.vmas.range(page..).next().map(|(_, v)| v);
-        let Some(stack) = above.filter(|v| v.kind == Kind::Stack) else {
+    /// Returns the region's index in `self.vmas`.
+    pub(super) fn grow_stack(&mut self, page: u64, access: Access) -> Result<usize, SegvCode> {
+        let above_idx = self.starts.partition_point(|&s| s < page);
+        let Some(stack) = self.vmas.get(above_idx).filter(|v| v.kind == Kind::Stack) else {
             return Err(SegvCode::MapErr);
         };
         if page < self.layout.stack_floor() {
             return Err(SegvCode::MapErr);
         }
-        let below = self.vmas.range(..page).next_back().map(|(_, v)| v);
-        if below.is_some_and(|b| b.end.saturating_add(self.layout.stack_guard_gap) > page) {
+        if above_idx > 0 && self.vmas[above_idx - 1].end.saturating_add(self.layout.stack_guard_gap) > page {
             return Err(SegvCode::MapErr);
         }
         if !stack.prot.allows(access) {
             return Err(SegvCode::AccErr);
         }
-        let old = stack.start;
-        let mut grown = self.vmas.remove(&old).expect("the stack region is in the map");
-        grown.start = page;
+        self.starts[above_idx] = page;
+        self.vmas[above_idx].start = page;
         // With a zero guard gap the stack can reach a compatible region below.
-        if let Some(below) = self.vmas.range_mut(..page).next_back().map(|(_, v)| v)
-            && below.can_merge(&grown)
-        {
-            below.end = grown.end;
-            return Ok(below.start);
+        if above_idx > 0 && self.vmas[above_idx - 1].can_merge(&self.vmas[above_idx]) {
+            let new_end = self.vmas[above_idx].end;
+            self.vmas[above_idx - 1].end = new_end;
+            self.starts.remove(above_idx);
+            self.vmas.remove(above_idx);
+            return Ok(above_idx - 1);
         }
-        self.vmas.insert(page, grown);
-        Ok(page)
+        Ok(above_idx)
     }
 }

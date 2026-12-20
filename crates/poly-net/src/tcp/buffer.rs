@@ -13,28 +13,51 @@ use alloc::vec::Vec;
 #[derive(Debug)]
 pub struct RingBuf {
     buf: Vec<u8>,
+    /// `cap - 1` when `cap` is a power of two (enables single-cycle `& mask` wrap), else `0`.
+    mask: usize,
     head: usize,
     len: usize,
 }
 
 impl RingBuf {
     pub fn new(capacity: usize) -> RingBuf {
-        RingBuf { buf: vec![0; capacity], head: 0, len: 0 }
+        let mask = if capacity.is_power_of_two() { capacity - 1 } else { 0 };
+        RingBuf { buf: vec![0; capacity], mask, head: 0, len: 0 }
     }
 
+    #[inline(always)]
+    fn wrap(&self, idx: usize) -> usize {
+        if self.mask != 0 {
+            idx & self.mask
+        } else {
+            let cap = self.buf.len();
+            if idx < cap {
+                idx
+            } else if idx < cap * 2 {
+                idx - cap
+            } else {
+                idx % cap
+            }
+        }
+    }
+
+    #[inline]
     pub fn capacity(&self) -> usize {
         self.buf.len()
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
     /// Space after the contiguous data.
+    #[inline]
     pub fn free(&self) -> usize {
         self.buf.len() - self.len
     }
@@ -42,6 +65,7 @@ impl RingBuf {
     /// Copy `data` into the ring starting `off` bytes after the contiguous
     /// end, without making it contiguous. Bytes that would not fit are
     /// ignored; returns how many were written.
+    #[inline]
     pub fn write_at(&mut self, off: usize, data: &[u8]) -> usize {
         let cap = self.buf.len();
         let room = self.free().saturating_sub(off);
@@ -49,42 +73,65 @@ impl RingBuf {
         if n == 0 {
             return 0;
         }
-        let start = (self.head + self.len + off) % cap;
+        let start = self.wrap(self.head + self.len + off);
         let first = n.min(cap - start);
-        self.buf[start..start + first].copy_from_slice(&data[..first]);
-        self.buf[..n - first].copy_from_slice(&data[first..n]);
+        // SAFETY: `start < cap`, `first <= cap - start`, `n <= data.len()`, and `n - first <= start`
+        // (since `n <= cap`). `self.buf` and `data` cannot overlap (`&mut self` vs `&[u8]`).
+        unsafe {
+            let buf_ptr = self.buf.as_mut_ptr();
+            let src_ptr = data.as_ptr();
+            core::ptr::copy_nonoverlapping(src_ptr, buf_ptr.add(start), first);
+            if first < n {
+                core::ptr::copy_nonoverlapping(src_ptr.add(first), buf_ptr, n - first);
+            }
+        }
         n
     }
 
     /// Make `n` more bytes after the end contiguous (they were written with
     /// `write_at`).
+    #[inline]
     pub fn commit(&mut self, n: usize) {
         self.len = (self.len + n).min(self.buf.len());
     }
 
     /// Append as much of `data` as fits; returns how much did.
+    #[inline]
     pub fn push(&mut self, data: &[u8]) -> usize {
         let n = self.write_at(0, data);
-        self.commit(n);
+        self.len += n;
         n
     }
 
     /// Copy bytes starting `off` into the contiguous data into `out`,
     /// without consuming them; returns how many were copied.
+    #[inline]
     pub fn peek(&self, off: usize, out: &mut [u8]) -> usize {
         if off >= self.len {
             return 0;
         }
         let cap = self.buf.len();
         let n = out.len().min(self.len - off);
-        let start = (self.head + off) % cap;
+        if n == 0 {
+            return 0;
+        }
+        let start = self.wrap(self.head + off);
         let first = n.min(cap - start);
-        out[..first].copy_from_slice(&self.buf[start..start + first]);
-        out[first..n].copy_from_slice(&self.buf[..n - first]);
+        // SAFETY: `start < cap`, `first <= cap - start`, `n <= out.len()`, and `n - first <= start`
+        // (since `n <= self.len <= cap`). `self.buf` and `out` cannot overlap.
+        unsafe {
+            let buf_ptr = self.buf.as_ptr();
+            let dst_ptr = out.as_mut_ptr();
+            core::ptr::copy_nonoverlapping(buf_ptr.add(start), dst_ptr, first);
+            if first < n {
+                core::ptr::copy_nonoverlapping(buf_ptr, dst_ptr.add(first), n - first);
+            }
+        }
         n
     }
 
     /// Drop `n` bytes from the front.
+    #[inline]
     pub fn consume(&mut self, n: usize) {
         let n = n.min(self.len);
         if self.buf.is_empty() {
@@ -92,14 +139,18 @@ impl RingBuf {
         }
         // The head never jumps back when the ring empties: data written past
         // the end (out of order) must keep its position.
-        self.head = (self.head + n) % self.buf.len();
+        self.head = self.wrap(self.head + n);
         self.len -= n;
     }
 
     /// Copy out and drop up to `out.len()` bytes from the front.
+    #[inline]
     pub fn pop(&mut self, out: &mut [u8]) -> usize {
         let n = self.peek(0, out);
-        self.consume(n);
+        if n > 0 {
+            self.head = self.wrap(self.head + n);
+            self.len -= n;
+        }
         n
     }
 }
@@ -117,6 +168,7 @@ impl Assembler {
         Assembler { ranges: Vec::new(), max_ranges }
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.ranges.is_empty()
     }
@@ -128,29 +180,31 @@ impl Assembler {
             return true;
         }
         let (mut s, mut e) = (off, off + len);
-        let mut out = Vec::with_capacity(self.ranges.len() + 1);
-        let mut placed = false;
-        for &(a, b) in &self.ranges {
-            if b < s {
-                out.push((a, b));
-            } else if e < a {
-                if !placed {
-                    out.push((s, e));
-                    placed = true;
-                }
-                out.push((a, b));
-            } else {
-                s = s.min(a);
-                e = e.max(b);
+        let n = self.ranges.len();
+        // Find first existing range that touches or follows `s` (`b >= s`).
+        let mut lo = 0usize;
+        while lo < n && self.ranges[lo].1 < s {
+            lo += 1;
+        }
+        // Find first existing range strictly past `e` (`a > e`).
+        let mut hi = lo;
+        while hi < n && self.ranges[hi].0 <= e {
+            s = s.min(self.ranges[hi].0);
+            e = e.max(self.ranges[hi].1);
+            hi += 1;
+        }
+        let merged = hi - lo;
+        if merged == 0 {
+            if n + 1 > self.max_ranges {
+                return false;
+            }
+            self.ranges.insert(lo, (s, e));
+        } else {
+            self.ranges[lo] = (s, e);
+            if merged > 1 {
+                self.ranges.drain(lo + 1..hi);
             }
         }
-        if !placed {
-            out.push((s, e));
-        }
-        if out.len() > self.max_ranges {
-            return false;
-        }
-        self.ranges = out;
         true
     }
 

@@ -19,6 +19,37 @@ const HIGH: [u16; 32] = [
     0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178, // 0x98
 ];
 
+/// Full Windows-1252 byte → UTF-16 lookup table (512 bytes, sits in L1 cache).
+const TO_UNICODE: [u16; 256] = {
+    let mut t = [0u16; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = if i >= 0x80 && i <= 0x9F { HIGH[i - 0x80] } else { i as u16 };
+        i += 1;
+    }
+    t
+};
+
+/// Full Windows-1252 `RtlUpperChar` lookup table (256 bytes, single-cycle load).
+/// Matches `poly_ntobj::name::upcase(to_unicode(b))` mapped back to CP1252 when representable.
+const UPCASE_TABLE: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = match i as u8 {
+            b'a'..=b'z' => i as u8 - 32,
+            0x9A => 0x8A, // š → Š
+            0x9C => 0x8C, // œ → Œ
+            0x9E => 0x8E, // ž → Ž
+            0xE0..=0xF6 | 0xF8..=0xFE => i as u8 - 32,
+            0xFF => 0x9F, // ÿ → Ÿ
+            b => b,
+        };
+        i += 1;
+    }
+    t
+};
+
 /// The code page's default character.
 pub const DEFAULT_CHAR: u8 = b'?';
 
@@ -26,28 +57,60 @@ pub const DEFAULT_CHAR: u8 = b'?';
 pub const ANSI_CODE_PAGE: u32 = 1252;
 
 /// One byte to UTF-16.
+#[inline]
 pub const fn to_unicode(b: u8) -> u16 {
-    match b {
-        0x80..=0x9F => HIGH[(b - 0x80) as usize],
-        _ => b as u16,
-    }
+    TO_UNICODE[b as usize]
 }
 
 /// One UTF-16 code unit to a byte, or [`DEFAULT_CHAR`].
+#[inline]
 pub fn from_unicode(c: u16) -> u8 {
+    if c < 0x80 || (0xA0..=0xFF).contains(&c) {
+        return c as u8;
+    }
     match c {
-        0x00..=0x7F | 0xA0..=0xFF => c as u8,
-        _ => HIGH.iter().position(|&h| h == c).map_or(DEFAULT_CHAR, |i| 0x80 + i as u8),
+        0x20AC => 0x80,
+        0x0081 => 0x81,
+        0x201A => 0x82,
+        0x0192 => 0x83,
+        0x201E => 0x84,
+        0x2026 => 0x85,
+        0x2020 => 0x86,
+        0x2021 => 0x87,
+        0x02C6 => 0x88,
+        0x2030 => 0x89,
+        0x0160 => 0x8A,
+        0x2039 => 0x8B,
+        0x0152 => 0x8C,
+        0x008D => 0x8D,
+        0x017D => 0x8E,
+        0x008F => 0x8F,
+        0x0090 => 0x90,
+        0x2018 => 0x91,
+        0x2019 => 0x92,
+        0x201C => 0x93,
+        0x201D => 0x94,
+        0x2022 => 0x95,
+        0x2013 => 0x96,
+        0x2014 => 0x97,
+        0x02DC => 0x98,
+        0x2122 => 0x99,
+        0x0161 => 0x9A,
+        0x203A => 0x9B,
+        0x0153 => 0x9C,
+        0x009D => 0x9D,
+        0x017E => 0x9E,
+        0x0178 => 0x9F,
+        _ => DEFAULT_CHAR,
     }
 }
 
 /// Upcase one byte of the code page (`RtlUpperChar`): through UTF-16 and
 /// the object manager's upcase rule, kept only if the result is a byte of
 /// the code page again.
+#[inline]
 pub fn upcase(b: u8) -> u8 {
-    let up = poly_ntobj::name::upcase(to_unicode(b));
-    let back = from_unicode(up);
-    if back == DEFAULT_CHAR && up != u16::from(DEFAULT_CHAR) { b } else { back }
+    UPCASE_TABLE[usize::from(b)]
 }
 
 #[cfg(test)]
@@ -79,5 +142,12 @@ mod tests {
         assert_eq!(upcase(0xFF), 0x9F); // ÿ → Ÿ, which is 0x9F here
         assert_eq!(upcase(0xB5), 0xB5); // µ → Μ (Greek) is not in 1252: kept
         assert_eq!(upcase(b'?'), b'?');
+        // Exhaustive parity check against poly_ntobj::name::upcase across all 256 bytes.
+        for b in 0..=255u8 {
+            let up = poly_ntobj::name::upcase(to_unicode(b));
+            let back = from_unicode(up);
+            let want = if back == DEFAULT_CHAR && up != u16::from(DEFAULT_CHAR) { b } else { back };
+            assert_eq!(upcase(b), want, "upcase parity failed for {b:#x}");
+        }
     }
 }

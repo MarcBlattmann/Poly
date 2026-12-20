@@ -102,6 +102,36 @@ pub trait Allocator {
     fn free(&self, p: *mut u8);
 }
 
+const ASCII_U8_MASK: u64 = 0x8080_8080_8080_8080;
+const ASCII_U16_MASK: u64 = 0xFF80_FF80_FF80_FF80;
+
+/// Branchless SWAR ASCII uppercase for 4 packed `u16` units (all `< 0x80`).
+#[inline(always)]
+const fn upcase_ascii_u16x4(w: u64) -> u64 {
+    let ge_a = w + 0x001F_001F_001F_001F;
+    let gt_z = w + 0x0005_0005_0005_0005;
+    let mask = (ge_a & !gt_z) & 0x0080_0080_0080_0080;
+    w ^ (mask >> 2)
+}
+
+/// Branchless SWAR ASCII lowercase for 4 packed `u16` units (all `< 0x80`).
+#[inline(always)]
+const fn downcase_ascii_u16x4(w: u64) -> u64 {
+    let ge_a = w + 0x003F_003F_003F_003F;
+    let gt_z = w + 0x0025_0025_0025_0025;
+    let mask = (ge_a & !gt_z) & 0x0080_0080_0080_0080;
+    w ^ (mask >> 2)
+}
+
+/// Branchless SWAR ASCII uppercase for 8 packed `u8` bytes (all `< 0x80`).
+#[inline(always)]
+const fn upcase_ascii_u8x8(w: u64) -> u64 {
+    let ge_a = w + 0x1F1F_1F1F_1F1F_1F1F;
+    let gt_z = w + 0x0505_0505_0505_0505;
+    let mask = (ge_a & !gt_z) & 0x8080_8080_8080_8080;
+    w ^ (mask >> 2)
+}
+
 /// Length of a NUL-terminated wide string, in code units, looking at most
 /// `limit` units.
 ///
@@ -109,6 +139,26 @@ pub trait Allocator {
 /// `s` points at a NUL-terminated string or at least `limit` readable units.
 pub unsafe fn wcslen(s: *const u16, limit: usize) -> usize {
     let mut n = 0;
+    // 4× unrolled scan: stops immediately at the first NUL without reading past it.
+    while n + 4 <= limit {
+        // SAFETY: `n < limit` and each prior element was non-NUL, so the next element is readable.
+        unsafe {
+            let p = s.add(n);
+            if *p == 0 {
+                return n;
+            }
+            if *p.add(1) == 0 {
+                return n + 1;
+            }
+            if *p.add(2) == 0 {
+                return n + 2;
+            }
+            if *p.add(3) == 0 {
+                return n + 3;
+            }
+        }
+        n += 4;
+    }
     // SAFETY: the caller's contract; we stop at the NUL or `limit`.
     while n < limit && unsafe { *s.add(n) } != 0 {
         n += 1;
@@ -122,6 +172,26 @@ pub unsafe fn wcslen(s: *const u16, limit: usize) -> usize {
 /// As [`wcslen`].
 pub unsafe fn strlen(s: *const u8, limit: usize) -> usize {
     let mut n = 0;
+    // 4× unrolled scan: stops immediately at the first NUL without reading past it.
+    while n + 4 <= limit {
+        // SAFETY: `n < limit` and each prior byte was non-NUL, so the next byte is readable.
+        unsafe {
+            let p = s.add(n);
+            if *p == 0 {
+                return n;
+            }
+            if *p.add(1) == 0 {
+                return n + 1;
+            }
+            if *p.add(2) == 0 {
+                return n + 2;
+            }
+            if *p.add(3) == 0 {
+                return n + 3;
+            }
+        }
+        n += 4;
+    }
     // SAFETY: the caller's contract.
     while n < limit && unsafe { *s.add(n) } != 0 {
         n += 1;
@@ -248,10 +318,64 @@ pub unsafe fn copy_unicode_string(dest: *mut UnicodeString, source: *const Unico
 /// Compare two code-unit sequences, optionally ignoring case: the first
 /// differing unit decides, else the shorter string is less.
 pub fn compare_units(a: &[u16], b: &[u16], ignore_case: bool) -> i32 {
-    for (&x, &y) in a.iter().zip(b) {
-        let (x, y) = if ignore_case { (upcase(x), upcase(y)) } else { (x, y) };
-        if x != y {
-            return i32::from(x) - i32::from(y);
+    let len = a.len().min(b.len());
+    let mut i = 0;
+    if !ignore_case {
+        while i + 4 <= len {
+            // SAFETY: `i + 4 <= len <= a.len(), b.len()`, reading 4 `u16`s = 8 bytes.
+            let (wa, wb) = unsafe {
+                ((a.as_ptr().add(i) as *const u64).read_unaligned(), (b.as_ptr().add(i) as *const u64).read_unaligned())
+            };
+            if wa != wb {
+                break;
+            }
+            i += 4;
+        }
+        while i < len {
+            let (x, y) = (a[i], b[i]);
+            if x != y {
+                return i32::from(x) - i32::from(y);
+            }
+            i += 1;
+        }
+    } else {
+        while i + 4 <= len {
+            // SAFETY: `i + 4 <= len <= a.len(), b.len()`, reading 4 `u16`s = 8 bytes.
+            let (wa, wb) = unsafe {
+                ((a.as_ptr().add(i) as *const u64).read_unaligned(), (b.as_ptr().add(i) as *const u64).read_unaligned())
+            };
+            if wa == wb {
+                i += 4;
+                continue;
+            }
+            if ((wa | wb) & ASCII_U16_MASK) == 0 {
+                if upcase_ascii_u16x4(wa) == upcase_ascii_u16x4(wb) {
+                    i += 4;
+                    continue;
+                }
+                // Exact ASCII mismatch within this 4-unit lane.
+                for k in 0..4 {
+                    let x = (a[i + k] as u8).to_ascii_uppercase();
+                    let y = (b[i + k] as u8).to_ascii_uppercase();
+                    if x != y {
+                        return i32::from(x) - i32::from(y);
+                    }
+                }
+            }
+            for k in 0..4 {
+                let (x, y) = (upcase(a[i + k]), upcase(b[i + k]));
+                if x != y {
+                    return i32::from(x) - i32::from(y);
+                }
+            }
+            i += 4;
+        }
+        while i < len {
+            let (x, y) = (upcase(a[i]), upcase(b[i]));
+            if x != y {
+                return i32::from(x) - i32::from(y);
+            }
+            i += 1;
         }
     }
     (a.len() as i32) - (b.len() as i32)
@@ -363,13 +487,33 @@ pub unsafe fn case_unicode_string(
     if let Err(e) = unsafe { make_room_unicode(d, n, false, allocate, a) } {
         return e;
     }
-    for i in 0..n / 2 {
-        // SAFETY: both buffers hold `n` bytes; one unit at a time, so the
+    let count = n / 2;
+    let mut i = 0;
+    while i + 4 <= count {
+        // SAFETY: both buffers hold `count` units; we read all 4 before writing
+        // so identical `s.buffer` and `d.buffer` is safe.
+        unsafe {
+            let w = (s.buffer.add(i) as *const u64).read_unaligned();
+            if (w & ASCII_U16_MASK) == 0 {
+                let folded = if up { upcase_ascii_u16x4(w) } else { downcase_ascii_u16x4(w) };
+                (d.buffer.add(i) as *mut u64).write_unaligned(folded);
+            } else {
+                for k in 0..4 {
+                    let c = s.buffer.add(i + k).read();
+                    d.buffer.add(i + k).write(if up { upcase(c) } else { downcase_char(c) });
+                }
+            }
+        }
+        i += 4;
+    }
+    while i < count {
+        // SAFETY: both buffers hold `count` units; one unit at a time, so the
         // same buffer for both is fine.
         unsafe {
             let c = s.buffer.add(i).read();
             d.buffer.add(i).write(if up { upcase(c) } else { downcase_char(c) });
         }
+        i += 1;
     }
     d.length = n as u16;
     STATUS_SUCCESS
@@ -395,10 +539,9 @@ pub unsafe fn ansi_to_unicode_string(
     if let Err(e) = unsafe { make_room_unicode(d, n, true, allocate, a) } {
         return e;
     }
-    // SAFETY: the caller's contract.
-    for (i, &b) in unsafe { s.bytes() }.iter().enumerate() {
-        // SAFETY: `d` holds `n` bytes.
-        unsafe { d.buffer.add(i).write(codepage::to_unicode(b)) };
+    if n > 0 {
+        // SAFETY: `s.buffer` holds `s.length` bytes, `d.buffer` holds `n` bytes.
+        unsafe { multibyte_to_unicode_n(d.buffer, n, s.buffer, usize::from(s.length)) };
     }
     d.length = n as u16;
     // SAFETY: the caller's contract.
@@ -441,10 +584,9 @@ pub unsafe fn unicode_to_ansi_string(
     } else {
         n
     };
-    // SAFETY: the caller's contract.
-    for (i, &c) in unsafe { s.units() }.iter().take(take).enumerate() {
-        // SAFETY: `take` <= `maximum_length`.
-        unsafe { d.buffer.add(i).write(codepage::from_unicode(c)) };
+    if take > 0 {
+        // SAFETY: `s.buffer` holds `take * 2` bytes, `d.buffer` holds `take` bytes.
+        unsafe { unicode_to_multibyte_n(d.buffer, take, s.buffer, take * 2) };
     }
     d.length = take as u16;
     if !d.buffer.is_null() && take < room {
@@ -562,6 +704,72 @@ pub unsafe fn create_unicode_string(dest: *mut UnicodeString, source: *const u16
     true
 }
 
+/// Count leading ASCII bytes using 32-byte SWAR scanning.
+#[inline]
+fn ascii_prefix_u8(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    let mut i = 0;
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len`.
+        let or = unsafe {
+            let p = bytes.as_ptr().add(i);
+            (p as *const u64).read_unaligned()
+                | (p.add(8) as *const u64).read_unaligned()
+                | (p.add(16) as *const u64).read_unaligned()
+                | (p.add(24) as *const u64).read_unaligned()
+        };
+        if (or & ASCII_U8_MASK) != 0 {
+            break;
+        }
+        i += 32;
+    }
+    while i + 8 <= len {
+        // SAFETY: `i + 8 <= len`.
+        let w = unsafe { (bytes.as_ptr().add(i) as *const u64).read_unaligned() };
+        if (w & ASCII_U8_MASK) != 0 {
+            break;
+        }
+        i += 8;
+    }
+    while i < len && bytes[i] < 0x80 {
+        i += 1;
+    }
+    i
+}
+
+/// Count leading ASCII UTF-16 code units (`< 0x80`) using 16-unit SWAR scanning.
+#[inline]
+fn ascii_prefix_u16(units: &[u16]) -> usize {
+    let len = units.len();
+    let mut i = 0;
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len` (32 bytes).
+        let or = unsafe {
+            let p = units.as_ptr().add(i);
+            (p as *const u64).read_unaligned()
+                | (p.add(4) as *const u64).read_unaligned()
+                | (p.add(8) as *const u64).read_unaligned()
+                | (p.add(12) as *const u64).read_unaligned()
+        };
+        if (or & ASCII_U16_MASK) != 0 {
+            break;
+        }
+        i += 16;
+    }
+    while i + 4 <= len {
+        // SAFETY: `i + 4 <= len` (8 bytes).
+        let w = unsafe { (units.as_ptr().add(i) as *const u64).read_unaligned() };
+        if (w & ASCII_U16_MASK) != 0 {
+            break;
+        }
+        i += 4;
+    }
+    while i < len && units[i] < 0x80 {
+        i += 1;
+    }
+    i
+}
+
 /// `RtlMultiByteToUnicodeN`: convert up to `mb_bytes` bytes into at most
 /// `max_out` bytes of UTF-16; returns the bytes written.
 ///
@@ -569,9 +777,27 @@ pub unsafe fn create_unicode_string(dest: *mut UnicodeString, source: *const u16
 /// `out` holds `max_out` bytes, `mb` holds `mb_bytes`.
 pub unsafe fn multibyte_to_unicode_n(out: *mut u16, max_out: usize, mb: *const u8, mb_bytes: usize) -> usize {
     let n = mb_bytes.min(max_out / 2);
-    for i in 0..n {
-        // SAFETY: the caller's contract, `i` < both lengths.
-        unsafe { out.add(i).write(codepage::to_unicode(mb.add(i).read())) };
+    if n == 0 {
+        return 0;
+    }
+    // SAFETY: caller's contract guarantees `mb` holds `n` bytes and `out` holds `n` u16s.
+    let src = unsafe { core::slice::from_raw_parts(mb, n) };
+    // SAFETY: as above; non-overlapping per module contract.
+    let dst = unsafe { core::slice::from_raw_parts_mut(out, n) };
+    let mut i = 0;
+    while i < n {
+        let run = ascii_prefix_u8(&src[i..]);
+        if run > 0 {
+            for (d, &b) in dst[i..i + run].iter_mut().zip(&src[i..i + run]) {
+                *d = u16::from(b);
+            }
+            i += run;
+            if i >= n {
+                break;
+            }
+        }
+        dst[i] = codepage::to_unicode(src[i]);
+        i += 1;
     }
     n * 2
 }
@@ -583,9 +809,27 @@ pub unsafe fn multibyte_to_unicode_n(out: *mut u16, max_out: usize, mb: *const u
 /// `out` holds `max_out` bytes, `unicode` holds `unicode_bytes`.
 pub unsafe fn unicode_to_multibyte_n(out: *mut u8, max_out: usize, unicode: *const u16, unicode_bytes: usize) -> usize {
     let n = (unicode_bytes / 2).min(max_out);
-    for i in 0..n {
-        // SAFETY: the caller's contract.
-        unsafe { out.add(i).write(codepage::from_unicode(unicode.add(i).read())) };
+    if n == 0 {
+        return 0;
+    }
+    // SAFETY: caller's contract guarantees `unicode` holds `n` u16s and `out` holds `n` bytes.
+    let src = unsafe { core::slice::from_raw_parts(unicode, n) };
+    // SAFETY: as above; non-overlapping per module contract.
+    let dst = unsafe { core::slice::from_raw_parts_mut(out, n) };
+    let mut i = 0;
+    while i < n {
+        let run = ascii_prefix_u16(&src[i..]);
+        if run > 0 {
+            for (d, &c) in dst[i..i + run].iter_mut().zip(&src[i..i + run]) {
+                *d = c as u8;
+            }
+            i += run;
+            if i >= n {
+                break;
+            }
+        }
+        dst[i] = codepage::from_unicode(src[i]);
+        i += 1;
     }
     n
 }
@@ -597,10 +841,62 @@ pub unsafe fn unicode_to_multibyte_n(out: *mut u8, max_out: usize, unicode: *con
 pub unsafe fn compare_string(a: *const AnsiString, b: *const AnsiString, ignore_case: bool) -> i32 {
     // SAFETY: the caller's contract.
     let (a, b) = unsafe { ((*a).bytes(), (*b).bytes()) };
-    for (&x, &y) in a.iter().zip(b) {
-        let (x, y) = if ignore_case { (codepage::upcase(x), codepage::upcase(y)) } else { (x, y) };
-        if x != y {
-            return i32::from(x) - i32::from(y);
+    let len = a.len().min(b.len());
+    let mut i = 0;
+    if !ignore_case {
+        while i + 8 <= len {
+            // SAFETY: `i + 8 <= len <= a.len(), b.len()`.
+            let (wa, wb) = unsafe {
+                ((a.as_ptr().add(i) as *const u64).read_unaligned(), (b.as_ptr().add(i) as *const u64).read_unaligned())
+            };
+            if wa != wb {
+                break;
+            }
+            i += 8;
+        }
+        while i < len {
+            if a[i] != b[i] {
+                return i32::from(a[i]) - i32::from(b[i]);
+            }
+            i += 1;
+        }
+    } else {
+        while i + 8 <= len {
+            // SAFETY: `i + 8 <= len <= a.len(), b.len()`.
+            let (wa, wb) = unsafe {
+                ((a.as_ptr().add(i) as *const u64).read_unaligned(), (b.as_ptr().add(i) as *const u64).read_unaligned())
+            };
+            if wa == wb {
+                i += 8;
+                continue;
+            }
+            if ((wa | wb) & ASCII_U8_MASK) == 0 {
+                if upcase_ascii_u8x8(wa) == upcase_ascii_u8x8(wb) {
+                    i += 8;
+                    continue;
+                }
+                for k in 0..8 {
+                    let x = a[i + k].to_ascii_uppercase();
+                    let y = b[i + k].to_ascii_uppercase();
+                    if x != y {
+                        return i32::from(x) - i32::from(y);
+                    }
+                }
+            }
+            for k in 0..8 {
+                let (x, y) = (codepage::upcase(a[i + k]), codepage::upcase(b[i + k]));
+                if x != y {
+                    return i32::from(x) - i32::from(y);
+                }
+            }
+            i += 8;
+        }
+        while i < len {
+            let (x, y) = (codepage::upcase(a[i]), codepage::upcase(b[i]));
+            if x != y {
+                return i32::from(x) - i32::from(y);
+            }
+            i += 1;
         }
     }
     (a.len() as i32) - (b.len() as i32)
