@@ -17,6 +17,7 @@ pub mod color;
 pub mod context;
 pub mod display;
 pub mod geom;
+pub mod glass;
 pub mod gradient;
 pub mod path;
 
@@ -33,5 +34,8 @@ pub use ca_layer::{
 pub use color::{BlendMode, ColorSpaceKind, ColorSpaceModel, Rgba};
 pub use context::{ContextState, GState, Image, InterpolationQuality, rasterize_path, rasterize_subpaths};
 pub use geom::{AffineTransform, Point, Rect, Size};
+pub use glass::{
+    GlassMaterial, GlassVariant, apply_liquid_glass, rounded_rect_normal, rounded_rect_sdf, separable_box_blur_bgra8,
+};
 pub use gradient::{DRAWS_AFTER_END, DRAWS_BEFORE_START, Gradient, GradientStop};
 pub use path::{CIRCLE_KAPPA, LineCap, LineJoin, Path, PathElement, PathElementType, Subpath};

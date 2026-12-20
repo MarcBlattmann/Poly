@@ -285,3 +285,85 @@ fn render_window_frame_supports_real_ctfont_hidpi_and_dark_mode() {
     let bg = frame.backing.pixel(4, 4).unwrap();
     assert_eq!(bg, 0xFF1E_1E1E, "expected dark Aqua window background");
 }
+
+#[test]
+fn render_window_frame_composites_glass_and_visual_effect_views_over_backdrop() {
+    use poly_appkit::render::GlassBackdrop;
+    use poly_appkit::view::{GlassEffectStyle, GlassEffectView, VisualEffectMaterial, VisualEffectView};
+
+    let w = 160usize;
+    let h = 100usize;
+    // Vivid striped backdrop so glass blur, tinting, and rounded masking are unmistakably visible.
+    let mut backdrop = vec![0u32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            backdrop[y * w + x] = if (x / 2) % 2 == 0 {
+                u32::from_le_bytes([40, 200, 250, 255]) // warm orange-amber BGRA
+            } else {
+                u32::from_le_bytes([220, 40, 20, 255]) // deep blue BGRA
+            };
+        }
+    }
+
+    let win = make_window(1.0, w as f64, h as f64);
+    let mut views = ViewTree::new();
+    let root = views.create_view(Rect::new(0.0, 0.0, w as f64, h as f64));
+
+    let sidebar_v = views.create_view(Rect::new(8.0, 12.0, 60.0, 76.0));
+    views.add_subview(root, sidebar_v).unwrap();
+    let sidebar = VisualEffectView::new(Rect::new(8.0, 12.0, 60.0, 76.0), VisualEffectMaterial::Sidebar);
+
+    let glass_v = views.create_view(Rect::new(84.0, 12.0, 68.0, 76.0));
+    views.add_subview(root, glass_v).unwrap();
+    let glass = GlassEffectView::new(Rect::new(84.0, 12.0, 68.0, 76.0), GlassEffectStyle::Clear);
+
+    let label_v = views.create_view(Rect::new(8.0, 24.0, 52.0, 24.0));
+    views.add_subview(glass_v, label_v).unwrap();
+    let label = TextField::label_with_string("Glass");
+
+    let font = CtFont::from_bytes(minimal_sfnt_with_outline(), 13.0).unwrap();
+    let controls = [
+        (sidebar_v, ControlKind::VisualEffect(&sidebar)),
+        (glass_v, ControlKind::GlassEffect(&glass)),
+        (label_v, ControlKind::TextField(&label)),
+    ];
+
+    let light_scene = WindowRenderScene::new(&views, Some(root))
+        .with_controls(&controls)
+        .with_font(&font)
+        .with_dark(false)
+        .with_backdrop(GlassBackdrop::new(&backdrop, w, h));
+    let light_frame = render_window_frame(&win, &light_scene).unwrap();
+    assert!(light_frame.text_pixels_painted > 0, "expected label painted on top of glass view");
+
+    let dark_scene = WindowRenderScene::new(&views, Some(root))
+        .with_controls(&controls)
+        .with_font(&font)
+        .with_dark(true)
+        .with_backdrop(GlassBackdrop::new(&backdrop, w, h));
+    let dark_frame = render_window_frame(&win, &dark_scene).unwrap();
+
+    let luma = |argb: u32| -> f64 {
+        let r = ((argb >> 16) & 0xFF) as f64;
+        let g = ((argb >> 8) & 0xFF) as f64;
+        let b = (argb & 0xFF) as f64;
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+
+    // Light sidebar glass must be brighter than dark sidebar glass.
+    let light_sidebar = luma(light_frame.backing.pixel(38, 50).unwrap());
+    let dark_sidebar = luma(dark_frame.backing.pixel(38, 50).unwrap());
+    assert!(
+        light_sidebar > dark_sidebar + 40.0,
+        "expected light glass brighter than dark glass: light={light_sidebar}, dark={dark_sidebar}"
+    );
+
+    // Rounded corner of glass view reveals window background (not glass fill).
+    let win_bg_dark = dark_frame.backing.pixel(2, 2).unwrap();
+    let glass_corner_dark = dark_frame.backing.pixel(84, 12).unwrap();
+    assert_eq!(glass_corner_dark, win_bg_dark, "expected rounded corner masked to window background");
+
+    // Glass interior blends backdrop stripes (not identical to flat window background).
+    let glass_center_dark = dark_frame.backing.pixel(118, 50).unwrap();
+    assert_ne!(glass_center_dark, win_bg_dark, "expected backdrop sampled through glass view");
+}
