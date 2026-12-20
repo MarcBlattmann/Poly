@@ -40,7 +40,6 @@ pub fn command(args: &[String]) -> Result {
 }
 
 /// The framework as a file of a Poly tree: (path without leading `/`, bytes).
-#[allow(dead_code)]
 pub fn tree_file() -> Result<(String, Vec<u8>)> {
     let p = ensure()?.join(FILE);
     Ok((INSTALL.trim_start_matches('/').to_string(), std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?))

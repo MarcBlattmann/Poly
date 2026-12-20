@@ -188,6 +188,15 @@ pub fn command(fw: &Framework, args: &[String]) -> Result {
     Ok(())
 }
 
+/// The framework as a file of a Poly tree: `(path without leading '/', bytes)`.
+pub fn tree_file(fw: &Framework) -> Result<(String, Vec<u8>)> {
+    let p = ensure(fw)?.join(fw.file);
+    Ok((
+        fw.install.trim_start_matches('/').to_string(),
+        std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?,
+    ))
+}
+
 /// Build (if needed), verify and cache the framework, returning its cache directory.
 pub fn ensure(fw: &Framework) -> Result<PathBuf> {
     let _one = lock_for(fw).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
