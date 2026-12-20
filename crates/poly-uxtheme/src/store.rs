@@ -6,7 +6,7 @@
 use crate::etdt;
 use crate::hresult;
 use crate::otd;
-use crate::theme::{Rect, ThemeClass, parse_class_list};
+use crate::theme::{Rect, ThemeClass, parse_class_list_with_dark};
 use alloc::vec::Vec;
 
 /// An open theme handle entry.
@@ -17,6 +17,7 @@ pub struct ThemeHandle {
     pub class: ThemeClass,
     pub flags: u32,
     pub dpi: u32,
+    pub dark: bool,
 }
 
 /// Per-window override recorded by `SetWindowTheme`.
@@ -49,6 +50,8 @@ pub struct ThemeStore {
     next_buffer: usize,
     themes: Vec<ThemeHandle>,
     overrides: Vec<WindowOverride>,
+    dark_windows: Vec<(usize, bool)>,
+    preferred_dark: bool,
     dialog_textures: Vec<(usize, u32)>,
     nc_attributes: Vec<(usize, u32)>,
     bp_refs: Vec<(u32, u32)>,
@@ -73,11 +76,28 @@ impl ThemeStore {
             next_buffer: 0x0002_0001,
             themes: Vec::new(),
             overrides: Vec::new(),
+            dark_windows: Vec::new(),
+            preferred_dark: false,
             dialog_textures: Vec::new(),
             nc_attributes: Vec::new(),
             bp_refs: Vec::new(),
             buffers: Vec::new(),
         }
+    }
+
+    pub fn set_preferred_dark(&mut self, dark: bool) {
+        self.preferred_dark = dark;
+    }
+
+    pub fn allow_dark_for_window(&mut self, hwnd: usize, allow: bool) {
+        match self.dark_windows.iter_mut().find(|(h, _)| *h == hwnd) {
+            Some(entry) => entry.1 = allow,
+            None => self.dark_windows.push((hwnd, allow)),
+        }
+    }
+
+    pub fn is_window_dark(&self, hwnd: usize) -> bool {
+        self.dark_windows.iter().find(|&&(h, _)| h == hwnd).map_or(self.preferred_dark, |&(_, d)| d)
     }
 
     pub fn is_theme_active(&self) -> bool {
@@ -114,12 +134,13 @@ impl ThemeStore {
         {
             return 0;
         }
-        let Some(class) = parse_class_list(class_list) else {
+        let Some((class, class_dark)) = parse_class_list_with_dark(class_list) else {
             return 0;
         };
+        let dark = class_dark || self.is_window_dark(hwnd);
         let handle = self.next_theme;
         self.next_theme = self.next_theme.wrapping_add(1).max(1);
-        self.themes.push(ThemeHandle { handle, hwnd, class, flags: flags & otd::VALIDBITS, dpi });
+        self.themes.push(ThemeHandle { handle, hwnd, class, flags: flags & otd::VALIDBITS, dpi, dark });
         handle
     }
 
@@ -237,6 +258,11 @@ impl ThemeStore {
         let pos = self.buffers.iter().position(|b| b.handle == handle)?;
         Some(self.buffers.swap_remove(pos))
     }
+
+    /// Check whether `handle` refers to an active buffered paint session.
+    pub fn has_buffered_paint(&self, handle: usize) -> bool {
+        self.buffers.iter().any(|b| b.handle == handle)
+    }
 }
 
 #[cfg(test)]
@@ -340,5 +366,51 @@ mod tests {
         assert_eq!(int_prop(ThemeClass::Button, 1, 1, tmt::BORDERSIZE), Ok(1));
         assert_eq!(metric(ThemeClass::Button, 1, 1, tmt::WIDTH), Ok(75));
         assert_eq!(default_sys_color(5), rgb(0xFF, 0xFF, 0xFF));
+    }
+
+    #[test]
+    fn dark_mode_prefixes_dpi_scaling_clip_and_dttopts() {
+        use crate::theme::{
+            clip_rect, color_themed, content_margins_for_dpi, default_sys_color_themed, parse_class_list_with_dark,
+            parse_dttopts, part_size_for_dpi, scale_for_dpi,
+        };
+
+        assert_eq!(parse_class_list_with_dark(&w("DarkMode_Explorer::ScrollBar")), Some((ThemeClass::ScrollBar, true)));
+        assert_eq!(parse_class_list_with_dark(&w("DarkMode_CFD::Combobox")), Some((ThemeClass::ComboBox, true)));
+        assert_eq!(parse_class_list_with_dark(&w("Explorer::ListView")), Some((ThemeClass::ListView, false)));
+
+        let mut s = ThemeStore::new(true);
+        let h_dark = s.open_theme(1, &w("DarkMode_Explorer::Button"), 0, 144);
+        assert!(s.get_theme(h_dark).unwrap().dark);
+        assert_eq!(s.get_theme(h_dark).unwrap().dpi, 144);
+
+        s.allow_dark_for_window(2, true);
+        let h_win_dark = s.open_theme(2, &w("Edit"), 0, 192);
+        assert!(s.get_theme(h_win_dark).unwrap().dark);
+
+        let light_bg = color_themed(ThemeClass::Edit, 1, 1, tmt::FILLCOLOR, false).unwrap();
+        let dark_bg = color_themed(ThemeClass::Edit, 1, 1, tmt::FILLCOLOR, true).unwrap();
+        assert_ne!(light_bg, dark_bg);
+        assert_eq!(default_sys_color_themed(5, true), rgb(0x20, 0x20, 0x20));
+        assert_eq!(color_themed(ThemeClass::Edit, 1, 1, tmt::TEXTCOLOR, true).unwrap(), rgb(0xF1, 0xF1, 0xF1));
+
+        assert_eq!(scale_for_dpi(16, 96), 16);
+        assert_eq!(scale_for_dpi(16, 144), 24);
+        assert_eq!(scale_for_dpi(16, 192), 32);
+        assert_eq!(part_size_for_dpi(ThemeClass::Button, 2, 1, None, theme_size::TS_TRUE, 192).cx, 26);
+        assert_eq!(content_margins_for_dpi(ThemeClass::Button, 1, 1, 192).cx_left_width, 6);
+
+        let a = Rect { left: 0, top: 0, right: 100, bottom: 50 };
+        let b = Rect { left: 20, top: 10, right: 80, bottom: 60 };
+        assert_eq!(clip_rect(a, b), Some(Rect { left: 20, top: 10, right: 80, bottom: 50 }));
+        assert_eq!(clip_rect(a, Rect { left: 200, top: 0, right: 250, bottom: 50 }), None);
+
+        let mut raw = [0u8; 72];
+        raw[0..4].copy_from_slice(&72u32.to_le_bytes());
+        raw[4..8].copy_from_slice(&0x201u32.to_le_bytes()); // DTT_TEXTCOLOR | DTT_CALCRECT
+        raw[8..12].copy_from_slice(&rgb(0xAA, 0xBB, 0xCC).to_le_bytes());
+        let opts = parse_dttopts(&raw).unwrap();
+        assert_eq!(opts.text_color, Some(rgb(0xAA, 0xBB, 0xCC)));
+        assert!(opts.calc_rect);
     }
 }

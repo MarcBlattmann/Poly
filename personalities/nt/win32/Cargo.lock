@@ -164,6 +164,7 @@ dependencies = [
 name = "dbghelp"
 version = "0.0.1"
 dependencies = [
+ "poly-backtrace",
  "poly-win32-netrt",
  "poly-win32-rt",
 ]
@@ -424,6 +425,10 @@ dependencies = [
 
 [[package]]
 name = "poly-audio"
+version = "0.0.1"
+
+[[package]]
+name = "poly-backtrace"
 version = "0.0.1"
 
 [[package]]

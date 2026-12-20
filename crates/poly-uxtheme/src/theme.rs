@@ -100,7 +100,14 @@ fn eq_ascii_ignore_case(a: &[u16], b: &str) -> bool {
     bi.next().is_none()
 }
 
-fn match_single_class(raw: &[u16]) -> Option<ThemeClass> {
+fn starts_with_ascii_ignore_case(a: &[u16], prefix: &str) -> bool {
+    if a.len() < prefix.len() {
+        return false;
+    }
+    a.iter().zip(prefix.bytes()).all(|(&cu, bc)| cu <= 0x7F && (cu as u8).eq_ignore_ascii_case(&bc))
+}
+
+fn match_single_class_with_dark(raw: &[u16]) -> Option<(ThemeClass, bool)> {
     // Strip leading/trailing ASCII spaces.
     let mut s = raw;
     while let Some((&first, rest)) = s.split_first() {
@@ -120,10 +127,15 @@ fn match_single_class(raw: &[u16]) -> Option<ThemeClass> {
     if s.is_empty() {
         return None;
     }
-    // Strip optional `App::` prefix (e.g. `Explorer::TreeView` -> `TreeView`).
+    let mut dark = false;
+    // Strip optional `App::` prefix (e.g. `Explorer::TreeView` -> `TreeView`,
+    // `DarkMode_Explorer::ScrollBar` -> (`ScrollBar`, dark=true)).
     let mut i = 0;
     while i + 1 < s.len() {
         if s[i] == b':' as u16 && s[i + 1] == b':' as u16 {
+            if starts_with_ascii_ignore_case(&s[..i], "darkmode_") || eq_ascii_ignore_case(&s[..i], "darkmode") {
+                dark = true;
+            }
             s = &s[i + 2..];
             i = 0;
         } else {
@@ -176,13 +188,19 @@ fn match_single_class(raw: &[u16]) -> Option<ThemeClass> {
     } else {
         return None;
     };
-    Some(class)
+    Some((class, dark))
 }
 
 /// Parse a semicolon-separated `pszClassList` (`OpenThemeData`, Learn).
 /// Returns the first recognized class in the list, or `None` if empty/unknown.
 pub fn parse_class_list(class_list: &[u16]) -> Option<ThemeClass> {
-    class_list.split(|&c| c == b';' as u16).find_map(match_single_class)
+    parse_class_list_with_dark(class_list).map(|(c, _)| c)
+}
+
+/// Parse a semicolon-separated `pszClassList`, also reporting whether a
+/// `DarkMode_*::` prefix requested dark-mode styling.
+pub fn parse_class_list_with_dark(class_list: &[u16]) -> Option<(ThemeClass, bool)> {
+    class_list.split(|&c| c == b';' as u16).find_map(match_single_class_with_dark)
 }
 
 /// Default Windows classic/standard system colors (`COLOR_*`, `winuser.h`).
@@ -465,6 +483,199 @@ pub fn metric(class: ThemeClass, part: i32, state: i32, prop_id: i32) -> Result<
         tmt::WIDTH => Ok(part_size(class, part, state, None, theme_size::TS_TRUE).cx),
         tmt::HEIGHT => Ok(part_size(class, part, state, None, theme_size::TS_TRUE).cy),
         tmt::BORDERSIZE | tmt::ROUNDCORNERWIDTH | tmt::ROUNDCORNERHEIGHT => int_prop(class, part, state, prop_id),
+        _ => Err(hresult::E_NOTFOUND),
+    }
+}
+
+/// Scale a 96-DPI pixel metric to `dpi` (rounded half-up).
+pub fn scale_for_dpi(px: i32, dpi: u32) -> i32 {
+    if dpi == 0 || dpi == 96 {
+        return px;
+    }
+    let num = i64::from(px) * i64::from(dpi);
+    let rounded = if num >= 0 { (num + 48) / 96 } else { (num - 48) / 96 };
+    rounded.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+/// Intersect two rectangles, returning `None` if the result is empty.
+pub fn clip_rect(a: Rect, b: Rect) -> Option<Rect> {
+    let r = Rect {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    };
+    (r.width() > 0 && r.height() > 0).then_some(r)
+}
+
+/// Subset of `DTTOPTS` fields (`uxtheme.h`) used by `DrawThemeTextEx`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrawTextOptions {
+    pub flags: u32,
+    pub text_color: Option<u32>,
+    pub calc_rect: bool,
+}
+
+/// `DTT_TEXTCOLOR` / `DTT_CALCRECT` (`uxtheme.h`).
+const DTT_TEXTCOLOR: u32 = 0x0000_0001;
+const DTT_CALCRECT: u32 = 0x0000_0200;
+
+/// Parse a `DTTOPTS` buffer (`dwSize` at 0, `dwFlags` at 4, `crText` at 8).
+pub fn parse_dttopts(bytes: &[u8]) -> Option<DrawTextOptions> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let size = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+    if size < 12 {
+        return None;
+    }
+    let flags = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    let cr_text = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    Some(DrawTextOptions {
+        flags,
+        text_color: (flags & DTT_TEXTCOLOR != 0).then_some(cr_text),
+        calc_rect: flags & DTT_CALCRECT != 0,
+    })
+}
+
+/// Default Windows classic/standard system colors (`COLOR_*`, `winuser.h`),
+/// with dark-mode counterparts when `dark` is true.
+pub fn default_sys_color_themed(color_id: i32, dark: bool) -> u32 {
+    if !dark {
+        return default_sys_color(color_id);
+    }
+    match color_id {
+        0 => rgb(0x2D, 0x2D, 0x2D),  // COLOR_SCROLLBAR
+        1 => rgb(0x1E, 0x1E, 0x1E),  // COLOR_BACKGROUND
+        2 => rgb(0x2D, 0x2D, 0x30),  // COLOR_ACTIVECAPTION
+        3 => rgb(0x25, 0x25, 0x26),  // COLOR_INACTIVECAPTION
+        4 => rgb(0x2B, 0x2B, 0x2B),  // COLOR_MENU
+        5 => rgb(0x20, 0x20, 0x20),  // COLOR_WINDOW
+        6 => rgb(0x3F, 0x3F, 0x46),  // COLOR_WINDOWFRAME
+        7 => rgb(0xF1, 0xF1, 0xF1),  // COLOR_MENUTEXT
+        8 => rgb(0xF1, 0xF1, 0xF1),  // COLOR_WINDOWTEXT
+        9 => rgb(0xFF, 0xFF, 0xFF),  // COLOR_CAPTIONTEXT
+        10 => rgb(0x3F, 0x3F, 0x46), // COLOR_ACTIVEBORDER
+        11 => rgb(0x2D, 0x2D, 0x30), // COLOR_INACTIVEBORDER
+        12 => rgb(0x1E, 0x1E, 0x1E), // COLOR_APPWORKSPACE
+        13 => rgb(0x00, 0x78, 0xD7), // COLOR_HIGHLIGHT
+        14 => rgb(0xFF, 0xFF, 0xFF), // COLOR_HIGHLIGHTTEXT
+        15 => rgb(0x33, 0x33, 0x33), // COLOR_BTNFACE
+        16 => rgb(0x45, 0x45, 0x45), // COLOR_BTNSHADOW
+        17 => rgb(0x88, 0x88, 0x88), // COLOR_GRAYTEXT
+        18 => rgb(0xF1, 0xF1, 0xF1), // COLOR_BTNTEXT
+        19 => rgb(0xAA, 0xAA, 0xAA), // COLOR_INACTIVECAPTIONTEXT
+        20 => rgb(0x50, 0x50, 0x50), // COLOR_BTNHIGHLIGHT
+        21 => rgb(0x18, 0x18, 0x18), // COLOR_3DDKSHADOW
+        22 => rgb(0x40, 0x40, 0x40), // COLOR_3DLIGHT
+        23 => rgb(0xF1, 0xF1, 0xF1), // COLOR_INFOTEXT
+        24 => rgb(0x2B, 0x2B, 0x2B), // COLOR_INFOBK
+        26 => rgb(0x4C, 0xC2, 0xFF), // COLOR_HOTLIGHT
+        29 => rgb(0x00, 0x67, 0xC0), // COLOR_MENUHILIGHT
+        30 => rgb(0x25, 0x25, 0x26), // COLOR_MENUBAR
+        _ => default_sys_color(color_id),
+    }
+}
+
+/// Content margins scaled for `dpi`.
+pub fn content_margins_for_dpi(class: ThemeClass, part: i32, state: i32, dpi: u32) -> Margins {
+    let m = content_margins(class, part, state);
+    Margins {
+        cx_left_width: scale_for_dpi(m.cx_left_width, dpi),
+        cx_right_width: scale_for_dpi(m.cx_right_width, dpi),
+        cy_top_height: scale_for_dpi(m.cy_top_height, dpi),
+        cy_bottom_height: scale_for_dpi(m.cy_bottom_height, dpi),
+    }
+}
+
+/// Compute `GetThemePartSize` scaled for `dpi`.
+pub fn part_size_for_dpi(
+    class: ThemeClass,
+    part: i32,
+    state: i32,
+    rect: Option<Rect>,
+    size_kind: i32,
+    dpi: u32,
+) -> Size {
+    let s = part_size(class, part, state, rect, size_kind);
+    if size_kind == theme_size::TS_DRAW && rect.is_some_and(|r| r.width() > 0 && r.height() > 0) {
+        return s;
+    }
+    Size { cx: scale_for_dpi(s.cx, dpi), cy: scale_for_dpi(s.cy, dpi) }
+}
+
+/// Resolve background style for light or dark mode.
+pub fn background_style_themed(class: ThemeClass, part: i32, state: i32, dark: bool) -> BackgroundStyle {
+    if !dark {
+        return background_style(class, part, state);
+    }
+    let btn_face = default_sys_color_themed(15, true);
+    let win_bg = default_sys_color_themed(5, true);
+    let win_text = default_sys_color_themed(8, true);
+    let border = rgb(0x55, 0x55, 0x55);
+    let highlight = default_sys_color_themed(13, true);
+    let disabled_text = default_sys_color_themed(17, true);
+    match class {
+        ThemeClass::Button => match (part, state) {
+            (1, 2) => BackgroundStyle {
+                fill_color: rgb(0x45, 0x45, 0x45),
+                border_color: highlight,
+                border_size: 1,
+                text_color: win_text,
+            },
+            (1, 3) => BackgroundStyle {
+                fill_color: rgb(0x28, 0x28, 0x28),
+                border_color: highlight,
+                border_size: 1,
+                text_color: win_text,
+            },
+            (1, 4) => BackgroundStyle {
+                fill_color: rgb(0x2A, 0x2A, 0x2A),
+                border_color: rgb(0x3D, 0x3D, 0x3D),
+                border_size: 1,
+                text_color: disabled_text,
+            },
+            _ => BackgroundStyle { fill_color: btn_face, border_color: border, border_size: 1, text_color: win_text },
+        },
+        ThemeClass::Edit | ThemeClass::ListBox | ThemeClass::ListView | ThemeClass::TreeView => match state {
+            2 | 3 | 6 => BackgroundStyle {
+                fill_color: rgb(0x09, 0x47, 0x71),
+                border_color: highlight,
+                border_size: 1,
+                text_color: win_text,
+            },
+            _ => BackgroundStyle { fill_color: win_bg, border_color: border, border_size: 1, text_color: win_text },
+        },
+        ThemeClass::Tooltip => BackgroundStyle {
+            fill_color: default_sys_color_themed(24, true),
+            border_color: border,
+            border_size: 1,
+            text_color: default_sys_color_themed(23, true),
+        },
+        _ => BackgroundStyle { fill_color: btn_face, border_color: border, border_size: 1, text_color: win_text },
+    }
+}
+
+/// Implement `GetThemeColor` for light or dark mode.
+pub fn color_themed(class: ThemeClass, part: i32, state: i32, prop_id: i32, dark: bool) -> Result<u32, u32> {
+    if !dark {
+        return color(class, part, state, prop_id);
+    }
+    let bg = background_style_themed(class, part, state, true);
+    match prop_id {
+        tmt::FILLCOLOR | tmt::FILLCOLORHINT | tmt::GRADIENTCOLOR1 | tmt::GRADIENTCOLOR2 => Ok(bg.fill_color),
+        tmt::BORDERCOLOR | tmt::BORDERCOLORHINT => Ok(bg.border_color),
+        tmt::TEXTCOLOR => Ok(bg.text_color),
+        tmt::EDGELIGHTCOLOR => Ok(default_sys_color_themed(22, true)),
+        tmt::EDGEHIGHLIGHTCOLOR => Ok(default_sys_color_themed(20, true)),
+        tmt::EDGESHADOWCOLOR => Ok(default_sys_color_themed(16, true)),
+        tmt::EDGEDKSHADOWCOLOR => Ok(default_sys_color_themed(21, true)),
+        tmt::EDGEFILLCOLOR => Ok(default_sys_color_themed(15, true)),
+        tmt::HOTTRACKING => Ok(default_sys_color_themed(26, true)),
+        tmt::ACCENTCOLORHINT => Ok(default_sys_color_themed(13, true)),
+        tmt::GLOWCOLOR => Ok(rgb(0x4C, 0xC2, 0xFF)),
+        tmt::TEXTSHADOWCOLOR => Ok(rgb(0x00, 0x00, 0x00)),
+        tmt::TEXTBORDERCOLOR => Ok(bg.border_color),
         _ => Err(hresult::E_NOTFOUND),
     }
 }

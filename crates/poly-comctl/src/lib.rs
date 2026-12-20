@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 
 pub mod listview;
 pub mod status;
+pub mod taskdialog;
 pub mod toolbar;
 pub mod treeview;
 

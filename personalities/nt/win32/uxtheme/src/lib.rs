@@ -85,8 +85,8 @@ fn valid_window(hwnd: usize) -> bool {
     unsafe { IsWindow(hwnd) != 0 }
 }
 
-fn draw_part_bg(dc: usize, class: poly_uxtheme::ThemeClass, part: i32, state: i32, rect: &Rect) {
-    let style = theme::background_style(class, part, state);
+fn draw_part_bg(dc: usize, class: poly_uxtheme::ThemeClass, part: i32, state: i32, rect: &Rect, dark: bool) {
+    let style = theme::background_style_themed(class, part, state, dark);
     // SAFETY: GDI brush creation, fill/frame, and cleanup on caller's valid HDC.
     unsafe {
         let fill = CreateSolidBrush(style.fill_color);
@@ -142,7 +142,7 @@ pub extern "system" fn DrawThemeBackground(
     part: i32,
     state: i32,
     rect: *const Rect,
-    _clip: *const Rect,
+    clip: *const Rect,
 ) -> u32 {
     let Some(entry) = STORE.with(|s| s.get_theme(handle)) else {
         return E_HANDLE;
@@ -151,8 +151,18 @@ pub extern "system" fn DrawThemeBackground(
         return E_INVALIDARG;
     }
     // SAFETY: `rect` was checked non-null.
-    let r = unsafe { *rect };
-    draw_part_bg(dc, entry.class, part, state, &r);
+    let mut r = unsafe { *rect };
+    if !clip.is_null() {
+        // SAFETY: `clip` was checked non-null.
+        let Some(clipped) = theme::clip_rect(r, unsafe { *clip }) else {
+            return S_OK;
+        };
+        r = clipped;
+    }
+    if r.width() <= 0 || r.height() <= 0 {
+        return S_OK;
+    }
+    draw_part_bg(dc, entry.class, part, state, &r, entry.dark);
     S_OK
 }
 
@@ -188,7 +198,7 @@ pub extern "system" fn DrawThemeText(
     if rect.is_null() {
         return E_INVALIDARG;
     }
-    let style = theme::background_style(entry.class, part, state);
+    let style = theme::background_style_themed(entry.class, part, state, entry.dark);
     // SAFETY: `rect` is non-null; `text` is passed through to `DrawTextW`.
     unsafe {
         let mut r = *rect;
@@ -210,20 +220,30 @@ pub extern "system" fn DrawThemeTextEx(
     count: i32,
     text_flags: u32,
     rect: *mut Rect,
-    _options: *const u8,
+    options: *const u8,
 ) -> u32 {
+    const DT_CALCRECT: u32 = 0x0400;
     let Some(entry) = STORE.with(|s| s.get_theme(handle)) else {
         return E_HANDLE;
     };
     if rect.is_null() {
         return E_INVALIDARG;
     }
-    let style = theme::background_style(entry.class, part, state);
+    let style = theme::background_style_themed(entry.class, part, state, entry.dark);
+    let parsed_opts = if !options.is_null() {
+        // SAFETY: `DTTOPTS` has `dwSize` (4), `dwFlags` (4), `crText` (4) in its first 12 bytes.
+        let hdr = unsafe { core::slice::from_raw_parts(options, 12) };
+        theme::parse_dttopts(hdr)
+    } else {
+        None
+    };
+    let text_color = parsed_opts.and_then(|o| o.text_color).unwrap_or(style.text_color);
+    let flags = if parsed_opts.is_some_and(|o| o.calc_rect) { text_flags | DT_CALCRECT } else { text_flags };
     // SAFETY: `rect` is non-null; `text` is passed through to `DrawTextW`.
     unsafe {
         SetBkMode(dc, 1); // TRANSPARENT
-        SetTextColor(dc, style.text_color);
-        DrawTextW(dc, text, count, rect, text_flags);
+        SetTextColor(dc, text_color);
+        DrawTextW(dc, text, count, rect, flags);
     }
     S_OK
 }
@@ -295,7 +315,7 @@ pub extern "system" fn GetThemePartSize(
     let r = if rect.is_null() { None } else { Some(unsafe { *rect }) };
     // SAFETY: `size` was checked non-null.
     unsafe {
-        *size = theme::part_size(entry.class, part, state, r, size_kind);
+        *size = theme::part_size_for_dpi(entry.class, part, state, r, size_kind, entry.dpi);
     }
     S_OK
 }
@@ -309,7 +329,7 @@ pub extern "system" fn GetThemeColor(handle: usize, part: i32, state: i32, prop_
     if out.is_null() {
         return E_INVALIDARG;
     }
-    match theme::color(entry.class, part, state, prop_id) {
+    match theme::color_themed(entry.class, part, state, prop_id, entry.dark) {
         Ok(c) => {
             // SAFETY: `out` checked non-null.
             unsafe { *out = c };
@@ -382,7 +402,7 @@ pub extern "system" fn GetThemeMargins(
         return E_INVALIDARG;
     }
     // SAFETY: `out` checked non-null.
-    unsafe { *out = theme::content_margins(entry.class, part, state) };
+    unsafe { *out = theme::content_margins_for_dpi(entry.class, part, state, entry.dpi) };
     S_OK
 }
 
@@ -637,11 +657,19 @@ pub extern "system" fn SetThemeAppProperties(flags: U) {
     STORE.with(|s| s.set_app_properties(flags));
 }
 
+/// `BufferedPaintSetAlpha(hBufferedPaint, prc, alpha)`.
+#[unsafe(no_mangle)]
+pub extern "system" fn BufferedPaintSetAlpha(buffer: usize, _rect: *const Rect, _alpha: u8) -> u32 {
+    if STORE.with(|s| s.has_buffered_paint(buffer)) { S_OK } else { E_HANDLE }
+}
+
 /// `GetThemeSysColor(hTheme, iColorId)`: with no theme, delegates to `GetSysColor` (Learn).
 #[unsafe(no_mangle)]
 pub extern "system" fn GetThemeSysColor(handle: P, color: I) -> U {
-    if handle != 0 && STORE.with(|s| s.get_theme(handle).is_some()) {
-        return theme::default_sys_color(color);
+    if handle != 0
+        && let Some(entry) = STORE.with(|s| s.get_theme(handle))
+    {
+        return theme::default_sys_color_themed(color, entry.dark);
     }
     // SAFETY: no preconditions.
     unsafe { GetSysColor(color) }

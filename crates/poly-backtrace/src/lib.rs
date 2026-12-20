@@ -24,6 +24,12 @@
 
 #![no_std]
 
+extern crate alloc;
+
+pub mod minidump;
+pub mod sym;
+pub mod undecorate;
+
 use core::ops::Range;
 
 /// Why a walk stopped.
