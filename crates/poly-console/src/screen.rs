@@ -144,6 +144,11 @@ impl Screen {
         usize::from(y) * usize::from(self.width) + usize::from(x)
     }
 
+    /// Whether any VT bytes wait for the terminal.
+    pub fn has_output(&self) -> bool {
+        !self.out.is_empty()
+    }
+
     /// The VT bytes for the terminal since the last call.
     pub fn take_output(&mut self) -> Vec<u8> {
         core::mem::take(&mut self.out)

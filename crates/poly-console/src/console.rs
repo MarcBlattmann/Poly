@@ -275,6 +275,11 @@ impl Console {
         self.extra.push(0x07);
     }
 
+    /// Whether any bytes wait for the terminal.
+    pub fn has_output(&self) -> bool {
+        self.screen.has_output() || !self.extra.is_empty()
+    }
+
     /// The bytes to send to the terminal.
     pub fn take_output(&mut self) -> Vec<u8> {
         let mut out = self.screen.take_output();

@@ -290,6 +290,9 @@ pub struct VirtualMemory {
     lowest: u64,
     end: u64,
     allocations: BTreeMap<u64, Allocation>,
+    /// Committed pages across all non-placeholder `AllocKind::Private` allocations, kept
+    /// incrementally so `private_committed_bytes()` is O(1) on every commit check.
+    private_committed_pages: u64,
 }
 
 impl Default for VirtualMemory {
@@ -322,7 +325,13 @@ impl VirtualMemory {
 
     /// An address space of `[lowest, end)` (granule-aligned).
     pub fn with_range(lowest: u64, end: u64) -> VirtualMemory {
-        VirtualMemory { lowest, end, allocations: BTreeMap::new() }
+        VirtualMemory { lowest, end, allocations: BTreeMap::new(), private_committed_pages: 0 }
+    }
+
+    fn sub_private_committed(&mut self, a: &Allocation) {
+        if matches!(a.kind, AllocKind::Private) && a.placeholder != Placeholder::Is {
+            self.private_committed_pages -= a.pages.committed() as u64;
+        }
     }
 
     pub fn end(&self) -> u64 {
@@ -401,18 +410,7 @@ impl VirtualMemory {
     /// A free 64 KiB-aligned range of `size` bytes whose base is below
     /// `base_limit`: the lowest, or with `top_down` the highest.
     fn find_free(&self, size: u64, top_down: bool, base_limit: u64) -> Option<u64> {
-        let mut gaps = Vec::new();
-        let mut at = self.lowest;
-        for a in self.allocations.values() {
-            if a.base > at {
-                gaps.push((at, a.base));
-            }
-            at = at.max(a.end());
-        }
-        if self.end > at {
-            gaps.push((at, self.end));
-        }
-        let fit = |&(start, end): &(u64, u64)| -> Option<u64> {
+        let fit = |start: u64, end: u64| -> Option<u64> {
             if top_down {
                 let mut base = granule_down(end.checked_sub(size)?);
                 if base_limit != u64::MAX {
@@ -424,7 +422,39 @@ impl VirtualMemory {
                 (base.checked_add(size)? <= end && base < base_limit).then_some(base)
             }
         };
-        if top_down { gaps.iter().rev().find_map(fit) } else { gaps.iter().find_map(fit) }
+        if top_down {
+            let mut hi = self.end;
+            for a in self.allocations.values().rev() {
+                let end = a.end();
+                if hi > end
+                    && let Some(base) = fit(end, hi)
+                {
+                    return Some(base);
+                }
+                hi = hi.min(a.base);
+            }
+            if hi > self.lowest {
+                return fit(self.lowest, hi);
+            }
+            None
+        } else {
+            let mut lo = self.lowest;
+            for a in self.allocations.values() {
+                if a.base > lo
+                    && let Some(base) = fit(lo, a.base)
+                {
+                    return Some(base);
+                }
+                lo = lo.max(a.end());
+                if lo >= base_limit {
+                    return None;
+                }
+            }
+            if self.end > lo {
+                return fit(lo, self.end);
+            }
+            None
+        }
     }
 
     /// Where a new allocation of `size` bytes goes: at `base` (rounded down
@@ -461,11 +491,7 @@ impl VirtualMemory {
 
     /// The bytes of private memory committed in this address space (what job memory limits count).
     pub fn private_committed_bytes(&self) -> u64 {
-        self.allocations
-            .values()
-            .filter(|a| matches!(a.kind, AllocKind::Private) && a.placeholder != Placeholder::Is)
-            .map(|a| a.pages.committed() as u64 * PAGE_SIZE)
-            .sum()
+        self.private_committed_pages * PAGE_SIZE
     }
 
     /// The committed bytes of private allocation pages that a `NtFreeVirtualMemory` of `base`,
@@ -604,6 +630,9 @@ impl VirtualMemory {
             a.placeholder = Placeholder::Replaced;
             a.protect = protect;
             a.pages = PageMap::new((len / PAGE_SIZE) as usize, state);
+            if commit {
+                self.private_committed_pages += len / PAGE_SIZE;
+            }
             return Ok((base, len));
         }
         if alloc_type & (MEM_RESET | MEM_RESET_UNDO) != 0 {
@@ -639,6 +668,7 @@ impl VirtualMemory {
             };
             if commit {
                 b.commit(start, len, prot.hw(false))?;
+                self.private_committed_pages += len / PAGE_SIZE;
             }
             self.allocations.insert(start, allocation);
             return Ok((start, len));
@@ -700,7 +730,9 @@ impl VirtualMemory {
                         let at = base + r.start as u64 * PAGE_SIZE;
                         result = b.commit(at, r.len() as u64 * PAGE_SIZE, prot.hw(false));
                         if result.is_ok() {
+                            let added = r.len() as u64;
                             self.allocation_mut(base).expect("live").pages.fill(r, PageState::Committed(prot));
+                            self.private_committed_pages += added;
                         }
                     }
                 }
@@ -793,7 +825,9 @@ impl VirtualMemory {
                 return Err(STATUS_UNABLE_TO_FREE_VM);
             }
             b.release(abase, aend - abase);
-            self.allocations.remove(&abase);
+            if let Some(old) = self.allocations.remove(&abase) {
+                self.sub_private_committed(&old);
+            }
             return Ok((abase, aend - abase));
         }
         if end > aend {
@@ -802,7 +836,10 @@ impl VirtualMemory {
         b.release(start, end - start);
         let a = self.allocation_mut(start).expect("checked above");
         let (first, last) = (a.index(start), a.index(end - 1) + 1);
+        let before = a.pages.committed() as u64;
         a.pages.fill(first..last, PageState::Reserved);
+        let after = a.pages.committed() as u64;
+        self.private_committed_pages -= before - after;
         Ok((start, end - start))
     }
 
@@ -854,7 +891,9 @@ impl VirtualMemory {
                     return Err(STATUS_UNABLE_TO_FREE_VM);
                 }
                 b.release(abase, aend - abase);
-                self.allocations.insert(abase, Allocation::new_placeholder(abase, aend - abase));
+                if let Some(old) = self.allocations.insert(abase, Allocation::new_placeholder(abase, aend - abase)) {
+                    self.sub_private_committed(&old);
+                }
                 Ok((abase, aend - abase))
             }
             Placeholder::No => Err(STATUS_CONFLICTING_ADDRESSES),
@@ -1064,10 +1103,14 @@ impl VirtualMemory {
             if b.commit(below, PAGE_SIZE, HwProt::NONE).is_err() {
                 return AccessFault::Exception(STATUS_STACK_OVERFLOW);
             }
+            let counted = matches!(a.kind, AllocKind::Private) && a.placeholder != Placeholder::Is;
             a.pages.fill(
                 i - 1..i,
                 PageState::Committed(Protection::new(unguarded.value() | PAGE_GUARD, true).unwrap_or(p)),
             );
+            if counted {
+                self.private_committed_pages += 1;
+            }
         }
         AccessFault::StackGrown { limit: page }
     }
@@ -1131,6 +1174,7 @@ impl VirtualMemory {
     /// a placeholder leaves the placeholder behind.
     pub fn remove(&mut self, base: u64) -> Option<Allocation> {
         let a = self.allocations.remove(&base)?;
+        self.sub_private_committed(&a);
         if a.placeholder == Placeholder::Replaced {
             self.allocations.insert(a.base, Allocation::new_placeholder(a.base, a.size));
         }
@@ -1151,6 +1195,7 @@ impl VirtualMemory {
 
     /// Take every allocation out (the process ends).
     pub fn clear(&mut self) -> Vec<Allocation> {
+        self.private_committed_pages = 0;
         core::mem::take(&mut self.allocations).into_values().collect()
     }
 }

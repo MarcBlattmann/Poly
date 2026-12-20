@@ -235,6 +235,11 @@ impl Win32k {
         core::mem::take(&mut self.consent_answers)
     }
 
+    /// Whether win32k has bytes waiting for the compositor's next `read`.
+    pub fn has_link_output(&self) -> bool {
+        self.desktop.has_output()
+    }
+
     /// The device: what to hand the compositor's next `read`.
     pub fn link_output(&mut self) -> alloc::vec::Vec<u8> {
         self.desktop.take_output()
@@ -290,7 +295,8 @@ pub fn dispatch<K: NtKernel>(k: &mut K, regs: &mut SyscallRegs) -> Outcome {
     let number = regs.rax as u32;
     let (table, index) = decode(number);
     debug_assert_eq!(table, Table::Win32k);
-    if k.with_state(|_, p, _| p.win32k_disabled) {
+    let disabled = k.is_win32k_disabled().unwrap_or_else(|| k.with_state(|_, p, _| p.win32k_disabled));
+    if disabled {
         regs.rax = u64::from(LOCKDOWN_STATUS.0);
         return Outcome::Handled;
     }

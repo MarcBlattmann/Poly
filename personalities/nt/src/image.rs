@@ -218,8 +218,8 @@ pub struct ImageSection {
     pub info: ImageInfo,
     /// Bytes of address space: `SizeOfImage` rounded up to a page.
     pub size: u64,
-    /// The protection of each page.
-    pub pages: Vec<Protection>,
+    /// The protection of each page, run-length encoded (O(PE sections) rather than O(pages)).
+    pub pages: crate::pagemap::PageMap,
     /// The same image as [`Lazy`], when it is not held.
     lazy: Option<Arc<Lazy>>,
     /// The file it was read from as `(device name, path below the volume)`, for an image the
@@ -317,6 +317,9 @@ struct Fixups {
 #[derive(Clone, Debug)]
 pub struct Lazy {
     file: Arc<dyn ImageFile>,
+    /// Cached file identity (computed once at section creation instead of calling VFS `stat()`
+    /// on every relocation lookup and every mapped protection run).
+    identity: Option<FileIdentity>,
     parts: Vec<Part>,
     size: u64,
     fixups: Option<Arc<Fixups>>,
@@ -411,7 +414,7 @@ impl Lazy {
         // `ImageBase` of the PE32+ optional header, after the signature,
         // the file header (20 bytes) and 24 bytes of fields.
         let base_field = u64::from(info.nt_offset) + 4 + 20 + 24;
-        let key = self.file.identity();
+        let key = self.identity;
         let blocks = match key.and_then(|k| tables.get(&k)) {
             Some(blocks) => blocks,
             None => {
@@ -424,6 +427,7 @@ impl Lazy {
         };
         Ok(Lazy {
             file: Arc::clone(&self.file),
+            identity: self.identity,
             parts: self.parts.clone(),
             size: self.size,
             fixups: Some(Arc::new(Fixups { delta, blocks, base_field, new_base: base })),
@@ -432,24 +436,49 @@ impl Lazy {
     }
 
     /// The relocation table's blocks, sorted by page, once the whole table is checked.
+    /// Reads the relocation table in 64 KiB chunks into one reusable buffer rather than
+    /// issuing two VFS reads and a heap allocation per 4 KiB relocation block.
     fn checked_blocks(&self) -> Result<Vec<Block>, NtStatus> {
         let mut blocks = Vec::new();
         if let Some((rva, size)) = self.reloc_dir {
-            let mut pos = 0u64;
+            const CHUNK: usize = 64 * 1024;
             let end = u64::from(size);
-            let mut head = [0u8; 8];
+            let mut buf = try_filled(CHUNK.min(size as usize), 0u8)?;
+            let mut win_start = 0u64;
+            let mut win_len = 0usize;
+            let mut pos = 0u64;
+            let mut large_scratch = Vec::new();
             while end - pos >= 8 {
-                self.read_raw(u64::from(rva) + pos, &mut head);
-                let page_rva = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
-                let block = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+                if pos < win_start || pos + 8 > win_start + win_len as u64 {
+                    win_start = pos;
+                    win_len = (end - pos).min(buf.len() as u64) as usize;
+                    self.read_raw(u64::from(rva) + win_start, &mut buf[..win_len]);
+                }
+                let ho = (pos - win_start) as usize;
+                let page_rva = u32::from_le_bytes([buf[ho], buf[ho + 1], buf[ho + 2], buf[ho + 3]]);
+                let block = u32::from_le_bytes([buf[ho + 4], buf[ho + 5], buf[ho + 6], buf[ho + 7]]);
                 if block < 8 || u64::from(block) > end - pos || page_rva > u32::MAX - 0xfff {
                     return Err(STATUS_INVALID_IMAGE_FORMAT);
                 }
                 let count = (block - 8) / 2;
-                // Every entry must be a kind this machine uses, inside the image.
-                let mut table = try_filled(count as usize * 2, 0u8)?;
-                self.read_raw(u64::from(rva) + pos + 8, &mut table);
-                for e in table.chunks_exact(2) {
+                let entries_len = count as usize * 2;
+                let entries_pos = pos + 8;
+                let entries: &[u8] = if entries_len <= buf.len() {
+                    if entries_pos < win_start || entries_pos + entries_len as u64 > win_start + win_len as u64 {
+                        win_start = entries_pos;
+                        win_len = (end - entries_pos).min(buf.len() as u64) as usize;
+                        self.read_raw(u64::from(rva) + win_start, &mut buf[..win_len]);
+                    }
+                    let eo = (entries_pos - win_start) as usize;
+                    &buf[eo..eo + entries_len]
+                } else {
+                    if large_scratch.len() < entries_len {
+                        large_scratch = try_filled(entries_len, 0u8)?;
+                    }
+                    self.read_raw(u64::from(rva) + entries_pos, &mut large_scratch[..entries_len]);
+                    &large_scratch[..entries_len]
+                };
+                for e in entries.chunks_exact(2) {
                     let entry = u16::from_le_bytes([e[0], e[1]]);
                     let width = match (entry >> 12) as u8 {
                         reloc_kind::ABSOLUTE => continue,
@@ -461,7 +490,7 @@ impl Lazy {
                         return Err(STATUS_INVALID_IMAGE_FORMAT);
                     }
                 }
-                try_push(&mut blocks, Block { page_rva, table_rva: u64::from(rva) + pos + 8, count })?;
+                try_push(&mut blocks, Block { page_rva, table_rva: u64::from(rva) + entries_pos, count })?;
                 pos += u64::from(block);
             }
         }
@@ -495,7 +524,7 @@ impl ImageBytes for Lazy {
     }
 
     fn share_key(&self) -> Option<FileIdentity> {
-        let file = self.file.identity()?;
+        let file = self.identity?;
         Some(match &self.fixups {
             Some(f) => FileIdentity { base: f.new_base, ..file },
             None => file,
@@ -560,7 +589,8 @@ impl ImageSection {
         }
         let reloc_dir =
             pe.info().directory(poly_pe::dir::BASERELOC).filter(|d| d.size != 0).map(|d| (d.virtual_address, d.size));
-        let lazy = Arc::new(Lazy { file, parts, size, fixups: None, reloc_dir });
+        let identity = file.identity();
+        let lazy = Arc::new(Lazy { file, identity, parts, size, fixups: None, reloc_dir });
         Ok(ImageSection { image: lazy.clone(), info: *pe.info(), size, pages, lazy: Some(lazy), name: None })
     }
 
@@ -576,21 +606,44 @@ impl ImageSection {
         pe.load_plan_in(file_len).map_err(bad)
     }
 
-    fn page_protections(plan: &poly_pe::LoadPlan<'_>, size: u64) -> Result<Vec<Protection>, NtStatus> {
-        let mut rights = try_filled((size / PAGE_SIZE) as usize, Rights::default())?;
-        for region in plan.regions() {
-            let start = u64::from(region.rva) / PAGE_SIZE;
-            let end = page_up(u64::from(region.rva) + u64::from(region.size)).unwrap_or(size).min(size) / PAGE_SIZE;
-            for r in &mut rights[start as usize..end as usize] {
-                r.read |= region.protection.read;
-                r.write |= region.protection.write;
-                r.execute |= region.protection.execute;
+    fn page_protections(plan: &poly_pe::LoadPlan<'_>, size: u64) -> Result<crate::pagemap::PageMap, NtStatus> {
+        let total_pages = (size / PAGE_SIZE) as usize;
+        let regions = plan.regions();
+        let hint = regions.size_hint().0;
+        let mut bounds = Vec::with_capacity(hint * 2 + 2);
+        bounds.push(0usize);
+        bounds.push(total_pages);
+        let mut spans = Vec::with_capacity(hint);
+        for region in regions {
+            let start = (u64::from(region.rva) / PAGE_SIZE) as usize;
+            let end = (page_up(u64::from(region.rva) + u64::from(region.size)).unwrap_or(size).min(size) / PAGE_SIZE)
+                as usize;
+            if start < end {
+                bounds.push(start);
+                bounds.push(end);
+                spans.push((start, end, region.protection));
             }
         }
-        let mut pages = Vec::new();
-        pages.try_reserve_exact(rights.len()).map_err(|_| STATUS_NO_MEMORY)?;
-        pages.extend(rights.iter().map(|r| Protection::new(r.protection(), false).expect("a base protection")));
-        Ok(pages)
+        bounds.sort_unstable();
+        bounds.dedup();
+        let mut runs = Vec::with_capacity(bounds.len());
+        for w in bounds.windows(2) {
+            let (lo, hi) = (w[0], w[1]);
+            if lo >= hi {
+                continue;
+            }
+            let mut r = Rights::default();
+            for &(s, e, p) in &spans {
+                if s <= lo && hi <= e {
+                    r.read |= p.read;
+                    r.write |= p.write;
+                    r.execute |= p.execute;
+                }
+            }
+            let prot = Protection::new(r.protection(), false).expect("a base protection");
+            runs.push((hi - lo, crate::vm::PageState::Committed(prot)));
+        }
+        Ok(crate::pagemap::PageMap::from_runs(runs))
     }
 
     /// An x86 (PE32) image: it runs in a 32-bit process (ADR 0186).
@@ -630,5 +683,49 @@ impl ImageSection {
             Some(key) => Arc::new(HeldFile { held, key: FileIdentity { base, ..key } }),
             None => Arc::new(held),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pe_writer::{PeImage, PeSection};
+
+    #[test]
+    fn lazy_checked_blocks_crosses_64k_chunk_boundaries() {
+        // Build a PE with > 70 KiB of relocation entries so `checked_blocks` exercises
+        // multiple 64 KiB buffer refills cleanly.
+        let n_pages = 300u32;
+        let text_len = n_pages * 0x1000;
+        let mut relocs = Vec::new();
+        for p in 0..n_pages {
+            for slot in 0..128u32 {
+                relocs.push(0x1000 + p * 0x1000 + slot * 8);
+            }
+        }
+        let pe = PeImage {
+            image_base: 0x1_4000_0000,
+            entry: 0x1000,
+            sections: alloc::vec![PeSection {
+                name: *b".text\0\0\0",
+                data: alloc::vec![0u8; text_len as usize],
+                virtual_size: text_len,
+                characteristics: 0x6000_0020,
+            }],
+            relocations: relocs,
+            fixed: false,
+            stack_reserve: 0x10_0000,
+            stack_commit: 0x1000,
+        };
+        let bytes = pe.write();
+        let img = ImageSection::lazy(Arc::new(FileBytes(bytes.into()))).unwrap();
+        let mut tables = RelocTables::default();
+        let moved = img.relocated_from(0x2_0000_0000, &mut tables).unwrap();
+        // Verify relocated values at first, middle, and last relocated page.
+        for &p in &[0u64, 150, u64::from(n_pages - 1)] {
+            let mut val = [0u8; 8];
+            moved.read_at(0x1000 + p * 0x1000, &mut val);
+            assert_eq!(u64::from_le_bytes(val), 0x2_0000_0000u64.wrapping_sub(0x1_4000_0000));
+        }
     }
 }

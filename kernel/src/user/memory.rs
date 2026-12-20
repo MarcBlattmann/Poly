@@ -575,7 +575,9 @@ impl Memory {
             None => inner.map.map(req)?,
             Some(limit) => inner.map.map_below(req, limit)?,
         };
-        self.release(&mut inner, &mapped.replaced);
+        if !mapped.replaced.is_empty() {
+            self.release(&mut inner, &mapped.replaced);
+        }
         Ok(mapped.addr)
     }
 
@@ -644,37 +646,72 @@ impl Memory {
         pages.extend(inner.shared.range(addr..end).map(|(&p, _)| p));
         pages.extend(inner.cached.range(addr..end).map(|(&p, _)| p));
         pages.extend(inner.parked.range(addr..end).map(|(&p, _)| p));
+        // Batch page-table updates so a large `VirtualProtect` / `mprotect` takes
+        // the page-table lock once and issues at most one SMP TLB shootdown
+        // (and zero shootdowns when permissions only widen), instead of one IPI per page.
+        let mut to_protect: Vec<(u64, PageProt)> = Vec::new();
+        let mut to_unmap: Vec<u64> = Vec::new();
+        let mut to_take: Vec<u64> = Vec::new();
         for page in pages {
             if inner.shared.contains_key(&page) {
-                if let Err(e) = self.protect_shared(&mut inner, page, prot) {
-                    result = Err(e);
+                let region_shared = inner.map.find(page).is_some_and(|v| v.is_shared());
+                let s = inner.shared.get_mut(&page).expect("checked above");
+                if prot == Prot::NONE {
+                    if s.mapped {
+                        to_unmap.push(page);
+                        s.mapped = false;
+                    }
+                } else {
+                    let sh_rights = page_prot(if region_shared { prot } else { read_only(prot) });
+                    if s.mapped {
+                        to_protect.push((page, sh_rights));
+                    } else {
+                        // SAFETY: `s.frame` stays in `inner.shared` while mapped here and is
+                        // unmapped before removal.
+                        if unsafe { self.space.map_frames(page, s.frame.phys(), PAGE_SIZE, sh_rights) }.is_ok() {
+                            s.mapped = true;
+                        } else {
+                            result = Err(MemoryError::OutOfMemory);
+                        }
+                    }
                 }
                 continue;
             }
             if let Some(m) = inner.cached.get_mut(&page) {
                 if prot == Prot::NONE {
                     // Brought back from the cache when accessible again.
-                    self.space.unmap(page, PAGE_SIZE).expect("a mapped user page");
-                    inner.cached.remove(&page);
+                    to_unmap.push(page);
                 } else {
                     if !prot.contains(Prot::WRITE) {
                         m.make_read_only();
                     }
-                    let rights = page_prot(m.rights(prot));
-                    self.space.protect(page, PAGE_SIZE, rights).expect("the page is mapped");
+                    let c_rights = page_prot(m.rights(prot));
+                    to_protect.push((page, c_rights));
                 }
                 continue;
             }
             if prot == Prot::NONE {
-                if let Some(frame) = self.space.take(page) {
-                    inner.parked.insert(page, frame);
+                if !inner.parked.contains_key(&page) {
+                    to_take.push(page);
                 }
             } else if let Some(frame) = inner.parked.remove(&page) {
                 if self.space.map_owned(page, frame, rights).is_err() {
                     result = Err(MemoryError::OutOfMemory);
                 }
-            } else if self.space.translate(page).is_some() {
-                self.space.protect(page, PAGE_SIZE, rights).expect("the page is mapped");
+            } else {
+                to_protect.push((page, rights));
+            }
+        }
+        self.space.protect_pages(&to_protect);
+        if !to_unmap.is_empty() {
+            self.space.unmap_pages(&to_unmap);
+            for page in &to_unmap {
+                inner.cached.remove(page);
+            }
+        }
+        if !to_take.is_empty() {
+            for (page, frame) in self.space.take_pages(&to_take) {
+                inner.parked.insert(page, frame);
             }
         }
         result
@@ -719,7 +756,9 @@ impl Memory {
     pub fn brk(&self, new: u64) -> u64 {
         let mut inner = self.inner.lock();
         let result = inner.map.brk(new);
-        self.release(&mut inner, &result.removed);
+        if !result.removed.is_empty() {
+            self.release(&mut inner, &result.removed);
+        }
         result.brk
     }
 

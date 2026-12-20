@@ -25,7 +25,8 @@ pub enum SectionKind {
     /// reference on it).
     File { file: ObjectId },
     /// An image (`SEC_IMAGE`), from a file object if it came from one.
-    Image { image: alloc::boxed::Box<ImageSection>, file: Option<ObjectId> },
+    /// Kept in an `Arc` so `NtMapViewOfSection` clones the handle without copying the image metadata.
+    Image { image: Arc<ImageSection>, file: Option<ObjectId> },
 }
 
 /// A section object's data (the object manager holds the object, whose
@@ -130,6 +131,15 @@ impl CommitCharge {
     }
 }
 
+/// Cached laid-out `ntdll.dll` image and its entry points for one bitness (64-bit or 32-bit).
+#[derive(Clone, Debug)]
+pub(crate) struct CachedNtdll {
+    pub ptr: usize,
+    pub len: usize,
+    pub image: Arc<ImageSection>,
+    pub entries: crate::exec::NtdllEntries,
+}
+
 /// The machine-wide NT state.
 #[derive(Debug)]
 pub struct NtSystem {
@@ -180,6 +190,10 @@ pub struct NtSystem {
     /// Poly's i686 `ntdll.dll` (ADR 0186), mapped into every 32-bit process as the 64-bit one is
     /// into the others; empty when the kernel has none (a 32-bit executable is then refused).
     pub ntdll32: &'static [u8],
+    /// Parsed `ntdll.dll` image and entry-point RVAs cached by source slice `(ptr, len, wow64)`
+    /// so process starts reuse the laid-out image instead of re-parsing PE headers and exports
+    /// under the NT state lock.
+    pub(crate) ntdll_cache: [Option<CachedNtdll>; 2],
     /// The logon the Windows programs run in (`poly.win.token`, ADR 0222): which token a process
     /// that no process made starts with. The kernel sets it at boot ([`Logon::Standard`] unless
     /// told otherwise); a new system has the administrator without a split token (ADR 0171), as
@@ -252,6 +266,7 @@ impl NtSystem {
             proc_attrs: BTreeMap::new(),
             working_sets: BTreeMap::new(),
             ntdll32: &[],
+            ntdll_cache: [None, None],
             logon: poly_security::token::Logon::Admin,
             commit: Arc::new(CommitCharge::new(u64::MAX)),
             reloc_tables: crate::image::RelocTables::default(),
