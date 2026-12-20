@@ -1139,6 +1139,7 @@ fn manifest_roundtrip_and_path_safety_guards() {
         version: "2.4.1".into(),
         publisher: "Widget Corp".into(),
         product_code: "{1111}".into(),
+        upgrade_code: "{2222}".into(),
         size: 1024,
         desktops: alloc::vec!["poly-windows-widget-studio.desktop".into()],
         icons: alloc::vec!["/home/poly/.local/share/poly/windows/poly-windows-widget-studio.png".into()],
@@ -1148,6 +1149,12 @@ fn manifest_roundtrip_and_path_safety_guards() {
     let encoded = m.encode();
     let parsed = MsiManifest::parse(&encoded).unwrap();
     assert_eq!(parsed, m);
+
+    // Legacy manifests without UpgradeCode remain parseable.
+    let legacy = encoded.replace("UpgradeCode={2222}\n", "");
+    let legacy_parsed = MsiManifest::parse(&legacy).unwrap();
+    assert_eq!(legacy_parsed.upgrade_code, "");
+    assert_eq!(legacy_parsed.product_code, "{1111}");
 
     // Unsafe paths in a tampered manifest are ignored on parse.
     let tampered =
@@ -1262,4 +1269,316 @@ fn msi_extracts_embedded_lzx_cab_with_verbatim_and_e8_translation() {
     let files = parsed.extract_all().unwrap();
     assert_eq!(files[0].1, big_a);
     assert_eq!(files[1].1, big_b);
+}
+
+#[test]
+fn cfb_rejects_corrupt_headers_and_cyclic_chains() {
+    // Truncated header.
+    assert_eq!(Cfb::open(&mut reader(&[0u8; 64])).unwrap_err(), Error::Truncated);
+    // Bad signature.
+    let mut bad_sig = alloc::vec![0u8; 512];
+    bad_sig[..4].copy_from_slice(b"NOPE");
+    assert_eq!(Cfb::open(&mut reader(&bad_sig)).unwrap_err(), Error::NotThisFormat);
+
+    // Build a valid v3 compound file with a mini-stream and a regular (>4096B) stream.
+    let mut b = CfbBuilder::new(3, MSI_CLSID);
+    b.add_raw_stream("small", alloc::vec![0x11; 128]);
+    b.add_raw_stream("large", alloc::vec![0x22; 5000]);
+    let base = b.build();
+
+    // Bad byte order.
+    let mut bad_bo = base.clone();
+    bad_bo[0x1C..0x1E].copy_from_slice(&0x1234u16.to_le_bytes());
+    assert_eq!(Cfb::open(&mut reader(&bad_bo)).unwrap_err(), Error::Corrupt);
+
+    // Mismatched major_version / sector_shift.
+    let mut bad_shift = base.clone();
+    bad_shift[0x1E..0x20].copy_from_slice(&12u16.to_le_bytes());
+    assert_eq!(Cfb::open(&mut reader(&bad_shift)).unwrap_err(), Error::Corrupt);
+
+    // Bad mini_sector_shift.
+    let mut bad_mini_shift = base.clone();
+    bad_mini_shift[0x20..0x22].copy_from_slice(&7u16.to_le_bytes());
+    assert_eq!(Cfb::open(&mut reader(&bad_mini_shift)).unwrap_err(), Error::Corrupt);
+
+    // Corrupt regular FAT chain into a self-loop for the large stream (sector 0 -> sector 0).
+    let fat_sec = u32::from_le_bytes(base[0x4C..0x50].try_into().unwrap()) as usize;
+    let fat_off = (fat_sec + 1) * 512;
+    let mut cyclic_fat = base.clone();
+    cyclic_fat[fat_off..fat_off + 4].copy_from_slice(&0u32.to_le_bytes());
+    let cfb_cyclic = Cfb::open(&mut reader(&cyclic_fat)).unwrap();
+    let large = cfb_cyclic.find_stream("large").unwrap().clone();
+    assert_eq!(cfb_cyclic.read_stream(&large, &mut reader(&cyclic_fat), 64 * 1024).unwrap_err(), Error::Corrupt);
+
+    // Corrupt directory sector chain into a self-loop.
+    let first_dir = u32::from_le_bytes(base[0x30..0x34].try_into().unwrap()) as usize;
+    let mut cyclic_dir = base.clone();
+    cyclic_dir[fat_off + first_dir * 4..fat_off + first_dir * 4 + 4].copy_from_slice(&(first_dir as u32).to_le_bytes());
+    assert_eq!(Cfb::open(&mut reader(&cyclic_dir)).unwrap_err(), Error::Corrupt);
+
+    // Corrupt Mini-FAT chain into a self-loop for the small stream (mini-sector 0 -> 0).
+    let first_mini_fat = u32::from_le_bytes(base[0x3C..0x40].try_into().unwrap()) as usize;
+    let mf_off = (first_mini_fat + 1) * 512;
+    let mut cyclic_mini = base.clone();
+    cyclic_mini[mf_off..mf_off + 4].copy_from_slice(&0u32.to_le_bytes());
+    let cfb_mini = Cfb::open(&mut reader(&cyclic_mini)).unwrap();
+    let small = cfb_mini.find_stream("small").unwrap().clone();
+    assert_eq!(cfb_mini.read_stream(&small, &mut reader(&cyclic_mini), 64 * 1024).unwrap_err(), Error::Corrupt);
+
+    // Corrupt DIFAT chain into a self-loop.
+    let mut cyclic_difat = base.clone();
+    cyclic_difat[0x44..0x48].copy_from_slice(&0u32.to_le_bytes()); // first_difat_sector = 0
+    cyclic_difat[0x48..0x4C].copy_from_slice(&2u32.to_le_bytes()); // num_difat_sectors = 2
+    // Fill sector 0's DIFAT slots with FREESECT so we stop immediately and follow the next link back to 0.
+    for i in 0..127 {
+        cyclic_difat[512 + i * 4..512 + i * 4 + 4].copy_from_slice(&FREESECT.to_le_bytes());
+    }
+    cyclic_difat[512 + 508..512 + 512].copy_from_slice(&0u32.to_le_bytes());
+    // Ensure num_fat_sectors > 109 so DIFAT chain is actually traversed.
+    cyclic_difat[0x2C..0x30].copy_from_slice(&120u32.to_le_bytes());
+    assert_eq!(Cfb::open(&mut reader(&cyclic_difat)).unwrap_err(), Error::Corrupt);
+
+    // Corrupt root directory object type.
+    let mut bad_root = base;
+    let dir_off = (first_dir + 1) * 512;
+    bad_root[dir_off + 0x42] = OBJ_STREAM;
+    assert_eq!(Cfb::open(&mut reader(&bad_root)).unwrap_err(), Error::Corrupt);
+}
+
+#[test]
+fn msi_parses_features_upgrade_code_registry_and_uninstall_entry() {
+    let mut db_b = MsiBuilder::new(false);
+    db_b.add_table(
+        "Property",
+        &[("Property", 0x2D40), ("Value", 0x0D40)],
+        alloc::vec![
+            alloc::vec![Val::Str("ProductName"), Val::Str("Acme Editor")],
+            alloc::vec![Val::Str("ProductVersion"), Val::Str("3.1.4")],
+            alloc::vec![Val::Str("Manufacturer"), Val::Str("Acme Inc")],
+            alloc::vec![Val::Str("ProductCode"), Val::Str("{11111111-2222-3333-4444-555555555555}")],
+            alloc::vec![Val::Str("UpgradeCode"), Val::Str("{99999999-8888-7777-6666-555555555555}")],
+            alloc::vec![Val::Str("ALLUSERS"), Val::Str("1")],
+        ],
+    );
+    db_b.add_table(
+        "Directory",
+        &[("Directory", 0x2D40), ("Directory_Parent", 0x1D40), ("DefaultDir", 0x0D40)],
+        alloc::vec![
+            alloc::vec![Val::Str("TARGETDIR"), Val::Null, Val::Str("SourceDir")],
+            alloc::vec![Val::Str("ProgramFiles64Folder"), Val::Str("TARGETDIR"), Val::Str("PFiles64")],
+            alloc::vec![Val::Str("INSTALLDIR"), Val::Str("ProgramFiles64Folder"), Val::Str("ACMEED~1|Acme Editor")],
+        ],
+    );
+    db_b.add_table(
+        "Component",
+        &[("Component", 0x2D40), ("Directory_", 0x0D40), ("KeyPath", 0x1D40)],
+        alloc::vec![alloc::vec![Val::Str("MainComp"), Val::Str("INSTALLDIR"), Val::Str("MainExe")]],
+    );
+    db_b.add_table(
+        "File",
+        &[("File", 0x2D40), ("Component_", 0x0D40), ("FileName", 0x0D40), ("FileSize", 0x0504), ("Sequence", 0x0502)],
+        alloc::vec![alloc::vec![
+            Val::Str("MainExe"),
+            Val::Str("MainComp"),
+            Val::Str("ACME.EXE|acme.exe"),
+            Val::Int(2049),
+            Val::Int(1),
+        ]],
+    );
+    db_b.add_table(
+        "Media",
+        &[("DiskId", 0x2502), ("LastSequence", 0x0502), ("Cabinet", 0x1D40)],
+        alloc::vec![alloc::vec![Val::Int(1), Val::Int(1), Val::Str("#data.cab")]],
+    );
+    db_b.add_table(
+        "Feature",
+        &[
+            ("Feature", 0x2D40),
+            ("Feature_Parent", 0x1D40),
+            ("Title", 0x1D40),
+            ("Description", 0x1D40),
+            ("Display", 0x1502),
+            ("Level", 0x0502),
+            ("Directory_", 0x1D40),
+            ("Attributes", 0x0502),
+        ],
+        alloc::vec![alloc::vec![
+            Val::Str("Complete"),
+            Val::Null,
+            Val::Str("Acme Editor Core"),
+            Val::Str("Main application files"),
+            Val::Int(1),
+            Val::Int(3),
+            Val::Str("INSTALLDIR"),
+            Val::Int(0),
+        ]],
+    );
+    db_b.add_table(
+        "FeatureComponents",
+        &[("Feature_", 0x2D40), ("Component_", 0x2D40)],
+        alloc::vec![alloc::vec![Val::Str("Complete"), Val::Str("MainComp")]],
+    );
+    db_b.add_table(
+        "Registry",
+        &[
+            ("Registry", 0x2D40),
+            ("Root", 0x0502),
+            ("Key", 0x0D40),
+            ("Name", 0x1D40),
+            ("Value", 0x1D40),
+            ("Component_", 0x0D40),
+        ],
+        alloc::vec![
+            alloc::vec![
+                Val::Str("RegInstallDir"),
+                Val::Int(-1),
+                Val::Str("SOFTWARE\\[Manufacturer]\\[ProductName]"),
+                Val::Str("InstallPath"),
+                Val::Str("[INSTALLDIR]"),
+                Val::Str("MainComp"),
+            ],
+            alloc::vec![
+                Val::Str("RegUserFlag"),
+                Val::Int(1),
+                Val::Str("Software\\Acme"),
+                Val::Str("Exe"),
+                Val::Str("[#MainExe]"),
+                Val::Str("MainComp"),
+            ],
+        ],
+    );
+    db_b.add_msi_stream("data.cab", build_stored_cab(&[("MainExe", b"MZtest")]));
+    let bytes = db_b.build(3);
+
+    let db = MsiDatabase::open(&mut reader(&bytes)).unwrap();
+    let info = db.info("acme.msi", bytes.len() as u64, &mut reader(&bytes));
+    assert_eq!(info.upgrade_code, "{99999999-8888-7777-6666-555555555555}");
+    assert_eq!(db.features.len(), 1);
+    assert_eq!(db.features[0].feature, "Complete");
+    assert_eq!(db.features[0].title, "Acme Editor Core");
+    assert_eq!(db.features[0].level, 3);
+    assert_eq!(db.feature_components.len(), 1);
+    assert_eq!(db.feature_components[0].component, "MainComp");
+
+    let plan = db.plan_install().unwrap();
+    assert_eq!(plan.registry.len(), 2);
+    assert_eq!(plan.registry[0].hive, "HKLM");
+    assert_eq!(plan.registry[0].key, "SOFTWARE\\Acme Inc\\Acme Editor");
+    assert_eq!(plan.registry[0].value.as_deref(), Some("C:\\Program Files\\Acme Editor\\"));
+    assert_eq!(plan.registry[1].hive, "HKCU");
+    assert_eq!(plan.registry[1].value.as_deref(), Some("C:\\Program Files\\Acme Editor\\acme.exe"));
+
+    assert_eq!(plan.uninstall.hive, "HKLM");
+    assert_eq!(
+        plan.uninstall.key_path,
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{11111111-2222-3333-4444-555555555555}"
+    );
+    assert_eq!(plan.uninstall.display_name, "Acme Editor");
+    assert_eq!(plan.uninstall.display_version, "3.1.4");
+    assert_eq!(plan.uninstall.publisher, "Acme Inc");
+    assert_eq!(plan.uninstall.upgrade_code, "{99999999-8888-7777-6666-555555555555}");
+    assert_eq!(plan.uninstall.install_location, "C:\\Program Files\\Acme Editor");
+    assert_eq!(plan.uninstall.uninstall_string, "msiexec.exe /X{11111111-2222-3333-4444-555555555555}");
+    assert_eq!(plan.uninstall.estimated_size_kb, 3);
+}
+
+#[test]
+fn msi_target_fs_end_to_end_install_and_uninstall() {
+    use alloc::collections::BTreeSet;
+
+    #[derive(Default)]
+    struct MemFs {
+        files: BTreeMap<String, Vec<u8>>,
+        dirs: BTreeSet<String>,
+        execs: BTreeSet<String>,
+        logs: Vec<String>,
+    }
+
+    impl msi::TargetFs for MemFs {
+        fn read_external(&mut self, _rel_path: &str) -> Option<Vec<u8>> {
+            None
+        }
+        fn read_text(&mut self, path: &str) -> Result<String, String> {
+            let bytes = self.files.get(path).ok_or_else(|| alloc::format!("{path}: not found"))?;
+            String::from_utf8(bytes.clone()).map_err(|_| "invalid utf-8".into())
+        }
+        fn exists(&mut self, path: &str) -> bool {
+            self.files.contains_key(path) || self.dirs.contains(path)
+        }
+        fn create_dir_all(&mut self, path: &str) -> Result<(), String> {
+            let mut cur = String::new();
+            for part in path.split('/').filter(|p| !p.is_empty()) {
+                cur.push('/');
+                cur.push_str(part);
+                self.dirs.insert(cur.clone());
+            }
+            Ok(())
+        }
+        fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
+            self.files.insert(path.to_string(), bytes.to_vec());
+            Ok(())
+        }
+        fn make_executable(&mut self, path: &str) -> Result<(), String> {
+            self.execs.insert(path.to_string());
+            Ok(())
+        }
+        fn remove_file(&mut self, path: &str) -> Result<(), String> {
+            self.files.remove(path);
+            self.execs.remove(path);
+            Ok(())
+        }
+        fn remove_dir(&mut self, path: &str) -> Result<(), String> {
+            let prefix = alloc::format!("{path}/");
+            let empty =
+                !self.files.keys().any(|k| k.starts_with(&prefix)) && !self.dirs.iter().any(|d| d.starts_with(&prefix));
+            if empty {
+                self.dirs.remove(path);
+            }
+            Ok(())
+        }
+        fn report(&mut self, message: &str) {
+            self.logs.push(message.to_string());
+        }
+    }
+
+    let exe_bytes = b"MZ-widget-binary-payload-1234567890".to_vec();
+    let txt_bytes = b"Widget Studio documentation".to_vec();
+    let cab = build_mszip_cab(&[("MainExe", &exe_bytes), ("ReadmeFile", &txt_bytes)]);
+    let msi_bytes = sample_msi(Some("#data1.cab"), Some(("data1.cab", cab)), true, 3);
+
+    let db = MsiDatabase::open(&mut reader(&msi_bytes)).unwrap();
+    let info = db.info("widget.msi", msi_bytes.len() as u64, &mut reader(&msi_bytes));
+    let plan = db.plan_install().unwrap();
+
+    let data_home = "/home/poly/.local/share";
+    let mut fs = MemFs::default();
+    // Pre-existing protected directory and unrelated file that uninstall must keep.
+    msi::TargetFs::create_dir_all(&mut fs, "/nt/c/Program Files").unwrap();
+    msi::TargetFs::write_file(&mut fs, "/nt/c/Program Files/keep.txt", b"keep").unwrap();
+
+    let outcome = msi::install_package(&mut fs, &db, &plan, &info, data_home, &mut reader(&msi_bytes)).unwrap();
+    assert_eq!(outcome.slug, "widget-studio");
+    assert_eq!(outcome.entries.len(), 1);
+    assert_eq!(fs.files["/nt/c/Program Files/Widget Studio/widget.exe"], exe_bytes);
+    assert_eq!(fs.files["/nt/c/Program Files/Widget Studio/data/readme.txt"], txt_bytes);
+    assert!(fs.execs.contains("/nt/c/Program Files/Widget Studio/widget.exe"));
+    assert!(!fs.execs.contains("/nt/c/Program Files/Widget Studio/data/readme.txt"));
+    assert!(!fs.logs.is_empty());
+
+    let mpath = msi::manifest_path(data_home, &outcome.slug);
+    assert!(fs.files.contains_key(&mpath));
+    let desktop_path = alloc::format!("{data_home}/applications/{}", outcome.entries[0].0);
+    assert!(fs.files.contains_key(&desktop_path));
+
+    // Uninstall removes every installed file, launcher entry, icon, created dir, and manifest.
+    msi::uninstall_package(&mut fs, &outcome.slug, data_home).unwrap();
+    assert!(!fs.files.contains_key("/nt/c/Program Files/Widget Studio/widget.exe"));
+    assert!(!fs.files.contains_key("/nt/c/Program Files/Widget Studio/data/readme.txt"));
+    assert!(!fs.files.contains_key(&desktop_path));
+    assert!(!fs.files.contains_key(&mpath));
+    assert!(!fs.dirs.contains("/nt/c/Program Files/Widget Studio/data"));
+    assert!(!fs.dirs.contains("/nt/c/Program Files/Widget Studio"));
+    // Protected parent directory and pre-existing file remain untouched.
+    assert!(fs.dirs.contains("/nt/c/Program Files"));
+    assert_eq!(fs.files["/nt/c/Program Files/keep.txt"], b"keep");
 }

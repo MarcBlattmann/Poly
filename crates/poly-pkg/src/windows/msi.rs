@@ -18,6 +18,11 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+#[path = "msi_install.rs"]
+mod install;
+
+pub use install::{InstallOutcome, TargetFs, install_package, uninstall_package};
+
 /// Desktop entry key identifying an app installed from an `.msi` package.
 pub const MSI_ID_KEY: &str = "X-Poly-Msi-Id";
 
@@ -46,6 +51,8 @@ pub struct MsiInfo {
     pub summary: String,
     /// `ProductCode` GUID string, if present.
     pub product_code: String,
+    /// `UpgradeCode` GUID string, if present.
+    pub upgrade_code: String,
     /// `.msi` file size in bytes.
     pub size: u64,
     /// Sum of `File.FileSize` across the package's `File` table.
@@ -204,6 +211,26 @@ pub struct RegistryRow {
     pub key: String,
     pub name: Option<String>,
     pub value: Option<String>,
+    pub component: String,
+}
+
+/// A row in the `Feature` table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeatureRow {
+    pub feature: String,
+    pub parent: Option<String>,
+    pub title: String,
+    pub description: String,
+    pub display: i32,
+    pub level: i32,
+    pub directory: Option<String>,
+    pub attributes: i32,
+}
+
+/// A row in the `FeatureComponents` table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeatureComponentRow {
+    pub feature: String,
     pub component: String,
 }
 
@@ -445,6 +472,8 @@ pub struct MsiDatabase {
     pub media: Vec<MediaRow>,
     pub shortcuts: Vec<ShortcutRow>,
     pub registry: Vec<RegistryRow>,
+    pub features: Vec<FeatureRow>,
+    pub feature_components: Vec<FeatureComponentRow>,
     pub icons: Vec<String>,
 }
 
@@ -686,6 +715,47 @@ impl MsiDatabase {
             }
         }
 
+        // Feature
+        let mut features = Vec::new();
+        {
+            let (defs, rows) = load("Feature")?;
+            let (f_i, p_i, t_i, desc_i, disp_i, lvl_i, dir_i, attr_i) = (
+                col_index(&defs, "Feature"),
+                col_index(&defs, "Feature_Parent"),
+                col_index(&defs, "Title"),
+                col_index(&defs, "Description"),
+                col_index(&defs, "Display"),
+                col_index(&defs, "Level"),
+                col_index(&defs, "Directory_"),
+                col_index(&defs, "Attributes"),
+            );
+            for row in rows {
+                let Some(feature) = cell_str(&row, f_i) else { continue };
+                features.push(FeatureRow {
+                    feature,
+                    parent: cell_str(&row, p_i),
+                    title: cell_str(&row, t_i).unwrap_or_default(),
+                    description: cell_str(&row, desc_i).unwrap_or_default(),
+                    display: cell_int(&row, disp_i).unwrap_or(0),
+                    level: cell_int(&row, lvl_i).unwrap_or(0),
+                    directory: cell_str(&row, dir_i),
+                    attributes: cell_int(&row, attr_i).unwrap_or(0),
+                });
+            }
+        }
+
+        // FeatureComponents
+        let mut feature_components = Vec::new();
+        {
+            let (defs, rows) = load("FeatureComponents")?;
+            let (f_i, c_i) = (col_index(&defs, "Feature_"), col_index(&defs, "Component_"));
+            for row in rows {
+                let Some(feature) = cell_str(&row, f_i) else { continue };
+                let Some(component) = cell_str(&row, c_i) else { continue };
+                feature_components.push(FeatureComponentRow { feature, component });
+            }
+        }
+
         // Icon
         let mut icons = Vec::new();
         {
@@ -710,6 +780,8 @@ impl MsiDatabase {
             media,
             shortcuts,
             registry,
+            features,
+            feature_components,
             icons,
         })
     }
@@ -786,6 +858,7 @@ impl MsiDatabase {
             .unwrap_or(&manufacturer)
             .to_string();
         let product_code = self.property("ProductCode").unwrap_or("").to_string();
+        let upgrade_code = self.property("UpgradeCode").unwrap_or("").to_string();
         let installed_size = self.files.iter().fold(0u64, |acc, f| acc.saturating_add(f.file_size));
         MsiInfo {
             name,
@@ -793,6 +866,7 @@ impl MsiDatabase {
             manufacturer,
             summary,
             product_code,
+            upgrade_code,
             size,
             installed_size,
             file_count: self.files.len(),
@@ -931,7 +1005,73 @@ impl MsiDatabase {
         // Deduplicate shortcuts by argv and disambiguate colliding IDs.
         let shortcuts = dedup_shortcuts(shortcuts);
 
-        Ok(InstallPlan { files: planned_files, shortcuts })
+        // Resolve Registry table entries with MSI formatted text.
+        let all_users = self.is_all_users();
+        let mut registry = Vec::with_capacity(self.registry.len());
+        for row in &self.registry {
+            let hive = match row.root {
+                0 => "HKCR",
+                1 => "HKCU",
+                2 => "HKLM",
+                3 => "HKU",
+                _ => {
+                    if all_users {
+                        "HKLM"
+                    } else {
+                        "HKCU"
+                    }
+                }
+            };
+            registry.push(PlannedRegistry {
+                root: row.root,
+                hive: hive.to_string(),
+                key: self.format_text(&row.key, &dirs, &file_paths),
+                name: row.name.as_deref().map(|n| self.format_text(n, &dirs, &file_paths)),
+                value: row.value.as_deref().map(|v| self.format_text(v, &dirs, &file_paths)),
+                component: row.component.clone(),
+            });
+        }
+
+        // Synthesize the standard Windows Installer Uninstall registry entry.
+        let uninstall = self.build_uninstall_entry(&planned_files, all_users);
+
+        Ok(InstallPlan { files: planned_files, shortcuts, registry, uninstall })
+    }
+
+    fn build_uninstall_entry(&self, planned_files: &[PlannedFile], all_users: bool) -> UninstallEntry {
+        let hive = if all_users { "HKLM" } else { "HKCU" };
+        let display_name = self.property("ProductName").unwrap_or("").to_string();
+        let product_code = self.property("ProductCode").unwrap_or("").to_string();
+        let upgrade_code = self.property("UpgradeCode").unwrap_or("").to_string();
+        let key_name = if !product_code.is_empty() {
+            product_code.clone()
+        } else if !display_name.is_empty() {
+            appimage::slug(&display_name)
+        } else {
+            "unknown-msi".to_string()
+        };
+        let key_path = alloc::format!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{key_name}");
+        let install_location = self
+            .pick_main_exe(planned_files)
+            .or_else(|| planned_files.first())
+            .and_then(|f| f.dos_path.rsplit_once('\\').map(|(d, _)| d.to_string()))
+            .unwrap_or_default();
+        let uninstall_string =
+            if !product_code.is_empty() { alloc::format!("msiexec.exe /X{product_code}") } else { String::new() };
+        let total_bytes = planned_files.iter().fold(0u64, |acc, f| acc.saturating_add(f.file_size));
+        let estimated_size_kb = u32::try_from(total_bytes.div_ceil(1024)).unwrap_or(u32::MAX);
+        UninstallEntry {
+            hive: hive.to_string(),
+            key_path,
+            display_name,
+            display_version: self.property("ProductVersion").unwrap_or("").to_string(),
+            publisher: self.property("Manufacturer").unwrap_or("").to_string(),
+            product_code,
+            upgrade_code,
+            install_location,
+            uninstall_string,
+            estimated_size_kb,
+        }
     }
 
     fn media_for_sequence(&self, seq: i32) -> Option<&MediaRow> {
@@ -1066,6 +1206,28 @@ impl MsiDatabase {
         E: FnMut(&str) -> Option<Vec<u8>>,
         F: FnMut(&str, &[u8]) -> Result<(), Error>,
     {
+        let mut ctx = (&mut read_external, &mut on_file);
+        self.extract_files_with(
+            plan,
+            read_msi,
+            &mut ctx,
+            |(re, _), rel| re(rel),
+            |(_, of), path, bytes| of(path, bytes),
+        )
+    }
+
+    pub(crate) fn extract_files_with<C: ?Sized, E, F>(
+        &self,
+        plan: &InstallPlan,
+        read_msi: ReadAt<'_>,
+        ctx: &mut C,
+        mut read_external: E,
+        mut on_file: F,
+    ) -> Result<Vec<String>, Error>
+    where
+        E: FnMut(&mut C, &str) -> Option<Vec<u8>>,
+        F: FnMut(&mut C, &str, &[u8]) -> Result<(), Error>,
+    {
         let mut extracted = Vec::with_capacity(plan.files.len());
         let mut by_embedded: BTreeMap<&str, Vec<&PlannedFile>> = BTreeMap::new();
         let mut by_external: BTreeMap<&str, Vec<&PlannedFile>> = BTreeMap::new();
@@ -1083,23 +1245,24 @@ impl MsiDatabase {
         for (stream_name, group) in by_embedded {
             let entry = self.cfb.find_stream(stream_name).ok_or(Error::Corrupt)?;
             let cab_bytes = self.cfb.read_stream(entry, read_msi, MAX_CAB_BYTES)?;
-            extract_cab_group(&cab_bytes, &group, &mut on_file, &mut extracted)?;
+            extract_cab_group(&cab_bytes, &group, ctx, &mut on_file, &mut extracted)?;
         }
 
         // 2. External CAB files next to the `.msi`.
         for (cab_name, group) in by_external {
-            let cab_bytes = read_external(cab_name).ok_or(Error::Truncated)?;
+            let cab_bytes = read_external(ctx, cab_name).ok_or(Error::Truncated)?;
             if cab_bytes.len() > MAX_CAB_BYTES {
                 return Err(Error::TooLarge);
             }
-            extract_cab_group(&cab_bytes, &group, &mut on_file, &mut extracted)?;
+            extract_cab_group(&cab_bytes, &group, ctx, &mut on_file, &mut extracted)?;
         }
 
         // 3. Uncompressed loose files next to the `.msi`.
         for pf in loose {
             let FileSource::Loose { rel_path, file_name } = &pf.source else { continue };
-            let bytes = read_external(rel_path).or_else(|| read_external(file_name)).ok_or(Error::Truncated)?;
-            on_file(&pf.vfs_path, &bytes)?;
+            let bytes =
+                read_external(ctx, rel_path).or_else(|| read_external(ctx, file_name)).ok_or(Error::Truncated)?;
+            on_file(ctx, &pf.vfs_path, &bytes)?;
             extracted.push(pf.vfs_path.clone());
         }
 
@@ -1107,14 +1270,15 @@ impl MsiDatabase {
     }
 }
 
-fn extract_cab_group<F>(
+fn extract_cab_group<C: ?Sized, F>(
     cab_bytes: &[u8],
     group: &[&PlannedFile],
+    ctx: &mut C,
     on_file: &mut F,
     extracted: &mut Vec<String>,
 ) -> Result<(), Error>
 where
-    F: FnMut(&str, &[u8]) -> Result<(), Error>,
+    F: FnMut(&mut C, &str, &[u8]) -> Result<(), Error>,
 {
     let cab = Cabinet::parse(cab_bytes)?;
     let mut pending: BTreeMap<String, Vec<&PlannedFile>> = BTreeMap::new();
@@ -1128,7 +1292,7 @@ where
             let key = name.to_ascii_lowercase();
             if let Some(targets) = pending.remove(&key) {
                 for pf in targets {
-                    on_file(&pf.vfs_path, &bytes)?;
+                    on_file(ctx, &pf.vfs_path, &bytes)?;
                     extracted.push(pf.vfs_path.clone());
                 }
             }
@@ -1200,11 +1364,41 @@ pub struct PlannedShortcut {
     pub icon_index: i32,
 }
 
+/// A resolved `Registry` table entry ready to record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedRegistry {
+    /// Original MSI `Root` integer (`-1`, `0`, `1`, `2`, `3`).
+    pub root: i32,
+    /// Resolved hive name (`"HKCR"`, `"HKCU"`, `"HKLM"`, `"HKU"`).
+    pub hive: String,
+    pub key: String,
+    pub name: Option<String>,
+    pub value: Option<String>,
+    pub component: String,
+}
+
+/// Standard Windows Installer `Uninstall` registry key metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UninstallEntry {
+    pub hive: String,
+    pub key_path: String,
+    pub display_name: String,
+    pub display_version: String,
+    pub publisher: String,
+    pub product_code: String,
+    pub upgrade_code: String,
+    pub install_location: String,
+    pub uninstall_string: String,
+    pub estimated_size_kb: u32,
+}
+
 /// The complete installation plan for an `.msi`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstallPlan {
     pub files: Vec<PlannedFile>,
     pub shortcuts: Vec<PlannedShortcut>,
+    pub registry: Vec<PlannedRegistry>,
+    pub uninstall: UninstallEntry,
 }
 
 /// Parse MSI `short|long` name, returning the long name (or the whole string
@@ -1597,6 +1791,7 @@ pub struct MsiManifest {
     pub version: String,
     pub publisher: String,
     pub product_code: String,
+    pub upgrade_code: String,
     pub size: u64,
     /// Desktop file IDs (`poly-windows-*.desktop`).
     pub desktops: Vec<String>,
@@ -1622,6 +1817,9 @@ impl MsiManifest {
         }
         if !self.product_code.is_empty() {
             out.push_str(&alloc::format!("ProductCode={}\n", clean(&self.product_code)));
+        }
+        if !self.upgrade_code.is_empty() {
+            out.push_str(&alloc::format!("UpgradeCode={}\n", clean(&self.upgrade_code)));
         }
         out.push_str(&alloc::format!("Size={}\n", self.size));
         for d in &self.desktops {
@@ -1650,6 +1848,7 @@ impl MsiManifest {
                 "Version" => m.version = v.to_string(),
                 "Publisher" => m.publisher = v.to_string(),
                 "ProductCode" => m.product_code = v.to_string(),
+                "UpgradeCode" => m.upgrade_code = v.to_string(),
                 "Size" => m.size = v.parse().unwrap_or(0),
                 "Desktop" if winapps::is_windows_id(v) => m.desktops.push(v.to_string()),
                 "Icon" if !v.is_empty() => m.icons.push(v.to_string()),
