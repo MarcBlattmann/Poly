@@ -279,6 +279,8 @@ pub struct Kms<D: Drm> {
     /// A hotplug event came ([`event::HOTPLUG`]: the display configuration
     /// changed, ADR 0145) that [`Kms::follow_display`] has not answered.
     hotplug: bool,
+    /// Whether this card handle currently holds DRM master.
+    master_held: bool,
 }
 
 impl<D: Drm> Kms<D> {
@@ -299,6 +301,7 @@ impl<D: Drm> Kms<D> {
             first_flip_ns: None,
             last_flip_ns: 0,
             hotplug: false,
+            master_held: true,
         };
         for _ in 0..2 {
             let b = kms.create_buffer(w, h)?;
@@ -431,6 +434,56 @@ impl<D: Drm> Kms<D> {
         self.drm.fd()
     }
 
+    /// Whether this handle currently holds DRM master.
+    #[allow(dead_code)]
+    pub fn is_master(&self) -> bool {
+        self.master_held
+    }
+
+    /// Release DRM master (`DRM_IOCTL_DROP_MASTER`) so a foreign compositor
+    /// (GNOME/Mutter, KDE/KWin, weston) or `poly-greeter` can take the screen
+    /// without closing this card handle or rebooting.
+    ///
+    /// Fails with [`io::ErrorKind::WouldBlock`] while a page flip is pending.
+    /// Calling this when master is already dropped is a no-op returning `Ok(())`.
+    #[allow(dead_code)]
+    pub fn drop_drm_master(&mut self) -> io::Result<()> {
+        if self.pending {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "a flip is pending"));
+        }
+        if !self.master_held {
+            return Ok(());
+        }
+        self.drm.ioctl(ioctl::DROP_MASTER, &mut [])?;
+        self.master_held = false;
+        Ok(())
+    }
+
+    /// Reacquire DRM master (`DRM_IOCTL_SET_MASTER`) after a foreign session
+    /// exits and releases master.
+    ///
+    /// Calling this when master is already held is a no-op returning `Ok(())`.
+    #[allow(dead_code)]
+    pub fn acquire_drm_master(&mut self) -> io::Result<()> {
+        if self.master_held {
+            return Ok(());
+        }
+        self.drm.ioctl(ioctl::SET_MASTER, &mut [])?;
+        self.master_held = true;
+        Ok(())
+    }
+
+    /// Re-apply the current CRTC mode and front framebuffer after reacquiring
+    /// DRM master so scanout returns to this compositor's image immediately.
+    #[allow(dead_code)]
+    pub fn restore_mode(&mut self) -> io::Result<()> {
+        if !self.master_held {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "DRM master is dropped"));
+        }
+        let (output, fb) = (self.output.clone(), self.buffers[self.front].fb);
+        self.set_mode(&output, fb)
+    }
+
     fn back(&self) -> usize {
         1 - self.front
     }
@@ -474,6 +527,9 @@ impl<D: Drm> Kms<D> {
     /// Queue the back buffer for the next vblank (`damage`: what was drawn
     /// into it, which the other buffer now misses).
     pub fn flip(&mut self, damage: &[Rect]) -> io::Result<()> {
+        if !self.master_held {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "DRM master is dropped"));
+        }
         if self.pending {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "a flip is pending"));
         }
@@ -1120,5 +1176,62 @@ mod tests {
         }
         let Err(e) = Kms::open(Card(&mut dev, file)) else { panic!("an output") };
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn drop_and_reacquire_drm_master_allows_foreign_compositor_handoff() {
+        let (dev, now) = device();
+        let poly_file = dev.borrow_mut().open(Node::Primary);
+        let foreign_file = dev.borrow_mut().open(Node::Primary);
+        let drm = InProcess { dev: Rc::clone(&dev), file: poly_file, now: Rc::clone(&now) };
+        let mut kms = Kms::open(drm).expect("KMS");
+        assert!(kms.is_master());
+        assert_eq!(dev.borrow().master(), Some(poly_file));
+
+        // Drop is blocked while a flip is in flight.
+        let frame_ns = 1_000_000_000_000 / u64::from(kms.output().refresh_mhz());
+        kms.begin_frame(&[]);
+        kms.present(&[Rect::new(0, 0, 8, 8)]);
+        assert_eq!(kms.drop_drm_master().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        *now.borrow_mut() += frame_ns + 1;
+        assert!(kms.dispatch().unwrap().is_some());
+
+        // Drop succeeds and is idempotent.
+        kms.drop_drm_master().expect("drop master");
+        assert!(!kms.is_master());
+        assert_eq!(dev.borrow().master(), None);
+        kms.drop_drm_master().expect("drop idempotent");
+
+        // Flipping or restoring scanout while dropped is rejected.
+        assert_eq!(kms.flip(&[]).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(kms.restore_mode().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+
+        // Foreign compositor (e.g. Mutter/KWin/weston) claims DRM master.
+        let mut ctx = Ctx { user: &mut Process, fds: &mut NoFds, now_ns: *now.borrow(), privileged: true };
+        dev.borrow_mut().ioctl(foreign_file, ioctl::SET_MASTER, 0, &mut ctx).expect("foreign SET_MASTER");
+        assert_eq!(dev.borrow().master(), Some(foreign_file));
+
+        // Poly cannot reclaim master until the foreign session releases it.
+        let err = kms.acquire_drm_master().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Busy);
+        assert!(!kms.is_master());
+
+        // Foreign session exits / drops master -> Poly reacquires and resumes flipping.
+        let mut ctx = Ctx { user: &mut Process, fds: &mut NoFds, now_ns: *now.borrow(), privileged: true };
+        dev.borrow_mut().ioctl(foreign_file, ioctl::DROP_MASTER, 0, &mut ctx).expect("foreign DROP_MASTER");
+        kms.acquire_drm_master().expect("reacquire master");
+        assert!(kms.is_master());
+        assert_eq!(dev.borrow().master(), Some(poly_file));
+        kms.acquire_drm_master().expect("acquire idempotent");
+        kms.restore_mode().expect("restore scanout");
+
+        kms.begin_frame(&[]);
+        kms.flip(&[Rect::new(0, 0, 16, 16)]).expect("flip after reacquire");
+        *now.borrow_mut() += frame_ns + 1;
+        assert!(kms.dispatch().unwrap().is_some());
+
+        drop(kms);
+        dev.borrow_mut().close(foreign_file, *now.borrow());
+        dev.borrow_mut().close(poly_file, *now.borrow());
     }
 }

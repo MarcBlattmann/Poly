@@ -21,7 +21,7 @@ use poly_session::prefs_sync::{
     ConfigFile, GNOME_DCONF_KEYFILE_REL, KDE_KWINRC_REL, KDE_KXKBRC_REL, KDE_PLASMA_LOCALERC_REL, POLY_SHELL_CONF_REL,
     SharedUserPrefs, SyncPlan, USER_LOCALE_CONF_REL, build_sync_plan,
 };
-use poly_session::session::{SessionDescriptor, SessionRegistry, WAYLAND_SESSIONS_DIR};
+use poly_session::session::{POLY_SESSION_ID, SessionDescriptor, SessionRegistry, WAYLAND_SESSIONS_DIR};
 use poly_session::switch::{
     LaunchSpec, SwitchError, SwitchRequest, SwitchStore, build_launch_spec, build_session_env, target_launch_argv,
 };
@@ -379,6 +379,96 @@ fn merge_env_overrides(env: &mut Vec<(String, String)>, overrides: &[(String, St
             env.push((key.clone(), value.clone()));
         }
     }
+}
+
+/// Hooks executed by [`execute_session_handoff`] when switching from
+/// `poly-greeter` / Poly Desktop into a target desktop session (and reclaiming
+/// the screen cleanly when that session exits on logout without rebooting).
+pub trait SessionHandoffHooks {
+    /// Release DRM master (`DRM_IOCTL_DROP_MASTER`) so the target compositor
+    /// can claim `/dev/dri/card0`.
+    fn drop_drm_master(&mut self) -> Result<(), String>;
+    /// Release exclusive evdev grabs (`EVIOCGRAB(0)`).
+    fn ungrab_input(&mut self) -> Result<(), String>;
+    /// Spawn the target desktop compositor described by `spec`.
+    fn spawn_session(&mut self, spec: &LaunchSpec) -> Result<(), String>;
+    /// Start `poly-foreign-bridged` for a foreign Wayland session.
+    fn spawn_bridge(&mut self, desktop_id: &str, home: &str) -> Result<(), String>;
+    /// Block until the spawned desktop session exits (logout).
+    fn wait_session_exit(&mut self) -> Result<(), String>;
+    /// Stop `poly-foreign-bridged` after a foreign session exits.
+    fn stop_bridge(&mut self) -> Result<(), String>;
+    /// Reacquire DRM master (`DRM_IOCTL_SET_MASTER`) so `poly-greeter` regains
+    /// the screen on logout.
+    fn acquire_drm_master(&mut self) -> Result<(), String>;
+    /// Reacquire exclusive evdev grabs (`EVIOCGRAB(1)`).
+    fn regrab_input(&mut self) -> Result<(), String>;
+}
+
+/// Summary of one completed [`execute_session_handoff`] cycle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandoffReport {
+    pub desktop_id: String,
+    pub foreign_session: bool,
+    pub bridge_started: bool,
+    pub drm_reacquired: bool,
+    pub input_regrabbed: bool,
+}
+
+/// Execute the full `poly-greeter` handoff sequence:
+///
+/// 1. Drop DRM master and ungrab input devices.
+/// 2. Spawn the target desktop session (`LaunchSpec`).
+/// 3. For foreign sessions (`gnome`, `plasma`, ...), start
+///    `poly-foreign-bridged` beside it so Windows/macOS windows, notifications,
+///    and tray icons follow the user.
+/// 4. Wait for the session to exit (logout), stopping the bridge if started.
+/// 5. Reacquire DRM master and regrab input so `poly-greeter` returns cleanly
+///    without rebooting.
+pub fn execute_session_handoff(
+    outcome: &LaunchOutcome,
+    hooks: &mut dyn SessionHandoffHooks,
+) -> Result<HandoffReport, GreeterError> {
+    let desktop_id = outcome.launch_spec.desktop_id.clone();
+    let foreign_session = desktop_id != POLY_SESSION_ID;
+
+    hooks.drop_drm_master().map_err(GreeterError::Io)?;
+    if let Err(err) = hooks.ungrab_input() {
+        let _ = hooks.acquire_drm_master();
+        return Err(GreeterError::Io(err));
+    }
+
+    let spawn_res = hooks.spawn_session(&outcome.launch_spec);
+    if let Err(err) = spawn_res {
+        let _ = hooks.acquire_drm_master();
+        let _ = hooks.regrab_input();
+        return Err(GreeterError::Io(err));
+    }
+
+    let mut bridge_started = false;
+    if foreign_session {
+        if let Err(err) = hooks.spawn_bridge(&desktop_id, &outcome.home) {
+            let _ = hooks.wait_session_exit();
+            let _ = hooks.acquire_drm_master();
+            let _ = hooks.regrab_input();
+            return Err(GreeterError::Io(err));
+        }
+        bridge_started = true;
+    }
+
+    let wait_res = hooks.wait_session_exit();
+    if bridge_started {
+        let _ = hooks.stop_bridge();
+    }
+
+    let acquire_res = hooks.acquire_drm_master();
+    let regrab_res = hooks.regrab_input();
+
+    wait_res.map_err(GreeterError::Io)?;
+    acquire_res.map_err(GreeterError::Io)?;
+    regrab_res.map_err(GreeterError::Io)?;
+
+    Ok(HandoffReport { desktop_id, foreign_session, bridge_started, drm_reacquired: true, input_regrabbed: true })
 }
 
 /// In-memory [`GreeterBackend`] for deterministic host unit tests.

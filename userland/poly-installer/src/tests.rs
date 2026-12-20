@@ -125,3 +125,94 @@ fn wizard_ui_draws_and_completes_all_six_steps() {
     assert_eq!(app.progress_pct, 100);
     assert!(!app.log.is_empty());
 }
+
+#[test]
+fn six_step_installer_dry_run_produces_complete_target_filesystem_plan() {
+    use poly_installer::{InstallerWizard, validate_gpt, verify_sha512_crypt};
+
+    let disk = BlockDeviceInfo {
+        path: String::from("/dev/nvme0n1"),
+        model: String::from("Poly NVMe DryRun"),
+        size_bytes: 32 * 1024 * 1024 * 1024,
+        sector_size: 512,
+        removable: false,
+        is_install_medium: false,
+    };
+    let mut wizard = InstallerWizard::with_devices(vec![disk]);
+
+    // Step 1: Language & keyboard
+    wizard.set_locale("de_CH.UTF-8").unwrap();
+    wizard.set_keyboard("de-ch").unwrap();
+    wizard.timezone = String::from("Europe/Zurich");
+    wizard.next().unwrap();
+
+    // Step 2: Disk
+    wizard.select_disk(0).unwrap();
+    wizard.wipe_confirmed = true;
+    wizard.next().unwrap();
+
+    // Step 3: User & password
+    wizard.user.username = String::from("marc");
+    wizard.user.full_name = String::from("Marc Blattmann");
+    wizard.user.password = String::from("StrongPass#2026");
+    wizard.user.password_confirm = String::from("StrongPass#2026");
+    wizard.user.hostname = String::from("poly-workstation");
+    wizard.next().unwrap();
+
+    // Step 4: Desktop (keep Poly default, install GNOME & KDE Plasma side-by-side)
+    wizard.toggle_desktop(DesktopChoice::Gnome);
+    wizard.toggle_desktop(DesktopChoice::Plasma);
+    wizard.set_primary_desktop(DesktopChoice::Plasma);
+    wizard.next().unwrap();
+
+    // Step 5: Browser
+    wizard.browser = BrowserChoice::Firefox;
+    wizard.next().unwrap();
+    assert_eq!(wizard.step, InstallerStep::Finish);
+
+    // Step 6: Execute dry-run plan against MemoryBackend + populate wayland-sessions
+    let plan = InstallPlan::from_wizard_default(&wizard, "PolyDryRunSalt01").unwrap();
+    let mut backend = MemoryBackend::new(plan.gpt.total_bytes);
+    let mut events = Vec::new();
+    let report = InstallRunner::execute(&plan, &mut backend, |e| events.push(e.clone())).unwrap();
+    crate::ensure_wayland_session_entries(&plan, &mut backend).unwrap();
+
+    // GPT + ESP + ext4 verified
+    let parsed_gpt =
+        validate_gpt(&backend.disk, plan.gpt.total_bytes, 512).expect("valid protective MBR + primary/backup GPT");
+    assert_eq!(parsed_gpt.partitions.len(), 2);
+    assert_eq!(backend.formats.len(), 2);
+    assert_eq!(backend.formats[0].kind, "fat32");
+    assert_eq!(backend.formats[0].label, "POLY_EFI");
+    assert_eq!(backend.formats[1].kind, "ext4");
+    assert_eq!(backend.formats[1].label, "POLY_ROOT");
+
+    // Chosen default desktop + user shadow + fstab + mimeapps
+    assert!(backend.read_text("/etc/poly/session.conf").unwrap().contains("default-session=plasma"));
+    assert!(backend.read_text("/var/lib/poly/users/marc.conf").unwrap().contains("last-session=plasma"));
+    let fstab = backend.read_text("/etc/fstab").unwrap();
+    assert!(fstab.contains("/boot/efi"));
+    assert!(fstab.contains("vfat"));
+    assert!(fstab.contains("ext4"));
+
+    let shadow = backend.read_text("/etc/shadow").unwrap();
+    let marc_hash = shadow
+        .lines()
+        .find_map(|l| l.strip_prefix("marc:"))
+        .and_then(|rest| rest.split(':').next())
+        .expect("marc shadow entry");
+    assert!(marc_hash.starts_with("$6$"));
+    assert!(verify_sha512_crypt(b"StrongPass#2026", marc_hash));
+    assert!(!verify_sha512_crypt(b"wrong-password", marc_hash));
+
+    assert!(backend.read_text("/etc/xdg/mimeapps.list").unwrap().contains("firefox"));
+
+    // /usr/share/wayland-sessions entries present for Poly, GNOME, and Plasma
+    assert!(backend.read_text("/usr/share/wayland-sessions/poly.desktop").unwrap().contains("DesktopNames=Poly"));
+    assert!(backend.read_text("/usr/share/wayland-sessions/gnome.desktop").unwrap().contains("DesktopNames=GNOME"));
+    assert!(backend.read_text("/usr/share/wayland-sessions/plasma.desktop").unwrap().contains("DesktopNames=KDE"));
+
+    assert!(report.reboot_ready);
+    assert!(backend.synced);
+    assert!(events.iter().any(|e| e.progress_pct == 100));
+}
