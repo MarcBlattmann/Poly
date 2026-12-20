@@ -1,0 +1,16 @@
+[package]
+name = "poly-greeter"
+description = "Poly's login screen and desktop session supervisor (Phase 12): loads /etc/passwd, /etc/shadow, /etc/poly/session.conf, and /usr/share/wayland-sessions/*.desktop, handles one-shot quick-switch handoff tokens, syncs shared user prefs, and builds LaunchSpec for Poly Desktop, GNOME, or KDE Plasma."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+poly-installer.workspace = true
+poly-session.workspace = true
+
+[lints]
+workspace = true
