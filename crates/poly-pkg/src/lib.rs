@@ -23,6 +23,9 @@
 //! - [`windows`]: Windows programs and installers (ADR 0230): what a
 //!   `.exe` says about itself, the shortcuts and `Uninstall` keys an installer
 //!   leaves, the launcher entries made from them;
+//! - [`macos`]: macOS `.pkg` and `.dmg` packages backed by `poly-mac-pkg`:
+//!   inspection, XDG desktop entry generation, install into `/Applications`,
+//!   and receipt-backed uninstall;
 //! - [`installer`]: the installer's model: what its window says and which
 //!   command comes next.
 //!
@@ -45,6 +48,7 @@ pub mod deb;
 pub mod dpkgdb;
 pub mod format;
 pub mod installer;
+pub mod macos;
 pub mod remove;
 pub mod tar;
 pub mod windows;

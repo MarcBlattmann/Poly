@@ -23,6 +23,7 @@ use crate::appimage::Image;
 use crate::apt::{self, Progress};
 use crate::deb::{self, Info};
 use crate::format::{self, Format};
+use crate::macos::MacPackageInfo;
 use crate::windows::msi::MsiInfo;
 use crate::windows::program::Program;
 use alloc::string::{String, ToString};
@@ -88,6 +89,8 @@ pub enum Task {
     Windows,
     /// Install a Windows Installer package (`.msi`).
     Msi,
+    /// Install a macOS package (`.pkg`) or disk image (`.dmg`).
+    Mac,
 }
 
 /// Where the installer is.
@@ -138,6 +141,9 @@ pub enum Removal {
     /// A Windows Installer package (`.msi`) unpacked by Poly's installer: its
     /// manifest slug, metadata, and installed size in bytes.
     Msi { slug: String, publisher: String, version: String, size: u64 },
+    /// A macOS `.pkg` or `.dmg` app installed into `/Applications` with a
+    /// `poly-mac-pkg` receipt.
+    Mac { package_id: String, kind: crate::macos::MacKind, version: String, size: u64 },
 }
 
 /// What the program found out about an app to uninstall.
@@ -170,6 +176,8 @@ pub struct Installer {
     pub program: Option<Program>,
     /// For a Windows Installer package (`.msi`): what was read from it.
     pub msi: Option<MsiInfo>,
+    /// For a macOS package (`.pkg` or `.dmg`): what was read from it.
+    pub mac: Option<MacPackageInfo>,
     /// While a Windows program runs: `Some(n)` once it has ended and `n`
     /// programs it started still run.
     pub waiting: Option<usize>,
@@ -215,6 +223,7 @@ impl Installer {
             image: None,
             program: None,
             msi: None,
+            mac: None,
             waiting: None,
             package: None,
             installed: None,
@@ -304,6 +313,20 @@ impl Installer {
         it
     }
 
+    /// The window for the macOS `.pkg` or `.dmg` at `path`: what was read
+    /// from its `Info.plist` / metadata, or why it cannot be installed.
+    pub fn for_mac(path: &str, mac: Result<MacPackageInfo, crate::Error>) -> Installer {
+        let mut it = Installer::new(path, Err("nothing to read"), None);
+        it.task = Task::Mac;
+        it.phase = Phase::Ready;
+        it.have_lists = true;
+        match mac {
+            Ok(mac) => it.mac = Some(mac),
+            Err(e) => it.phase = Phase::Refused(e.describe().to_string()),
+        }
+        it
+    }
+
     /// Whether the Windows program installs something (**Install**), not
     /// just runs (**Run**).
     pub fn windows_installer(&self) -> bool {
@@ -365,6 +388,9 @@ impl Installer {
         if let Some(msi) = &self.msi {
             return &msi.name;
         }
+        if let Some(mac) = &self.mac {
+            return &mac.name;
+        }
         self.package.as_ref().map_or_else(|| file_name(&self.path), |p| p.name.as_str())
     }
 
@@ -375,6 +401,9 @@ impl Installer {
         }
         if let Some(m) = &self.msi {
             return if !m.summary.is_empty() && m.summary != m.name { &m.summary } else { &m.manufacturer };
+        }
+        if let Some(mac) = &self.mac {
+            return &mac.summary;
         }
         match &self.image {
             Some(image) => image.summary.as_str(),
@@ -427,6 +456,19 @@ impl Installer {
             out.push(("Kind", m.kind()));
             return out;
         }
+        if let Some(mac) = &self.mac {
+            let mut out = Vec::new();
+            if !mac.version.is_empty() {
+                out.push(("Version", mac.version.clone()));
+            }
+            let size = if mac.installed_size > 0 { mac.installed_size } else { mac.size };
+            out.push(("Size", deb::human_kib(size.div_ceil(1024))));
+            if !mac.bundle_id.is_empty() {
+                out.push(("Bundle ID", mac.bundle_id.clone()));
+            }
+            out.push(("Kind", mac.kind_label().to_string()));
+            return out;
+        }
         if let Some(Removal::Windows { publisher, version, .. }) = &self.removal {
             let mut out = Vec::new();
             if !version.is_empty() {
@@ -450,6 +492,20 @@ impl Installer {
                 out.push(("Publisher", publisher.clone()));
             }
             out.push(("Kind", "Windows app (MSI)".to_string()));
+            return out;
+        }
+        if let Some(Removal::Mac { package_id, kind, version, size }) = &self.removal {
+            let mut out = Vec::new();
+            if !version.is_empty() {
+                out.push(("Version", version.clone()));
+            }
+            if *size > 0 {
+                out.push(("Size", deb::human_kib(size.div_ceil(1024))));
+            }
+            if !package_id.is_empty() {
+                out.push(("Bundle ID", package_id.clone()));
+            }
+            out.push(("Kind", kind.installed_label().to_string()));
             return out;
         }
         if let Some(Removal::Image { size, .. }) = &self.removal {
@@ -498,6 +554,10 @@ impl Installer {
                 "Install unpacks this Windows Installer package into C: and adds its apps to the launcher and to Applications."
                     .to_string()
             }
+            Phase::Ready if self.mac.is_some() => {
+                "Install copies this macOS app into /Applications and adds it to the launcher and to Applications."
+                    .to_string()
+            }
             Phase::Ready => {
                 "Installing adds the app and what it needs from Debian's archive to this computer.".to_string()
             }
@@ -538,6 +598,9 @@ impl Installer {
                 Some(Removal::Msi { .. }) => alloc::format!(
                     "Uninstalling removes {app} and the files its Windows Installer package installed. Your own files stay."
                 ),
+                Some(Removal::Mac { .. }) => alloc::format!(
+                    "Uninstalling removes {app} from /Applications and deletes its receipt and launcher entry. Your own files stay."
+                ),
                 Some(Removal::Image { .. }) => alloc::format!(
                     "Uninstalling removes {app} and its files from your user folder. Your own files stay."
                 ),
@@ -576,7 +639,7 @@ impl Installer {
             Phase::Ready if self.image.is_some() => {
                 alloc::vec![("Cancel", Action::Close), ("Run", Action::Run), ("Install", Action::Install)]
             }
-            Phase::Ready if self.windows_installer() || self.msi.is_some() => {
+            Phase::Ready if self.windows_installer() || self.msi.is_some() || self.mac.is_some() => {
                 alloc::vec![("Cancel", Action::Close), ("Install", Action::Install)]
             }
             Phase::Ready if self.program.is_some() => alloc::vec![("Cancel", Action::Close), ("Run", Action::Run)],
@@ -615,7 +678,9 @@ impl Installer {
     /// The step after `done` (`None`: the first), if one is left.
     fn next_step(&self, done: Option<Step>) -> Option<Step> {
         let all: Vec<(Step, bool)> = match &self.removal {
-            None if self.image.is_some() || self.msi.is_some() => alloc::vec![(Step::Place, true)],
+            None if self.image.is_some() || self.msi.is_some() || self.mac.is_some() => {
+                alloc::vec![(Step::Place, true)]
+            }
             None if self.program.is_some() => alloc::vec![(Step::Program, self.windows_installer())],
             None => alloc::vec![
                 (Step::Configure, self.unconfigured > 0),
@@ -623,7 +688,9 @@ impl Installer {
                 (Step::Install, true)
             ],
             Some(Removal::Package) => alloc::vec![(Step::Remove, true), (Step::Autoremove, true)],
-            Some(Removal::Image { .. } | Removal::Msi { .. }) => alloc::vec![(Step::Delete, true)],
+            Some(Removal::Image { .. } | Removal::Msi { .. } | Removal::Mac { .. }) => {
+                alloc::vec![(Step::Delete, true)]
+            }
             Some(Removal::Windows { .. }) => alloc::vec![(Step::Program, true)],
         };
         let from = done.map_or(0, |d| all.iter().position(|(s, _)| *s == d).map_or(all.len(), |i| i + 1));
@@ -644,8 +711,12 @@ impl Installer {
         let known = self.package.is_some()
             || self.image.is_some()
             || self.msi.is_some()
+            || self.mac.is_some()
             || self.windows_installer()
-            || matches!(self.removal, Some(Removal::Image { .. } | Removal::Windows { .. } | Removal::Msi { .. }));
+            || matches!(
+                self.removal,
+                Some(Removal::Image { .. } | Removal::Windows { .. } | Removal::Msi { .. } | Removal::Mac { .. })
+            );
         if self.phase != Phase::Ready || !known {
             return None;
         }
@@ -760,7 +831,8 @@ impl Installer {
                     .package
                     .as_ref()
                     .map(|p| p.version.clone())
-                    .or_else(|| self.msi.as_ref().filter(|m| !m.version.is_empty()).map(|m| m.version.clone()));
+                    .or_else(|| self.msi.as_ref().filter(|m| !m.version.is_empty()).map(|m| m.version.clone()))
+                    .or_else(|| self.mac.as_ref().filter(|m| !m.version.is_empty()).map(|m| m.version.clone()));
                 self.percent = Some(100);
                 self.phase = Phase::Done;
                 None
@@ -1463,6 +1535,75 @@ Description: scientific calculator\n A GTK 3 calculator.\n";
                 ("Size", "440 KB".to_string()),
                 ("Publisher", "Widget Corp".to_string()),
                 ("Kind", "Windows app (MSI)".to_string()),
+            ]
+        );
+        assert_eq!(rem.start(), Some(Vec::new()));
+        assert_eq!(rem.phase, Phase::Working(Step::Delete));
+        assert_eq!(rem.finished(true, |_| Vec::new()), None);
+        assert_eq!(rem.phase, Phase::Done);
+    }
+
+    #[test]
+    fn a_macos_package_installs_and_uninstalls_through_the_model() {
+        let info = MacPackageInfo {
+            kind: crate::macos::MacKind::Dmg,
+            name: "Sketch".into(),
+            version: "3.4.5".into(),
+            bundle_id: "org.poly.sketch".into(),
+            package_id: "org.poly.sketch".into(),
+            bundle_name: "Sketch.app".into(),
+            summary: "Installs Sketch.app into /Applications".into(),
+            size: 120_000,
+            installed_size: 450_000,
+            app_count: 1,
+            executable: Some("Sketch".into()),
+            icon_file: Some("sketch.icns".into()),
+        };
+        let mut it = Installer::for_mac("/home/poly/Downloads/Sketch.dmg", Ok(info));
+        assert_eq!(it.task, Task::Mac);
+        assert_eq!((it.name(), it.summary()), ("Sketch", "Installs Sketch.app into /Applications"));
+        assert_eq!(
+            it.facts(),
+            [
+                ("Version", "3.4.5".to_string()),
+                ("Size", "440 KB".to_string()),
+                ("Bundle ID", "org.poly.sketch".to_string()),
+                ("Kind", "macOS disk image (.dmg)".to_string()),
+            ]
+        );
+        assert_eq!(it.buttons(), [("Cancel", Action::Close), ("Install", Action::Install)]);
+        assert_eq!(it.start(), Some(Vec::new()));
+        assert_eq!(it.phase, Phase::Working(Step::Place));
+        let id = "poly-macos-org-poly-sketch.desktop".to_string();
+        assert_eq!(it.finished(true, |_| alloc::vec![(id.clone(), "Sketch".to_string())]), None);
+        assert_eq!(it.phase, Phase::Done);
+        assert_eq!(it.installed.as_deref(), Some("3.4.5"));
+        assert_eq!(it.buttons(), [("Close", Action::Close), ("Open", Action::Open)]);
+
+        // Refused macOS package.
+        let bad = Installer::for_mac("/tmp/broken.pkg", Err(crate::Error::Corrupt));
+        assert_eq!(bad.phase, Phase::Refused(crate::Error::Corrupt.describe().into()));
+
+        // Uninstall a macOS app.
+        let plan = Plan {
+            app: "Sketch".into(),
+            removal: Removal::Mac {
+                package_id: "org.poly.sketch".into(),
+                kind: crate::macos::MacKind::Dmg,
+                version: "3.4.5".into(),
+                size: 450_000,
+            },
+            package: None,
+            apps: alloc::vec![(id.clone(), "Sketch".to_string())],
+        };
+        let mut rem = Installer::for_removal(&id, Ok(plan));
+        assert_eq!(
+            rem.facts(),
+            [
+                ("Version", "3.4.5".to_string()),
+                ("Size", "440 KB".to_string()),
+                ("Bundle ID", "org.poly.sketch".to_string()),
+                ("Kind", "macOS app (.dmg)".to_string()),
             ]
         );
         assert_eq!(rem.start(), Some(Vec::new()));

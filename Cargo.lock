@@ -730,6 +730,7 @@ version = "0.0.1"
 dependencies = [
  "poly-compress",
  "poly-lnk",
+ "poly-mac-pkg",
  "poly-pe",
  "poly-png",
  "poly-registry",
