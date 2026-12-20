@@ -62,7 +62,7 @@ mod tests;
 
 pub use debug::{CodeView, DebugEntries, DebugEntry};
 pub use exception::{RuntimeFunction, RuntimeFunctions, UnwindCode, UnwindCodes, UnwindInfo, UnwindOp, unwind_flags};
-pub use exports::{Export, ExportNames, ExportTarget, Exports, ForwardTarget, Forwarder};
+pub use exports::{Export, ExportDir, ExportNames, ExportTarget, Exports, ForwardTarget, Forwarder};
 pub use headers::{
     Bits, CoffObject, DataDirectory, Directories, FileHeader, ImageInfo, OptionalHeader, Pe, Protection, SectionHeader,
     SectionTable, StringTable,
