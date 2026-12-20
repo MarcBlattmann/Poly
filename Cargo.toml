@@ -61,6 +61,10 @@ members = [
     "crates/poly-objc",
     "crates/poly-libsystem",
     "crates/poly-cf",
+    "crates/poly-coreservices",
+    "crates/poly-iokit",
+    "crates/poly-mac-security",
+    "crates/poly-sysconfig",
     "crates/poly-mem",
     "crates/poly-ntobj",
     "crates/poly-overlayfs",
@@ -125,7 +129,7 @@ members = [
     "userland/poly-terminal",
     "userland/poly-wl-demo",
 ]
-exclude = ["kernel", "userland/native", "personalities/nt/ntdll", "personalities/xnu/libsystem", "personalities/xnu/corefoundation", "personalities/nt/msvc32", "personalities/nt/win32", "tests/windows/support", "tools/wintrace"]
+exclude = ["kernel", "userland/native", "personalities/nt/ntdll", "personalities/xnu/libsystem", "personalities/xnu/corefoundation", "personalities/xnu/iokit", "personalities/xnu/security", "personalities/xnu/systemconfiguration", "personalities/xnu/coreservices", "personalities/nt/msvc32", "personalities/nt/win32", "tests/windows/support", "tools/wintrace"]
 
 [workspace.package]
 version = "0.0.1"
@@ -188,6 +192,10 @@ poly-macho = { path = "crates/poly-macho" }
 poly-dyld = { path = "crates/poly-dyld" }
 poly-libsystem = { path = "crates/poly-libsystem" }
 poly-cf = { path = "crates/poly-cf" }
+poly-coreservices = { path = "crates/poly-coreservices" }
+poly-iokit = { path = "crates/poly-iokit" }
+poly-mac-security = { path = "crates/poly-mac-security" }
+poly-sysconfig = { path = "crates/poly-sysconfig" }
 poly-mem = { path = "crates/poly-mem" }
 poly-ntobj = { path = "crates/poly-ntobj" }
 poly-overlayfs = { path = "crates/poly-overlayfs" }

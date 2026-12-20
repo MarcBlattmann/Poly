@@ -190,6 +190,10 @@ name = "poly-console"
 version = "0.0.1"
 
 [[package]]
+name = "poly-coreservices"
+version = "0.0.1"
+
+[[package]]
 name = "poly-coverage"
 version = "0.0.1"
 dependencies = [
@@ -350,6 +354,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "poly-iokit"
+version = "0.0.1"
+
+[[package]]
 name = "poly-iphlp"
 version = "0.0.1"
 
@@ -409,6 +417,15 @@ name = "poly-loop"
 version = "0.0.1"
 dependencies = [
  "poly-vfs",
+]
+
+[[package]]
+name = "poly-mac-security"
+version = "0.0.1"
+dependencies = [
+ "poly-crypto",
+ "poly-random",
+ "poly-x509",
 ]
 
 [[package]]
@@ -669,6 +686,10 @@ dependencies = [
  "poly-ldr",
  "poly-pe",
 ]
+
+[[package]]
+name = "poly-sysconfig"
+version = "0.0.1"
 
 [[package]]
 name = "poly-taskschd"

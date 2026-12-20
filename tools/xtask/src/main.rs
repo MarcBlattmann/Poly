@@ -171,6 +171,7 @@ mod libobjc;
 mod libsearch;
 mod libsystem;
 mod linuxchrome;
+mod macfw;
 mod macho;
 mod macho_a64;
 mod macho_specs;
@@ -300,6 +301,10 @@ const COMMANDS: &[&str] = &[
     "libsystem",
     "libobjc",
     "corefoundation",
+    "iokit",
+    "security",
+    "systemconfiguration",
+    "coreservices",
     "ntdll",
     "win32",
     "wow64",
@@ -343,6 +348,10 @@ fn dispatch(args: &[String]) -> Result {
         Some("libsystem") => libsystem::command(rest),
         Some("libobjc") => libobjc::command(rest),
         Some("corefoundation") => corefoundation::command(rest),
+        Some("iokit") => macfw::command(&macfw::IOKIT, rest),
+        Some("security") => macfw::command(&macfw::SECURITY, rest),
+        Some("systemconfiguration") => macfw::command(&macfw::SYSTEMCONFIGURATION, rest),
+        Some("coreservices") => macfw::command(&macfw::CORESERVICES, rest),
         Some("ntdll") => ntdll::command(rest),
         Some("win32") => win32::command(rest),
         Some("wow64") => wow64::command(rest),
@@ -2272,6 +2281,19 @@ fn fmt_checks(plan: &quicklint::Plan) -> Result {
                 .arg(root().join("personalities/xnu/corefoundation/Cargo.toml")),
         )?;
     }
+    for (enabled, spec) in [
+        (plan.iokit, &macfw::IOKIT),
+        (plan.security, &macfw::SECURITY),
+        (plan.systemconfiguration, &macfw::SYSTEMCONFIGURATION),
+        (plan.coreservices, &macfw::CORESERVICES),
+    ] {
+        if enabled {
+            step(
+                &format!("fmt ({})", spec.name),
+                cargo().args(["fmt", "--check", "--manifest-path"]).arg(root().join(spec.crate_dir).join("Cargo.toml")),
+            )?;
+        }
+    }
     if plan.win32 {
         step(
             "fmt (win32)",
@@ -2402,6 +2424,16 @@ fn lint_units(plan: &quicklint::Plan) -> Result {
     // Poly's CoreFoundation, for its Darwin target (ADR 0260).
     if plan.corefoundation {
         corefoundation::lint()?;
+    }
+    for (enabled, spec) in [
+        (plan.iokit, &macfw::IOKIT),
+        (plan.security, &macfw::SECURITY),
+        (plan.systemconfiguration, &macfw::SYSTEMCONFIGURATION),
+        (plan.coreservices, &macfw::CORESERVICES),
+    ] {
+        if enabled {
+            macfw::lint(spec)?;
+        }
     }
     Ok(())
 }
