@@ -161,6 +161,7 @@ impl<T> Locked<T> {
 }
 
 struct Table {
+    #[allow(clippy::vec_box, reason = "iosb and wait_out must keep a stable address while WAIT is pending")]
     waves: Vec<Box<Wave>>,
 }
 

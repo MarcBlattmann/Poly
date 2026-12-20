@@ -27,6 +27,11 @@ pub const IID_IMM_DEVICE_ENUMERATOR: Guid =
 pub const IID_IMM_DEVICE_COLLECTION: Guid =
     guid(0x0BD7_A1BE, 0x7A1A, 0x44DB, [0x83, 0x97, 0xCC, 0x53, 0x92, 0x38, 0x7B, 0x5E]);
 pub const IID_IMM_DEVICE: Guid = guid(0xD666_063F, 0x1587, 0x4E43, [0x81, 0xF1, 0xB9, 0x48, 0xE8, 0x07, 0x36, 0x3F]);
+/// `mmdeviceapi.h`: `IMMEndpoint : IUnknown`.
+pub const IID_IMM_ENDPOINT: Guid = guid(0x1BE0_9788, 0x6894, 0x4089, [0x85, 0x86, 0x9A, 0x2A, 0x6C, 0x26, 0x5A, 0xC5]);
+/// `propsys.h`: `IPropertyStore : IUnknown`.
+pub const IID_IPROPERTY_STORE: Guid =
+    guid(0x886D_8EEB, 0x8CF2, 0x4446, [0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99]);
 pub const IID_IAUDIO_CLIENT: Guid = guid(0x1CB9_AD4C, 0xDBFA, 0x4C32, [0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2]);
 pub const IID_IAUDIO_CLIENT2: Guid =
     guid(0x7267_78CD, 0xF60A, 0x4EDA, [0x82, 0xDE, 0xE4, 0x76, 0x10, 0xCD, 0x78, 0xAA]);
@@ -44,12 +49,15 @@ pub const IID_IAUDIO_SESSION_CONTROL: Guid =
     guid(0xF4B1_A599, 0x7266, 0x4319, [0xA8, 0xCA, 0xE7, 0x0A, 0xCB, 0x11, 0xE8, 0xCD]);
 pub const IID_ISIMPLE_AUDIO_VOLUME: Guid =
     guid(0x87CE_5498, 0x68D6, 0x44E5, [0x92, 0x15, 0x6D, 0xA4, 0x7E, 0xF8, 0x83, 0xD8]);
+/// `audioclient.h`: `IAudioStreamVolume : IUnknown`.
+pub const IID_IAUDIO_STREAM_VOLUME: Guid =
+    guid(0x9301_4887, 0x242D, 0x4068, [0x8A, 0x15, 0xCF, 0x5E, 0x93, 0xB9, 0x0F, 0xE3]);
+pub const GUID_NULL: Guid = guid(0, 0, 0, [0; 8]);
 
 pub const S_OK: Hresult = 0;
 pub const E_POINTER: Hresult = hr(wa::E_POINTER);
 pub const E_INVALIDARG: Hresult = hr(wa::E_INVALIDARG);
 pub const E_NOINTERFACE: Hresult = hr(wa::E_NOINTERFACE);
-pub const E_NOTIMPL: Hresult = hr(wa::E_NOTIMPL);
 pub const E_OUTOFMEMORY: Hresult = hr(wa::E_OUTOFMEMORY);
 
 /// A method table of `N` function pointers.
@@ -152,23 +160,6 @@ pub unsafe fn foreign_release(p: *mut c_void) {
         let f: unsafe extern "system" fn(*mut c_void) -> u32 = core::mem::transmute(*vtbl.add(2));
         f(p);
     }
-}
-
-// ----- methods no sheet specifies (by argument count, `this` included)
-
-pub unsafe extern "system" fn not_impl2(_: *mut c_void, _: usize) -> Hresult {
-    E_NOTIMPL
-}
-pub unsafe extern "system" fn not_impl3(_: *mut c_void, _: usize, _: usize) -> Hresult {
-    E_NOTIMPL
-}
-/// `SetMasterVolume(float, LPCGUID)`: a float and a pointer.
-pub unsafe extern "system" fn not_impl_f32_ptr(_: *mut c_void, _: f32, _: usize) -> Hresult {
-    E_NOTIMPL
-}
-/// `GetBufferSizeLimits(const WAVEFORMATEX*, BOOL, REFERENCE_TIME*, REFERENCE_TIME*)`.
-pub unsafe extern "system" fn not_impl5(_: *mut c_void, _: usize, _: i32, _: usize, _: usize) -> Hresult {
-    E_NOTIMPL
 }
 
 // ----- a lock (Windows SRW lock: the objects are used from any thread)
