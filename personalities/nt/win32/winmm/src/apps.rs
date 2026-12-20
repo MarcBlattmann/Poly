@@ -57,5 +57,3 @@ poly_win32_rt::fail_exports!(
         waveInUnprepareHeader,
     ]
 );
-
-poly_win32_rt::fail_exports!("winmm", value(97), [timeGetDevCaps,]);

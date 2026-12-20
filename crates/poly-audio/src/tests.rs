@@ -463,3 +463,348 @@ mod nt {
         assert_eq!(WAIT & 3, METHOD_NEITHER);
     }
 }
+
+// ----- WASAPI shared-mode engine & MMDevice helpers
+
+mod wasapi {
+    use super::std::vec;
+    use super::std::vec::Vec;
+    use crate::wasapi::*;
+    use crate::{Converter, FULL_SCALE, Format, MAX_CHANNELS, Sample, UNITY};
+
+    fn pcm_wfx(tag: u16, ch: u16, rate: u32, bits: u16) -> Vec<u8> {
+        let block = ch * (bits / 8);
+        let mut b = vec![0u8; WAVEFORMATEX_SIZE];
+        b[0..2].copy_from_slice(&tag.to_le_bytes());
+        b[2..4].copy_from_slice(&ch.to_le_bytes());
+        b[4..8].copy_from_slice(&rate.to_le_bytes());
+        b[8..12].copy_from_slice(&(rate * u32::from(block)).to_le_bytes());
+        b[12..14].copy_from_slice(&block.to_le_bytes());
+        b[14..16].copy_from_slice(&bits.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn extensible_channel_masks_and_validation() {
+        // Mono, stereo, quad, 5.1, 7.1 and mask=0 are accepted.
+        for (ch, mask) in [
+            (1, KSAUDIO_SPEAKER_MONO),
+            (2, KSAUDIO_SPEAKER_STEREO),
+            (4, KSAUDIO_SPEAKER_QUAD),
+            (6, KSAUDIO_SPEAKER_5POINT1),
+            (6, KSAUDIO_SPEAKER_5POINT1_SURROUND),
+            (8, KSAUDIO_SPEAKER_7POINT1_SURROUND),
+            (6, 0),
+        ] {
+            let fmt = encode_extensible(48_000, ch, 32, true, mask);
+            let spec = parse_wave_format(&fmt).unwrap().unwrap();
+            assert_eq!(spec.format.channels, ch as u8);
+            assert_eq!(spec.channel_mask, mask);
+            assert!(spec.extensible);
+        }
+        // Mismatched speaker mask bit count is rejected.
+        let bad_mask = encode_extensible(48_000, 6, 32, true, KSAUDIO_SPEAKER_STEREO);
+        assert_eq!(parse_wave_format(&bad_mask), Ok(None));
+        // 24-bit in 32-bit container (valid_bits = 24) parses cleanly as S32.
+        let mut p24_in_32 = encode_extensible(48_000, 2, 32, false, KSAUDIO_SPEAKER_STEREO);
+        p24_in_32[18..20].copy_from_slice(&24u16.to_le_bytes());
+        let spec = parse_wave_format(&p24_in_32).unwrap().unwrap();
+        assert_eq!((spec.format.sample, spec.valid_bits, spec.block_align), (Sample::S32, 24, 8));
+        // valid_bits > bits_per_sample is E_INVALIDARG.
+        let mut bad_valid = p24_in_32;
+        bad_valid[18..20].copy_from_slice(&40u16.to_le_bytes());
+        assert_eq!(parse_wave_format(&bad_valid), Err(E_INVALIDARG));
+        // cbSize < 22 is E_INVALIDARG.
+        let mut bad_cb = mix_format();
+        bad_cb[16..18].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(parse_wave_format(&bad_cb), Err(E_INVALIDARG));
+        // Unknown subtype GUID returns Ok(None).
+        let mut bad_sub = mix_format();
+        bad_sub[30] ^= 0xFF;
+        assert_eq!(parse_wave_format(&bad_sub), Ok(None));
+        // Short buffer returns E_POINTER.
+        assert_eq!(parse_wave_format(&[0; 8]), Err(E_POINTER));
+    }
+
+    #[test]
+    fn is_format_supported_and_closest_match_negotiation() {
+        let mix = mix_format();
+        assert_eq!(is_shared_format_supported(AUDCLNT_SHAREMODE_SHARED, Some(&mix), true, 48_000, 2), (S_OK, None));
+        assert_eq!(
+            is_shared_format_supported(AUDCLNT_SHAREMODE_SHARED, Some(&pcm_wfx(1, 2, 48_000, 16)), true, 48_000, 2),
+            (S_OK, None)
+        );
+        assert_eq!(
+            is_shared_format_supported(AUDCLNT_SHAREMODE_SHARED, Some(&pcm_wfx(1, 2, 48_000, 24)), true, 48_000, 2),
+            (S_OK, None)
+        );
+        assert_eq!(
+            is_shared_format_supported(AUDCLNT_SHAREMODE_SHARED, Some(&pcm_wfx(1, 2, 48_000, 32)), true, 48_000, 2),
+            (S_OK, None)
+        );
+        // Non-native PCM/Float returns S_FALSE with canonical closest match.
+        let (hr, closest) =
+            is_shared_format_supported(AUDCLNT_SHAREMODE_SHARED, Some(&pcm_wfx(3, 2, 44_100, 32)), true, 48_000, 2);
+        assert_eq!(hr, S_FALSE);
+        assert_eq!(closest, Some(mix));
+        let (hr, closest) = is_shared_format_supported(
+            AUDCLNT_SHAREMODE_SHARED,
+            Some(&encode_extensible(48_000, 6, 32, true, KSAUDIO_SPEAKER_5POINT1)),
+            true,
+            48_000,
+            2,
+        );
+        assert_eq!((hr, closest), (S_FALSE, Some(mix)));
+        // Missing closest pointer for non-native format is E_POINTER.
+        assert_eq!(
+            is_shared_format_supported(AUDCLNT_SHAREMODE_SHARED, Some(&pcm_wfx(1, 1, 44_100, 16)), false, 48_000, 2),
+            (E_POINTER, None)
+        );
+        // Exclusive mode is unsupported.
+        assert_eq!(
+            is_shared_format_supported(AUDCLNT_SHAREMODE_EXCLUSIVE, Some(&mix), true, 48_000, 2),
+            (AUDCLNT_E_UNSUPPORTED_FORMAT, None)
+        );
+        // AUTOCONVERTPCM accepts 5.1 and 44.1 kHz formats.
+        let f51 = encode_extensible(44_100, 6, 32, true, KSAUDIO_SPEAKER_5POINT1);
+        assert!(check_stream_init(0, 0, 0, Some(&f51)).is_err());
+        let spec51 = check_stream_init(0, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, 0, Some(&f51)).unwrap();
+        assert_eq!((spec51.format.channels, spec51.format.rate, spec51.block_align), (6, 44_100, 24));
+        // Buffer size limits.
+        assert_eq!(buffer_size_limits_hns(&mix, true), Ok((MINIMUM_PERIOD_HNS, MAX_BUFFER_DURATION_HNS)));
+    }
+
+    #[test]
+    fn ring_buffer_wrap_silent_flag_u8_and_underruns() {
+        let spec = parse_wave_format(&mix_format()).unwrap().unwrap();
+        let mut eng = WasapiEngine::new(spec, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0);
+        let mut ring = vec![0xAAu8; eng.ring_bytes()];
+        assert_eq!(eng.buffer_size(), 1056);
+        assert_eq!(eng.padding(), 0);
+        assert_eq!(eng.free_frames(), 1056);
+
+        // Ordering & error checks.
+        assert_eq!(eng.release_buffer(10, 0, &[], &mut ring), Err(AUDCLNT_E_OUT_OF_ORDER));
+        assert_eq!(eng.get_buffer(200), Ok(true));
+        assert_eq!(eng.get_buffer(10), Err(AUDCLNT_E_OUT_OF_ORDER));
+        assert_eq!(eng.release_buffer(201, 0, &[], &mut ring), Err(AUDCLNT_E_INVALID_SIZE));
+        assert_eq!(eng.release_buffer(100, AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, &[], &mut ring), Err(E_INVALIDARG));
+        assert_eq!(eng.reset(), Err(AUDCLNT_E_BUFFER_OPERATION_PENDING));
+
+        // Silent release fills zeros and increases padding.
+        assert_eq!(eng.release_buffer(200, AUDCLNT_BUFFERFLAGS_SILENT, &[], &mut ring), Ok(()));
+        assert_eq!(eng.padding(), 200);
+        assert!(ring[..200 * 8].iter().all(|&b| b == 0));
+
+        // Fill remaining buffer with marker pattern.
+        assert_eq!(eng.get_buffer(856), Ok(true));
+        let src = vec![0x42u8; 856 * 8];
+        assert_eq!(eng.release_buffer(856, 0, &src, &mut ring), Ok(()));
+        assert_eq!(eng.padding(), 1056);
+        assert_eq!(eng.get_buffer(1), Err(AUDCLNT_E_BUFFER_TOO_LARGE));
+
+        // Send ahead without changing padding.
+        let mut dst = vec![0u8; 600 * 8];
+        assert_eq!(eng.send_into(600, &ring, &mut dst), 600);
+        assert_eq!(dst[0], 0);
+        assert_eq!(dst[200 * 8], 0x42);
+        assert_eq!((eng.padding(), eng.unsent_frames()), (1056, 456));
+
+        // Event callback gating and start/stop/reset.
+        assert_eq!(eng.start(), Err(AUDCLNT_E_EVENTHANDLE_NOT_SET));
+        assert_eq!(eng.set_event_handle(0x1234), Ok(()));
+        assert!(!eng.should_signal_event());
+        assert_eq!(eng.start(), Ok(()));
+        assert!(eng.should_signal_event());
+        assert_eq!(eng.clock_frequency(), 48_000 * 8);
+        assert_eq!(eng.clock_position_bytes(), 0);
+
+        // Consume first 480 frames -> clock advances monotonically.
+        assert_eq!(eng.consume(480), 480);
+        assert_eq!(eng.clock_position_bytes(), 480 * 8);
+        assert_eq!(eng.device_position_frames(), 480);
+        assert_eq!(eng.padding(), 576);
+
+        // Wrap around the ring end.
+        assert_eq!(eng.get_buffer(400), Ok(true));
+        let wrap_src = vec![0x7Eu8; 400 * 8];
+        assert_eq!(eng.release_buffer(400, 0, &wrap_src, &mut ring), Ok(()));
+        assert_eq!(eng.padding(), 976);
+        let mut dst2 = vec![0u8; 1000 * 8];
+        assert_eq!(eng.send_into(1000, &ring, &mut dst2), 856);
+        assert_eq!(dst2[0], 0x42);
+        assert_eq!(dst2[456 * 8], 0x7E);
+
+        // Drain past queued -> counts silence and underrun.
+        assert_eq!(eng.consume(1200), 976);
+        assert_eq!(eng.padding(), 0);
+        assert_eq!(eng.underruns(), 1);
+        assert_eq!(eng.silence_frames(), 224);
+        assert_eq!(eng.clock_position_bytes(), 1456 * 8);
+
+        // Stop freezes; reset zeroes clock & padding while keeping underrun history.
+        assert_eq!(eng.stop(), S_OK);
+        assert_eq!(eng.stop(), S_FALSE);
+        assert!(!eng.should_signal_event());
+        assert_eq!(eng.reset(), Ok(()));
+        assert_eq!((eng.padding(), eng.clock_position_bytes(), eng.underruns()), (0, 0, 1));
+
+        // Unsigned 8-bit PCM silence must be 0x80, not 0x00.
+        let u8_spec = parse_wave_format(&pcm_wfx(WAVE_FORMAT_PCM, 1, 48_000, 8)).unwrap().unwrap();
+        let mut u8_eng = WasapiEngine::new(u8_spec, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, 0);
+        let mut u8_ring = vec![0u8; u8_eng.ring_bytes()];
+        assert_eq!(u8_eng.get_buffer(16), Ok(true));
+        assert_eq!(u8_eng.release_buffer(16, AUDCLNT_BUFFERFLAGS_SILENT, &[], &mut u8_ring), Ok(()));
+        assert!(u8_ring[..16].iter().all(|&b| b == 0x80));
+        let mut u8_sil = [0u8; 8];
+        assert_eq!(u8_eng.fill_silence_bytes(&mut u8_sil), 8);
+        assert!(u8_sil.iter().all(|&b| b == 0x80));
+    }
+
+    #[test]
+    fn volume_mute_and_convert_and_scale() {
+        let mut vol = StreamVolume::new(2);
+        assert_eq!(vol.channel_count(), 2);
+        assert_eq!(vol.master_volume(), 1.0);
+        assert!(!vol.mute());
+        assert_eq!(vol.set_master_volume(-0.1), Err(E_INVALIDARG));
+        assert_eq!(vol.set_master_volume(1.1), Err(E_INVALIDARG));
+        assert_eq!(vol.set_master_volume(f32::NAN), Err(E_INVALIDARG));
+        assert_eq!(vol.set_channel_volume(2, 0.5), Err(E_INVALIDARG));
+
+        vol.set_master_volume(0.5).unwrap();
+        vol.set_all_volumes(&[1.0, 0.5]).unwrap();
+        let gains = vol.effective_gains();
+        assert_eq!(gains[0], UNITY / 2);
+        assert_eq!(gains[1], UNITY / 4);
+        assert_eq!(vol.scale_sample(FULL_SCALE / 2, 0), FULL_SCALE / 4);
+        assert_eq!(vol.scale_sample(FULL_SCALE / 2, 1), FULL_SCALE / 8);
+
+        // Encoding produces MAX_CHANNELS u32 little-endian values.
+        let enc = vol.encode_gains();
+        assert_eq!(enc.len(), MAX_CHANNELS * 4);
+        assert_eq!(u32::from_le_bytes(enc[0..4].try_into().unwrap()), UNITY / 2);
+        assert_eq!(u32::from_le_bytes(enc[4..8].try_into().unwrap()), UNITY / 4);
+
+        // Convert + scale a stereo float32 frame at 48 kHz.
+        let fmt = Format::new(Sample::Float, 2, 48_000);
+        let mut conv = Converter::new(fmt, fmt).unwrap();
+        let mut input = [0u8; 8];
+        input[0..4].copy_from_slice(&0.5f32.to_le_bytes());
+        input[4..8].copy_from_slice(&(-0.5f32).to_le_bytes());
+        let mut acc = [0i32; 2];
+        assert_eq!(convert_and_scale(&mut conv, &input, &mut acc, &vol), (1, 1));
+        assert_eq!(acc[0], FULL_SCALE / 4);
+        assert_eq!(acc[1], -FULL_SCALE / 8);
+
+        // Mute zeroes all effective gains while keeping master/channel levels.
+        vol.set_mute(true);
+        assert_eq!(vol.effective_gains(), [0; MAX_CHANNELS]);
+        assert_eq!(vol.master_volume(), 0.5);
+        let mut out = [0.0f32; 2];
+        vol.all_volumes(&mut out).unwrap();
+        assert_eq!(out, [1.0, 0.5]);
+    }
+
+    #[test]
+    fn endpoint_property_store_metadata() {
+        assert_eq!(PROPERTY_KEYS.len(), 6);
+        assert_eq!(property_at(0), Some(PKEY_DEVICE_FRIENDLY_NAME));
+        assert_eq!(property_at(6), None);
+        assert_eq!(property_value(&PKEY_DEVICE_FRIENDLY_NAME), Some(EndpointProperty::WideString(FRIENDLY_NAME)));
+        assert_eq!(
+            property_value(&PKEY_DEVICE_INTERFACE_FRIENDLY_NAME),
+            Some(EndpointProperty::WideString(INTERFACE_FRIENDLY_NAME))
+        );
+        assert_eq!(property_value(&PKEY_DEVICE_DESC), Some(EndpointProperty::WideString(DEVICE_DESC)));
+        assert_eq!(property_value(&PKEY_AUDIO_ENGINE_DEVICE_FORMAT), Some(EndpointProperty::MixFormat));
+        assert_eq!(property_value(&PKEY_AUDIO_ENGINE_OEM_FORMAT), Some(EndpointProperty::MixFormat));
+        assert_eq!(property_value(&PKEY_AUDIO_ENDPOINT_FORM_FACTOR), Some(EndpointProperty::U32(FORM_FACTOR_SPEAKERS)));
+    }
+}
+
+// ----- winmm timeGetDevCaps & waveOut lifecycle
+
+mod waveout {
+    use crate::UNITY;
+    use crate::wasapi::KSAUDIO_SPEAKER_STEREO;
+    use crate::wasapi::encode_extensible;
+    use crate::waveout::*;
+
+    #[test]
+    fn time_dev_caps_validates_size() {
+        assert_eq!(time_dev_caps(0), Err(TIMERR_NOCANDO));
+        assert_eq!(time_dev_caps(TIMECAPS_SIZE - 1), Err(TIMERR_NOCANDO));
+        assert_eq!(
+            time_dev_caps(TIMECAPS_SIZE),
+            Ok(TimeCaps { period_min: TIME_PERIOD_MIN_MS, period_max: TIME_PERIOD_MAX_MS })
+        );
+    }
+
+    #[test]
+    fn waveout_lifecycle_open_prepare_write_position_reset_close() {
+        let mut s = WaveOutSession::<4>::new();
+        assert!(!s.is_open());
+        assert_eq!(s.close(), MMSYSERR_INVALHANDLE);
+
+        // Open with 48 kHz stereo PCM16 (4 bytes/frame).
+        let fmt = encode_extensible(48_000, 2, 16, false, KSAUDIO_SPEAKER_STEREO);
+        let spec = s.open(&fmt).unwrap();
+        assert_eq!(spec.block_align, 4);
+        assert!(s.is_open());
+
+        // Prepare / Write ordering.
+        assert_eq!(s.write(1, 400, 0), Err(WAVERR_UNPREPARED));
+        let f1 = s.prepare_header(0).unwrap();
+        assert_eq!(f1, WHDR_PREPARED);
+        let f1 = s.write(1, 400, f1).unwrap();
+        assert_eq!(f1, WHDR_PREPARED | WHDR_INQUEUE);
+        assert_eq!(s.write(1, 400, f1), Err(WAVERR_STILLPLAYING));
+        assert_eq!(s.unprepare_header(f1), Err(WAVERR_STILLPLAYING));
+        assert_eq!(s.close(), WAVERR_STILLPLAYING);
+
+        let f2 = s.prepare_header(0).unwrap();
+        let _f2 = s.write(2, 800, f2).unwrap();
+        assert_eq!(s.queued_count(), 2);
+
+        // Advance half of first header: nothing done yet, position updates.
+        let mut done = [0usize; 4];
+        assert_eq!(s.advance(50, &mut done), 0);
+        assert_eq!(s.get_position(TIME_SAMPLES), Ok((TIME_SAMPLES, 50)));
+        assert_eq!(s.get_position(TIME_BYTES), Ok((TIME_BYTES, 200)));
+        // Unknown time format falls back to TIME_BYTES.
+        assert_eq!(s.get_position(0x99), Ok((TIME_BYTES, 200)));
+
+        // Pause freezes position.
+        assert_eq!(s.pause(), MMSYSERR_NOERROR);
+        assert_eq!(s.advance(100, &mut done), 0);
+        assert_eq!(s.get_position(TIME_BYTES), Ok((TIME_BYTES, 200)));
+        assert_eq!(s.restart(), MMSYSERR_NOERROR);
+
+        // Finish first header.
+        assert_eq!(s.advance(50, &mut done), 1);
+        assert_eq!(done[0], 1);
+        assert_eq!(s.get_position(TIME_SAMPLES), Ok((TIME_SAMPLES, 100)));
+        assert_eq!(s.queued_count(), 1);
+
+        // Volume packing and gains.
+        assert_eq!(s.get_volume(), 0xFFFF_FFFF);
+        assert_eq!(s.gains(), (UNITY, UNITY));
+        s.set_volume(0x8000_0000);
+        let (l, r) = s.gains();
+        assert_eq!(l, 0);
+        assert!((r as i32 - (UNITY / 2) as i32).abs() <= 1);
+
+        // Reset returns remaining queued header and zeroes position.
+        let mut returned = [0usize; 4];
+        assert_eq!(s.reset(&mut returned), Ok(1));
+        assert_eq!(returned[0], 2);
+        assert_eq!(s.get_position(TIME_BYTES), Ok((TIME_BYTES, 0)));
+        assert_eq!(s.queued_count(), 0);
+
+        // Unprepare and close cleanly.
+        assert_eq!(s.unprepare_header(WHDR_PREPARED | WHDR_DONE), Ok(WHDR_DONE));
+        assert_eq!(s.close(), MMSYSERR_NOERROR);
+        assert!(!s.is_open());
+    }
+}

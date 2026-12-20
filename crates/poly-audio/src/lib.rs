@@ -29,6 +29,8 @@ pub mod convert;
 pub mod nt;
 pub mod sample;
 pub mod server;
+pub mod wasapi;
+pub mod waveout;
 
 pub use convert::Converter;
 pub use sample::Sample;

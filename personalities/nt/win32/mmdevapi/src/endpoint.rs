@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, Ordering};
+use poly_audio::wasapi as pwa;
 use poly_com::guid::Guid;
 use poly_kernelbase::wasapi::{self as wa, IdKind};
 
@@ -186,14 +187,215 @@ unsafe extern "system" fn collection_item(p: *mut c_void, i: u32, out: *mut *mut
 
 const DEVICE_IIDS: &[Guid] = &[IID_IUNKNOWN, IID_IMM_DEVICE];
 static DEVICE_VTBL: Vtbl<7> = Vtbl([
-    query::<()> as *const c_void,
+    device_query as *const c_void,
     add_ref::<()> as *const c_void,
     release::<()> as *const c_void,
     device_activate as *const c_void,
-    not_impl3 as *const c_void,
+    device_open_property_store as *const c_void,
     device_get_id as *const c_void,
     device_get_state as *const c_void,
 ]);
+
+/// `IMMEndpoint` tear-off on `IMMDevice` (slot 3 `GetDataFlow(EDataFlow*)`).
+struct EndpointTearOff {
+    device: *mut c_void,
+}
+
+impl Drop for EndpointTearOff {
+    fn drop(&mut self) {
+        // SAFETY: the reference on the parent device held by this tear-off.
+        unsafe { release::<()>(self.device) };
+    }
+}
+
+const ENDPOINT_IIDS: &[Guid] = &[IID_IMM_ENDPOINT];
+static ENDPOINT_VTBL: Vtbl<4> = Vtbl([
+    endpoint_query as *const c_void,
+    add_ref::<EndpointTearOff> as *const c_void,
+    release::<EndpointTearOff> as *const c_void,
+    endpoint_get_data_flow as *const c_void,
+]);
+
+unsafe extern "system" fn device_query(p: *mut c_void, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
+    // SAFETY: the caller's pointers; `p` is our device object.
+    unsafe {
+        if !out.is_null() && !iid.is_null() && iid.read_unaligned() == IID_IMM_ENDPOINT {
+            add_ref::<()>(p);
+            *out = new_object(&ENDPOINT_VTBL, ENDPOINT_IIDS, EndpointTearOff { device: p });
+            return S_OK;
+        }
+        query::<()>(p, iid, out)
+    }
+}
+
+unsafe extern "system" fn endpoint_query(p: *mut c_void, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
+    // SAFETY: the caller's pointers; `p` is our tear-off.
+    unsafe {
+        if !out.is_null() && !iid.is_null() && iid.read_unaligned() == IID_IMM_ENDPOINT {
+            return query::<EndpointTearOff>(p, iid, out);
+        }
+        device_query(data::<EndpointTearOff>(p).device, iid, out)
+    }
+}
+
+unsafe extern "system" fn endpoint_get_data_flow(_: *mut c_void, flow: *mut u32) -> Hresult {
+    if flow.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: the caller's out parameter.
+    unsafe { *flow = pwa::E_RENDER };
+    S_OK
+}
+
+// ----- the endpoint property store (`IPropertyStore`, read-only)
+
+const VT_EMPTY: u16 = 0;
+const VT_UI4: u16 = 19;
+const VT_LPWSTR: u16 = 31;
+const VT_BLOB: u16 = 65;
+
+/// `BLOB` (`wtypes.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Blob {
+    cb_size: u32,
+    data: *mut u8,
+}
+
+#[repr(C)]
+union PropVariantData {
+    ul_val: u32,
+    pwsz_val: *mut u16,
+    blob: Blob,
+    raw: [usize; 2],
+}
+
+/// `PROPVARIANT` (`propidlbase.h`): 24 bytes on x64, 16 bytes on x86.
+#[repr(C)]
+pub struct PropVariant {
+    vt: u16,
+    reserved1: u16,
+    reserved2: u16,
+    reserved3: u16,
+    data: PropVariantData,
+}
+
+const PROPERTY_STORE_IIDS: &[Guid] = &[IID_IUNKNOWN, IID_IPROPERTY_STORE];
+static PROPERTY_STORE_VTBL: Vtbl<8> = Vtbl([
+    query::<()> as *const c_void,
+    add_ref::<()> as *const c_void,
+    release::<()> as *const c_void,
+    prop_get_count as *const c_void,
+    prop_get_at as *const c_void,
+    prop_get_value as *const c_void,
+    prop_read_only_set as *const c_void,
+    prop_read_only_commit as *const c_void,
+]);
+
+unsafe extern "system" fn device_open_property_store(_: *mut c_void, access: u32, out: *mut *mut c_void) -> Hresult {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: the caller's out parameter.
+    unsafe { *out = core::ptr::null_mut() };
+    match access {
+        pwa::STGM_READ => {
+            // SAFETY: a fresh object of ours.
+            unsafe {
+                hand_out::<()>(new_object(&PROPERTY_STORE_VTBL, PROPERTY_STORE_IIDS, ()), &IID_IPROPERTY_STORE, out)
+            }
+        }
+        pwa::STGM_WRITE | pwa::STGM_READWRITE => hr(pwa::E_ACCESSDENIED),
+        _ => E_INVALIDARG,
+    }
+}
+
+unsafe extern "system" fn prop_get_count(_: *mut c_void, out: *mut u32) -> Hresult {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: the caller's out parameter.
+    unsafe { *out = pwa::PROPERTY_KEYS.len() as u32 };
+    S_OK
+}
+
+unsafe extern "system" fn prop_get_at(_: *mut c_void, index: u32, out: *mut pwa::PropertyKey) -> Hresult {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let Some(key) = pwa::property_at(index) else { return E_INVALIDARG };
+    // SAFETY: the caller's out parameter.
+    unsafe { out.write_unaligned(key) };
+    S_OK
+}
+
+/// Allocate a NUL-terminated UTF-16 copy in COM task memory.
+pub(crate) fn alloc_wide(s: &str) -> *mut u16 {
+    let wide: Vec<u16> = s.encode_utf16().chain(core::iter::once(0)).collect();
+    // SAFETY: a fresh CoTaskMem block filled with `wide`.
+    unsafe {
+        let p = CoTaskMemAlloc(wide.len() * 2).cast::<u16>();
+        if !p.is_null() {
+            core::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+        }
+        p
+    }
+}
+
+unsafe extern "system" fn prop_get_value(
+    _: *mut c_void,
+    key: *const pwa::PropertyKey,
+    out: *mut PropVariant,
+) -> Hresult {
+    if key.is_null() || out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: the caller's pointers.
+    unsafe {
+        out.write_unaligned(PropVariant {
+            vt: VT_EMPTY,
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+            data: PropVariantData { raw: [0; 2] },
+        });
+        let k = key.read_unaligned();
+        match pwa::property_value(&k) {
+            Some(pwa::EndpointProperty::WideString(s)) => {
+                let p = alloc_wide(s);
+                if p.is_null() {
+                    return E_OUTOFMEMORY;
+                }
+                (*out).vt = VT_LPWSTR;
+                (*out).data.pwsz_val = p;
+            }
+            Some(pwa::EndpointProperty::U32(v)) => {
+                (*out).vt = VT_UI4;
+                (*out).data.ul_val = v;
+            }
+            Some(pwa::EndpointProperty::MixFormat) => {
+                let fmt = pwa::mix_format();
+                let p = CoTaskMemAlloc(fmt.len());
+                if p.is_null() {
+                    return E_OUTOFMEMORY;
+                }
+                core::ptr::copy_nonoverlapping(fmt.as_ptr(), p, fmt.len());
+                (*out).vt = VT_BLOB;
+                (*out).data.blob = Blob { cb_size: fmt.len() as u32, data: p };
+            }
+            None => {}
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn prop_read_only_set(_: *mut c_void, _: usize, _: usize) -> Hresult {
+    hr(pwa::STG_E_ACCESSDENIED)
+}
+
+unsafe extern "system" fn prop_read_only_commit(_: *mut c_void) -> Hresult {
+    hr(pwa::STG_E_ACCESSDENIED)
+}
 
 /// A new device object (every lookup makes one) into `out`.
 ///

@@ -86,6 +86,22 @@ pub extern "system" fn timeEndPeriod(period: u32) -> u32 {
     winmm::period_result(period)
 }
 
+/// `timeGetDevCaps` (`timeapi.h` / `mmsystem.h`).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn timeGetDevCaps(caps: *mut poly_audio::waveout::TimeCaps, size: u32) -> u32 {
+    if caps.is_null() {
+        return poly_audio::waveout::TIMERR_NOCANDO;
+    }
+    match poly_audio::waveout::time_dev_caps(size) {
+        Ok(tc) => {
+            // SAFETY: caller supplied a non-null `TIMECAPS` buffer of at least `size` bytes.
+            unsafe { caps.write_unaligned(tc) };
+            poly_audio::waveout::TIMERR_NOERROR
+        }
+        Err(e) => e,
+    }
+}
+
 /// The entry point (`DllMain`): when the process loads the library it looks at the key of the
 /// installed multimedia drivers, as `winmm` does (it depends on `advapi32` for it, and the loader
 /// tells whoever registered for DLL notifications about that dependency too, ADR 0196). Poly has
