@@ -20,10 +20,13 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use poly_a64_jit::mem::{R, W, X};
-use poly_dyld::{Entry, Program, start};
+use poly_dyld::{Entry, File, Image, Program, Segment, start};
 
 use crate::handoff::{Handoff, Region};
 use crate::layout::{Layout, page_up};
+
+/// Chunk size when streaming segment bytes into a non-file-backed [`Target`].
+const COPY_CHUNK: usize = 64 * 1024;
 
 /// Where [`load`] puts things: the kernel's view of the new process's
 /// address space.
@@ -46,13 +49,45 @@ pub struct Args<'a> {
     pub layout: &'a Layout,
 }
 
-/// Load the linked arm64 `program` into `t` (see the module docs). The
-/// result's heap and code area are left 0 for the caller.
-pub fn load(t: &mut dyn Target, program: &Program, args: &Args<'_>) -> Result<Handoff, String> {
+/// Load the linked arm64 `program` into `t` (see the module docs), streaming
+/// segment bytes through [`Target::map`] and [`Target::write`]. The result's
+/// heap and code area are left 0 for the caller.
+pub fn load<F: File>(t: &mut dyn Target, program: &Program<F>, args: &Args<'_>) -> Result<Handoff, String> {
+    let mut chunk = vec![0u8; COPY_CHUNK];
+    load_with(t, program, args, |t, im, s, len| {
+        t.map(s.addr, len).map_err(|e| format!("{}: segment {}: {e}", im.path, s.name))?;
+        let total = s.file_size.min(s.mem_size);
+        let mut done = 0u64;
+        while done < total {
+            let want = (total - done).min(chunk.len() as u64) as usize;
+            let from = s.file_offset.checked_add(done).ok_or("a segment wraps")?;
+            let mut got = 0;
+            while got < want {
+                match im.file.read_at(from + got as u64, &mut chunk[got..want]) {
+                    Some(0) | None => return Err(format!("{}: segment {} outside the file", im.path, s.name)),
+                    Some(n) => got += n,
+                }
+            }
+            t.write(s.addr + done, &chunk[..want])?;
+            done += want as u64;
+        }
+        Ok(())
+    })
+}
+
+/// [`load`], letting the caller map each segment (for example, file-backed
+/// demand-paged mappings in the kernel) with `map_segment(target, image,
+/// segment, rounded_16k_len)`.
+pub fn load_with<F: File>(
+    t: &mut dyn Target,
+    program: &Program<F>,
+    args: &Args<'_>,
+    mut map_segment: impl FnMut(&mut dyn Target, &Image<F>, &Segment, u64) -> Result<(), String>,
+) -> Result<Handoff, String> {
     let l = args.layout;
     let mut regions = Vec::new();
 
-    // Every segment, writable while its bytes and the fixups go in.
+    // Every segment, writable for the host while its bytes and fixups go in.
     for im in &program.images {
         for s in &im.segments {
             let end = s.addr.checked_add(s.mem_size).ok_or("a segment wraps")?;
@@ -63,14 +98,7 @@ pub fn load(t: &mut dyn Target, program: &Program, args: &Args<'_>) -> Result<Ha
                 ));
             }
             let len = page_up(s.mem_size);
-            t.map(s.addr, len).map_err(|e| format!("{}: segment {}: {e}", im.path, s.name))?;
-            let n = s.file_size.min(s.mem_size) as usize;
-            let from = s.file_offset as usize;
-            let bytes = im
-                .file
-                .get(from..from.checked_add(n).ok_or("a segment wraps")?)
-                .ok_or_else(|| format!("{}: segment {} outside the file", im.path, s.name))?;
-            t.write(s.addr, bytes)?;
+            map_segment(t, im, s, len)?;
             let mut prot = 0;
             if s.prot.read {
                 prot |= R;
@@ -86,9 +114,9 @@ pub fn load(t: &mut dyn Target, program: &Program, args: &Args<'_>) -> Result<Ha
     }
     let mut failed = None;
     program
-        .fixups(&mut |addr, value| {
+        .apply_fixups(&mut |addr, bytes| {
             if failed.is_none()
-                && let Err(e) = t.write(addr, &value.to_le_bytes())
+                && let Err(e) = t.write(addr, bytes)
             {
                 failed = Some(format!("a fixup at {addr:#x}: {e}"));
             }
@@ -114,7 +142,8 @@ pub fn load(t: &mut dyn Target, program: &Program, args: &Args<'_>) -> Result<Ha
     let stack_lo = l.stack_top - l.stack_size;
     t.map(stack_lo, l.stack_size)?;
     regions.push(Region { addr: stack_lo, len: l.stack_size, prot: R | W });
-    let apple0 = format!("executable_path={}", args.path);
+    let exe_path = &program.images[0].path;
+    let apple0 = format!("executable_path={exe_path}");
     let apple: [&[u8]; 1] = [apple0.as_bytes()];
     let (stack, _) = poly_dyld::stack::build(l.stack_top, args.argv, args.envp, &apple, with_header.then_some(header))
         .ok_or("the arguments do not fit the stack")?;
@@ -144,7 +173,7 @@ pub fn load(t: &mut dyn Target, program: &Program, args: &Args<'_>) -> Result<Ha
         engine,
         stats,
         regions,
-        path: args.path.to_string(),
+        path: exe_path.clone(),
     })
 }
 
@@ -168,11 +197,11 @@ impl Bump {
 
 /// Map the start code and its data block, and the thread-local blocks of
 /// the main thread; returns where the thread starts.
-fn start_code(
+fn start_code<F>(
     t: &mut dyn Target,
     system: &mut Bump,
     regions: &mut Vec<Region>,
-    program: &Program,
+    program: &Program<F>,
     entry: Entry,
 ) -> Result<u64, String> {
     let (target, mode) = match entry {

@@ -18,8 +18,9 @@
 //! [`XnuState`].
 //!
 //! arm64 programs run in the translator's runtime ([`arm64`], ADR 0257).
-//! The files are read whole into the kernel heap and their segments copied
-//! into anonymous memory (file-backed mappings come with larger programs).
+//! Segments are mapped file-backed and demand-paged through the page cache
+//! (ADR 0265), reading only headers, load commands and `__LINKEDIT` export /
+//! fixup metadata into kernel heap.
 
 pub mod arm64;
 
@@ -28,7 +29,7 @@ use crate::fs::poll::ThreadBlocker;
 use crate::fs::{FileType, OpenFile};
 use crate::process::{self, ExitStatus, Process, ThreadFlags};
 use crate::sync::SpinLock;
-use crate::user::memory::{Layout, Memory, MemoryError, Placement, Prot};
+use crate::user::memory::{Layout, Memory, MemoryError, PageSource, Placement, Prot};
 use crate::user::{self, Entry, FileRef};
 use crate::{fs, program, thread};
 use alloc::collections::BTreeMap;
@@ -42,8 +43,6 @@ use poly_personality_xnu::bsd::signal::{self, Signals};
 use poly_personality_xnu::bsd::{self, BsdKernel, errno, file};
 use poly_vfs::{At, Cred, OpenFlags, Whence};
 
-/// The largest file the loader reads (it reads files whole).
-const MAX_FILE: usize = 64 << 20;
 /// The initial stack region.
 const STACK_SIZE: u64 = 512 << 10;
 
@@ -53,23 +52,52 @@ pub struct Loaded {
     pub entry: Entry,
 }
 
-/// Files for the loader, read whole through the VFS as the kernel.
+/// An open VFS file handed to `poly_dyld`: serves random-access reads for
+/// header/metadata parsing and page-by-page fixup walks, and retains its
+/// [`FileSource`] so segments map file-backed without re-opening the file.
+pub(crate) struct VfsFile {
+    source: Arc<FileSource>,
+    len: u64,
+    canonical: Option<String>,
+}
+
+impl VfsFile {
+    pub(crate) fn page_source(&self) -> Arc<dyn PageSource> {
+        Arc::clone(&self.source) as Arc<dyn PageSource>
+    }
+}
+
+impl poly_dyld::File for VfsFile {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Option<usize> {
+        self.source.read_at(offset, buf).ok()
+    }
+
+    fn canonical_path(&self) -> Option<&str> {
+        self.canonical.as_deref()
+    }
+}
+
+/// Files for the loader, opened through the VFS as the kernel.
 pub(crate) struct VfsFiles;
 
 impl poly_dyld::FileSystem for VfsFiles {
-    fn read(&mut self, path: &str) -> Option<Vec<u8>> {
+    type File = VfsFile;
+
+    fn open(&mut self, path: &str) -> Option<VfsFile> {
         let vfs = fs::vfs();
         let ctx = vfs.root_context().ok()?;
         let file = vfs.open(&ctx, &Cred::root(), At::Cwd, path.as_bytes(), OpenFlags::RDONLY, 0).ok()?;
-        let mut out = Vec::new();
-        let mut chunk = alloc::vec![0u8; 64 * 1024];
-        loop {
-            match file.read_at(out.len() as u64, &mut chunk) {
-                Ok(0) => return Some(out),
-                Ok(n) if out.len() + n <= MAX_FILE => out.extend_from_slice(&chunk[..n]),
-                _ => return None,
-            }
+        if file.kind() != FileType::Regular {
+            return None;
         }
+        let len = file.node().attr().ok()?.size;
+        let canonical = vfs.file_path(&ctx, &file).ok().and_then(|p| String::from_utf8(p).ok());
+        let source = Arc::new(FileSource::of(&file).backed(false));
+        Some(VfsFile { source, len, canonical })
     }
 }
 
@@ -91,8 +119,8 @@ pub fn prepare(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<Loaded, St
     map_images(&memory, &program)?;
     let mut failed = None;
     program
-        .fixups(&mut |addr, value| {
-            if failed.is_none() && memory.write(addr, &value.to_le_bytes()).is_err() {
+        .apply_fixups(&mut |addr, bytes| {
+            if failed.is_none() && memory.write(addr, bytes).is_err() {
                 failed = Some(addr);
             }
         })
@@ -110,7 +138,7 @@ pub fn prepare(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<Loaded, St
 
     // The stack: the header address (when dyld runs), argc, argv, envp,
     // apple, the strings.
-    let apple0 = format!("executable_path={path}");
+    let apple0 = format!("executable_path={}", program.images[0].path);
     let apple: [&[u8]; 1] = [apple0.as_bytes()];
     let layout = memory.layout();
     memory.setup_stack(STACK_SIZE, Prot::RW).map_err(|e| format!("no stack: {e:?}"))?;
@@ -123,27 +151,40 @@ pub fn prepare(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<Loaded, St
     Ok(Loaded { memory: Arc::new(memory), entry: Entry { rip, rsp: stack.sp, args: [0; 3] } })
 }
 
-/// Every segment, writable, holding its file bytes (protections come after
-/// the fixups).
-fn map_images(memory: &Memory, program: &Program) -> Result<(), String> {
+/// Map every segment file-backed (demand-paged through the page cache) with a
+/// demand-zero anonymous tail for any BSS pages past `file_size`. Read-only
+/// segments (`__TEXT`, `__LINKEDIT`) receive their final protection at once;
+/// writable and `SG_READ_ONLY` segments start `rw-` for fixups.
+fn map_images(memory: &Memory, program: &Program<VfsFile>) -> Result<(), String> {
     for im in &program.images {
+        let source = im.file.page_source();
         for s in &im.segments {
-            memory
-                .map_anonymous(Placement::FixedNoReplace(s.addr), s.mem_size, Prot::RW)
-                .map_err(|e| format!("{}: segment {} at {:#x}: {e:?}", im.path, s.name, s.addr))?;
-            let n = s.file_size.min(s.mem_size) as usize;
-            let from = s.file_offset as usize;
-            let bytes = im.file.get(from..from + n).ok_or_else(|| format!("{}: segment outside the file", im.path))?;
-            memory.write(s.addr, bytes).map_err(|_| format!("{}: segment {} cannot be written", im.path, s.name))?;
+            let plan = s.plan(poly_vm::PAGE_SIZE);
+            let p = prot(plan.load_prot.read, plan.load_prot.write, plan.load_prot.execute);
+            if let Some(f) = plan.file {
+                let window = FileRef::window(Arc::clone(&source), f.limit);
+                memory
+                    .map_file(Placement::FixedNoReplace(f.addr), f.len, p, window, f.offset)
+                    .map_err(|e| format!("{}: segment {} at {:#x}: {e:?}", im.path, s.name, f.addr))?;
+            }
+            if let Some(z) = plan.zero {
+                memory
+                    .map_anonymous(Placement::FixedNoReplace(z.addr), z.len, p)
+                    .map_err(|e| format!("{}: segment {} tail at {:#x}: {e:?}", im.path, s.name, z.addr))?;
+            }
         }
     }
     Ok(())
 }
 
-fn protect_images(memory: &Memory, program: &Program) -> Result<(), String> {
+fn protect_images(memory: &Memory, program: &Program<VfsFile>) -> Result<(), String> {
     for im in &program.images {
         for s in &im.segments {
-            let p = prot(s.prot.read, s.prot.write && !s.read_only_after_fixups, s.prot.execute);
+            let plan = s.plan(poly_vm::PAGE_SIZE);
+            if plan.load_prot == plan.final_prot {
+                continue;
+            }
+            let p = prot(plan.final_prot.read, plan.final_prot.write, plan.final_prot.execute);
             memory.protect(s.addr, s.mem_size, p).map_err(|e| format!("{}: {e:?}", im.path))?;
         }
     }
@@ -152,7 +193,7 @@ fn protect_images(memory: &Memory, program: &Program) -> Result<(), String> {
 
 /// Map the start code and its data block, and the thread-local blocks of
 /// the main thread; returns where the thread starts.
-fn map_start(memory: &Memory, program: &Program, entry: poly_dyld::Entry) -> Result<u64, String> {
+fn map_start<F>(memory: &Memory, program: &Program<F>, entry: poly_dyld::Entry) -> Result<u64, String> {
     let (target, mode) = match entry {
         poly_dyld::Entry::Main { addr, .. } => (addr, start::Mode::CallMain),
         poly_dyld::Entry::Thread { pc, .. } => (pc, start::Mode::Jump),
