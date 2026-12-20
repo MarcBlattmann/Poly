@@ -97,6 +97,10 @@ name = "poly-abi"
 version = "0.0.1"
 
 [[package]]
+name = "poly-accelerate"
+version = "0.0.1"
+
+[[package]]
 name = "poly-acpi"
 version = "0.0.1"
 
@@ -211,6 +215,14 @@ dependencies = [
 
 [[package]]
 name = "poly-console"
+version = "0.0.1"
+
+[[package]]
+name = "poly-coreaudio"
+version = "0.0.1"
+
+[[package]]
+name = "poly-coremedia"
 version = "0.0.1"
 
 [[package]]
