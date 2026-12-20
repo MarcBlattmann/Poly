@@ -381,6 +381,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "poly-foreign-bridged"
+version = "0.0.1"
+dependencies = [
+ "poly-dbus",
+ "poly-foreign-bridge",
+ "poly-session",
+]
+
+[[package]]
 name = "poly-foundation"
 version = "0.0.1"
 dependencies = [
@@ -406,6 +415,14 @@ dependencies = [
 [[package]]
 name = "poly-gfx"
 version = "0.0.1"
+
+[[package]]
+name = "poly-greeter"
+version = "0.0.1"
+dependencies = [
+ "poly-installer",
+ "poly-session",
+]
 
 [[package]]
 name = "poly-hda"

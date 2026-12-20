@@ -1,0 +1,17 @@
+[package]
+name = "poly-foreign-bridged"
+description = "Foreign-desktop bridge daemon (Phase 12): connects poly-foreign-bridge (WaylandBridge, DbusBridge, launcher_sync) with poly-session quick-switch reconnect events, syncing Windows/macOS .desktop launchers and mimeapps.list on startup and routing live detach_all -> reattach_all across desktop switches."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+poly-dbus.workspace = true
+poly-foreign-bridge.workspace = true
+poly-session.workspace = true
+
+[lints]
+workspace = true

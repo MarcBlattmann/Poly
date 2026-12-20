@@ -146,6 +146,8 @@ members = [
     "userland/poly-app",
     "userland/poly-compositor",
     "userland/poly-files-app",
+    "userland/poly-foreign-bridged",
+    "userland/poly-greeter",
     "userland/poly-installer",
     "userland/poly-installer-app",
     "userland/poly-notify",
