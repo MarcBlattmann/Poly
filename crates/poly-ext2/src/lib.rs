@@ -323,6 +323,154 @@ pub(crate) struct BitmapBuf {
     pub dirty: bool,
 }
 
+/// Bounded 2-way set-associative clean metadata block cache (32 sets × 2 ways = 64 blocks)
+/// shared across operations in [`State`]. Caches inode-table and indirect-pointer blocks;
+/// updated or invalidated on every metadata write or block free.
+const META_CACHE_SETS: usize = 32;
+
+struct MetaCacheSlot {
+    block: u64,
+    valid: bool,
+    data: Vec<u8>,
+}
+
+pub(crate) struct MetaCache {
+    sets: [[MetaCacheSlot; 2]; META_CACHE_SETS],
+    /// Per-set replacement bit (0 or 1): next way to replace on miss.
+    next_way: [u8; META_CACHE_SETS],
+}
+
+impl MetaCache {
+    fn new() -> Self {
+        Self {
+            sets: core::array::from_fn(|_| {
+                [
+                    MetaCacheSlot { block: 0, valid: false, data: Vec::new() },
+                    MetaCacheSlot { block: 0, valid: false, data: Vec::new() },
+                ]
+            }),
+            next_way: [0; META_CACHE_SETS],
+        }
+    }
+
+    #[inline]
+    fn set_index(block: u64) -> usize {
+        ((block ^ (block >> 5) ^ (block >> 11)) as usize) & (META_CACHE_SETS - 1)
+    }
+
+    #[inline]
+    pub fn get(&mut self, block: u64) -> Option<&[u8]> {
+        let s = Self::set_index(block);
+        let set = &self.sets[s];
+        if set[0].valid && set[0].block == block {
+            self.next_way[s] = 1;
+            return Some(&self.sets[s][0].data);
+        }
+        if set[1].valid && set[1].block == block {
+            self.next_way[s] = 0;
+            return Some(&self.sets[s][1].data);
+        }
+        None
+    }
+
+    #[inline]
+    pub fn insert_and_get(
+        &mut self,
+        block: u64,
+        bs: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<&[u8]> {
+        let s = Self::set_index(block);
+        let way = if self.sets[s][0].valid && self.sets[s][0].block == block {
+            0
+        } else if self.sets[s][1].valid && self.sets[s][1].block == block {
+            1
+        } else if !self.sets[s][0].valid {
+            0
+        } else if !self.sets[s][1].valid {
+            1
+        } else {
+            self.next_way[s] as usize
+        };
+        let slot = &mut self.sets[s][way];
+        slot.valid = false;
+        if slot.data.len() != bs {
+            slot.data.resize(bs, 0);
+        }
+        fill(&mut slot.data)?;
+        slot.block = block;
+        slot.valid = true;
+        self.next_way[s] = (way ^ 1) as u8;
+        Ok(&self.sets[s][way].data)
+    }
+
+    #[inline]
+    pub fn update_if_present(&mut self, block: u64, data: &[u8]) {
+        let s = Self::set_index(block);
+        for way in 0..2 {
+            let slot = &mut self.sets[s][way];
+            if slot.valid && slot.block == block {
+                if slot.data.len() == data.len() {
+                    slot.data.copy_from_slice(data);
+                } else {
+                    slot.valid = false;
+                }
+                return;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn invalidate(&mut self, block: u64) {
+        let s = Self::set_index(block);
+        for way in 0..2 {
+            if self.sets[s][way].valid && self.sets[s][way].block == block {
+                self.sets[s][way].valid = false;
+            }
+        }
+    }
+}
+
+/// Small direct-mapped cache of decoded inodes (16 slots) to avoid re-decoding
+/// and re-checksumming hot inodes on repeated `getattr` / `read` calls.
+const INODE_CACHE_SLOTS: usize = 16;
+
+pub(crate) struct InodeCache {
+    slots: [Option<(u32, Inode)>; INODE_CACHE_SLOTS],
+}
+
+impl InodeCache {
+    fn new() -> Self {
+        Self { slots: core::array::from_fn(|_| None) }
+    }
+
+    #[inline]
+    fn idx(ino: u32) -> usize {
+        (ino as usize) & (INODE_CACHE_SLOTS - 1)
+    }
+
+    #[inline]
+    pub fn get(&self, ino: u32) -> Option<&Inode> {
+        match &self.slots[Self::idx(ino)] {
+            Some((k, i)) if *k == ino => Some(i),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn put(&mut self, ino: u32, inode: Inode) {
+        self.slots[Self::idx(ino)] = Some((ino, inode));
+    }
+
+    #[inline]
+    pub fn invalidate(&mut self, ino: u32) {
+        let s = &mut self.slots[Self::idx(ino)];
+        if s.as_ref().is_some_and(|(k, _)| *k == ino) {
+            *s = None;
+        }
+    }
+}
+
 /// Everything that changes while mounted, behind the lock.
 pub(crate) struct State {
     pub sb: Superblock,
@@ -360,6 +508,12 @@ pub(crate) struct State {
     pub journal: Option<Journal>,
     pub replayed: u32,
     pub orphans_at_mount: u32,
+    /// Clean metadata read cache persisted across operations (inode/indirect blocks).
+    pub meta_cache: MetaCache,
+    /// Clean decoded extent-tree node cache persisted across operations.
+    pub ext_cache: extent::ExtCache,
+    /// Clean decoded inode cache persisted across operations.
+    pub inode_cache: InodeCache,
 }
 
 /// A mounted ext2/3/4 volume on device `D`, its state behind a lock of
@@ -387,10 +541,8 @@ pub(crate) struct Ctx<'a, D> {
     pub st: &'a mut State,
     pub now: Timespec,
     errors: &'a AtomicBool,
-    /// Indirect blocks this operation works on.
+    /// Indirect blocks this operation works on (for writes/truncation).
     pub ind: bmap::IndCache,
-    /// Extent tree blocks this operation read.
-    pub ext: extent::ExtCache,
 }
 
 impl<D: BlockIo> Ctx<'_, D> {
@@ -412,6 +564,18 @@ impl<D: BlockIo> Ctx<'_, D> {
         b >= self.geo.first_data && b < self.geo.blocks && !self.geo.is_fixed(b)
     }
 
+    /// Whether the contiguous run `[start, start + len)` holds no fixed
+    /// metadata and lies inside the volume.
+    #[inline]
+    pub fn run_ok(&self, start: u64, len: u64) -> bool {
+        let geo = self.geo;
+        if start < geo.first_data || len == 0 || start.checked_add(len).is_none_or(|e| e > geo.blocks) {
+            return false;
+        }
+        let i = geo.fixed.partition_point(|r| r.1 <= start);
+        geo.fixed.get(i).is_none_or(|r| r.0 >= start + len)
+    }
+
     /// A metadata block: the running transaction's copy if it has one.
     pub fn read_block(&self, b: u64) -> Result<Vec<u8>> {
         if let Some(data) = self.st.journal.as_ref().and_then(|j| j.get(b)) {
@@ -420,6 +584,20 @@ impl<D: BlockIo> Ctx<'_, D> {
         let mut buf = vec![0u8; self.geo.bs];
         self.disk.read(b, &mut buf)?;
         Ok(buf)
+    }
+
+    /// A metadata block borrowed from the running transaction or persistent
+    /// clean metadata cache (reading from disk on miss without extra copies).
+    pub fn read_meta_cached(&mut self, b: u64) -> Result<&[u8]> {
+        if self.st.journal.as_ref().is_some_and(|j| j.get(b).is_some()) {
+            return Ok(self.st.journal.as_ref().and_then(|j| j.get(b)).expect("checked"));
+        }
+        if self.st.meta_cache.get(b).is_some() {
+            return Ok(self.st.meta_cache.get(b).expect("checked"));
+        }
+        let disk = self.disk;
+        let bs = self.geo.bs;
+        self.st.meta_cache.insert_and_get(b, bs, |buf| disk.read(b, buf))
     }
 
     /// Puts the superblock (with its checksum) into `raw`.
@@ -808,6 +986,9 @@ impl<D: BlockIo, L: RawLock> Ext2<D, L> {
             journal: None,
             replayed: 0,
             orphans_at_mount: 0,
+            meta_cache: MetaCache::new(),
+            ext_cache: extent::ExtCache::default(),
+            inode_cache: InodeCache::new(),
         };
         let fs = Ext2 {
             disk,
@@ -898,7 +1079,6 @@ impl<D: BlockIo, L: RawLock> Ext2<D, L> {
             now: self.clock.now(),
             errors: &self.errors,
             ind: bmap::IndCache::default(),
-            ext: extent::ExtCache::default(),
         }
     }
 

@@ -169,8 +169,8 @@ pub fn check_support(format: u32, level: u32) -> Result<u32, HRESULT> {
         0xB000 => 0,
         _ => 1,
     };
-    match SUPPORT.iter().find(|(f, _)| *f == format) {
-        Some((_, m)) if m[column] != 0 => Ok(m[column]),
+    match SUPPORT.binary_search_by_key(&format, |(f, _)| *f) {
+        Ok(i) if SUPPORT[i].1[column] != 0 => Ok(SUPPORT[i].1[column]),
         _ => Err(E_FAIL),
     }
 }

@@ -99,18 +99,7 @@ impl<F: PageFrame, L: RawLock + Default> CachedFs<F, L> {
     /// many went.
     pub fn evict_clean(&self) -> usize {
         // The inodes with pages, each once (not a key per page).
-        let keys: Vec<Ino> = {
-            let index = self.core.index.lock();
-            let lo = Key::new(self.st.id, 0, 0);
-            let hi = Key::new(self.st.id, Ino::MAX, u64::MAX);
-            let mut inos: Vec<Ino> = Vec::new();
-            for (k, _) in index.pages.range(lo..=hi) {
-                if inos.last() != Some(&k.ino) {
-                    inos.push(k.ino);
-                }
-            }
-            inos
-        };
+        let keys: Vec<Ino> = self.core.index.lock().fs_inodes(self.st.id);
         let mut evicted = 0;
         for ino in keys {
             let lock = self.core.inode_lock(self.st.id, ino);
@@ -137,25 +126,16 @@ impl<F: PageFrame, L: RawLock + Default> CachedFs<F, L> {
         let index = self.core.index.lock();
         let lo = Key::new(self.st.id, 0, 0);
         let hi = Key::new(self.st.id, Ino::MAX, u64::MAX);
-        (index.pages.range(lo..=hi).count(), index.dirty.range(lo..=hi).count())
+        (index.fs_page_count(self.st.id), index.dirty.range(lo..=hi).count())
     }
 
-    /// The cached page for `index`, or read it (and up to
-    /// [`READAHEAD_PAGES`] - 1 uncached pages after it, within `size`) from
-    /// the inner file system. The caller holds the inode's lock and knows
-    /// the page starts before `size`.
-    fn get_or_fill(&self, ino: Ino, index: u64, size: u64) -> Result<Arc<Page<F>>> {
-        if let Some(p) = self.core.lookup(&self.key(ino, index)) {
-            return Ok(p);
-        }
+    /// Fill `index` (and up to [`READAHEAD_PAGES`] - 1 uncached pages after it,
+    /// within `size`) after a cache miss. Caller holds the inode lock and has
+    /// already accounted for the miss.
+    fn fill_miss(&self, ino: Ino, index: u64, size: u64) -> Result<Arc<Page<F>>> {
         let end = size.div_ceil(PAGE);
-        let mut run = 1;
-        while run < READAHEAD_PAGES
-            && index + (run as u64) < end
-            && !self.core.is_cached(&self.key(ino, index + run as u64))
-        {
-            run += 1;
-        }
+        let max_run = (end.saturating_sub(index)).min(READAHEAD_PAGES as u64) as usize;
+        let run = self.core.uncached_run(self.st.id, ino, index, max_run.max(1));
         let mut frames = Vec::with_capacity(run);
         for i in 0..run {
             match self.core.alloc_frame() {
@@ -166,20 +146,42 @@ impl<F: PageFrame, L: RawLock + Default> CachedFs<F, L> {
             }
         }
         let start = index * PAGE;
-        let len = ((frames.len() as u64 * PAGE).min(size - start)) as usize;
+        let count = frames.len();
+        let len = ((count as u64 * PAGE).min(size - start)) as usize;
+        if count == 1 {
+            let frame = frames.into_iter().next().expect("one frame");
+            // SAFETY: `frame` is freshly allocated and exclusively owned here;
+            // `PageFrame` guarantees `PAGE_SIZE` valid writable bytes and `len <= PAGE_SIZE`.
+            let dst = unsafe { core::slice::from_raw_parts_mut(frame.as_ptr(), len) };
+            crate::read_full(&*self.st.inner, ino, start, dst)?;
+            let page = self.core.insert(self.key(ino, index), frame, |_| {});
+            self.core.count_filled(1);
+            return Ok(page);
+        }
         let mut buf = vec![0u8; len];
         crate::read_full(&*self.st.inner, ino, start, &mut buf)?;
-        let count = frames.len();
-        let mut first = None;
+        let mut pages = Vec::with_capacity(count);
         for (i, frame) in frames.into_iter().enumerate() {
             let at = i * PAGE_SIZE;
-            // Filled before it can be found (see `Core::insert`).
             let data = &buf[at..(at + PAGE_SIZE).min(len)];
-            let page = self.core.insert(self.key(ino, index + i as u64), frame, |p| p.write(0, data));
-            first.get_or_insert(page);
+            let page = Arc::new(Page::new(self.key(ino, index + i as u64), frame));
+            page.write(0, data);
+            pages.push(page);
         }
+        let first = self.core.insert_batch(pages);
         self.core.count_filled(count);
-        Ok(first.expect("at least one frame"))
+        Ok(first)
+    }
+
+    /// The cached page for `index`, or read it (and up to
+    /// [`READAHEAD_PAGES`] - 1 uncached pages after it, within `size`) from
+    /// the inner file system. The caller holds the inode's lock and knows
+    /// the page starts before `size`.
+    fn get_or_fill(&self, ino: Ino, index: u64, size: u64) -> Result<Arc<Page<F>>> {
+        if let Some(p) = self.core.lookup(&self.key(ino, index)) {
+            return Ok(p);
+        }
+        self.fill_miss(ino, index, size)
     }
 
     /// Copy `data` into page `index` at `in_page`; the page. It is the
@@ -322,7 +324,7 @@ impl<F: PageFrame, L: RawLock + Default> FileSystem for CachedFs<F, L> {
                 held.extend(index.dirty.range(lo..hi).map(|k| k.index));
                 held
             }
-            None => index.pages.range(lo..hi).map(|(k, _)| k.index).collect(),
+            None => index.inode_pages_in_range(self.st.id, ino, first, end),
         };
         drop(index);
         pages.sort_unstable();
@@ -503,16 +505,43 @@ impl<F: PageFrame, L: RawLock + Default> FileSystem for CachedFs<F, L> {
         let len = (buf.len() as u64).min(attr.size - offset) as usize;
         let mut done = 0;
         while done < len {
-            let pos = offset + done as u64;
-            let (index, in_page) = (pos / PAGE, (pos % PAGE) as usize);
-            let n = (PAGE_SIZE - in_page).min(len - done);
-            let page = match self.get_or_fill(ino, index, attr.size) {
-                Ok(p) => p,
-                Err(e) if done == 0 => return Err(e),
-                Err(_) => break,
-            };
-            page.read(in_page, &mut buf[done..done + n]);
-            done += n;
+            // Fast path: serve up to 16 consecutive cached pages under one index
+            // lock hold, avoiding per-page spinlock traffic and Arc refcount ops.
+            let mut batch_hits = 0u64;
+            let mut missed = false;
+            {
+                let mut index = self.core.index.lock();
+                while done < len && batch_hits < 16 {
+                    let pos = offset + done as u64;
+                    let (page_idx, in_page) = (pos / PAGE, (pos % PAGE) as usize);
+                    let n = (PAGE_SIZE - in_page).min(len - done);
+                    let key = self.key(ino, page_idx);
+                    if let Some(page) = index.get_ref(&key) {
+                        page.read(in_page, &mut buf[done..done + n]);
+                        done += n;
+                        batch_hits += 1;
+                    } else {
+                        missed = true;
+                        break;
+                    }
+                }
+            }
+            if batch_hits > 0 {
+                self.core.c.hits.fetch_add(batch_hits, Relaxed);
+            }
+            if missed {
+                self.core.c.misses.fetch_add(1, Relaxed);
+                let pos = offset + done as u64;
+                let (page_idx, in_page) = (pos / PAGE, (pos % PAGE) as usize);
+                let n = (PAGE_SIZE - in_page).min(len - done);
+                let page = match self.fill_miss(ino, page_idx, attr.size) {
+                    Ok(p) => p,
+                    Err(e) if done == 0 => return Err(e),
+                    Err(_) => break,
+                };
+                page.read(in_page, &mut buf[done..done + n]);
+                done += n;
+            }
         }
         Ok(done)
     }

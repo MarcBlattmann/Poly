@@ -655,16 +655,15 @@ impl DCompDevice {
     }
 
     pub fn set_root(&mut self, target: TargetId, root: Option<VisualId>) -> Result<(), HRESULT> {
-        let Some(t) = self.targets.iter_mut().find(|t| t.id == target) else {
-            return Err(E_INVALIDARG);
-        };
+        let idx = self.targets.binary_search_by_key(&target.0, |t| t.id.0).map_err(|_| E_INVALIDARG)?;
+        let t = &mut self.targets[idx];
         t.root = root;
         t.dirty = true;
         Ok(())
     }
 
     pub fn target(&self, id: TargetId) -> Option<&DCompTarget> {
-        self.targets.iter().find(|t| t.id == id)
+        self.targets.binary_search_by_key(&id.0, |t| t.id.0).ok().map(|i| &self.targets[i])
     }
 
     pub fn create_visual(&mut self) -> VisualId {
@@ -673,13 +672,18 @@ impl DCompDevice {
         id
     }
 
+    #[inline]
+    fn visual_idx(&self, id: VisualId) -> Option<usize> {
+        self.visuals.binary_search_by_key(&id.0, |v| v.id.0).ok()
+    }
+
     pub fn drop_visual(&mut self, id: VisualId) {
         // Clear parent link on removed visual's children.
-        if let Some(pos) = self.visuals.iter().position(|v| v.id == id) {
+        if let Some(pos) = self.visual_idx(id) {
             let children = self.visuals.remove(pos).children;
             for c in children {
-                if let Some(cv) = self.visuals.iter_mut().find(|v| v.id == c) {
-                    cv.parent = None;
+                if let Some(ci) = self.visual_idx(c) {
+                    self.visuals[ci].parent = None;
                 }
             }
         }
@@ -698,11 +702,12 @@ impl DCompDevice {
     }
 
     pub fn visual(&self, id: VisualId) -> Option<&DCompVisual> {
-        self.visuals.iter().find(|v| v.id == id)
+        self.visual_idx(id).map(|i| &self.visuals[i])
     }
 
     fn visual_mut(&mut self, id: VisualId) -> Result<&mut DCompVisual, HRESULT> {
-        self.visuals.iter_mut().find(|v| v.id == id).ok_or(E_INVALIDARG)
+        let idx = self.visual_idx(id).ok_or(E_INVALIDARG)?;
+        Ok(&mut self.visuals[idx])
     }
 
     pub fn set_offset_x(&mut self, id: VisualId, value: f32) -> Result<(), HRESULT> {
@@ -879,11 +884,11 @@ impl DCompDevice {
     }
 
     pub fn surface(&self, id: SurfaceId) -> Option<&DCompSurface> {
-        self.surfaces.iter().find(|s| s.id == id)
+        self.surfaces.binary_search_by_key(&id.0, |s| s.id.0).ok().map(|i| &self.surfaces[i])
     }
 
     pub fn surface_mut(&mut self, id: SurfaceId) -> Option<&mut DCompSurface> {
-        self.surfaces.iter_mut().find(|s| s.id == id)
+        self.surfaces.binary_search_by_key(&id.0, |s| s.id.0).ok().map(|i| &mut self.surfaces[i])
     }
 
     pub fn begin_draw_surface(&mut self, id: SurfaceId, rect: Option<[i32; 4]>) -> Result<(), HRESULT> {
@@ -981,7 +986,15 @@ impl DCompDevice {
         self.commit_id = self.commit_id.saturating_add(1);
         let mut bound_swap_chains = Vec::new();
         let mut committed_targets = 0usize;
-        let mut visited = Vec::new();
+        let vlen = self.visuals.len();
+        let mut stack_vis = [false; 256];
+        let mut heap_vis = Vec::new();
+        let visited: &mut [bool] = if vlen <= stack_vis.len() {
+            &mut stack_vis[..vlen]
+        } else {
+            heap_vis.resize(vlen, false);
+            &mut heap_vis
+        };
         for i in 0..self.targets.len() {
             let root = self.targets[i].root;
             let hwnd = self.targets[i].hwnd;
@@ -991,9 +1004,9 @@ impl DCompDevice {
             self.targets[i].bound_swap_chains.clear();
             if let Some(root_id) = root {
                 committed_targets += 1;
-                visited.clear();
-                let mut target_scs = Vec::new();
-                collect_swap_chains(&self.visuals, root_id, &mut visited, &mut target_scs);
+                visited.fill(false);
+                let mut target_scs = core::mem::take(&mut self.targets[i].bound_swap_chains);
+                collect_swap_chains(&self.visuals, root_id, visited, &mut target_scs);
                 for &sc_id in &target_scs {
                     bound_swap_chains.push((hwnd, sc_id));
                 }
@@ -1060,7 +1073,15 @@ impl DCompDevice {
             return Ok(None);
         };
         let mut dirty = RectI::EMPTY;
-        let mut visited = Vec::new();
+        let vlen = self.visuals.len();
+        let mut stack_vis = [false; 256];
+        let mut heap_vis = Vec::new();
+        let visited: &mut [bool] = if vlen <= stack_vis.len() {
+            &mut stack_vis[..vlen]
+        } else {
+            heap_vis.resize(vlen, false);
+            &mut heap_vis
+        };
         let initial_clip = RectI::new(0, 0, fb_w as i32, fb_h as i32);
         let ctx = DrawCtx {
             transform: Matrix3x2::IDENTITY,
@@ -1069,7 +1090,7 @@ impl DCompDevice {
             composite_mode: CompositeMode::SourceOver,
             interp_mode: InterpMode::Nearest,
         };
-        self.draw_visual(root_id, ctx, &mut fb[..need], fb_w, fb_h, &mut visited, &mut dirty);
+        self.draw_visual(root_id, ctx, &mut fb[..need], fb_w, fb_h, visited, &mut dirty);
         Ok((!dirty.is_empty()).then_some(dirty))
     }
 
@@ -1081,15 +1102,16 @@ impl DCompDevice {
         fb: &mut [u8],
         fb_w: u32,
         fb_h: u32,
-        visited: &mut Vec<VisualId>,
+        visited: &mut [bool],
         dirty: &mut RectI,
     ) {
-        if visited.contains(&id) {
-            return;
-        }
-        let Some(v) = self.visual(id) else {
+        let Some(v_idx) = self.visual_idx(id) else {
             return;
         };
+        if visited[v_idx] {
+            return;
+        }
+        let v = &self.visuals[v_idx];
         if !v.visible {
             return;
         }
@@ -1098,7 +1120,7 @@ impl DCompDevice {
         if opacity <= 0.0 {
             return;
         }
-        visited.push(id);
+        visited[v_idx] = true;
 
         // Apply visual offset and local 2D transform before parent transform.
         let local_xform = Matrix3x2::translation(v.offset_x, v.offset_y).then(parent.transform);
@@ -1107,7 +1129,7 @@ impl DCompDevice {
             None => parent.clip,
             Some(c) => {
                 if !c.is_finite() || c.is_empty() {
-                    visited.pop();
+                    visited[v_idx] = false;
                     return;
                 }
                 // Clip rect is in the visual's coordinate space (after offset/transform).
@@ -1116,7 +1138,7 @@ impl DCompDevice {
             }
         };
         if clip.is_empty() {
-            visited.pop();
+            visited[v_idx] = false;
             return;
         }
 
@@ -1145,7 +1167,7 @@ impl DCompDevice {
         for &child in &v.children {
             self.draw_visual(child, child_ctx, fb, fb_w, fb_h, visited, dirty);
         }
-        visited.pop();
+        visited[v_idx] = false;
     }
 }
 
@@ -1184,14 +1206,15 @@ impl PixelBuffer<'_> {
     }
 }
 
-fn collect_swap_chains(visuals: &[DCompVisual], id: VisualId, visited: &mut Vec<VisualId>, out: &mut Vec<SwapChainId>) {
-    if visited.contains(&id) {
-        return;
-    }
-    visited.push(id);
-    let Some(v) = visuals.iter().find(|v| v.id == id) else {
+fn collect_swap_chains(visuals: &[DCompVisual], id: VisualId, visited: &mut [bool], out: &mut Vec<SwapChainId>) {
+    let Ok(idx) = visuals.binary_search_by_key(&id.0, |v| v.id.0) else {
         return;
     };
+    if visited[idx] {
+        return;
+    }
+    visited[idx] = true;
+    let v = &visuals[idx];
     if let DCompContent::SwapChain(sc_id) = v.content
         && !out.contains(&sc_id)
     {
@@ -1215,6 +1238,261 @@ fn transform_rect_bounds(m: Matrix3x2, r: RectF) -> RectF {
     }
 }
 
+/// Exact rounded `(c * f + 127) / 255` for two 8-bit channels packed in bits `0..8` and `16..24`.
+#[inline(always)]
+fn mul_div255_pair(pair: u32, factor: u32) -> u32 {
+    let prod = pair * factor + 0x0080_0080;
+    ((prod + ((prod >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF
+}
+
+/// Saturating add of two 8-bit channels packed in bits `0..8` and `16..24`.
+#[inline(always)]
+fn sat_add_pair(a: u32, b: u32) -> u32 {
+    let sum = a + b;
+    let carry = sum & 0x0100_0100;
+    let mask = carry - (carry >> 8);
+    (sum | mask) & 0x00FF_00FF
+}
+
+#[inline(always)]
+fn swap_rb_u32(px: u32) -> u32 {
+    (px & 0xFF00_FF00) | ((px & 0x0000_00FF) << 16) | ((px >> 16) & 0x0000_00FF)
+}
+
+#[inline(always)]
+fn scale_bgra_u32(px: u32, factor: u32) -> u32 {
+    let rb = mul_div255_pair(px & 0x00FF_00FF, factor);
+    let ag = mul_div255_pair((px >> 8) & 0x00FF_00FF, factor);
+    rb | (ag << 8)
+}
+
+/// Branchless premultiplied source-over blend of BGRA8 `src` onto BGRA8 `dst` (auto-vectorizable).
+#[inline(always)]
+fn blend_src_over_u32(dst: u32, src: u32) -> u32 {
+    let inv_a = 255 - (src >> 24);
+    let d_rb = mul_div255_pair(dst & 0x00FF_00FF, inv_a);
+    let d_ag = mul_div255_pair((dst >> 8) & 0x00FF_00FF, inv_a);
+    let rb = sat_add_pair(src & 0x00FF_00FF, d_rb);
+    let ag = sat_add_pair((src >> 8) & 0x00FF_00FF, d_ag);
+    rb | (ag << 8)
+}
+
+#[inline(always)]
+fn bilerp_u32(p00: u32, p10: u32, p01: u32, p11: u32, fx: u32, fy: u32) -> u32 {
+    let ifx = 256 - fx;
+    let ify = 256 - fy;
+    let top_rb = ((p00 & 0x00FF_00FF) * ifx + (p10 & 0x00FF_00FF) * fx + 0x0080_0080) >> 8 & 0x00FF_00FF;
+    let bot_rb = ((p01 & 0x00FF_00FF) * ifx + (p11 & 0x00FF_00FF) * fx + 0x0080_0080) >> 8 & 0x00FF_00FF;
+    let rb = (top_rb * ify + bot_rb * fy + 0x0080_0080) >> 8 & 0x00FF_00FF;
+
+    let top_ag = (((p00 >> 8) & 0x00FF_00FF) * ifx + ((p10 >> 8) & 0x00FF_00FF) * fx + 0x0080_0080) >> 8 & 0x00FF_00FF;
+    let bot_ag = (((p01 >> 8) & 0x00FF_00FF) * ifx + ((p11 >> 8) & 0x00FF_00FF) * fx + 0x0080_0080) >> 8 & 0x00FF_00FF;
+    let ag = (top_ag * ify + bot_ag * fy + 0x0080_0080) >> 8 & 0x00FF_00FF;
+
+    rb | (ag << 8)
+}
+
+#[inline(always)]
+fn convert_src_u32(raw: u32, format: PixelFormat, alpha: AlphaMode) -> u32 {
+    let bgra = match format {
+        PixelFormat::B8G8R8A8 => raw,
+        PixelFormat::R8G8B8A8 => swap_rb_u32(raw),
+    };
+    match alpha {
+        AlphaMode::Ignore => bgra | 0xFF00_0000,
+        AlphaMode::Unspecified | AlphaMode::Premultiplied => bgra,
+    }
+}
+
+#[inline]
+fn blit_row_src_over_1to1(dst_row: &mut [u8], src_row: &[u8], format: PixelFormat, alpha: AlphaMode, op_u8: u32) {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `u32` has no invalid bit patterns; `align_to` / `align_to_mut` ensure alignment.
+        let ((dh, dm, dt), (sh, sm, st)) = unsafe { (dst_row.align_to_mut::<u32>(), src_row.align_to::<u32>()) };
+        if dh.is_empty() && dt.is_empty() && sh.is_empty() && st.is_empty() {
+            match (format, alpha, op_u8) {
+                (PixelFormat::B8G8R8A8, AlphaMode::Ignore, 255) => {
+                    for (d, &s) in dm.iter_mut().zip(sm) {
+                        *d = s | 0xFF00_0000;
+                    }
+                }
+                (PixelFormat::R8G8B8A8, AlphaMode::Ignore, 255) => {
+                    for (d, &s) in dm.iter_mut().zip(sm) {
+                        *d = swap_rb_u32(s) | 0xFF00_0000;
+                    }
+                }
+                (PixelFormat::B8G8R8A8, AlphaMode::Premultiplied | AlphaMode::Unspecified, 255) => {
+                    for (d, &s) in dm.iter_mut().zip(sm) {
+                        *d = blend_src_over_u32(*d, s);
+                    }
+                }
+                (PixelFormat::R8G8B8A8, AlphaMode::Premultiplied | AlphaMode::Unspecified, 255) => {
+                    for (d, &s) in dm.iter_mut().zip(sm) {
+                        *d = blend_src_over_u32(*d, swap_rb_u32(s));
+                    }
+                }
+                (PixelFormat::B8G8R8A8, AlphaMode::Ignore, op) => {
+                    let inv_a = 255 - op;
+                    for (d, &s) in dm.iter_mut().zip(sm) {
+                        let spx = scale_bgra_u32(s | 0xFF00_0000, op);
+                        let d_rb = mul_div255_pair(*d & 0x00FF_00FF, inv_a);
+                        let d_ag = mul_div255_pair((*d >> 8) & 0x00FF_00FF, inv_a);
+                        *d =
+                            sat_add_pair(spx & 0x00FF_00FF, d_rb) | (sat_add_pair((spx >> 8) & 0x00FF_00FF, d_ag) << 8);
+                    }
+                }
+                (PixelFormat::B8G8R8A8, AlphaMode::Premultiplied | AlphaMode::Unspecified, op) => {
+                    for (d, &s) in dm.iter_mut().zip(sm) {
+                        *d = blend_src_over_u32(*d, scale_bgra_u32(s, op));
+                    }
+                }
+                (PixelFormat::R8G8B8A8, alpha_m, op) => {
+                    for (d, &s) in dm.iter_mut().zip(sm) {
+                        let spx = scale_bgra_u32(convert_src_u32(s, PixelFormat::R8G8B8A8, alpha_m), op);
+                        *d = blend_src_over_u32(*d, spx);
+                    }
+                }
+            }
+            return;
+        }
+    }
+    for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+        let raw = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        let mut spx = convert_src_u32(raw, format, alpha);
+        if op_u8 < 255 {
+            spx = scale_bgra_u32(spx, op_u8);
+        }
+        let dpx = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+        d.copy_from_slice(&blend_src_over_u32(dpx, spx).to_le_bytes());
+    }
+}
+
+const FP_SHIFT: u32 = 28;
+const FP_SCALE: f64 = (1u64 << FP_SHIFT) as f64;
+const FP_FRAC_MASK: i64 = (1i64 << FP_SHIFT) - 1;
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn blit_row_scaled_nearest(
+    dst_row: &mut [u8],
+    src_row: &[u8],
+    max_x: usize,
+    sx0_fp: i64,
+    step_fp: i64,
+    format: PixelFormat,
+    alpha: AlphaMode,
+    op_u8: u32,
+) {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `u32` has no invalid bit patterns; `align_to` / `align_to_mut` ensure alignment.
+        let ((dh, dm, dt), (sh, sm, st)) = unsafe { (dst_row.align_to_mut::<u32>(), src_row.align_to::<u32>()) };
+        if dh.is_empty() && dt.is_empty() && sh.is_empty() && st.is_empty() {
+            let mut sx_fp = sx0_fp;
+            for d in dm.iter_mut() {
+                let ix = ((sx_fp >> FP_SHIFT).max(0) as usize).min(max_x);
+                let mut spx = convert_src_u32(sm[ix], format, alpha);
+                if op_u8 < 255 {
+                    spx = scale_bgra_u32(spx, op_u8);
+                }
+                *d = blend_src_over_u32(*d, spx);
+                sx_fp += step_fp;
+            }
+            return;
+        }
+    }
+    let mut sx_fp = sx0_fp;
+    for d in dst_row.chunks_exact_mut(4) {
+        let ix = ((sx_fp >> FP_SHIFT).max(0) as usize).min(max_x);
+        let o = ix * 4;
+        let raw = u32::from_le_bytes([src_row[o], src_row[o + 1], src_row[o + 2], src_row[o + 3]]);
+        let mut spx = convert_src_u32(raw, format, alpha);
+        if op_u8 < 255 {
+            spx = scale_bgra_u32(spx, op_u8);
+        }
+        let dpx = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+        d.copy_from_slice(&blend_src_over_u32(dpx, spx).to_le_bytes());
+        sx_fp += step_fp;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn blit_row_scaled_linear(
+    dst_row: &mut [u8],
+    src_row0: &[u8],
+    src_row1: &[u8],
+    max_x: usize,
+    max_x_fp: i64,
+    sx0_fp: i64,
+    step_fp: i64,
+    fy: u32,
+    format: PixelFormat,
+    alpha: AlphaMode,
+    op_u8: u32,
+) {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `u32` has no invalid bit patterns; `align_to` / `align_to_mut` ensure alignment.
+        let ((dh, dm, dt), (s0h, s0m, s0t), (s1h, s1m, s1t)) =
+            unsafe { (dst_row.align_to_mut::<u32>(), src_row0.align_to::<u32>(), src_row1.align_to::<u32>()) };
+        if dh.is_empty() && dt.is_empty() && s0h.is_empty() && s0t.is_empty() && s1h.is_empty() && s1t.is_empty() {
+            let mut sx_fp = sx0_fp;
+            for d in dm.iter_mut() {
+                let c_fp = sx_fp.clamp(0, max_x_fp);
+                let x0 = (c_fp >> FP_SHIFT) as usize;
+                let x1 = (x0 + 1).min(max_x);
+                let fx = (((c_fp & FP_FRAC_MASK) + (1 << (FP_SHIFT - 9))) >> (FP_SHIFT - 8)) as u32;
+                let interp_px = bilerp_u32(s0m[x0], s0m[x1], s1m[x0], s1m[x1], fx, fy);
+                let mut spx = convert_src_u32(interp_px, format, alpha);
+                if op_u8 < 255 {
+                    spx = scale_bgra_u32(spx, op_u8);
+                }
+                *d = blend_src_over_u32(*d, spx);
+                sx_fp += step_fp;
+            }
+            return;
+        }
+    }
+    let mut sx_fp = sx0_fp;
+    for d in dst_row.chunks_exact_mut(4) {
+        let c_fp = sx_fp.clamp(0, max_x_fp);
+        let x0 = (c_fp >> FP_SHIFT) as usize;
+        let x1 = (x0 + 1).min(max_x);
+        let fx = (((c_fp & FP_FRAC_MASK) + (1 << (FP_SHIFT - 9))) >> (FP_SHIFT - 8)) as u32;
+        let o0 = x0 * 4;
+        let o1 = x1 * 4;
+        let p00 = convert_src_u32(
+            u32::from_le_bytes([src_row0[o0], src_row0[o0 + 1], src_row0[o0 + 2], src_row0[o0 + 3]]),
+            format,
+            alpha,
+        );
+        let p10 = convert_src_u32(
+            u32::from_le_bytes([src_row0[o1], src_row0[o1 + 1], src_row0[o1 + 2], src_row0[o1 + 3]]),
+            format,
+            alpha,
+        );
+        let p01 = convert_src_u32(
+            u32::from_le_bytes([src_row1[o0], src_row1[o0 + 1], src_row1[o0 + 2], src_row1[o0 + 3]]),
+            format,
+            alpha,
+        );
+        let p11 = convert_src_u32(
+            u32::from_le_bytes([src_row1[o1], src_row1[o1 + 1], src_row1[o1 + 2], src_row1[o1 + 3]]),
+            format,
+            alpha,
+        );
+        let mut spx = bilerp_u32(p00, p10, p01, p11, fx, fy);
+        if op_u8 < 255 {
+            spx = scale_bgra_u32(spx, op_u8);
+        }
+        let dpx = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+        d.copy_from_slice(&blend_src_over_u32(dpx, spx).to_le_bytes());
+        sx_fp += step_fp;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn blit_transformed(
     src: &PixelBuffer<'_>,
@@ -1234,59 +1512,181 @@ fn blit_transformed(
     if bounds.is_empty() {
         return RectI::EMPTY;
     }
+    let op_u8 = to_u8(opacity) as u32;
     let sw = src.width as f32;
     let sh = src.height as f32;
+    let src_stride = (src.width as usize) * 4;
+    let fb_stride = (fb_w as usize) * 4;
+
+    // Fast path: axis-aligned positive scale/translation with SourceOver.
+    let axis_aligned = xform.m12.abs() < 1e-6 && xform.m21.abs() < 1e-6 && xform.m11 > 0.0 && xform.m22 > 0.0;
+    if axis_aligned && matches!(mode, CompositeMode::SourceOver | CompositeMode::Inherit) {
+        if op_u8 == 0 {
+            return bounds;
+        }
+        // Restrict to pixels whose center `(x + 0.5, y + 0.5)` maps into `[0, sw) x [0, sh)`.
+        let dev_l = xform.dx;
+        let dev_t = xform.dy;
+        let dev_r = xform.m11 * sw + xform.dx;
+        let dev_b = xform.m22 * sh + xform.dy;
+        let vx0 = clamp_to_i32(ceil_f32(dev_l - 0.5)).max(bounds.left);
+        let vy0 = clamp_to_i32(ceil_f32(dev_t - 0.5)).max(bounds.top);
+        let mut vx1 = clamp_to_i32(ceil_f32(dev_r - 0.5)).min(bounds.right);
+        let mut vy1 = clamp_to_i32(ceil_f32(dev_b - 0.5)).min(bounds.bottom);
+        while vx1 > vx0 && (vx1 as f32 - 0.5) >= dev_r {
+            vx1 -= 1;
+        }
+        while vy1 > vy0 && (vy1 as f32 - 0.5) >= dev_b {
+            vy1 -= 1;
+        }
+        if vx1 <= vx0 || vy1 <= vy0 {
+            return bounds;
+        }
+
+        // Ultra-fast 1:1 unscaled translation (nearest or exact-integer linear).
+        let is_unit_scale = (xform.m11 - 1.0).abs() < 1e-6 && (xform.m22 - 1.0).abs() < 1e-6;
+        let exact_int_offset =
+            (xform.dx - floor_f32(xform.dx)).abs() < 1e-4 && (xform.dy - floor_f32(xform.dy)).abs() < 1e-4;
+        if is_unit_scale && (interp != InterpMode::Linear || exact_int_offset) {
+            let sx0 = ((vx0 as f32 + 0.5 - xform.dx) as i32).clamp(0, src.width as i32 - 1) as usize;
+            let sy0 = ((vy0 as f32 + 0.5 - xform.dy) as i32).clamp(0, src.height as i32 - 1) as usize;
+            let span_px = ((vx1 - vx0) as usize).min(src.width as usize - sx0);
+            let rows = ((vy1 - vy0) as usize).min(src.height as usize - sy0);
+            let span_bytes = span_px * 4;
+            let dx_bytes = (vx0 as usize) * 4;
+            let sx_bytes = sx0 * 4;
+            for r in 0..rows {
+                let s_off = (sy0 + r) * src_stride + sx_bytes;
+                let d_off = (vy0 as usize + r) * fb_stride + dx_bytes;
+                blit_row_src_over_1to1(
+                    &mut fb[d_off..d_off + span_bytes],
+                    &src.data[s_off..s_off + span_bytes],
+                    src.format,
+                    src.alpha,
+                    op_u8,
+                );
+            }
+            return bounds;
+        }
+
+        // Axis-aligned scaled nearest or linear using 28-bit fixed-point X stepping.
+        let step_x = f64::from(inv.m11);
+        let step_y = f64::from(inv.m22);
+        let span_bytes = ((vx1 - vx0) as usize) * 4;
+        let dx_bytes = (vx0 as usize) * 4;
+        let max_x = (src.width - 1) as usize;
+        let max_y = (src.height - 1) as usize;
+        let step_fp = (step_x * FP_SCALE + 0.5) as i64;
+        match interp {
+            InterpMode::Nearest | InterpMode::Inherit => {
+                let sx_start = (f64::from(vx0) + 0.5) * f64::from(inv.m11) + f64::from(inv.dx);
+                let mut sy = (f64::from(vy0) + 0.5) * f64::from(inv.m22) + f64::from(inv.dy);
+                let sx0_fp = (sx_start * FP_SCALE + 0.5) as i64;
+                for y in vy0..vy1 {
+                    let iy = (sy.max(0.0) as u32).min(src.height - 1) as usize;
+                    let s_off = iy * src_stride;
+                    let d_off = (y as usize) * fb_stride + dx_bytes;
+                    blit_row_scaled_nearest(
+                        &mut fb[d_off..d_off + span_bytes],
+                        &src.data[s_off..s_off + src_stride],
+                        max_x,
+                        sx0_fp,
+                        step_fp,
+                        src.format,
+                        src.alpha,
+                        op_u8,
+                    );
+                    sy += step_y;
+                }
+            }
+            InterpMode::Linear => {
+                let sx_start = (f64::from(vx0) + 0.5) * f64::from(inv.m11) + f64::from(inv.dx) - 0.5;
+                let mut sy = (f64::from(vy0) + 0.5) * f64::from(inv.m22) + f64::from(inv.dy) - 0.5;
+                let sx0_fp = (sx_start * FP_SCALE + 0.5) as i64;
+                let max_x_fp = (max_x as i64) << FP_SHIFT;
+                let max_yf = max_y as f64;
+                for y in vy0..vy1 {
+                    let cy = sy.clamp(0.0, max_yf);
+                    let y0 = cy as usize;
+                    let y1 = (y0 + 1).min(max_y);
+                    let fy = ((cy - y0 as f64) * 256.0 + 0.5) as u32;
+                    let r0_off = y0 * src_stride;
+                    let r1_off = y1 * src_stride;
+                    let d_off = (y as usize) * fb_stride + dx_bytes;
+                    blit_row_scaled_linear(
+                        &mut fb[d_off..d_off + span_bytes],
+                        &src.data[r0_off..r0_off + src_stride],
+                        &src.data[r1_off..r1_off + src_stride],
+                        max_x,
+                        max_x_fp,
+                        sx0_fp,
+                        step_fp,
+                        fy,
+                        src.format,
+                        src.alpha,
+                        op_u8,
+                    );
+                    sy += step_y;
+                }
+            }
+        }
+        return bounds;
+    }
+
+    // General fallback (rotation/skew/reflection or DestinationInvert/MinBlend) with incremental stepping.
     for y in bounds.top..bounds.bottom {
         let dy = y as f32 + 0.5;
+        let mut sx = (bounds.left as f32 + 0.5) * inv.m11 + dy * inv.m21 + inv.dx;
+        let mut sy = (bounds.left as f32 + 0.5) * inv.m12 + dy * inv.m22 + inv.dy;
+        let row_off = (y as usize) * fb_stride;
         for x in bounds.left..bounds.right {
-            let dx = x as f32 + 0.5;
-            let (sx, sy) = inv.transform_point(dx, dy);
-            if sx < 0.0 || sy < 0.0 || sx >= sw || sy >= sh {
-                continue;
+            if sx >= 0.0 && sy >= 0.0 && sx < sw && sy < sh {
+                let sample = match interp {
+                    InterpMode::Linear => sample_bilinear(src, sx - 0.5, sy - 0.5),
+                    InterpMode::Nearest | InterpMode::Inherit => {
+                        let ix = (sx as u32).min(src.width - 1);
+                        let iy = (sy as u32).min(src.height - 1);
+                        src.read_bgra_f32(ix, iy)
+                    }
+                };
+                let s = [sample[0] * opacity, sample[1] * opacity, sample[2] * opacity, sample[3] * opacity];
+                let dst_off = row_off + (x as usize) * 4;
+                let d = [
+                    fb[dst_off] as f32 / 255.0,
+                    fb[dst_off + 1] as f32 / 255.0,
+                    fb[dst_off + 2] as f32 / 255.0,
+                    fb[dst_off + 3] as f32 / 255.0,
+                ];
+                let out = match mode {
+                    CompositeMode::DestinationInvert => [
+                        (d[0] * (1.0 - s[3]) + (1.0 - d[0]) * s[3]).clamp(0.0, 1.0),
+                        (d[1] * (1.0 - s[3]) + (1.0 - d[1]) * s[3]).clamp(0.0, 1.0),
+                        (d[2] * (1.0 - s[3]) + (1.0 - d[2]) * s[3]).clamp(0.0, 1.0),
+                        (d[3] + s[3] * (1.0 - d[3])).clamp(0.0, 1.0),
+                    ],
+                    CompositeMode::MinBlend => [
+                        d[0].min(s[0] + d[0] * (1.0 - s[3])).clamp(0.0, 1.0),
+                        d[1].min(s[1] + d[1] * (1.0 - s[3])).clamp(0.0, 1.0),
+                        d[2].min(s[2] + d[2] * (1.0 - s[3])).clamp(0.0, 1.0),
+                        (s[3] + d[3] * (1.0 - s[3])).clamp(0.0, 1.0),
+                    ],
+                    CompositeMode::SourceOver | CompositeMode::Inherit => {
+                        let inv_a = 1.0 - s[3];
+                        [
+                            (s[0] + d[0] * inv_a).clamp(0.0, 1.0),
+                            (s[1] + d[1] * inv_a).clamp(0.0, 1.0),
+                            (s[2] + d[2] * inv_a).clamp(0.0, 1.0),
+                            (s[3] + d[3] * inv_a).clamp(0.0, 1.0),
+                        ]
+                    }
+                };
+                fb[dst_off] = to_u8(out[0]);
+                fb[dst_off + 1] = to_u8(out[1]);
+                fb[dst_off + 2] = to_u8(out[2]);
+                fb[dst_off + 3] = to_u8(out[3]);
             }
-            let sample = match interp {
-                InterpMode::Linear => sample_bilinear(src, sx - 0.5, sy - 0.5),
-                InterpMode::Nearest | InterpMode::Inherit => {
-                    let ix = (sx as u32).min(src.width - 1);
-                    let iy = (sy as u32).min(src.height - 1);
-                    src.read_bgra_f32(ix, iy)
-                }
-            };
-            let s = [sample[0] * opacity, sample[1] * opacity, sample[2] * opacity, sample[3] * opacity];
-            let dst_off = (y as usize * fb_w as usize + x as usize) * 4;
-            let d = [
-                fb[dst_off] as f32 / 255.0,
-                fb[dst_off + 1] as f32 / 255.0,
-                fb[dst_off + 2] as f32 / 255.0,
-                fb[dst_off + 3] as f32 / 255.0,
-            ];
-            let out = match mode {
-                CompositeMode::DestinationInvert => [
-                    (d[0] * (1.0 - s[3]) + (1.0 - d[0]) * s[3]).clamp(0.0, 1.0),
-                    (d[1] * (1.0 - s[3]) + (1.0 - d[1]) * s[3]).clamp(0.0, 1.0),
-                    (d[2] * (1.0 - s[3]) + (1.0 - d[2]) * s[3]).clamp(0.0, 1.0),
-                    (d[3] + s[3] * (1.0 - d[3])).clamp(0.0, 1.0),
-                ],
-                CompositeMode::MinBlend => [
-                    d[0].min(s[0] + d[0] * (1.0 - s[3])).clamp(0.0, 1.0),
-                    d[1].min(s[1] + d[1] * (1.0 - s[3])).clamp(0.0, 1.0),
-                    d[2].min(s[2] + d[2] * (1.0 - s[3])).clamp(0.0, 1.0),
-                    (s[3] + d[3] * (1.0 - s[3])).clamp(0.0, 1.0),
-                ],
-                CompositeMode::SourceOver | CompositeMode::Inherit => {
-                    let inv_a = 1.0 - s[3];
-                    [
-                        (s[0] + d[0] * inv_a).clamp(0.0, 1.0),
-                        (s[1] + d[1] * inv_a).clamp(0.0, 1.0),
-                        (s[2] + d[2] * inv_a).clamp(0.0, 1.0),
-                        (s[3] + d[3] * inv_a).clamp(0.0, 1.0),
-                    ]
-                }
-            };
-            fb[dst_off] = to_u8(out[0]);
-            fb[dst_off + 1] = to_u8(out[1]);
-            fb[dst_off + 2] = to_u8(out[2]);
-            fb[dst_off + 3] = to_u8(out[3]);
+            sx += inv.m11;
+            sy += inv.m12;
         }
     }
     bounds
@@ -1634,5 +2034,82 @@ mod tests {
         assert_eq!(s1.time_frequency, 10_000_000);
         assert_eq!((s1.current_composition_rate_num, s1.current_composition_rate_den), (60, 1));
         assert!(s1.next_estimated_frame_time > s1.current_time);
+    }
+
+    #[test]
+    fn fast_blit_paths_match_float_reference() {
+        let mut src_data = vec![0u8; 8 * 8 * 4];
+        for y in 0..8usize {
+            for x in 0..8usize {
+                let o = (y * 8 + x) * 4;
+                let a = if (x + y) % 3 == 0 { 255u8 } else { 180u8 };
+                src_data[o] = ((x * 20) as u8).min(a);
+                src_data[o + 1] = ((y * 20) as u8).min(a);
+                src_data[o + 2] = (((x + y) * 12) as u8).min(a);
+                src_data[o + 3] = a;
+            }
+        }
+        let cases = [
+            (
+                PixelFormat::B8G8R8A8,
+                AlphaMode::Premultiplied,
+                Matrix3x2::translation(2.0, 3.0),
+                1.0,
+                InterpMode::Nearest,
+            ),
+            (PixelFormat::R8G8B8A8, AlphaMode::Ignore, Matrix3x2::translation(1.0, 2.0), 0.65, InterpMode::Nearest),
+            (
+                PixelFormat::B8G8R8A8,
+                AlphaMode::Premultiplied,
+                Matrix3x2::scale(1.75, 1.5).then(Matrix3x2::translation(1.0, 1.0)),
+                0.8,
+                InterpMode::Nearest,
+            ),
+            (
+                PixelFormat::R8G8B8A8,
+                AlphaMode::Ignore,
+                Matrix3x2::scale(2.0, 2.0).then(Matrix3x2::translation(0.0, 0.0)),
+                0.75,
+                InterpMode::Linear,
+            ),
+        ];
+        let clip = RectI::new(0, 0, 16, 16);
+        for (fmt, alpha, xform, op, interp) in cases {
+            let pb = PixelBuffer { width: 8, height: 8, format: fmt, alpha, data: &src_data };
+            let mut fb_fast = solid_bgra(16, 16, [40, 80, 120, 255]);
+            let mut fb_ref = fb_fast.clone();
+            blit_transformed(&pb, xform, clip, op, CompositeMode::SourceOver, interp, &mut fb_fast, 16, 16);
+
+            let inv = xform.inverse().unwrap();
+            for y in 0..16i32 {
+                for x in 0..16i32 {
+                    let (sx, sy) = inv.transform_point(x as f32 + 0.5, y as f32 + 0.5);
+                    if sx < 0.0 || sy < 0.0 || sx >= 8.0 || sy >= 8.0 {
+                        continue;
+                    }
+                    let sample = match interp {
+                        InterpMode::Linear => sample_bilinear(&pb, sx - 0.5, sy - 0.5),
+                        InterpMode::Nearest | InterpMode::Inherit => {
+                            pb.read_bgra_f32((sx as u32).min(7), (sy as u32).min(7))
+                        }
+                    };
+                    let s = [sample[0] * op, sample[1] * op, sample[2] * op, sample[3] * op];
+                    let o = ((y * 16 + x) * 4) as usize;
+                    let inv_a = 1.0 - s[3];
+                    for ch in 0..4 {
+                        let d = fb_ref[o + ch] as f32 / 255.0;
+                        fb_ref[o + ch] = to_u8((s[ch] + d * inv_a).clamp(0.0, 1.0));
+                    }
+                }
+            }
+            for i in 0..fb_fast.len() {
+                assert!(
+                    (i32::from(fb_fast[i]) - i32::from(fb_ref[i])).abs() <= 2,
+                    "mismatch at byte {i} ({fmt:?}, {alpha:?}, {interp:?}): fast={} ref={}",
+                    fb_fast[i],
+                    fb_ref[i]
+                );
+            }
+        }
     }
 }

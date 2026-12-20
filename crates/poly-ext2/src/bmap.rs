@@ -71,7 +71,7 @@ impl<D: BlockIo> Ctx<'_, D> {
             return Err(self.corrupt());
         }
         self.ind_make_room()?;
-        let data = self.read_block(block)?;
+        let data = self.read_meta_cached(block)?.to_vec();
         self.ind.items.push(Ind { block, data, dirty: false, fresh: false });
         Ok(self.ind.items.len() - 1)
     }
@@ -144,12 +144,34 @@ impl<D: BlockIo> Ctx<'_, D> {
         }
         let Some(path) = map_path(lblk, self.geo.ptrs) else { return Ok(None) };
         let mut b = inode.block[path.slot] as u64;
-        for level in 0..path.depth {
+        if path.depth == 0 {
             if b == 0 {
                 return Ok(None);
             }
-            let i = self.ind_get(b)?;
-            b = self.ind_entry(i, path.idx[level]);
+            if !self.block_ok(b) {
+                return Err(self.corrupt());
+            }
+            return Ok(Some(b));
+        }
+        if self.ind.items.is_empty() {
+            for level in 0..path.depth {
+                if b == 0 {
+                    return Ok(None);
+                }
+                if !self.block_ok(b) {
+                    return Err(self.corrupt());
+                }
+                let data = self.read_meta_cached(b)?;
+                b = le32(data, path.idx[level] * 4) as u64;
+            }
+        } else {
+            for level in 0..path.depth {
+                if b == 0 {
+                    return Ok(None);
+                }
+                let i = self.ind_get(b)?;
+                b = self.ind_entry(i, path.idx[level]);
+            }
         }
         if b == 0 {
             return Ok(None);
@@ -158,6 +180,106 @@ impl<D: BlockIo> Ctx<'_, D> {
             return Err(self.corrupt());
         }
         Ok(Some(b))
+    }
+
+    /// Map a contiguous run of up to `max` logical blocks starting at `lblk`
+    /// for a block-mapped (non-extent) inode in a single indirect-tree walk,
+    /// scanning the leaf pointer array directly and validating the run once.
+    pub fn bmap_run(&mut self, inode: &Inode, lblk: u64, max: u64) -> Result<(Option<u64>, u64)> {
+        let max = max.max(1);
+        let ptrs = self.geo.ptrs;
+        let Some(path) = map_path(lblk, ptrs) else { return Ok((None, 1)) };
+
+        // Direct blocks: scan `inode.block[slot..NDIR_BLOCKS]` directly.
+        if path.depth == 0 {
+            let avail = (NDIR_BLOCKS - path.slot).min(max as usize);
+            let p = inode.block[path.slot] as u64;
+            if p == 0 {
+                let mut n = 1usize;
+                while n < avail && inode.block[path.slot + n] == 0 {
+                    n += 1;
+                }
+                return Ok((None, n as u64));
+            }
+            let mut n = 1usize;
+            while n < avail && inode.block[path.slot + n] as u64 == p + n as u64 {
+                n += 1;
+            }
+            if !self.run_ok(p, n as u64) {
+                // Narrow down to the first valid prefix or report corrupt on the first block.
+                if !self.block_ok(p) {
+                    return Err(self.corrupt());
+                }
+                let mut valid = 1u64;
+                while valid < n as u64 && self.block_ok(p + valid) {
+                    valid += 1;
+                }
+                return Ok((Some(p), valid));
+            }
+            return Ok((Some(p), n as u64));
+        }
+
+        // Walk indirect levels `0..depth - 1` once to reach the leaf indirect block.
+        let mut b = inode.block[path.slot] as u64;
+        for level in 0..(path.depth - 1) {
+            if b == 0 {
+                // Entire remaining subtree under this zero pointer is a hole.
+                let span = ptrs.pow((path.depth - level) as u32);
+                let mut rem_in_sub = 0u64;
+                let mut mult = 1u64;
+                for k in (level..path.depth).rev() {
+                    rem_in_sub += path.idx[k] as u64 * mult;
+                    mult *= ptrs;
+                }
+                return Ok((None, (span - rem_in_sub).min(max).max(1)));
+            }
+            if !self.block_ok(b) {
+                return Err(self.corrupt());
+            }
+            let data = self.read_meta_cached(b)?;
+            b = le32(data, path.idx[level] * 4) as u64;
+        }
+        let start = path.idx[path.depth - 1];
+        let avail = (ptrs as usize - start).min(max as usize);
+        if b == 0 {
+            return Ok((None, avail as u64));
+        }
+        if !self.block_ok(b) {
+            return Err(self.corrupt());
+        }
+
+        // Scan leaf indirect block entries directly from the cached metadata block.
+        let (first, count) = {
+            let data = self.read_meta_cached(b)?;
+            let p = le32(data, start * 4) as u64;
+            if p == 0 {
+                let mut n = 1usize;
+                while n < avail && le32(data, (start + n) * 4) == 0 {
+                    n += 1;
+                }
+                (0u64, n as u64)
+            } else {
+                let mut n = 1usize;
+                while n < avail && le32(data, (start + n) * 4) as u64 == p + n as u64 {
+                    n += 1;
+                }
+                (p, n as u64)
+            }
+        };
+        if first == 0 {
+            return Ok((None, count));
+        }
+        if !self.run_ok(first, count) {
+            if !self.block_ok(first) {
+                return Err(self.corrupt());
+            }
+            let mut valid = 1u64;
+            while valid < count && self.block_ok(first + valid) {
+                valid += 1;
+            }
+            return Ok((Some(first), valid));
+        }
+        Ok((Some(first), count))
     }
 
     pub fn charge(&self, inode: &mut Inode) -> Result<()> {

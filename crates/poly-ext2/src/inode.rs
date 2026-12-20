@@ -62,51 +62,90 @@ impl<D: BlockIo> Ctx<'_, D> {
         if self.never_used(ino) {
             return Ok(vec![0u8; size]);
         }
-        let data = self.read_block(block)?;
-        let raw = data[at..at + size].to_vec();
-        if let Some(seed) = self.geo.meta_seed() {
-            let i = Inode::decode(&raw, &self.geo.ifmt);
-            // Free records keep whatever they had; only inodes in use must
-            // check out.
+        let ifmt = self.geo.ifmt;
+        let meta_seed = self.geo.meta_seed();
+        let data = self.read_meta_cached(block)?;
+        let raw_slice = &data[at..at + size];
+        if let Some(seed) = meta_seed {
+            let i = Inode::decode(raw_slice, &ifmt);
             let in_use = i.mode != 0 && (i.links != 0 || i.dtime == 0);
-            if in_use && !csum::inode_ok(seed, ino, &raw) {
+            if in_use && !csum::inode_ok(seed, ino, raw_slice) {
                 return Err(self.bad_csum());
             }
         }
-        Ok(raw)
+        Ok(raw_slice.to_vec())
     }
 
-    /// Inode `ino` as on disk, whatever its state.
+    /// Inode `ino` as on disk, whatever its state (zero-allocation via cached inode table block).
     pub fn read_inode(&mut self, ino: u32) -> Result<Inode> {
-        let raw = self.read_inode_raw(ino)?;
-        let mut i = Inode::decode(&raw, &self.geo.ifmt);
+        if let Some(cached) = self.st.inode_cache.get(ino) {
+            return Ok(cached.clone());
+        }
+        let (block, at) = self.inode_at(ino)?;
+        let size = self.geo.ifmt.size;
+        if self.never_used(ino) {
+            return Ok(Inode { ino, ..Inode::default() });
+        }
+        let ifmt = self.geo.ifmt;
+        let meta_seed = self.geo.meta_seed();
+        let (mut i, bad_csum) = {
+            let data = self.read_meta_cached(block)?;
+            let raw_slice = &data[at..at + size];
+            let i = Inode::decode(raw_slice, &ifmt);
+            let bad = if let Some(seed) = meta_seed {
+                let in_use = i.mode != 0 && (i.links != 0 || i.dtime == 0);
+                in_use && !csum::inode_ok(seed, ino, raw_slice)
+            } else {
+                false
+            };
+            (i, bad)
+        };
+        if bad_csum {
+            return Err(self.bad_csum());
+        }
         i.ino = ino;
+        self.st.inode_cache.put(ino, i.clone());
         Ok(i)
     }
 
     /// Writes a record (its checksum set) into its inode table block.
     pub(crate) fn put_inode_raw(&mut self, ino: u32, raw: &mut [u8]) -> Result<()> {
+        self.st.inode_cache.invalidate(ino);
         let (block, at) = self.inode_at(ino)?;
         if let Some(seed) = self.geo.meta_seed() {
             csum::set_inode(seed, ino, raw);
         }
-        let mut data = self.read_block(block)?;
-        data[at..at + raw.len()].copy_from_slice(raw);
-        self.write_meta(block, &data)
+        let bs = self.geo.bs;
+        let mut stack_buf = [0u8; 4096];
+        let buf = &mut stack_buf[..bs];
+        buf.copy_from_slice(self.read_meta_cached(block)?);
+        buf[at..at + raw.len()].copy_from_slice(raw);
+        self.write_meta(block, buf)
     }
 
     /// Writes the inode's fields over its record (other bytes stay).
     pub fn write_inode(&mut self, ino: u32, inode: &Inode) -> Result<()> {
-        let mut raw = self.read_inode_raw(ino).or_else(|e| match e {
-            // Rewriting an inode whose record failed its checksum repairs it.
-            Errno::EBADMSG => {
-                let (block, at) = self.inode_at(ino)?;
-                Ok(self.read_block(block)?[at..at + self.geo.ifmt.size].to_vec())
-            }
-            e => Err(e),
-        })?;
-        inode.encode(&mut raw, &self.geo.ifmt);
-        self.put_inode_raw(ino, &mut raw)
+        let (block, at) = self.inode_at(ino)?;
+        let bs = self.geo.bs;
+        let size = self.geo.ifmt.size;
+        let mut stack_buf = [0u8; 4096];
+        let buf = &mut stack_buf[..bs];
+        if self.never_used(ino) {
+            buf.copy_from_slice(self.read_meta_cached(block)?);
+            buf[at..at + size].fill(0);
+        } else {
+            buf.copy_from_slice(self.read_meta_cached(block)?);
+        }
+        inode.encode(&mut buf[at..at + size], &self.geo.ifmt);
+        if let Some(seed) = self.geo.meta_seed() {
+            csum::set_inode(seed, ino, &mut buf[at..at + size]);
+        }
+        self.st.inode_cache.invalidate(ino);
+        self.write_meta(block, buf)?;
+        let mut cached = inode.clone();
+        cached.ino = ino;
+        self.st.inode_cache.put(ino, cached);
+        Ok(())
     }
 
     /// Writes a new inode over a cleared record.

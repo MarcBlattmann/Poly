@@ -244,3 +244,70 @@ fn blend_alpha_mask_grayscale_and_cleartype() {
     assert_eq!(px[1], 0); // G
     assert!((px[0] as i32 - 128).abs() <= 1); // B
 }
+
+#[test]
+fn swar_fast_paths_match_float_reference() {
+    use crate::math::{blend_premul_bgra8, blend_premul_u32, premul_f32_to_bgra_u32};
+
+    // Exhaustive spot-check of SWAR premul source-over vs reference float blend_premul_bgra8.
+    for sa in [0u8, 1, 64, 128, 191, 254, 255] {
+        for da in [0u8, 85, 170, 255] {
+            let sr = sa / 2;
+            let sg = sa / 3;
+            let sb = sa;
+            let dr = da / 2;
+            let dg = da / 4;
+            let db = da;
+            let mut ref_px = [db, dg, dr, da];
+            blend_premul_bgra8(
+                &mut ref_px,
+                f32::from(sr) / 255.0,
+                f32::from(sg) / 255.0,
+                f32::from(sb) / 255.0,
+                f32::from(sa) / 255.0,
+            );
+            let dst_u32 = u32::from_le_bytes([db, dg, dr, da]);
+            let src_u32 = u32::from_le_bytes([sb, sg, sr, sa]);
+            let fast_px = blend_premul_u32(dst_u32, src_u32).to_le_bytes();
+            for ch in 0..4 {
+                assert!(
+                    (i32::from(fast_px[ch]) - i32::from(ref_px[ch])).abs() <= 1,
+                    "sa={sa} da={da} ch={ch}: fast={fast_px:?} ref={ref_px:?}"
+                );
+            }
+        }
+    }
+
+    // Verify bilinear scaled bitmap parity against Bitmap::sample_premul + blend_premul_bgra8.
+    let mut src_data = vec![0u8; 8 * 8 * 4];
+    for y in 0..8usize {
+        for x in 0..8usize {
+            let o = (y * 8 + x) * 4;
+            src_data[o] = (x * 30) as u8;
+            src_data[o + 1] = (y * 30) as u8;
+            src_data[o + 2] = ((x + y) * 15) as u8;
+            src_data[o + 3] = 220;
+        }
+    }
+    let bmp = Bitmap::from_memory(8, 8, &src_data, 32, 96.0, 96.0, AlphaMode::Premultiplied);
+    let mut rt = RenderTarget::new(16, 16, 96.0, 96.0, AlphaMode::Premultiplied);
+    rt.clear(ColorF::rgba(0.2, 0.4, 0.6, 1.0));
+    rt.draw_bitmap(&bmp, Some(RectF::new(1.0, 2.0, 15.0, 14.0)), 0.75, InterpolationMode::Linear, None);
+    let bg = premul_f32_to_bgra_u32([0.2, 0.4, 0.6, 1.0]).to_le_bytes();
+    for y in 2..14i32 {
+        for x in 1..15i32 {
+            let bx = (x as f32 + 0.5 - 1.0) * (8.0 / 14.0);
+            let by = (y as f32 + 0.5 - 2.0) * (8.0 / 12.0);
+            let s = bmp.sample_premul(bx, by, InterpolationMode::Linear);
+            let mut want = bg;
+            blend_premul_bgra8(&mut want, s[0] * 0.75, s[1] * 0.75, s[2] * 0.75, s[3] * 0.75);
+            let got = rt.pixel(x as u32, y as u32);
+            for ch in 0..4 {
+                assert!(
+                    (i32::from(got[ch]) - i32::from(want[ch])).abs() <= 2,
+                    "bilinear ({x},{y}) ch={ch}: got={got:?} want={want:?}"
+                );
+            }
+        }
+    }
+}
