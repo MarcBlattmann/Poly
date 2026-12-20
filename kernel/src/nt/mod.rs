@@ -176,8 +176,9 @@ pub static SCHEDSVC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/schedsvc.
 /// Poly's own `vcruntime140.dll` and `vcruntime140_1.dll` (ADR 0199).
 pub static VCRUNTIME140: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vcruntime140.dll"));
 pub static VCRUNTIME140_1: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vcruntime140_1.dll"));
-/// Poly's own `msvcp140.dll` (ADR 0199): its first names, the rest fail-only.
+/// Poly's own `msvcp140.dll` and `msvcp140_1.dll` (ADR 0199).
 pub static MSVCP140: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/msvcp140.dll"));
+pub static MSVCP140_1: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/msvcp140_1.dll"));
 /// Poly's `services.exe`, the host of the service control manager (ADR 0221), installed in
 /// `C:\Windows\System32` by [`layout`]; empty without `xtask`.
 pub static SERVICES_EXE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/services.exe"));

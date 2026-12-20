@@ -116,7 +116,7 @@ programs (and later the real desktop) exist. The drivers stay for good.
 - [x] Cryptography: `bcrypt`, `crypt32` certificate stores (needed by almost every networked app) (ADR 0096)
 - [x] Git for Windows: its `sh` and `git` (`--version`, `init`, `config`, `add`, `commit`, `log --stat`) run on the MSYS2 runtime (ADR 0194, boot group `git-win`)
 - [x] Our own `vcruntime140` and `vcruntime140_1` (ADR 0199, taking up ADR 0055's fallback; FH4, RTTI and `type_info::name` from spec-vcrt-1)
-- [ ] Our own `msvcp140` and siblings, in the order of the names apps import (ADR 0199; first names: threads, time, the throw helpers, `_Lockit`; the stream classes and locale next)
+- [x] Our own `msvcp140` and siblings, in the order of the names apps import (ADR 0199; threads, time, throw helpers, `_Lockit`, error categories, `locale` / `_Locinfo`, `ctype` / `num_get` / `num_put`, `ios_base` / `basic_streambuf` / `basic_ios` / `basic_istream` / `basic_ostream` / `basic_iostream` / `cin` / `cout` / `cerr` / `clog`, and `msvcp140_1` `std::pmr` default resources)
 
 ## Phase 6: Graphics, input, audio and the desktop
 

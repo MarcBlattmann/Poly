@@ -6,10 +6,17 @@
 //! - **Time and threads** ([`threads`]): `_Query_perf_counter`/`_frequency`,
 //!   `_Xtime_get_ticks`, the `_Mtx_*` mutexes and `_Cnd_*` condition variables on SRW locks
 //!   and condition variables, the `_Thrd_*` threads, `std::_Lockit`.
-//! - **Exceptions** ([`exceptions`]): the `_X*` throw helpers and `_Throw_Cpp_error`, which
-//!   throw the standard exception classes through `vcruntime140!_CxxThrowException` with
-//!   this DLL's virtual tables, RTTI records and throw descriptors (`poly_msvcp::classes`,
-//!   assembled here); `std::uncaught_exception(s)` from `vcruntime140`.
+//! - **Exceptions and error categories** ([`exceptions`]): the `_X*` throw helpers,
+//!   `_Throw_C_error`, `_Throw_Cpp_error`, `_XGetLastError`, `_Syserror_map`, `_Winerror_map`,
+//!   `_Winerror_message`, the standard `std::error_category` singletons (`generic`, `iostream`,
+//!   `system`), and `std::uncaught_exception(s)`.
+//! - **Locales and facets** ([`locale`], [`facets`]): `_Yarn<char>`, `_Facet_base`,
+//!   `locale::facet`, `locale::id`, `_Locimp`, `locale`, `_Locinfo`, `ctype<char>`,
+//!   `num_put<char>`, and `num_get<char>`.
+//! - **I/O streams** ([`streambuf`], [`streams`]): `ios_base`, `basic_ios<char>`,
+//!   `basic_streambuf<char>`, `basic_ostream<char>`, `basic_istream<char>`,
+//!   `basic_iostream<char>`, `std::cin`/`cout`/`cerr`/`clog`, `ios_base::Init`, `_Init_locks`,
+//!   and `std::setw`/`setprecision`.
 //! - **Everything else** is fail-only (ADR 0155): a function logs `stub: msvcp140!<name>` and
 //!   returns 0, a variable is a zeroed block (`fail-only.txt`, `poly_msvcp::exports`).
 //!
@@ -24,6 +31,10 @@ extern crate alloc;
 poly_win32_rt::process_heap_allocator!();
 
 mod exceptions;
+mod facets;
+mod locale;
+mod streambuf;
+mod streams;
 mod threads;
 
 use core::cell::UnsafeCell;
