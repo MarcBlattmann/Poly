@@ -45,7 +45,6 @@ poly_win32_rt::fail_exports!(
     [
         AbortSystemShutdownA,
         CreatePrivateObjectSecurityEx,
-        CreateServiceA,
         CredDeleteA,
         CredDeleteW,
         CredEnumerateW,
@@ -69,8 +68,6 @@ poly_win32_rt::fail_exports!(
         DecryptFileW,
         DestroyPrivateObjectSecurity,
         EnableTraceEx,
-        EnumServicesStatusA,
-        GetServiceDisplayNameW,
         I_QueryTagInformation,
         InitiateSystemShutdownA,
         InitiateSystemShutdownExW,
@@ -79,9 +76,5 @@ poly_win32_rt::fail_exports!(
         LookupAccountSidA,
         LookupPrivilegeNameA,
         LookupPrivilegeValueA,
-        OpenSCManagerA,
-        OpenServiceA,
-        RegisterServiceCtrlHandlerA,
-        StartServiceCtrlDispatcherA,
     ]
 );

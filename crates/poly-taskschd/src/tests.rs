@@ -733,3 +733,23 @@ fn calendar_triggers() {
     assert_eq!(next_fire(&d, &ev, at("2030-02-15T08:00:00")), Some(at("2030-02-28T08:00:00")));
     assert_eq!(next_fire(&d, &ev, at("2030-02-28T08:00:00")), Some(at("2031-01-15T08:00:00")));
 }
+
+#[test]
+fn needs_boot_start_ignores_disabled_tasks_and_triggers() {
+    let mut svc = Service::new(42);
+    assert!(!svc.needs_boot_start());
+
+    let mut d = sys_def();
+    d.triggers.push(Trigger { kind: trigger::DAILY, enabled: 0, ..Trigger::new(trigger::DAILY) });
+    svc.store.insert("\\DisabledTrig", d.clone(), 0, 0);
+    assert!(!svc.needs_boot_start());
+
+    d.triggers[0].enabled = -1;
+    d.settings.enabled = 0;
+    svc.store.insert("\\DisabledTask", d.clone(), 0, 0);
+    assert!(!svc.needs_boot_start());
+
+    d.settings.enabled = -1;
+    svc.store.insert("\\ActiveTask", d, 0, 0);
+    assert!(svc.needs_boot_start());
+}

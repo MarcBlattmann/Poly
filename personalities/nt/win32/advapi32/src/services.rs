@@ -530,7 +530,7 @@ pub unsafe extern "system" fn QueryServiceStatusEx(
     size: u32,
     needed: *mut u32,
 ) -> Bool {
-    if needed.is_null() || buf.is_null() {
+    if needed.is_null() {
         return fail(ERROR_INVALID_ADDRESS);
     }
     let s = match status_of(h) {
@@ -544,6 +544,9 @@ pub unsafe extern "system" fn QueryServiceStatusEx(
     unsafe { needed.write(36) };
     if size < 36 {
         return fail(ERROR_INSUFFICIENT_BUFFER);
+    }
+    if buf.is_null() {
+        return fail(ERROR_INVALID_ADDRESS);
     }
     let bytes = s.process_bytes();
     // SAFETY: the caller's buffer holds at least 36 bytes.
@@ -934,4 +937,310 @@ pub unsafe extern "system" fn SetServiceStatus(h: ScHandle, status: *const u32) 
         w.u32(unsafe { *status.add(i) });
     }
     done(call(op::SET_STATUS, &w))
+}
+
+// ----- ANSI service wrappers & GetServiceDisplayNameW
+
+/// A NUL-terminated ANSI string widened to UTF-16 (`None` for NULL).
+fn astr_to_w(p: *const u8) -> Option<Vec<u16>> {
+    if p.is_null() {
+        return None;
+    }
+    let mut v = Vec::new();
+    let mut i = 0;
+    // SAFETY: caller's NUL-terminated ANSI string.
+    unsafe {
+        while *p.add(i) != 0 && i < 0x8000 {
+            v.push(u16::from(*p.add(i)));
+            i += 1;
+        }
+    }
+    v.push(0);
+    Some(v)
+}
+
+/// A double-NUL-terminated ANSI multi-string widened to UTF-16 (`None` for NULL).
+fn amulti_to_w(p: *const u8) -> Option<Vec<u16>> {
+    if p.is_null() {
+        return None;
+    }
+    let mut v = Vec::new();
+    let mut i = 0;
+    // SAFETY: caller's double-NUL-terminated ANSI multi-string.
+    unsafe {
+        while i < 0x8000 {
+            let b = *p.add(i);
+            v.push(u16::from(b));
+            i += 1;
+            if b == 0 && (i == 1 || *p.add(i) == 0) {
+                v.push(0);
+                break;
+            }
+        }
+    }
+    Some(v)
+}
+
+fn opt_wptr(v: &Option<Vec<u16>>) -> *const u16 {
+    v.as_ref().map_or(core::ptr::null(), Vec::as_ptr)
+}
+
+/// `OpenSCManagerA(lpMachineName, lpDatabaseName, dwDesiredAccess)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn OpenSCManagerA(machine: *const u8, database: *const u8, access: u32) -> ScHandle {
+    let m = astr_to_w(machine);
+    let d = astr_to_w(database);
+    // SAFETY: widened NUL-terminated buffers live for the duration of the call.
+    unsafe { OpenSCManagerW(opt_wptr(&m), opt_wptr(&d), access) }
+}
+
+/// `OpenServiceA(hSCManager, lpServiceName, dwDesiredAccess)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn OpenServiceA(scm: ScHandle, name: *const u8, access: u32) -> ScHandle {
+    let n = astr_to_w(name);
+    // SAFETY: widened NUL-terminated buffer lives for the duration of the call.
+    unsafe { OpenServiceW(scm, opt_wptr(&n), access) }
+}
+
+/// `CreateServiceA`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "system" fn CreateServiceA(
+    scm: ScHandle,
+    name: *const u8,
+    display: *const u8,
+    access: u32,
+    ty: u32,
+    start: u32,
+    error: u32,
+    path: *const u8,
+    group: *const u8,
+    tag: *mut u32,
+    deps: *const u8,
+    account: *const u8,
+    password: *const u8,
+) -> ScHandle {
+    let n = astr_to_w(name);
+    let d = astr_to_w(display);
+    let p = astr_to_w(path);
+    let g = astr_to_w(group);
+    let dp = amulti_to_w(deps);
+    let a = astr_to_w(account);
+    let pw = astr_to_w(password);
+    // SAFETY: all widened buffers live for the duration of the call.
+    unsafe {
+        CreateServiceW(
+            scm,
+            opt_wptr(&n),
+            opt_wptr(&d),
+            access,
+            ty,
+            start,
+            error,
+            opt_wptr(&p),
+            opt_wptr(&g),
+            tag,
+            opt_wptr(&dp),
+            opt_wptr(&a),
+            opt_wptr(&pw),
+        )
+    }
+}
+
+/// `GetServiceDisplayNameW(hSCManager, lpServiceName, lpDisplayName, lpcchBuffer)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetServiceDisplayNameW(
+    scm: ScHandle,
+    service_name: *const u16,
+    display_buf: *mut u16,
+    cch_buf: *mut u32,
+) -> Bool {
+    if cch_buf.is_null() {
+        return fail(ERROR_INVALID_ADDRESS);
+    }
+    if service_name.is_null() {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    // SAFETY: caller's service name.
+    let svc = unsafe { OpenServiceW(scm, service_name, SERVICE_QUERY_CONFIG) };
+    if svc == 0 {
+        return 0;
+    }
+    let mut w = Writer::new();
+    w.u64(svc as u64);
+    let cfg =
+        call(op::QUERY_CONFIG, &w).and_then(|b| ConfigReply::read(&mut Reader::new(&b)).ok_or(ERROR_INVALID_PARAMETER));
+    // SAFETY: close the temporary handle we just opened.
+    unsafe { CloseServiceHandle(svc) };
+    let display = match cfg {
+        Ok(c) => c.display,
+        Err(e) => return fail(e),
+    };
+    let len = display.len() as u32;
+    // SAFETY: caller's capacity in UTF-16 code units.
+    let cap = unsafe { *cch_buf };
+    if display_buf.is_null() || cap <= len {
+        // MSDN: on insufficient buffer, store required chars *including* the NUL terminator.
+        // SAFETY: checked above.
+        unsafe { *cch_buf = len + 1 };
+        return fail(ERROR_INSUFFICIENT_BUFFER);
+    }
+    // SAFETY: `display_buf` holds at least `len + 1` UTF-16 code units.
+    unsafe {
+        if !display.is_empty() {
+            core::ptr::copy_nonoverlapping(display.as_ptr(), display_buf, display.len());
+        }
+        display_buf.add(display.len()).write(0);
+        // MSDN: on success, store chars *excluding* the NUL terminator.
+        *cch_buf = len;
+    }
+    succeed()
+}
+
+/// `EnumServicesStatusA(hSCManager, dwServiceType, dwServiceState, lpServices, cbBufSize,
+/// pcbBytesNeeded, lpServicesReturned, lpResumeHandle)`:
+/// `ENUM_SERVICE_STATUSA` entries (2 pointers + 28-byte `SERVICE_STATUS`) from the start of the
+/// buffer, ANSI strings from its end.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "system" fn EnumServicesStatusA(
+    scm: ScHandle,
+    ty: u32,
+    state: u32,
+    buf: *mut u8,
+    size: u32,
+    needed: *mut u32,
+    returned: *mut u32,
+    resume: *mut u32,
+) -> Bool {
+    if needed.is_null() || returned.is_null() {
+        return fail(ERROR_INVALID_ADDRESS);
+    }
+    // SAFETY: checked above.
+    unsafe {
+        needed.write(0);
+        returned.write(0);
+    }
+    let mut w = Writer::new();
+    w.u64(scm as u64).u32(ty).u32(state).opt(None);
+    let reply = match call(op::ENUM, &w) {
+        Ok(b) => b,
+        Err(e) => return fail(e),
+    };
+    let mut r = Reader::new(&reply);
+    let n = r.u32().unwrap_or(0);
+    let mut list = Vec::new();
+    for _ in 0..n {
+        let (Some(name), Some(display), Some(s)) = (r.units(), r.units(), r.status()) else { break };
+        let n_a: Vec<u8> = name.into_iter().map(|c| if c < 0x100 { c as u8 } else { b'?' }).collect();
+        let d_a: Vec<u8> = display.into_iter().map(|c| if c < 0x100 { c as u8 } else { b'?' }).collect();
+        list.push((n_a, d_a, s));
+    }
+    // Entry size: two pointers + 28-byte SERVICE_STATUS, aligned to pointer size.
+    let entry = (2 * PTR + 28).div_ceil(PTR) * PTR;
+    // SAFETY: caller's resume handle, if any.
+    let first = if resume.is_null() { 0 } else { unsafe { *resume as usize } };
+    let rest = list.get(first..).unwrap_or(&[]);
+    let cost = |e: &(Vec<u8>, Vec<u8>, Status)| entry + (e.0.len() + 1) + (e.1.len() + 1);
+    let mut used = 0usize;
+    let mut fit = 0usize;
+    for e in rest {
+        if buf.is_null() || used + cost(e) > size as usize {
+            break;
+        }
+        used += cost(e);
+        fit += 1;
+    }
+    let mut strings_end = size as usize;
+    for (i, e) in rest[..fit].iter().enumerate() {
+        // SAFETY: `fit` entries and their strings fit inside `buf[..size]`.
+        unsafe {
+            let at = i * entry;
+            strings_end -= e.0.len() + 1;
+            let name_ptr = buf.add(strings_end);
+            if !e.0.is_empty() {
+                core::ptr::copy_nonoverlapping(e.0.as_ptr(), name_ptr, e.0.len());
+            }
+            name_ptr.add(e.0.len()).write(0);
+            strings_end -= e.1.len() + 1;
+            let disp_ptr = buf.add(strings_end);
+            if !e.1.is_empty() {
+                core::ptr::copy_nonoverlapping(e.1.as_ptr(), disp_ptr, e.1.len());
+            }
+            disp_ptr.add(e.1.len()).write(0);
+            put_ptr(buf, at, name_ptr as usize);
+            put_ptr(buf, at + PTR, disp_ptr as usize);
+            let b = e.2.process_bytes();
+            core::ptr::copy_nonoverlapping(b.as_ptr(), buf.add(at + 2 * PTR), 28);
+        }
+    }
+    let remaining: usize = rest[fit..].iter().map(cost).sum();
+    // SAFETY: checked above.
+    unsafe {
+        returned.write(fit as u32);
+        needed.write(remaining as u32);
+        if !resume.is_null() {
+            resume.write(if remaining == 0 { 0 } else { (first + fit) as u32 });
+        }
+    }
+    if remaining == 0 { succeed() } else { fail(ERROR_MORE_DATA) }
+}
+
+/// `RegisterServiceCtrlHandlerA(lpServiceName, lpHandlerProc)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn RegisterServiceCtrlHandlerA(_name: *const u8, handler: Option<Handler>) -> ScHandle {
+    register(handler.map_or(0, |f| f as usize), false, 0)
+}
+
+type ServiceMainA = unsafe extern "system" fn(u32, *mut *mut u8);
+
+/// `SERVICE_TABLE_ENTRYA`.
+#[repr(C)]
+pub struct TableEntryA {
+    name: *const u8,
+    proc_: Option<ServiceMainA>,
+}
+
+static ANSI_SERVICE_MAIN: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn ansi_main_trampoline(argc: u32, argv_w: *mut *mut u16) {
+    let f = ANSI_SERVICE_MAIN.load(Ordering::SeqCst);
+    if f == 0 {
+        return;
+    }
+    let mut ptrs: Vec<*mut u8> = (0..argc as usize)
+        .map(|i| {
+            // SAFETY: `argv_w` has `argc` NUL-terminated UTF-16 entries.
+            let s = if argv_w.is_null() { Vec::new() } else { wstr(unsafe { *argv_w.add(i) }).unwrap_or_default() };
+            let mut a: Vec<u8> = s.into_iter().map(|c| if c < 0x100 { c as u8 } else { b'?' }).collect();
+            a.push(0);
+            alloc::boxed::Box::leak(a.into_boxed_slice()).as_mut_ptr()
+        })
+        .collect();
+    ptrs.push(core::ptr::null_mut());
+    let argv_a = alloc::boxed::Box::leak(ptrs.into_boxed_slice()).as_mut_ptr();
+    // SAFETY: saved `ServiceMainA` function pointer with leaked ANSI argv.
+    let main_a: ServiceMainA = unsafe { core::mem::transmute(f) };
+    unsafe { main_a(argc, argv_a) };
+}
+
+/// `StartServiceCtrlDispatcherA(lpServiceStartTable)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn StartServiceCtrlDispatcherA(table: *const TableEntryA) -> Bool {
+    if table.is_null() {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    // SAFETY: caller's table entry.
+    let (name_a, main_a) = unsafe { ((*table).name, (*table).proc_) };
+    let Some(main_a) = main_a else {
+        return fail(ERROR_INVALID_PARAMETER);
+    };
+    let name_w = astr_to_w(name_a);
+    ANSI_SERVICE_MAIN.store(main_a as usize, Ordering::SeqCst);
+    let entries = [
+        TableEntry { name: opt_wptr(&name_w), proc_: Some(ansi_main_trampoline) },
+        TableEntry { name: core::ptr::null(), proc_: None },
+    ];
+    // SAFETY: null-terminated `TableEntry` array lives for the call.
+    unsafe { StartServiceCtrlDispatcherW(entries.as_ptr()) }
 }

@@ -431,7 +431,8 @@ pub unsafe extern "system" fn SafeArrayDestroy(psa: *mut u8) -> u32 {
         let features = sa_read::<u16>(psa, sa::SA_FEATURES);
         let size = sa_read::<u32>(psa, sa::SA_ELEMENT_SIZE) as usize;
         let data = sa_read::<*mut u8>(psa, sa::SA_DATA);
-        let count: u64 = sa_bounds(psa).iter().map(|b| u64::from(b.0)).product();
+        let bounds = sa_bounds(psa);
+        let count: u64 = if bounds.is_empty() { 0 } else { bounds.iter().map(|b| u64::from(b.0)).product() };
         let kind = sa::element_of(features);
         if !data.is_null() && kind != Element::Bits {
             for i in 0..count as usize {

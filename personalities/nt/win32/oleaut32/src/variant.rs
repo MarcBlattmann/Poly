@@ -99,7 +99,7 @@ pub(crate) struct ArrayInfo {
 
 impl ArrayInfo {
     pub(crate) fn count(&self) -> usize {
-        self.bounds.iter().map(|b| b.0 as usize).product()
+        if self.bounds.is_empty() { 0 } else { self.bounds.iter().map(|b| b.0 as usize).product() }
     }
 }
 
@@ -155,7 +155,13 @@ pub unsafe extern "system" fn SafeArrayCopy(psa: *const u8, out: *mut *mut u8) -
     // SAFETY: the new array's descriptor (same shape).
     let b = unsafe { info(n) }.unwrap_or_else(|| unreachable!());
     let kind = sa::element(a.vt).map_or(Element::Bits, |e| e.1);
-    for i in 0..a.count() {
+    let count = a.count();
+    if count > 0 && (a.data.is_null() || b.data.is_null()) {
+        // SAFETY: `n` is our newly created array.
+        unsafe { crate::SafeArrayDestroy(n) };
+        return E_INVALIDARG;
+    }
+    for i in 0..count {
         // SAFETY: element `i` of both arrays.
         unsafe {
             let s = a.data.add(i * a.size as usize);
@@ -164,7 +170,16 @@ pub unsafe extern "system" fn SafeArrayCopy(psa: *const u8, out: *mut *mut u8) -
                 Element::Bits => core::ptr::copy_nonoverlapping(s, d, a.size as usize),
                 Element::Bstr => {
                     let x = s.cast::<*mut u16>().read_unaligned();
-                    let c = if x.is_null() { x } else { SysAllocStringLen(x, SysStringLen(x)) };
+                    let c = if x.is_null() {
+                        x
+                    } else {
+                        let dup = SysAllocStringLen(x, SysStringLen(x));
+                        if dup.is_null() {
+                            crate::SafeArrayDestroy(n);
+                            return E_OUTOFMEMORY;
+                        }
+                        dup
+                    };
                     d.cast::<*mut u16>().write_unaligned(c);
                 }
                 Element::Interface => {
@@ -173,7 +188,11 @@ pub unsafe extern "system" fn SafeArrayCopy(psa: *const u8, out: *mut *mut u8) -
                     d.cast::<*mut core::ffi::c_void>().write_unaligned(x);
                 }
                 Element::Variant => {
-                    VariantCopy(d, s);
+                    let hr = VariantCopy(d, s);
+                    if hr != 0 {
+                        crate::SafeArrayDestroy(n);
+                        return hr as Hresult;
+                    }
                 }
             }
         }
@@ -274,8 +293,13 @@ pub(crate) unsafe fn change_type(dest: *mut u8, src: *const u8, to: u16) -> Hres
         let text = if vt == VT_EMPTY { Some(String::new()) } else { oa::var_number_text(vt, bits) };
         match text {
             Some(t) => {
-                set(dest, VT_BSTR, bstr(&t) as u64);
-                S_OK
+                let s = bstr(&t);
+                if s.is_null() {
+                    E_OUTOFMEMORY
+                } else {
+                    set(dest, VT_BSTR, s as u64);
+                    S_OK
+                }
             }
             None => DISP_E_TYPEMISMATCH,
         }
