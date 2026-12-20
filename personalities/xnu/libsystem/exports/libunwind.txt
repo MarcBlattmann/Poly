@@ -1,0 +1,10 @@
+__Unwind_Backtrace
+__Unwind_DeleteException
+__Unwind_GetCFA
+__Unwind_GetIP
+__Unwind_GetLanguageSpecificData
+__Unwind_GetRegionStart
+__Unwind_RaiseException
+__Unwind_Resume
+__Unwind_SetGR
+__Unwind_SetIP

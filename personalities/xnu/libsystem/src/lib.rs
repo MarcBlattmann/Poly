@@ -24,18 +24,48 @@ mod mem;
 mod blocks;
 #[cfg(feature = "c")]
 mod c;
+#[cfg(feature = "c")]
+mod c_extra;
+#[cfg(feature = "common_crypto")]
+mod common_crypto;
+#[cfg(feature = "compiler_rt")]
+mod compiler_rt;
+#[cfg(feature = "copyfile")]
+mod copyfile;
+#[cfg(feature = "coreservices")]
+mod coreservices;
 #[cfg(feature = "dyld")]
 mod dyld;
+#[cfg(feature = "info")]
+mod info;
 #[cfg(feature = "kernel")]
 mod kernel;
+#[cfg(feature = "launch")]
+mod launch;
+#[cfg(feature = "m")]
+mod m;
+#[cfg(feature = "macho")]
+mod macho;
 #[cfg(feature = "malloc")]
 mod malloc;
+#[cfg(feature = "notify")]
+mod notify;
 #[cfg(feature = "platform")]
 mod platform;
 #[cfg(feature = "pthread")]
 mod pthread;
+#[cfg(feature = "quarantine")]
+mod quarantine;
+#[cfg(feature = "sandbox")]
+mod sandbox;
 #[cfg(feature = "system")]
 mod system;
+#[cfg(feature = "trace")]
+mod trace;
+#[cfg(feature = "unwind")]
+mod unwind;
+#[cfg(feature = "xpc")]
+mod xpc;
 
 /// A library-wide variable. v0 has one thread, so nothing locks it; each
 /// user takes it once per call.
