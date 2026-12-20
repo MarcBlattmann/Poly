@@ -1,0 +1,11 @@
+[package]
+name = "poly-cfnetwork"
+description = "Clean-room host-testable logic for Poly's CFNetwork.framework: proxy settings, proxy resolution, HTTP message parsing/serialization, and read-stream state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

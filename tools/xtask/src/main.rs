@@ -185,6 +185,7 @@ mod libsearch;
 mod libsystem;
 mod linuxchrome;
 mod macfw;
+mod macfw_net;
 mod macho;
 mod macho_a64;
 mod macho_specs;
@@ -326,6 +327,7 @@ const COMMANDS: &[&str] = &[
     "coreservices",
     "appkit",
     "quartzcore",
+    "macfw-net",
     "ntdll",
     "win32",
     "wow64",
@@ -381,6 +383,7 @@ fn dispatch(args: &[String]) -> Result {
         Some("coreservices") => macfw::command(&macfw::CORESERVICES, rest),
         Some("appkit") => appkit::command(rest),
         Some("quartzcore") => quartzcore::command(rest),
+        Some("macfw-net") => macfw_net::command(rest),
         Some("ntdll") => ntdll::command(rest),
         Some("win32") => win32::command(rest),
         Some("wow64") => wow64::command(rest),
