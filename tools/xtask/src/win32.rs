@@ -122,6 +122,7 @@ pub const OUTPUTS: &[&str] = &[
     "vcruntime140.dll",
     "vcruntime140_1.dll",
     "msvcp140.dll",
+    "msvcp140_1.dll",
     // ADR 0221.
     "services.exe",
     // ADR 0222: the session's shell stand-in.
@@ -370,6 +371,7 @@ fn cache_key(root: &Path) -> Result<u64> {
             "personalities/nt/win32/vcruntime140",
             "personalities/nt/win32/vcruntime140_1",
             "personalities/nt/win32/msvcp140",
+            "personalities/nt/win32/msvcp140_1",
             "personalities/nt/win32/hnetcfg",
             "personalities/nt/win32/msimg32",
             // ADR 0221, 0222.
@@ -526,7 +528,54 @@ fn verify(dir: &Path) -> Result {
     verify_crypto(dir)?;
     verify_ws2_32(dir)?;
     verify_mswsock(dir)?;
+    verify_msvcp(dir)?;
     verify_gui(dir)
+}
+
+/// `msvcp140.dll` and `msvcp140_1.dll` (ADR 0199): our C++ standard library DLLs export the
+/// spec'd `std::pmr` and iostreams/locale/error-category symbols.
+fn verify_msvcp(dir: &Path) -> Result {
+    use poly_pe::ExportTarget;
+    for (file, required) in [
+        (
+            "msvcp140_1.dll",
+            &[
+                "_Aligned_get_default_resource",
+                "_Aligned_set_default_resource",
+                "_Unaligned_get_default_resource",
+                "_Unaligned_set_default_resource",
+                "_Aligned_new_delete_resource",
+                "_Unaligned_new_delete_resource",
+                "null_memory_resource",
+            ][..],
+        ),
+        (
+            "msvcp140.dll",
+            &[
+                "?_Syserror_map@std@@YAPEBDH@Z",
+                "?_Winerror_map@std@@YAHH@Z",
+                "?_Winerror_message@std@@YAKKPEADK@Z",
+                "?_Throw_C_error@std@@YAXH@Z",
+                "?_Throw_Cpp_error@std@@YAXH@Z",
+                "?_XGetLastError@std@@YAXXZ",
+                "?classic@locale@std@@SAAEBV12@XZ",
+                "?id@?$ctype@D@std@@2V0locale@2@A",
+                "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A",
+                "?cin@std@@3V?$basic_istream@DU?$char_traits@D@std@@@1@A",
+            ][..],
+        ),
+    ] {
+        let bytes = read(&dir.join(file))?;
+        let dll = parse(&bytes)?;
+        let exports =
+            dll.exports().map_err(|e| format!("{file} exports: {e:?}"))?.ok_or(format!("{file}: no exports"))?;
+        for name in required {
+            if !matches!(exports.by_name(name.as_bytes()).map_err(|e| format!("{e:?}"))?, Some(ExportTarget::Rva(_))) {
+                return Err(format!("{file} lacks {name}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The GUI modules (ADR 0128): `user32` and `gdi32` export the first

@@ -336,6 +336,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "msvcp140_1"
+version = "0.0.1"
+dependencies = [
+ "poly-msvcp",
+ "poly-win32-rt",
+]
+
+[[package]]
 name = "msvcrt"
 version = "0.0.1"
 dependencies = [

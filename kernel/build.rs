@@ -118,6 +118,7 @@ fn embed_win32() {
         "vcruntime140.dll",
         "vcruntime140_1.dll",
         "msvcp140.dll",
+        "msvcp140_1.dll",
         // ADR 0221.
         "services.exe",
         // ADR 0222.

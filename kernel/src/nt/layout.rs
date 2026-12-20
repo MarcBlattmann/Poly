@@ -290,6 +290,7 @@ pub(super) fn prepare(sys: &mut NtSystem) {
         ("vcruntime140.dll", super::VCRUNTIME140),
         ("vcruntime140_1.dll", super::VCRUNTIME140_1),
         ("msvcp140.dll", super::MSVCP140),
+        ("msvcp140_1.dll", super::MSVCP140_1),
     ] {
         if bytes.is_empty() {
             continue;
