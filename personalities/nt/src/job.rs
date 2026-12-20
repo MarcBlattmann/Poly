@@ -228,7 +228,11 @@ impl Job {
                 if len < 40 {
                     return Err(mismatch());
                 }
-                Ok(ok(alloc::vec![0u8; len]))
+                if len > 64 * 1024 {
+                    return Err(refuse(STATUS_INSUFFICIENT_RESOURCES));
+                }
+                let buf = crate::io::services::capture_buffer(len).map_err(refuse)?;
+                Ok(ok(buf))
             }
             ASSOCIATE_PORT => Err(if len == 16 { refuse(STATUS_INVALID_INFO_CLASS) } else { mismatch() }),
             GROUP_INFORMATION => {
@@ -948,7 +952,10 @@ pub fn set_information_job_object<K: NtKernel>(k: &mut K, regs: &SyscallRegs) ->
     // The rights come before the class (an unusable handle first).
     k.with_state(|sys, _, _| job_of(sys, &caller, h, JOB_OBJECT_SET_ATTRIBUTES).map(|_| ()))?;
     let size = set_length(class, len)?;
-    let mut data = alloc::vec![0u8; size];
+    if size > 64 * 1024 {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    let mut data = crate::io::services::capture_buffer(size)?;
     // A `NULL` buffer with a length is an access violation.
     if size > 0 {
         abi::read(k, buf, &mut data)?;
@@ -1315,5 +1322,13 @@ mod tests {
         jobs.mark_unstarted(q);
         jobs.started(q);
         assert!(!jobs.unstarted.contains(&q));
+    }
+
+    #[test]
+    fn query_security_limit_rejects_oversized_length() {
+        let j = Job::new(None);
+        assert_eq!(j.query(SECURITY_LIMIT, 64 * 1024).unwrap().returned, 64 * 1024);
+        assert_eq!(j.query(SECURITY_LIMIT, 64 * 1024 + 1).unwrap_err().status, STATUS_INSUFFICIENT_RESOURCES);
+        assert_eq!(j.query(SECURITY_LIMIT, usize::MAX).unwrap_err().status, STATUS_INSUFFICIENT_RESOURCES);
     }
 }

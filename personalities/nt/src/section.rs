@@ -484,7 +484,7 @@ fn map_section_inner(
         } else {
             req.view_size.checked_add(offset - start).and_then(page_up).ok_or(STATUS_INVALID_VIEW_SIZE)?
         };
-        if start + size > total {
+        if start.checked_add(size).is_none_or(|end| end > total) {
             return Err(STATUS_INVALID_VIEW_SIZE);
         }
         let first = (start / PAGE_SIZE) as usize;

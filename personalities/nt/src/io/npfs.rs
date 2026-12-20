@@ -748,19 +748,22 @@ impl IoState {
         let (messages, first) =
             if inst.message { (chan.entries.len(), chan.entries.front().map_or(0, Entry::remaining)) } else { (0, 0) };
         let visible = if inst.message { first } else { available };
+        let max = max.min(PIECE);
         let mut data = Vec::new();
         for e in &chan.entries {
             if data.len() >= max {
                 break;
             }
             let n = e.remaining().min(max - data.len());
+            data.try_reserve(n).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
             data.extend_from_slice(&e.data[e.pos..e.pos + n]);
             if inst.message {
                 break;
             }
         }
         let state = if end.server { inst.state.code() } else { FILE_PIPE_CONNECTED_STATE };
-        let mut out = Vec::with_capacity(PEEK_HEADER + data.len());
+        let mut out = Vec::new();
+        out.try_reserve_exact(PEEK_HEADER + data.len()).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
         for v in [state, available as u32, messages as u32, first as u32] {
             out.extend_from_slice(&v.to_le_bytes());
         }

@@ -525,8 +525,8 @@ fn query_named_attributes<K: NtKernel>(k: &mut K, attrs: &Attributes, full: bool
 
 /// What a read or write turned into.
 enum Plan {
-    /// The bytes of a read of a volume device, and the position after them.
-    Volume { data: Vec<u8>, file: (ObjectId, u64), end: u64 },
+    /// A read of a volume device, streamed in chunks so large reads never exceed the kernel heap cap.
+    Volume { facts: super::volume::VolumeFacts, offset: u64, total: usize, file: (ObjectId, u64) },
     /// A synchronous transfer on a volume, done by the caller now.
     Inline { open: Arc<OpenFile>, offset: u64, file: (ObjectId, u64), append: bool },
     /// A request that has completed (its completion is queued).
@@ -592,9 +592,9 @@ pub fn read_file<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtStatus>
                     Some(FILE_USE_FILE_POINTER_POSITION) | None if sync => rec.position,
                     _ => return Err(STATUS_INVALID_PARAMETER),
                 };
-                let data = super::volume::read(&sys.io.volume_facts(*v), at, len)?;
-                let end = at + data.len() as u64;
-                Ok(Plan::Volume { data, file, end })
+                let facts = sys.io.volume_facts(*v);
+                let total = super::volume::check_read(&facts, at, len)?;
+                Ok(Plan::Volume { facts, offset: at, total, file })
             }
             // The null device: always at the end of the file.
             Target::Null => {
@@ -681,18 +681,25 @@ pub fn read_file<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtStatus>
             write_iosb(k, iosb, status, total as u64)?;
             Ok(status)
         }
-        Plan::Volume { data, file, end } => {
-            if !data.is_empty() {
-                abi::write(k, buf, &data)?;
+        Plan::Volume { facts, offset, total, file } => {
+            let mut chunk = alloc::vec![0u8; total.min(CHUNK)];
+            let mut done = 0usize;
+            while done < total {
+                let want = chunk.len().min(total - done);
+                super::volume::fill_chunk(&facts, offset + done as u64, &mut chunk[..want]);
+                let dst = buf.checked_add(done as u64).ok_or(STATUS_ACCESS_VIOLATION)?;
+                abi::write(k, dst, &chunk[..want])?;
+                done += want;
             }
-            let status = if data.is_empty() && len > 0 { STATUS_END_OF_FILE } else { STATUS_SUCCESS };
+            let status = if total == 0 && len > 0 { STATUS_END_OF_FILE } else { STATUS_SUCCESS };
+            let end = offset.saturating_add(total as u64);
             k.with_state(|sys, _, _| {
                 if let Some(rec) = sys.io.file_mut(file.1) {
                     rec.position = end;
                 }
-                n.signal_done(sys, &caller, file, status, data.len() as u64);
+                n.signal_done(sys, &caller, file, status, total as u64);
             });
-            write_iosb(k, iosb, status, data.len() as u64)?;
+            write_iosb(k, iosb, status, total as u64)?;
             Ok(status)
         }
         Plan::Done(status) => Ok(status),
@@ -971,11 +978,16 @@ pub fn set_information_file<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Resul
     // A rename or link target's name follows its fixed part.
     let rename = if class == FILE_RENAME_INFORMATION || class == FILE_LINK_INFORMATION {
         let name_len = u32::from_le_bytes(data[16..20].try_into().expect("4 bytes")) as usize;
-        if !name_len.is_multiple_of(2) || name_len == 0 || RENAME_INFO_FIXED + name_len > len.max(RENAME_INFO_FIXED) {
+        if !name_len.is_multiple_of(2)
+            || name_len == 0
+            || name_len > abi::MAX_UNICODE_BYTES
+            || RENAME_INFO_FIXED.checked_add(name_len).is_none_or(|need| need > len.max(RENAME_INFO_FIXED))
+        {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        let mut raw = alloc::vec![0u8; name_len];
-        abi::read(k, input + RENAME_INFO_FIXED as u64, &mut raw)?;
+        let mut raw = capture_buffer(name_len)?;
+        let name_ptr = input.checked_add(RENAME_INFO_FIXED as u64).ok_or(STATUS_ACCESS_VIOLATION)?;
+        abi::read(k, name_ptr, &mut raw)?;
         let name: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         let root = u64::from_le_bytes(data[8..16].try_into().expect("8 bytes"));
         Some((data[0] & 1 != 0, root, name))

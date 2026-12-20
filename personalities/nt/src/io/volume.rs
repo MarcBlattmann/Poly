@@ -89,21 +89,33 @@ pub fn boot_sector(v: &VolumeFacts) -> [u8; 512] {
     b
 }
 
-/// A read of `len` bytes at `offset`: whole sectors only (`STATUS_INVALID_PARAMETER` otherwise,
-/// the sheet's `ERROR_INVALID_PARAMETER` for 100 bytes); the boot sector, zeros after it, nothing
-/// past the end.
-pub fn read(v: &VolumeFacts, offset: u64, len: usize) -> Result<Vec<u8>, NtStatus> {
+/// Validate sector alignment and compute the readable byte count for `offset` and `len`.
+pub fn check_read(v: &VolumeFacts, offset: u64, len: usize) -> Result<usize, NtStatus> {
     if !offset.is_multiple_of(BYTES_PER_SECTOR) || !(len as u64).is_multiple_of(BYTES_PER_SECTOR) {
         return Err(STATUS_INVALID_PARAMETER);
     }
     let end = offset.saturating_add(len as u64).min(v.size);
-    let n = end.saturating_sub(offset) as usize;
-    let mut out = alloc::vec![0u8; n];
-    if offset < BYTES_PER_SECTOR && n > 0 {
+    Ok(end.saturating_sub(offset) as usize)
+}
+
+/// Fill `dst` with volume bytes starting at `offset` (boot sector at 0, zeros thereafter).
+pub fn fill_chunk(v: &VolumeFacts, offset: u64, dst: &mut [u8]) {
+    dst.fill(0);
+    if offset < BYTES_PER_SECTOR && !dst.is_empty() {
         let sector = boot_sector(v);
         let k = (BYTES_PER_SECTOR - offset) as usize;
-        out[..k.min(n)].copy_from_slice(&sector[offset as usize..offset as usize + k.min(n)]);
+        let copy = k.min(dst.len());
+        dst[..copy].copy_from_slice(&sector[offset as usize..offset as usize + copy]);
     }
+}
+
+/// A read of `len` bytes at `offset`: whole sectors only (`STATUS_INVALID_PARAMETER` otherwise,
+/// the sheet's `ERROR_INVALID_PARAMETER` for 100 bytes); the boot sector, zeros after it, nothing
+/// past the end.
+pub fn read(v: &VolumeFacts, offset: u64, len: usize) -> Result<Vec<u8>, NtStatus> {
+    let n = check_read(v, offset, len)?;
+    let mut out = super::services::capture_buffer(n)?;
+    fill_chunk(v, offset, &mut out);
     Ok(out)
 }
 

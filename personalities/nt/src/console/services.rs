@@ -61,7 +61,7 @@ pub fn device_io_control_file<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Res
     if inlen > MAX_CAPTURED_WRITE {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
-    let mut input = alloc::vec![0u8; inlen];
+    let mut input = crate::io::services::capture_buffer(inlen)?;
     if inlen > 0 {
         abi::read(k, inp, &mut input)?;
     }

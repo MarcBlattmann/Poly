@@ -566,20 +566,21 @@ pub fn adjust_groups_token<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result
         }
     };
     // The previous state is a TOKEN_GROUPS laid out at the caller's buffer.
-    let mut prev = Vec::new();
-    prev.extend_from_slice(&(changed.len() as u32).to_le_bytes());
-    prev.extend_from_slice(&[0; 4]);
-    let mut sid_at = 8 + 16 * changed.len();
-    for (s, a) in &changed {
-        prev.extend_from_slice(&(previous + sid_at as u64).to_le_bytes());
-        prev.extend_from_slice(&a.to_le_bytes());
-        prev.extend_from_slice(&[0; 4]);
-        sid_at += s.len();
-    }
-    for (s, _) in &changed {
-        s.write(&mut prev);
-    }
     if previous != 0 {
+        let mut prev = Vec::new();
+        prev.extend_from_slice(&(changed.len() as u32).to_le_bytes());
+        prev.extend_from_slice(&[0; 4]);
+        let mut sid_at = 8 + 16 * changed.len();
+        for (s, a) in &changed {
+            let sid_ptr = previous.checked_add(sid_at as u64).ok_or(STATUS_ACCESS_VIOLATION)?;
+            prev.extend_from_slice(&sid_ptr.to_le_bytes());
+            prev.extend_from_slice(&a.to_le_bytes());
+            prev.extend_from_slice(&[0; 4]);
+            sid_at += s.len();
+        }
+        for (s, _) in &changed {
+            s.write(&mut prev);
+        }
         abi::write_opt_u32(k, ret, prev.len() as u32)?;
         if (buffer_length as u32 as usize) < prev.len() {
             return Err(STATUS_BUFFER_TOO_SMALL);

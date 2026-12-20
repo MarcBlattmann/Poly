@@ -284,7 +284,14 @@ impl PendIo {
                     }
                 }
                 let (c, peer) = conn.as_ref()?.clone();
-                let mut data = alloc::vec![0u8; *recv_len];
+                let total = match recv_len.checked_add(*local_len).and_then(|v| v.checked_add(*remote_len)) {
+                    Some(n) => n,
+                    None => return Some((poly_ntobj::status::STATUS_INVALID_PARAMETER, 0, None)),
+                };
+                let mut data = match crate::io::services::capture_buffer(*recv_len) {
+                    Ok(v) => v,
+                    Err(s) => return Some((s, 0, None)),
+                };
                 let mut got = 0;
                 if *recv_len > 0 {
                     // The request completes with the first data (or the end of the stream).
@@ -294,7 +301,10 @@ impl PendIo {
                         Ok(i) => got = i.len,
                     }
                 }
-                let mut out = alloc::vec![0u8; *recv_len + *local_len + *remote_len];
+                let mut out = match crate::io::services::capture_buffer(total) {
+                    Ok(v) => v,
+                    Err(s) => return Some((s, 0, None)),
+                };
                 out[..got].copy_from_slice(&data[..got]);
                 let put = |out: &mut [u8], at: usize, room: usize, a: Option<SocketAddr>| {
                     if let Some(a) = a {

@@ -34,7 +34,6 @@ use crate::protect::Protection;
 use crate::vm::{PAGE_SIZE, page_up};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 use poly_ntobj::NtStatus;
 use poly_ntobj::status::{STATUS_INVALID_IMAGE_FORMAT, STATUS_NO_MEMORY};
@@ -357,37 +356,43 @@ impl Lazy {
         let first = page.saturating_sub(PAGE_SIZE);
         let from = f.blocks.partition_point(|b| u64::from(b.page_rva) < first);
         for b in f.blocks[from..].iter().take_while(|b| u64::from(b.page_rva) <= page) {
-            let mut table = vec![0u8; b.count as usize * 2];
-            self.read_raw(b.table_rva, &mut table);
-            for e in table.chunks_exact(2) {
-                let entry = u16::from_le_bytes([e[0], e[1]]);
-                let width = match (entry >> 12) as u8 {
-                    reloc_kind::DIR64 => 8usize,
-                    reloc_kind::HIGHLOW => 4,
-                    _ => continue,
-                };
-                let target = u64::from(b.page_rva) + u64::from(entry & 0xfff);
-                if target + width as u64 <= page || target >= page + PAGE_SIZE {
-                    continue;
-                }
-                // The value as the image holds it: in the page when it lies
-                // inside (entries do not overlap, so it is still the
-                // file's), else read from the file (it crosses the boundary).
-                let mut value = [0u8; 8];
-                let inside = target >= page && target + width as u64 <= page + PAGE_SIZE;
-                if inside {
-                    let at = (target - page) as usize;
-                    value[..width].copy_from_slice(&out[at..at + width]);
-                } else {
-                    self.read_raw(target, &mut value[..width]);
-                }
-                let fixed = u64::from_le_bytes(value).wrapping_add(f.delta).to_le_bytes();
-                for (i, byte) in fixed[..width].iter().enumerate() {
-                    let at = target + i as u64;
-                    if (page..page + PAGE_SIZE).contains(&at) {
-                        out[(at - page) as usize] = *byte;
+            let mut table = [0u8; PAGE_SIZE as usize];
+            let total_bytes = b.count as usize * 2;
+            let mut off = 0usize;
+            while off < total_bytes {
+                let n = (total_bytes - off).min(table.len());
+                self.read_raw(b.table_rva + off as u64, &mut table[..n]);
+                for e in table[..n].chunks_exact(2) {
+                    let entry = u16::from_le_bytes([e[0], e[1]]);
+                    let width = match (entry >> 12) as u8 {
+                        reloc_kind::DIR64 => 8usize,
+                        reloc_kind::HIGHLOW => 4,
+                        _ => continue,
+                    };
+                    let target = u64::from(b.page_rva) + u64::from(entry & 0xfff);
+                    if target + width as u64 <= page || target >= page + PAGE_SIZE {
+                        continue;
+                    }
+                    // The value as the image holds it: in the page when it lies
+                    // inside (entries do not overlap, so it is still the
+                    // file's), else read from the file (it crosses the boundary).
+                    let mut value = [0u8; 8];
+                    let inside = target >= page && target + width as u64 <= page + PAGE_SIZE;
+                    if inside {
+                        let at = (target - page) as usize;
+                        value[..width].copy_from_slice(&out[at..at + width]);
+                    } else {
+                        self.read_raw(target, &mut value[..width]);
+                    }
+                    let fixed = u64::from_le_bytes(value).wrapping_add(f.delta).to_le_bytes();
+                    for (i, byte) in fixed[..width].iter().enumerate() {
+                        let at = target + i as u64;
+                        if (page..page + PAGE_SIZE).contains(&at) {
+                            out[(at - page) as usize] = *byte;
+                        }
                     }
                 }
+                off += n;
             }
         }
     }
