@@ -20,19 +20,19 @@ use poly_com::hresult::{
 #[cfg_attr(target_arch = "x86", link(name = "kernel32", kind = "raw-dylib", import_name_type = "undecorated"))]
 #[cfg_attr(not(target_arch = "x86"), link(name = "kernel32", kind = "raw-dylib"))]
 unsafe extern "system" {
-    fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
-    fn GlobalFree(mem: *mut c_void) -> *mut c_void;
-    fn GlobalSize(mem: *mut c_void) -> usize;
-    fn GlobalLock(mem: *mut c_void) -> *mut u8;
-    fn GlobalUnlock(mem: *mut c_void) -> i32;
+    pub(crate) fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+    pub(crate) fn GlobalFree(mem: *mut c_void) -> *mut c_void;
+    pub(crate) fn GlobalSize(mem: *mut c_void) -> usize;
+    pub(crate) fn GlobalLock(mem: *mut c_void) -> *mut u8;
+    pub(crate) fn GlobalUnlock(mem: *mut c_void) -> i32;
 }
 
 /// `GMEM_MOVEABLE | GMEM_ZEROINIT` (`minwinbase.h`).
-const GHND: u32 = 0x0042;
+pub(crate) const GHND: u32 = 0x0042;
 /// `STGTY_STREAM` (`objidl.h`).
 const STGTY_STREAM: u32 = 2;
 /// `STGM_READWRITE` (`objidl.h`).
-const STGM_READWRITE: u32 = 2;
+pub(crate) const STGM_READWRITE: u32 = 2;
 
 /// `IID_ISequentialStream` (`objidl.h`): `{0C733A30-2A1C-11CE-ADE5-00AA0044773D}`.
 const IID_ISEQUENTIAL_STREAM: Guid =
@@ -42,25 +42,25 @@ const IID_ISTREAM: Guid = Guid { data1: 0x0C, data2: 0, data3: 0, data4: [0xC0, 
 
 /// `STATSTG` (`objidl.h`).
 #[repr(C)]
-struct StatStg {
-    pwcs_name: *mut u16,
-    type_: u32,
-    cb_size: u64,
-    mtime: [u32; 2],
-    ctime: [u32; 2],
-    atime: [u32; 2],
-    grf_mode: u32,
-    grf_locks_supported: u32,
-    clsid: Guid,
-    grf_state_bits: u32,
-    reserved: u32,
+pub(crate) struct StatStg {
+    pub pwcs_name: *mut u16,
+    pub type_: u32,
+    pub cb_size: u64,
+    pub mtime: [u32; 2],
+    pub ctime: [u32; 2],
+    pub atime: [u32; 2],
+    pub grf_mode: u32,
+    pub grf_locks_supported: u32,
+    pub clsid: Guid,
+    pub grf_state_bits: u32,
+    pub reserved: u32,
 }
 
-struct Buf {
-    hglobal: *mut c_void,
-    len: usize,
-    cap: usize,
-    delete_on_release: bool,
+pub(crate) struct Buf {
+    pub hglobal: *mut c_void,
+    pub len: usize,
+    pub cap: usize,
+    pub delete_on_release: bool,
 }
 
 // SAFETY: accessed only under `Locked<Buf>`.
@@ -76,7 +76,7 @@ impl Drop for Buf {
 }
 
 impl Buf {
-    fn ensure_cap(&mut self, min_cap: usize) -> Result<(), Hresult> {
+    pub(crate) fn ensure_cap(&mut self, min_cap: usize) -> Result<(), Hresult> {
         if min_cap <= self.cap {
             return Ok(());
         }

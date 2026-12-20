@@ -34,11 +34,12 @@ pub struct Config {
 }
 
 /// The values the manager writes (and removes when they have no content).
-const MANAGED: [&str; 15] = [
+const MANAGED: [&str; 16] = [
     "Type",
     "Start",
     "ErrorControl",
     "ImagePath",
+    "Group",
     "DisplayName",
     "ObjectName",
     "DependOnService",
@@ -119,6 +120,9 @@ impl Config {
             (w("ErrorControl"), REG_DWORD, dword(self.error)),
             (w("ImagePath"), REG_EXPAND_SZ, sz(&self.path)),
         ];
+        if !self.group.is_empty() {
+            v.push((w("Group"), REG_SZ, sz(&self.group)));
+        }
         if let Some(d) = &self.display {
             v.push((w("DisplayName"), REG_SZ, sz(d)));
         }

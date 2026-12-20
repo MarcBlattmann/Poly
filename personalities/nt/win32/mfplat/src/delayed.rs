@@ -8,28 +8,18 @@ poly_win32_rt::fail_exports!(
     "mfplat",
     hresult,
     [
-        MFCreateAlignedMemoryBuffer,
         MFCreateAsyncResult,
-        MFCreateAttributes,
         MFCreateDXGIDeviceManager,
         MFCreateDXGISurfaceBuffer,
         MFCreateEventQueue,
         MFCreateMediaBufferWrapper,
         MFCreateMediaEvent,
-        MFCreateMediaType,
-        MFCreateMemoryBuffer,
         MFCreatePresentationDescriptor,
-        MFCreateSample,
         MFCreateStreamDescriptor,
         MFCreateWaveFormatExFromMFMediaType,
-        MFFrameRateToAverageTimePerFrame,
         MFInitMediaTypeFromWaveFormatEx,
         MFLockDXGIDeviceManager,
         MFSerializeAttributesToStream,
-        MFTEnumEx,
         MFUnlockDXGIDeviceManager
     ]
 );
-
-// `MFGetSystemTime` returns a time, not a status: 0.
-poly_win32_rt::fail_exports!("mfplat", value(0), [MFGetSystemTime]);

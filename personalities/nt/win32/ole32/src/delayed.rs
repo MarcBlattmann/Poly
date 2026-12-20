@@ -7,16 +7,7 @@
 poly_win32_rt::fail_exports!(
     "ole32",
     hresult,
-    [
-        CoAllowSetForegroundWindow,
-        CoGetInterfaceAndReleaseStream,
-        CoMarshalInterThreadInterfaceInStream,
-        CreateILockBytesOnHGlobal,
-        GetHGlobalFromILockBytes,
-        ReleaseStgMedium,
-        RoGetAgileReference,
-        StgCreateDocfileOnILockBytes
-    ]
+    [CoAllowSetForegroundWindow, RoGetAgileReference, StgCreateDocfileOnILockBytes]
 );
 
 // `OleDuplicateData` returns a handle: NULL.

@@ -9,7 +9,6 @@ poly_win32_rt::fail_exports!(
     hresult,
     [
         CLSIDFromProgID,
-        CoFreeUnusedLibraries,
         CoGetContextToken,
         CoGetDefaultContext,
         CoGetObject,
@@ -67,7 +66,6 @@ poly_win32_rt::fail_exports!(
         StgOpenStorage,
         StgOpenStorageOnILockBytes,
         WriteClassStg,
-        WriteClassStm,
         WriteFmtUserTypeStg,
     ]
 );
@@ -76,8 +74,6 @@ poly_win32_rt::fail_exports!(
     "ole32",
     value(0),
     [
-        CoGetCallerTID,
-        CoGetCurrentProcess,
         IsAccelerator,
         RoFailFastWithErrorContext,
         RoOriginateError,

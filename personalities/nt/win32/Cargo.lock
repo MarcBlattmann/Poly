@@ -319,6 +319,7 @@ dependencies = [
 name = "mfplat"
 version = "0.0.1"
 dependencies = [
+ "poly-com",
  "poly-win32-rt",
 ]
 

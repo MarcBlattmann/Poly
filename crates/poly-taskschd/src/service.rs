@@ -58,14 +58,15 @@ impl Service {
         Service { store: Store::new(seed), boot_start: None }
     }
 
-    /// Whether any task has a trigger that fires (the scheduler must then start at boot).
+    /// Whether any enabled task has an enabled trigger that fires (the scheduler must then start at boot).
     pub fn needs_boot_start(&self) -> bool {
         use crate::def::trigger::*;
         self.store.each_task().iter().any(|(_, t)| {
-            t.def
-                .triggers
-                .iter()
-                .any(|x| matches!(x.kind, TIME | DAILY | WEEKLY | MONTHLY | MONTHLYDOW | LOGON | BOOT | REGISTRATION))
+            t.enabled
+                && t.def.triggers.iter().any(|x| {
+                    x.enabled != 0
+                        && matches!(x.kind, TIME | DAILY | WEEKLY | MONTHLY | MONTHLYDOW | LOGON | BOOT | REGISTRATION)
+                })
         })
     }
 
