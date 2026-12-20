@@ -49,6 +49,7 @@ members = [
     "crates/poly-http",
     "crates/poly-comctl",
     "crates/poly-imagelist",
+    "crates/poly-installer",
     "crates/poly-lnk",
     "crates/poly-input",
     "crates/poly-iphlp",
@@ -143,6 +144,7 @@ members = [
     "userland/poly-app",
     "userland/poly-compositor",
     "userland/poly-files-app",
+    "userland/poly-installer",
     "userland/poly-installer-app",
     "userland/poly-notify",
     "userland/poly-terminal",
@@ -198,6 +200,7 @@ poly-heap = { path = "crates/poly-heap" }
 poly-http = { path = "crates/poly-http" }
 poly-comctl = { path = "crates/poly-comctl" }
 poly-imagelist = { path = "crates/poly-imagelist" }
+poly-installer = { path = "crates/poly-installer" }
 poly-input = { path = "crates/poly-input" }
 poly-iphlp = { path = "crates/poly-iphlp" }
 poly-irq = { path = "crates/poly-irq" }

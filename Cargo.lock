@@ -417,6 +417,13 @@ name = "poly-input"
 version = "0.0.1"
 
 [[package]]
+name = "poly-installer"
+version = "0.0.1"
+dependencies = [
+ "poly-crypto",
+]
+
+[[package]]
 name = "poly-installer-app"
 version = "0.0.1"
 dependencies = [
@@ -567,6 +574,18 @@ version = "0.0.1"
 dependencies = [
  "poly-dyld",
  "poly-macho",
+]
+
+[[package]]
+name = "poly-os-installer"
+version = "0.0.1"
+dependencies = [
+ "poly-app",
+ "poly-input",
+ "poly-installer",
+ "poly-rt",
+ "poly-shell",
+ "poly-wayland",
 ]
 
 [[package]]
