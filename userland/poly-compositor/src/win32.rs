@@ -30,8 +30,12 @@
 
 use crate::os;
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use poly_bridge::clipboard::{ClipboardError, ClipboardFormat, ClipboardHub, ClipboardPayload};
+use poly_bridge::dnd::{DndOffer, DndSession};
+use poly_bridge::home::{HomeConfig, World};
 use poly_wayland::compose::{Content, Rect, Scene, WindowId};
 use poly_win32k::frame::FrameMetrics;
 use poly_win32k::link::{
@@ -61,6 +65,52 @@ struct Layer {
     place: Option<(i32, i32, Rect)>,
     /// The buffer it shows.
     current: Option<BufferId>,
+}
+
+/// Cross-world drag-and-drop payload translated into Windows conventions
+/// (`WM_DROPFILES` / `CF_HDROP`, `DROPEFFECT_*`, `CF_UNICODETEXT`, `CF_HTML`,
+/// and Windows pixel coordinates).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Win32DropPayload {
+    pub surface: SurfaceId,
+    pub window: WindowId,
+    /// Pointer position relative to the surface in Windows pixels.
+    pub x: i32,
+    /// Pointer position relative to the surface in Windows pixels.
+    pub y: i32,
+    /// Negotiated `DROPEFFECT_*` bitmask (`oleidl.h`).
+    pub drop_effect: u32,
+    /// Encoded `CF_HDROP` (`DROPFILES` + double-NUL UTF-16LE paths), when files are dragged.
+    pub hdrop: Option<Vec<u8>>,
+    /// Translated native Windows paths (`C:\Users\<user>\...`, `Z:\tmp\...`).
+    pub files: Vec<String>,
+    /// Encoded `CF_UNICODETEXT` (UTF-16LE, CRLF, NUL-terminated), when text is dragged.
+    pub unicode_text: Option<Vec<u8>>,
+    /// Encoded `CF_HTML` (`HTML Format` Version:0.9), when HTML is dragged.
+    pub html: Option<Vec<u8>>,
+}
+
+/// Build a canonical [`DndOffer`] from a Windows `CF_HDROP` or other Win32
+/// drag payload using `home` for path translation.
+pub fn win32_drag_offer(
+    native_drop_effect: u32,
+    format: ClipboardFormat,
+    bytes: &[u8],
+    home: &HomeConfig,
+) -> Result<DndOffer, ClipboardError> {
+    DndOffer::from_native(World::Windows, u64::from(native_drop_effect), format, bytes, home)
+}
+
+/// Decode a Windows clipboard format (`CF_UNICODETEXT`, `CF_TEXT`, `CF_HTML`,
+/// `CF_DIB`, `CF_DIBV5`, `CF_HDROP`) into a canonical [`ClipboardPayload`].
+pub fn decode_win32_clipboard(
+    format: ClipboardFormat,
+    bytes: &[u8],
+    home: &HomeConfig,
+) -> Result<ClipboardPayload, ClipboardError> {
+    let mut payload = ClipboardPayload::default();
+    payload.insert_format(format, bytes, home)?;
+    Ok(payload)
 }
 
 /// What the compositor's loop must do besides the scene.
@@ -242,6 +292,31 @@ impl WindowsSurfaces {
     /// Whether window `window`'s content is known to be opaque (ADR 0232).
     pub fn is_opaque(&self, window: WindowId) -> bool {
         self.translucent.borrow().get(&window) == Some(&0)
+    }
+
+    /// Translate an active cross-world [`DndSession`] into a [`Win32DropPayload`]
+    /// targeting a Windows scene window (`WM_DROPFILES` / `CF_HDROP`,
+    /// `CF_UNICODETEXT`, `CF_HTML`, `DROPEFFECT_*`, Windows pixel coordinates).
+    /// Returns `None` if `window` is not a Windows surface.
+    pub fn prepare_drop(&self, window: WindowId, session: &DndSession) -> Option<Win32DropPayload> {
+        let surface = self.surface_of(window)?;
+        let (lx, ly) = session.position();
+        let u = self.units;
+        let files = session.translated_files(World::Windows).unwrap_or_default();
+        let hdrop = session.request_payload(ClipboardFormat::WinHdrop).ok();
+        let unicode_text = session.request_payload(ClipboardFormat::WinUnicodeText).ok();
+        let html = session.request_payload(ClipboardFormat::WinHtml).ok();
+        Some(Win32DropPayload {
+            surface,
+            window,
+            x: lx * u,
+            y: ly * u,
+            drop_effect: session.negotiated_action().to_win32(),
+            hdrop,
+            files,
+            unicode_text,
+            html,
+        })
     }
 
     /// Surface `surface`'s layers go (with it): their buffers are dropped.
@@ -678,6 +753,8 @@ pub struct Link {
     clip_in: ClipAssembly,
     /// Completed Windows clipboard updates waiting for the clipboard bridge.
     clip_ready: Vec<ClipPayload>,
+    /// Cross-world drag drops prepared for Windows surfaces (`WM_DROPFILES`).
+    pending_drops: Vec<Win32DropPayload>,
     /// What [`Link::pump`] reads the device into. Kept: a native program's allocation of more
     /// than 2 KiB is a `map` and an `unmap` of its own, and taking this one for every read
     /// unmapped 16 KiB in every frame a Windows app drew (0.5 ms each with Chrome scrolling).
@@ -758,6 +835,7 @@ impl Link {
             consents: Vec::new(),
             clip_in: ClipAssembly::new(),
             clip_ready: Vec::new(),
+            pending_drops: Vec::new(),
             read: vec![0u8; 16 * 1024],
         })
     }
@@ -933,6 +1011,27 @@ impl Link {
         let mut bytes = Vec::new();
         encode_from_compositor_clip(&mut bytes, seq, text, dib);
         self.write_all(&bytes);
+    }
+
+    /// Encode canonical contents from `hub` (UTF-8 text and lazily converted
+    /// `CF_DIB`) and send them to win32k over `/dev/win32k`.
+    pub fn send_clipboard_from_hub(&mut self, seq: u32, hub: &ClipboardHub) {
+        let text = hub.get_format(ClipboardFormat::LinuxUtf8Text).ok();
+        let dib = hub.get_format(ClipboardFormat::WinDib).ok();
+        self.send_clipboard(seq, text.as_deref(), dib.as_deref());
+    }
+
+    /// Queue a translated cross-world drag-and-drop payload targeting a Windows
+    /// surface (`WM_DROPFILES` / `CF_HDROP` / `CF_UNICODETEXT` / `CF_HTML`).
+    pub fn deliver_drop(&mut self, window: WindowId, session: &DndSession) -> Option<Win32DropPayload> {
+        let drop = self.surfaces.prepare_drop(window, session)?;
+        self.pending_drops.push(drop.clone());
+        Some(drop)
+    }
+
+    /// Drain queued translated drops targeting Windows surfaces.
+    pub fn take_drops(&mut self) -> Vec<Win32DropPayload> {
+        core::mem::take(&mut self.pending_drops)
     }
 
     fn send(&mut self, record: FromCompositor) {
@@ -1489,5 +1588,70 @@ mod tests {
         d.set_visible(s, false);
         pump(&mut d, &mut ws, &mut scene, &mem);
         assert!(ws.shell_requests(&scene).is_empty());
+    }
+
+    #[test]
+    fn cross_world_drag_delivers_translated_hdrop_text_and_html_to_windows_surface() {
+        use poly_bridge::clipboard::{decode_cf_hdrop, decode_cf_html, decode_cf_unicodetext};
+        use poly_bridge::dnd::{DROPEFFECT_COPY, DROPEFFECT_MOVE, DndAction, DndOffer, DndSession, WL_DND_ACTION_COPY};
+
+        let home = HomeConfig::new("alice");
+        let mut scene = Scene::new(1600, 1200, 2);
+        let mut ws = WindowsSurfaces::new();
+        ws.set_units(2);
+        let mut d = Desktop::new();
+        let mem = Memory(BTreeMap::new());
+        let g = greeting(800, 600, 2, 2);
+        d.receive(&encode_all(&g));
+        let s = d.create(SurfaceKind::TopLevel, 0, true);
+        d.set_visible(s, true);
+        pump(&mut d, &mut ws, &mut scene, &mem);
+        let win_id = ws.window(s).unwrap();
+
+        // macOS file URLs dragged onto a HiDPI Windows surface.
+        let offer = DndOffer::from_native(
+            World::MacOs,
+            poly_bridge::dnd::NS_DRAG_OPERATION_COPY | poly_bridge::dnd::NS_DRAG_OPERATION_MOVE,
+            ClipboardFormat::MacFileUrl,
+            b"file:///Users/alice/Desktop/pic.png\nfile:///private/tmp/doc.txt",
+            &home,
+        )
+        .unwrap();
+        let mut session = DndSession::begin(home.clone(), offer);
+        session.enter_target(World::Windows, 25, 35, DndAction::from_win32(DROPEFFECT_COPY | DROPEFFECT_MOVE));
+        let drop = ws.prepare_drop(win_id, &session).unwrap();
+        assert_eq!(drop.surface, s);
+        assert_eq!((drop.x, drop.y), (50, 70), "logical coords scaled to Windows pixels");
+        assert_eq!(drop.drop_effect, DROPEFFECT_COPY);
+        assert_eq!(drop.files, vec![r"C:\Users\alice\Desktop\pic.png", r"Z:\tmp\doc.txt"]);
+        let hdrop = drop.hdrop.unwrap();
+        assert_eq!(decode_cf_hdrop(&hdrop, &home).unwrap(), vec!["/home/alice/Desktop/pic.png", "/tmp/doc.txt"]);
+
+        // Re-wrap CF_HDROP as a Windows drag offer back to Linux.
+        let back_offer = win32_drag_offer(DROPEFFECT_COPY, ClipboardFormat::WinHdrop, &hdrop, &home).unwrap();
+        assert_eq!(back_offer.payload.files.unwrap(), vec!["/home/alice/Desktop/pic.png", "/tmp/doc.txt"]);
+
+        // Linux text + HTML drag payload delivered as CF_UNICODETEXT + CF_HTML.
+        let mut text_offer = DndOffer::from_native(
+            World::Linux,
+            u64::from(WL_DND_ACTION_COPY),
+            ClipboardFormat::LinuxUtf8Text,
+            b"hello\nwin32",
+            &home,
+        )
+        .unwrap();
+        text_offer.payload.insert_format(ClipboardFormat::LinuxHtml, b"<i>hi</i>", &home).unwrap();
+        let mut ts = DndSession::begin(home.clone(), text_offer);
+        ts.enter_target(World::Windows, 1, 2, DndAction::from_win32(DROPEFFECT_COPY));
+        let tdrop = ws.prepare_drop(win_id, &ts).unwrap();
+        assert_eq!(decode_cf_unicodetext(&tdrop.unicode_text.unwrap()).unwrap(), "hello\nwin32");
+        assert_eq!(decode_cf_html(&tdrop.html.unwrap()).unwrap(), "<i>hi</i>");
+
+        // Unknown window returns None.
+        assert!(ws.prepare_drop(WindowId(999), &ts).is_none());
+
+        // decode_win32_clipboard helper decodes CF_HDROP cleanly.
+        let decoded = decode_win32_clipboard(ClipboardFormat::WinHdrop, &hdrop, &home).unwrap();
+        assert_eq!(decoded.files.unwrap(), vec!["/home/alice/Desktop/pic.png", "/tmp/doc.txt"]);
     }
 }

@@ -408,6 +408,11 @@ impl ClipboardPayload {
         }
         out
     }
+
+    /// Enumerate formats available for a single target `world`.
+    pub fn offered_for_world(&self, world: World) -> Vec<ClipboardFormat> {
+        self.offered_formats().into_iter().filter(|f| f.world() == world).collect()
+    }
 }
 
 /// Shared clipboard state bridging Linux, Windows, and macOS apps.
@@ -500,6 +505,11 @@ impl ClipboardHub {
     /// All clipboard formats currently offered across all three worlds.
     pub fn offered_formats(&self) -> Vec<ClipboardFormat> {
         self.payload.offered_formats()
+    }
+
+    /// Clipboard formats currently offered for `world`.
+    pub fn offered_for_world(&self, world: World) -> Vec<ClipboardFormat> {
+        self.payload.offered_for_world(world)
     }
 }
 
@@ -1331,6 +1341,11 @@ mod tests {
         hub.set_format(World::Windows, ClipboardFormat::WinHdrop, &hdrop).unwrap();
         let out_uri_list = String::from_utf8(hub.get_format(ClipboardFormat::LinuxUriList).unwrap()).unwrap();
         assert_eq!(out_uri_list, "file:///home/alice/Documents/report%201.pdf\r\nfile:///tmp/scratch.txt\r\n");
+
+        // Verify per-world filtering.
+        assert_eq!(hub.offered_for_world(World::Linux), vec![ClipboardFormat::LinuxUriList]);
+        assert_eq!(hub.offered_for_world(World::Windows), vec![ClipboardFormat::WinHdrop]);
+        assert_eq!(hub.offered_for_world(World::MacOs), vec![ClipboardFormat::MacFileUrl]);
     }
 
     #[test]

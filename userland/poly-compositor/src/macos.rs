@@ -21,8 +21,12 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use poly_appkit::window_server::{
-    BufferId, DEFAULT_SOCKET_NAME, FromCompositor, PixelFormat, Stream, SurfaceId, ToCompositor, VERSION, WsCursor,
+    BufferId, DEFAULT_SOCKET_NAME, FromCompositor, MAX_INLINE_DATA, PixelFormat, Stream, SurfaceId, ToCompositor,
+    VERSION, WsCursor,
 };
+use poly_bridge::clipboard::{ClipboardFormat, ClipboardHub};
+use poly_bridge::dnd::{DndAction, DndOffer, DndSession, DndSessionState};
+use poly_bridge::home::{HomeConfig, World};
 use poly_rt::fs;
 use poly_rt::net::{UnixListener, UnixStream};
 use poly_wayland::compose::{NamedCursor, Rect, Scene, WindowId};
@@ -41,6 +45,13 @@ pub trait Buffers {
     fn pixels(&self, client: ClientId, id: BufferId) -> Option<(*const u8, usize)>;
 }
 
+/// Clipboard event received from a connected macOS `NSPasteboard` client.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MacClipEvent {
+    Set { client: ClientId, format: ClipboardFormat, data: Vec<u8> },
+    Clear { client: ClientId },
+}
+
 /// Side-effect returned by [`MacOsSurfaces::apply`] for the compositor loop.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -52,6 +63,12 @@ pub enum Action {
     Send(ClientId, FromCompositor),
     /// Update the pointer cursor shape over `window`.
     Cursor(WindowId, WsCursor),
+    /// A macOS client updated the shared pasteboard.
+    PasteboardSet { client: ClientId, format: ClipboardFormat, data: Vec<u8> },
+    /// A macOS client cleared the shared pasteboard.
+    PasteboardClear { client: ClientId },
+    /// A macOS client initiated a cross-world drag session.
+    DragStart { client: ClientId, surface: SurfaceId, offer: DndOffer },
 }
 
 #[derive(Clone, Debug)]
@@ -71,11 +88,27 @@ pub struct MacOsSurfaces {
     window_to_surface: BTreeMap<WindowId, (ClientId, SurfaceId)>,
     focused: Option<(ClientId, SurfaceId)>,
     translucent: core::cell::RefCell<BTreeMap<WindowId, u64>>,
+    home: HomeConfig,
 }
 
 impl MacOsSurfaces {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create a surface registry using `home` for cross-world file path mapping.
+    pub fn with_home(home: HomeConfig) -> Self {
+        Self { home, ..Self::default() }
+    }
+
+    /// Update the shared [`HomeConfig`] used to translate dragged file URLs.
+    pub fn set_home(&mut self, home: HomeConfig) {
+        self.home = home;
+    }
+
+    /// Borrow the active [`HomeConfig`].
+    pub fn home(&self) -> &HomeConfig {
+        &self.home
     }
 
     /// The scene window backing `(client, surface)`, if registered.
@@ -245,8 +278,102 @@ impl MacOsSurfaces {
                     }
                 }
             }
+            ToCompositor::SetPasteboard { format, data } => {
+                if let Some(fmt) = ClipboardFormat::from_wire_name(format) {
+                    actions.push(Action::PasteboardSet { client, format: fmt, data: data.clone() });
+                }
+            }
+            ToCompositor::ClearPasteboard => {
+                actions.push(Action::PasteboardClear { client });
+            }
+            ToCompositor::StartDrag { surface, actions: native_actions, format, data } => {
+                if let Some(fmt) = ClipboardFormat::from_wire_name(format)
+                    && let Ok(offer) = DndOffer::from_native(World::MacOs, *native_actions, fmt, data, &self.home)
+                {
+                    actions.push(Action::DragStart { client, surface: *surface, offer });
+                }
+            }
         }
         actions
+    }
+
+    /// Notify a macOS `NSDraggingDestination` window that a cross-world drag
+    /// entered at `(x, y)` with target `NSDragOperation` mask `allowed_actions`.
+    pub fn handle_drag_enter(
+        &self,
+        window: WindowId,
+        session: &mut DndSession,
+        x: i32,
+        y: i32,
+        allowed_actions: u64,
+    ) -> Option<(ClientId, FromCompositor)> {
+        let (client, surface) = self.owner_of(window)?;
+        session.enter_target(World::MacOs, x, y, DndAction::from_macos(allowed_actions));
+        let formats = session
+            .offer()
+            .payload
+            .offered_for_world(World::MacOs)
+            .into_iter()
+            .map(|f| String::from(f.wire_name()))
+            .collect();
+        Some((client, FromCompositor::DragEnter { surface, x, y, actions: session.target_native_action(), formats }))
+    }
+
+    /// Update pointer position and negotiated `NSDragOperation` during a hover.
+    pub fn handle_drag_motion(
+        &self,
+        window: WindowId,
+        session: &mut DndSession,
+        x: i32,
+        y: i32,
+        allowed_actions: u64,
+        preferred_action: u64,
+    ) -> Option<(ClientId, FromCompositor)> {
+        let (client, surface) = self.owner_of(window)?;
+        session.update_motion(x, y, DndAction::from_macos(allowed_actions), DndAction::from_macos(preferred_action));
+        Some((client, FromCompositor::DragMotion { surface, x, y, actions: session.target_native_action() }))
+    }
+
+    /// Notify a macOS window that an active drag left its surface.
+    pub fn handle_drag_leave(&self, window: WindowId) -> Option<(ClientId, FromCompositor)> {
+        let (client, surface) = self.owner_of(window)?;
+        Some((client, FromCompositor::DragLeave { surface }))
+    }
+
+    /// Complete a cross-world drag onto a macOS window, encoding the payload
+    /// in the preferred macOS UTI (`public.file-url` > `public.html` >
+    /// `public.png` > `public.tiff` > `public.utf8-plain-text`).
+    pub fn handle_drag_drop(&self, window: WindowId, session: &mut DndSession) -> Option<(ClientId, FromCompositor)> {
+        let (client, surface) = self.owner_of(window)?;
+        match session.drop() {
+            DndSessionState::Dropped(action) => {
+                let (x, y) = session.position();
+                let preferred = [
+                    ClipboardFormat::MacFileUrl,
+                    ClipboardFormat::MacHtml,
+                    ClipboardFormat::MacPng,
+                    ClipboardFormat::MacTiff,
+                    ClipboardFormat::MacUtf8Text,
+                ];
+                let offered = session.offer().payload.offered_for_world(World::MacOs);
+                let fmt = preferred.into_iter().find(|f| offered.contains(f))?;
+                let data = session.request_payload(fmt).ok()?;
+                Some((
+                    client,
+                    FromCompositor::DragDrop {
+                        surface,
+                        x,
+                        y,
+                        action: action.to_macos(),
+                        format: String::from(fmt.wire_name()),
+                        data,
+                    },
+                ))
+            }
+            DndSessionState::Cancelled | DndSessionState::Active | DndSessionState::Hovering => {
+                Some((client, FromCompositor::DragLeave { surface }))
+            }
+        }
     }
 
     /// Translate a compositor [`InternalEvent`] for a macOS scene window into
@@ -445,6 +572,8 @@ pub struct MacOsLink {
     surfaces: MacOsSurfaces,
     mappings: ClientBuffers,
     staged: StagedBuffers,
+    clip_events: Vec<MacClipEvent>,
+    drag_starts: Vec<DndOffer>,
     read_buf: Vec<u8>,
 }
 
@@ -465,6 +594,8 @@ impl MacOsLink {
                     surfaces: MacOsSurfaces::new(),
                     mappings: ClientBuffers::default(),
                     staged: StagedBuffers::default(),
+                    clip_events: Vec::new(),
+                    drag_starts: Vec::new(),
                     read_buf: vec![0u8; 16 * 1024],
                 })
             }
@@ -559,6 +690,15 @@ impl MacOsLink {
                         }
                         Action::Send(cid, msg) => outgoing.push((cid, msg)),
                         Action::Cursor(w, cur) => cursors.push((w, cur)),
+                        Action::PasteboardSet { client: cid, format, data } => {
+                            self.clip_events.push(MacClipEvent::Set { client: cid, format, data });
+                        }
+                        Action::PasteboardClear { client: cid } => {
+                            self.clip_events.push(MacClipEvent::Clear { client: cid });
+                        }
+                        Action::DragStart { offer, .. } => {
+                            self.drag_starts.push(offer);
+                        }
                     }
                 }
             }
@@ -611,6 +751,106 @@ impl MacOsLink {
     pub fn sync_geometry(&mut self, scene: &Scene) {
         let msgs = self.surfaces.sync_geometry(scene);
         self.send_all(msgs);
+    }
+
+    /// Drain pending `NSPasteboard` updates sent by connected macOS clients.
+    pub fn take_clipboard_events(&mut self) -> Vec<MacClipEvent> {
+        core::mem::take(&mut self.clip_events)
+    }
+
+    /// Drain pending cross-world drag sessions started by macOS clients.
+    pub fn take_drag_starts(&mut self) -> Vec<DndOffer> {
+        core::mem::take(&mut self.drag_starts)
+    }
+
+    /// Broadcast all macOS-compatible formats from `hub` to connected macOS
+    /// clients (skipping `skip_client` to avoid echoing back to the sender).
+    pub fn broadcast_clipboard(&mut self, hub: &ClipboardHub, skip_client: Option<ClientId>) {
+        let formats = hub.offered_for_world(World::MacOs);
+        if formats.is_empty() {
+            self.clear_clipboard(skip_client);
+            return;
+        }
+        let targets: Vec<ClientId> = self.clients.keys().copied().filter(|c| Some(*c) != skip_client).collect();
+        if targets.is_empty() {
+            return;
+        }
+        let mut msgs = Vec::new();
+        for fmt in formats {
+            if let Ok(data) = hub.get_format(fmt)
+                && data.len() <= MAX_INLINE_DATA
+            {
+                let name = String::from(fmt.wire_name());
+                for &cid in &targets {
+                    msgs.push((cid, FromCompositor::PasteboardUpdated { format: name.clone(), data: data.clone() }));
+                }
+            }
+        }
+        self.send_all(msgs);
+    }
+
+    /// Clear `NSPasteboard` on connected macOS clients (except `skip_client`).
+    pub fn clear_clipboard(&mut self, skip_client: Option<ClientId>) {
+        let msgs: Vec<(ClientId, FromCompositor)> = self
+            .clients
+            .keys()
+            .copied()
+            .filter(|c| Some(*c) != skip_client)
+            .map(|cid| (cid, FromCompositor::PasteboardCleared))
+            .collect();
+        self.send_all(msgs);
+    }
+
+    /// Deliver a cross-world drag-enter event to a macOS target window.
+    pub fn deliver_drag_enter(
+        &mut self,
+        window: WindowId,
+        session: &mut DndSession,
+        x: i32,
+        y: i32,
+        allowed_actions: u64,
+    ) -> bool {
+        let Some(msg) = self.surfaces.handle_drag_enter(window, session, x, y, allowed_actions) else {
+            return false;
+        };
+        self.send_all(vec![msg]);
+        true
+    }
+
+    /// Deliver a cross-world drag-motion event to a macOS target window.
+    pub fn deliver_drag_motion(
+        &mut self,
+        window: WindowId,
+        session: &mut DndSession,
+        x: i32,
+        y: i32,
+        allowed_actions: u64,
+        preferred_action: u64,
+    ) -> bool {
+        let Some(msg) = self.surfaces.handle_drag_motion(window, session, x, y, allowed_actions, preferred_action)
+        else {
+            return false;
+        };
+        self.send_all(vec![msg]);
+        true
+    }
+
+    /// Deliver a cross-world drag-leave event to a macOS target window.
+    pub fn deliver_drag_leave(&mut self, window: WindowId) -> bool {
+        let Some(msg) = self.surfaces.handle_drag_leave(window) else {
+            return false;
+        };
+        self.send_all(vec![msg]);
+        true
+    }
+
+    /// Deliver a cross-world drag drop payload to a macOS target window.
+    pub fn deliver_drag_drop(&mut self, window: WindowId, session: &mut DndSession) -> bool {
+        let Some(msg) = self.surfaces.handle_drag_drop(window, session) else {
+            return false;
+        };
+        self.send_all(vec![msg]);
+        true
     }
 
     fn send_all(&mut self, msgs: Vec<(ClientId, FromCompositor)>) {
@@ -956,5 +1196,109 @@ mod tests {
         mac.clear_client(1, &mut scene);
         assert!(scene.window(w1).is_none());
         assert!(scene.window(w2).is_some());
+    }
+
+    #[test]
+    fn pasteboard_and_drag_drop_bridge_across_macos_linux_and_windows() {
+        use poly_bridge::clipboard::{decode_cf_hdrop, encode_cf_hdrop};
+        use poly_bridge::dnd::{DROPEFFECT_COPY, DROPEFFECT_MOVE, NS_DRAG_OPERATION_COPY, NS_DRAG_OPERATION_MOVE};
+
+        let home = HomeConfig::new("alice");
+        let mut scene = Scene::new(800, 600, 1);
+        let mut mac = MacOsSurfaces::with_home(home.clone());
+        let bufs = TestBuffers(BTreeMap::new());
+
+        mac.apply(
+            1,
+            &mut scene,
+            &ToCompositor::CreateSurface { surface: 7, style_mask: 1, scale: 1, framed: true },
+            &bufs,
+        );
+        let w_mac = mac.window(1, 7).unwrap();
+
+        // Client publishes NSPasteboard UTF-8 text and clears it.
+        let acts = mac.apply(
+            1,
+            &mut scene,
+            &ToCompositor::SetPasteboard { format: String::from("public.utf8-plain-text"), data: b"from mac".to_vec() },
+            &bufs,
+        );
+        assert_eq!(
+            acts,
+            vec![Action::PasteboardSet { client: 1, format: ClipboardFormat::MacUtf8Text, data: b"from mac".to_vec() }]
+        );
+        let clears = mac.apply(1, &mut scene, &ToCompositor::ClearPasteboard, &bufs);
+        assert_eq!(clears, vec![Action::PasteboardClear { client: 1 }]);
+
+        // Client starts a drag of a macOS file URL.
+        let drag_acts = mac.apply(
+            1,
+            &mut scene,
+            &ToCompositor::StartDrag {
+                surface: 7,
+                actions: NS_DRAG_OPERATION_COPY | NS_DRAG_OPERATION_MOVE,
+                format: String::from("public.file-url"),
+                data: b"file:///Users/alice/Documents/deck.key".to_vec(),
+            },
+            &bufs,
+        );
+        let Action::DragStart { client: 1, surface: 7, offer } = &drag_acts[0] else {
+            panic!("expected DragStart, got {drag_acts:?}");
+        };
+        assert_eq!(offer.payload.files.as_deref(), Some(&[String::from("/home/alice/Documents/deck.key")][..]));
+        assert_eq!(offer.allowed_actions, DndAction::COPY.union(DndAction::MOVE));
+
+        // Windows CF_HDROP drag dropped onto the macOS window.
+        let hdrop =
+            encode_cf_hdrop(&[String::from("/home/alice/Pictures/a.png"), String::from("/tmp/b.txt")], &home).unwrap();
+        let win_offer = DndOffer::from_native(
+            World::Windows,
+            u64::from(DROPEFFECT_COPY | DROPEFFECT_MOVE),
+            ClipboardFormat::WinHdrop,
+            &hdrop,
+            &home,
+        )
+        .unwrap();
+        let mut session = DndSession::begin(home.clone(), win_offer);
+
+        let (cid, enter) = mac
+            .handle_drag_enter(w_mac, &mut session, 30, 40, NS_DRAG_OPERATION_MOVE | NS_DRAG_OPERATION_COPY)
+            .unwrap();
+        assert_eq!(cid, 1);
+        assert_eq!(
+            enter,
+            FromCompositor::DragEnter {
+                surface: 7,
+                x: 30,
+                y: 40,
+                actions: NS_DRAG_OPERATION_COPY,
+                formats: vec![String::from("public.file-url")],
+            }
+        );
+
+        let (_, motion) = mac
+            .handle_drag_motion(w_mac, &mut session, 35, 45, NS_DRAG_OPERATION_MOVE, NS_DRAG_OPERATION_MOVE)
+            .unwrap();
+        assert_eq!(motion, FromCompositor::DragMotion { surface: 7, x: 35, y: 45, actions: NS_DRAG_OPERATION_MOVE });
+
+        let (_, drop_msg) = mac.handle_drag_drop(w_mac, &mut session).unwrap();
+        assert_eq!(
+            drop_msg,
+            FromCompositor::DragDrop {
+                surface: 7,
+                x: 35,
+                y: 45,
+                action: NS_DRAG_OPERATION_MOVE,
+                format: String::from("public.file-url"),
+                data: b"file:///Users/alice/Pictures/a.png\nfile:///private/tmp/b.txt".to_vec(),
+            }
+        );
+
+        // Round-trip verification of decoded Windows payload.
+        assert_eq!(decode_cf_hdrop(&hdrop, &home).unwrap(), vec!["/home/alice/Pictures/a.png", "/tmp/b.txt"]);
+
+        // Leave event works cleanly.
+        assert_eq!(mac.handle_drag_leave(w_mac), Some((1, FromCompositor::DragLeave { surface: 7 })));
+        assert!(mac.handle_drag_leave(WindowId(999)).is_none());
     }
 }

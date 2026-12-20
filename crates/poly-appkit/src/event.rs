@@ -4,6 +4,11 @@ use crate::geometry::Point;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
+use poly_bridge::clipboard::{ClipboardError, ClipboardFormat, ClipboardHub};
+use poly_bridge::dnd::{
+    DndAction, NS_DRAG_OPERATION_COPY, NS_DRAG_OPERATION_LINK, NS_DRAG_OPERATION_MOVE, NS_DRAG_OPERATION_NONE,
+};
+use poly_bridge::home::{HomeConfig, World};
 
 /// `NSEventType` (`<AppKit/NSEvent.h>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,12 +220,33 @@ pub const PASTEBOARD_TYPE_TIFF: &str = "public.tiff";
 pub const PASTEBOARD_TYPE_URL: &str = "public.url";
 pub const PASTEBOARD_TYPE_FILE_URL: &str = "public.file-url";
 
-/// `NSPasteboard` model.
+/// Map an `NSPasteboard` type identifier (UTI) or wire format name to a
+/// cross-world [`ClipboardFormat`].
+pub fn pasteboard_type_to_format(ptype: &str) -> Option<ClipboardFormat> {
+    ClipboardFormat::from_wire_name(ptype)
+}
+
+/// Map a cross-world [`ClipboardFormat`] to its macOS `NSPasteboard` UTI.
+pub const fn format_to_pasteboard_type(format: ClipboardFormat) -> Option<&'static str> {
+    match format {
+        ClipboardFormat::MacUtf8Text => Some(PASTEBOARD_TYPE_STRING),
+        ClipboardFormat::MacHtml => Some(PASTEBOARD_TYPE_HTML),
+        ClipboardFormat::MacPng => Some(PASTEBOARD_TYPE_PNG),
+        ClipboardFormat::MacTiff => Some(PASTEBOARD_TYPE_TIFF),
+        ClipboardFormat::MacFileUrl => Some(PASTEBOARD_TYPE_FILE_URL),
+        _ => None,
+    }
+}
+
+/// `NSPasteboard` model backed by `poly-bridge::clipboard::ClipboardHub` so
+/// macOS apps share text, HTML, PNG/TIFF/DIB images, and translated file URLs
+/// seamlessly with Linux and Windows apps.
 #[derive(Debug, Clone)]
 pub struct Pasteboard {
     pub name: String,
     pub change_count: i64,
     data: BTreeMap<String, Vec<u8>>,
+    hub: ClipboardHub,
 }
 
 impl Pasteboard {
@@ -229,22 +255,56 @@ impl Pasteboard {
     }
 
     pub fn with_name(name: &str) -> Self {
-        Self { name: String::from(name), change_count: 0, data: BTreeMap::new() }
+        Self::with_name_and_home(name, HomeConfig::default())
+    }
+
+    pub fn with_name_and_home(name: &str, home: HomeConfig) -> Self {
+        Self { name: String::from(name), change_count: 0, data: BTreeMap::new(), hub: ClipboardHub::new(home) }
+    }
+
+    /// Borrow the underlying cross-world [`ClipboardHub`].
+    pub fn hub(&self) -> &ClipboardHub {
+        &self.hub
+    }
+
+    /// Mutably borrow the underlying cross-world [`ClipboardHub`].
+    pub fn hub_mut(&mut self) -> &mut ClipboardHub {
+        &mut self.hub
+    }
+
+    /// Current `changeCount` (incremented on [`Self::clear_contents`] and
+    /// [`Self::sync_from_hub`]).
+    pub fn change_count(&self) -> i64 {
+        self.change_count
     }
 
     pub fn clear_contents(&mut self) -> i64 {
         self.data.clear();
+        self.hub.clear();
         self.change_count += 1;
         self.change_count
     }
 
     pub fn set_data(&mut self, bytes: Vec<u8>, ptype: &str) -> bool {
+        if let Some(fmt) = pasteboard_type_to_format(ptype) {
+            let _ = self.hub.add_format(fmt.world(), fmt, &bytes);
+        }
         self.data.insert(String::from(ptype), bytes);
         true
     }
 
     pub fn data_for_type(&self, ptype: &str) -> Option<&[u8]> {
         self.data.get(ptype).map(Vec::as_slice)
+    }
+
+    /// Fetch `ptype`, falling back to lazy cross-world conversion through
+    /// `poly-bridge` when the exact UTI was not stored directly.
+    pub fn data_for_type_converted(&self, ptype: &str) -> Option<Vec<u8>> {
+        if let Some(raw) = self.data.get(ptype) {
+            return Some(raw.clone());
+        }
+        let fmt = pasteboard_type_to_format(ptype)?;
+        self.hub.get_format(fmt).ok()
     }
 
     pub fn set_string(&mut self, text: &str, ptype: &str) -> bool {
@@ -256,8 +316,100 @@ impl Pasteboard {
         core::str::from_utf8(bytes).ok()
     }
 
+    /// Fetch UTF-8 string for `ptype`, falling back to lazy cross-world
+    /// conversion through `poly-bridge` (e.g. `CF_UNICODETEXT`, `CF_HTML`,
+    /// `text/uri-list`, or `CF_HDROP`).
+    pub fn string_for_type_converted(&self, ptype: &str) -> Option<String> {
+        if let Some(s) = self.string_for_type(ptype) {
+            return Some(String::from(s));
+        }
+        let bytes = self.data_for_type_converted(ptype)?;
+        String::from_utf8(bytes).ok()
+    }
+
+    /// Types declared directly on this pasteboard.
     pub fn types(&self) -> Vec<&str> {
         self.data.keys().map(String::as_str).collect()
+    }
+
+    /// All types available on this pasteboard, including macOS UTIs that can
+    /// be lazily synthesized from the underlying [`ClipboardHub`].
+    pub fn available_types(&self) -> Vec<&str> {
+        let mut out = self.types();
+        for fmt in self.hub.offered_for_world(World::MacOs) {
+            if let Some(uti) = format_to_pasteboard_type(fmt)
+                && !out.contains(&uti)
+            {
+                out.push(uti);
+            }
+        }
+        out
+    }
+
+    /// Replace pasteboard contents from any world's encoded [`ClipboardFormat`],
+    /// materializing all compatible macOS UTIs for immediate zero-copy lookup.
+    pub fn set_from_format(
+        &mut self,
+        source_world: World,
+        format: ClipboardFormat,
+        bytes: &[u8],
+    ) -> Result<i64, ClipboardError> {
+        let mut next = ClipboardHub::new(self.hub.home().clone());
+        next.set_format(source_world, format, bytes)?;
+        Ok(self.sync_from_hub(&next))
+    }
+
+    /// Lazily encode the pasteboard's canonical contents into any target
+    /// world's [`ClipboardFormat`].
+    pub fn get_as_format(&self, format: ClipboardFormat) -> Result<Vec<u8>, ClipboardError> {
+        self.hub.get_format(format)
+    }
+
+    /// Synchronize this pasteboard from a shared compositor [`ClipboardHub`],
+    /// populating macOS-native UTIs (`public.utf8-plain-text`, `public.html`,
+    /// `public.png`, `public.tiff`, `public.file-url`) and bumping
+    /// `change_count`.
+    pub fn sync_from_hub(&mut self, hub: &ClipboardHub) -> i64 {
+        self.data.clear();
+        self.hub = hub.clone();
+        for fmt in hub.offered_for_world(World::MacOs) {
+            if let (Some(uti), Ok(bytes)) = (format_to_pasteboard_type(fmt), hub.get_format(fmt)) {
+                self.data.insert(String::from(uti), bytes);
+            }
+        }
+        self.change_count += 1;
+        self.change_count
+    }
+}
+
+/// `NSDragOperation` constants (`<AppKit/NSDragging.h>`).
+pub mod drag_operation {
+    pub const NONE: u64 = super::NS_DRAG_OPERATION_NONE;
+    pub const COPY: u64 = super::NS_DRAG_OPERATION_COPY;
+    pub const LINK: u64 = super::NS_DRAG_OPERATION_LINK;
+    pub const MOVE: u64 = super::NS_DRAG_OPERATION_MOVE;
+}
+
+/// `NSDraggingInfo` payload delivered to an `NSDraggingDestination`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DraggingInfo {
+    pub window_number: i64,
+    pub location: Point,
+    pub source_operation_mask: u64,
+    pub accepted_operation: u64,
+    pub types: Vec<String>,
+}
+
+impl DraggingInfo {
+    /// Convert this drag's native `NSDragOperation` mask into a canonical
+    /// cross-world [`DndAction`].
+    pub const fn source_action(&self) -> DndAction {
+        DndAction::from_macos(self.source_operation_mask)
+    }
+
+    /// Update the accepted operation from a canonical cross-world [`DndAction`].
+    pub fn set_accepted_action(&mut self, action: DndAction) {
+        self.accepted_operation = action.to_macos();
     }
 }
 
@@ -320,5 +472,84 @@ impl CursorStack {
 
     pub fn is_hidden(&self) -> bool {
         self.hide_count > 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use poly_bridge::clipboard::{
+        ImageRgba, decode_cf_dib, decode_cf_hdrop, decode_cf_html, decode_cf_unicodetext, encode_cf_hdrop,
+        encode_cf_html, encode_cf_unicodetext, encode_png, encode_tiff,
+    };
+
+    #[test]
+    fn pasteboard_bridges_text_html_images_and_files_with_linux_and_windows() {
+        let home = HomeConfig::new("alice");
+        let mut pb = Pasteboard::with_name_and_home(PASTEBOARD_NAME_GENERAL, home.clone());
+
+        // Clear bumps change_count; set_* does not (matches AppKit NSPasteboard).
+        assert_eq!(pb.change_count(), 0);
+        assert_eq!(pb.clear_contents(), 1);
+        assert!(pb.set_string("Hello 世界\nLine 2", PASTEBOARD_TYPE_STRING));
+        assert_eq!(pb.change_count(), 1);
+        assert_eq!(pb.string_for_type(PASTEBOARD_TYPE_STRING), Some("Hello 世界\nLine 2"));
+        assert_eq!(pb.types(), vec![PASTEBOARD_TYPE_STRING]);
+
+        // Read macOS pasteboard as Windows CF_UNICODETEXT and Linux UTF-8.
+        let win_txt = pb.get_as_format(ClipboardFormat::WinUnicodeText).unwrap();
+        assert_eq!(decode_cf_unicodetext(&win_txt).unwrap(), "Hello 世界\nLine 2");
+        assert_eq!(pb.string_for_type_converted("text/plain;charset=utf-8").as_deref(), Some("Hello 世界\nLine 2"));
+
+        // Import Windows CF_UNICODETEXT + CF_HTML into NSPasteboard.
+        let mut win_hub = ClipboardHub::new(home.clone());
+        win_hub
+            .set_format(World::Windows, ClipboardFormat::WinUnicodeText, &encode_cf_unicodetext("Alpha\r\nBeta"))
+            .unwrap();
+        win_hub.add_format(World::Windows, ClipboardFormat::WinHtml, &encode_cf_html("<b>Poly</b>")).unwrap();
+        let cc = pb.sync_from_hub(&win_hub);
+        assert_eq!(cc, 2);
+        assert_eq!(pb.string_for_type(PASTEBOARD_TYPE_STRING), Some("Alpha\nBeta"));
+        assert_eq!(pb.string_for_type(PASTEBOARD_TYPE_HTML), Some("<b>Poly</b>"));
+        assert_eq!(decode_cf_html(&pb.get_as_format(ClipboardFormat::WinHtml).unwrap()).unwrap(), "<b>Poly</b>");
+
+        // PNG <-> TIFF <-> CF_DIB lazy conversion through Pasteboard.
+        let img = ImageRgba::new(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 128]).unwrap();
+        let png = encode_png(&img).unwrap();
+        pb.clear_contents();
+        assert!(pb.set_data(png.clone(), PASTEBOARD_TYPE_PNG));
+        assert_eq!(pb.types(), vec![PASTEBOARD_TYPE_PNG]);
+        assert!(pb.available_types().contains(&PASTEBOARD_TYPE_TIFF));
+        let tiff = pb.data_for_type_converted(PASTEBOARD_TYPE_TIFF).unwrap();
+        assert_eq!(tiff, encode_tiff(&img).unwrap());
+        let dib = pb.data_for_type_converted("CF_DIB").unwrap();
+        assert_eq!(decode_cf_dib(&dib).unwrap(), img);
+
+        // File list round-trip: Windows CF_HDROP -> macOS public.file-url -> Linux text/uri-list.
+        let canonical = vec![String::from("/home/alice/Documents/spec.pdf"), String::from("/tmp/log.txt")];
+        let hdrop = encode_cf_hdrop(&canonical, &home).unwrap();
+        pb.set_from_format(World::Windows, ClipboardFormat::WinHdrop, &hdrop).unwrap();
+        assert_eq!(
+            pb.string_for_type(PASTEBOARD_TYPE_FILE_URL),
+            Some("file:///Users/alice/Documents/spec.pdf\nfile:///private/tmp/log.txt")
+        );
+        let uri_list = pb.string_for_type_converted("text/uri-list").unwrap();
+        assert_eq!(uri_list, "file:///home/alice/Documents/spec.pdf\r\nfile:///tmp/log.txt\r\n");
+        assert_eq!(decode_cf_hdrop(&pb.get_as_format(ClipboardFormat::WinHdrop).unwrap(), &home).unwrap(), canonical);
+    }
+
+    #[test]
+    fn dragging_info_converts_ns_drag_operations() {
+        let mut info = DraggingInfo {
+            window_number: 1,
+            location: Point::new(10.0, 20.0),
+            source_operation_mask: drag_operation::COPY | drag_operation::MOVE,
+            accepted_operation: drag_operation::NONE,
+            types: vec![String::from(PASTEBOARD_TYPE_FILE_URL)],
+        };
+        assert_eq!(info.source_action(), DndAction::COPY.union(DndAction::MOVE));
+        info.set_accepted_action(DndAction::MOVE);
+        assert_eq!(info.accepted_operation, drag_operation::MOVE);
     }
 }
