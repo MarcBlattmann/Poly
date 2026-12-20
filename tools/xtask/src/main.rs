@@ -185,6 +185,7 @@ mod libsearch;
 mod libsystem;
 mod linuxchrome;
 mod macfw;
+mod macfw_media;
 mod macho;
 mod macho_a64;
 mod macho_specs;
@@ -324,6 +325,7 @@ const COMMANDS: &[&str] = &[
     "security",
     "systemconfiguration",
     "coreservices",
+    "macfw-media",
     "appkit",
     "quartzcore",
     "ntdll",
@@ -379,6 +381,7 @@ fn dispatch(args: &[String]) -> Result {
         Some("security") => macfw::command(&macfw::SECURITY, rest),
         Some("systemconfiguration") => macfw::command(&macfw::SYSTEMCONFIGURATION, rest),
         Some("coreservices") => macfw::command(&macfw::CORESERVICES, rest),
+        Some("macfw-media") => macfw_media::command(rest),
         Some("appkit") => appkit::command(rest),
         Some("quartzcore") => quartzcore::command(rest),
         Some("ntdll") => ntdll::command(rest),

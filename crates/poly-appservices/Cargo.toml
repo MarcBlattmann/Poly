@@ -1,0 +1,11 @@
+[package]
+name = "poly-appservices"
+description = "Clean-room host-testable logic for Poly's ApplicationServices.framework: ColorSync profiles, Process Manager, HIServices/Accessibility, LaunchServices helpers, and PrintCore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

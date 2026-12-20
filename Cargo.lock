@@ -116,6 +116,10 @@ name = "poly-appkit"
 version = "0.0.1"
 
 [[package]]
+name = "poly-appservices"
+version = "0.0.1"
+
+[[package]]
 name = "poly-audio"
 version = "0.0.1"
 
@@ -140,6 +144,10 @@ version = "0.0.1"
 
 [[package]]
 name = "poly-bpf"
+version = "0.0.1"
+
+[[package]]
+name = "poly-carbon"
 version = "0.0.1"
 
 [[package]]
@@ -203,6 +211,10 @@ version = "0.0.1"
 
 [[package]]
 name = "poly-coreservices"
+version = "0.0.1"
+
+[[package]]
+name = "poly-corevideo"
 version = "0.0.1"
 
 [[package]]

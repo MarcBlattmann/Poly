@@ -1,0 +1,11 @@
+[package]
+name = "poly-carbon"
+description = "Clean-room host-testable logic for Poly's Carbon.framework: TISInputSource, US-ASCII UCKeyboardLayout table, UCKeyTranslate, LMGetKbdType, and HIToolbox event manager state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
