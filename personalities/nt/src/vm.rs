@@ -952,7 +952,7 @@ impl VirtualMemory {
     ) -> Result<(u64, u64, u32), NtStatus> {
         let start = page_down(base);
         let end = if size == 0 {
-            start + PAGE_SIZE
+            start.checked_add(PAGE_SIZE).ok_or(STATUS_INVALID_PARAMETER_2)?
         } else {
             base.checked_add(size).and_then(page_up).ok_or(STATUS_INVALID_PARAMETER_3)?
         };

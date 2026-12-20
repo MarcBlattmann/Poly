@@ -70,6 +70,9 @@ fn pss_params(params: &[u8]) -> Result<SigScheme, SigError> {
         }
         if let Some(e) = r.read_optional(tag::context_cons(2)).map_err(m)? {
             salt_len = usize::try_from(e.reader().small_uint().map_err(m)?).map_err(|_| SigError::Malformed)?;
+            if salt_len > 1024 {
+                return Err(SigError::Malformed);
+            }
         }
         if let Some(e) = r.read_optional(tag::context_cons(3)).map_err(m)?
             && e.reader().small_uint().map_err(m)? != 1

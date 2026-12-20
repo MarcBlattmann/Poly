@@ -54,7 +54,11 @@ impl Flush {
         if end <= start {
             return;
         }
-        let (start, end) = (start & !(PAGE - 1), end.saturating_add(PAGE - 1) & !(PAGE - 1));
+        let start = start & !(PAGE - 1);
+        let Some(end) = end.checked_add(PAGE - 1).map(|e| e & !(PAGE - 1)) else {
+            *self = Flush::All;
+            return;
+        };
         let (start, end) = match *self {
             Flush::All => return,
             Flush::None => (start, end),
@@ -108,6 +112,9 @@ type Items = ([Request; MAILBOX], usize, bool);
 struct Mailbox {
     /// Held while the box is changed (briefly: a copy in or out).
     lock: AtomicBool,
+    /// Held while a call to [`Mailboxes::service`] is draining and applying this CPU's items,
+    /// preventing re-entrant or concurrent `service` calls from advancing `done` early.
+    servicing: AtomicBool,
     /// Requests ever posted to this CPU; a request's sequence number is the count after it.
     posted: AtomicU64,
     /// Every request numbered up to this one was carried out.
@@ -117,6 +124,15 @@ struct Mailbox {
     interrupted: AtomicBool,
     /// Under `lock`.
     items: UnsafeCell<Items>,
+}
+
+/// RAII release guard for an [`AtomicBool`] spin/servicing flag.
+struct FlagGuard<'a>(&'a AtomicBool, Ordering);
+
+impl Drop for FlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, self.1);
+    }
 }
 
 /// A request posted to several CPUs: for each target, the sequence number it got there.
@@ -159,6 +175,7 @@ impl Mailbox {
     const fn new() -> Mailbox {
         Mailbox {
             lock: AtomicBool::new(false),
+            servicing: AtomicBool::new(false),
             posted: AtomicU64::new(0),
             done: AtomicU64::new(0),
             interrupted: AtomicBool::new(false),
@@ -170,10 +187,9 @@ impl Mailbox {
         while self.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
             core::hint::spin_loop();
         }
-        // SAFETY: the lock is ours until it is released below.
-        let r = f(unsafe { &mut *self.items.get() });
-        self.lock.store(false, Ordering::Release);
-        r
+        let _guard = FlagGuard(&self.lock, Ordering::Release);
+        // SAFETY: the lock is ours until `_guard` drops.
+        f(unsafe { &mut *self.items.get() })
     }
 }
 
@@ -210,7 +226,9 @@ impl<const C: usize> Mailboxes<C> {
                     *overflow = true;
                 }
                 // Numbered under the lock, in the order the box holds them.
-                b.posted.fetch_add(1, Ordering::AcqRel) + 1
+                // SeqCst pairs with `interrupted.store(false, SeqCst)` + `posted.load(SeqCst)`
+                // in `service()` so neither side misses an interrupt.
+                b.posted.fetch_add(1, Ordering::SeqCst) + 1
             });
         }
         self.sent.fetch_add(1, Ordering::Relaxed);
@@ -237,28 +255,57 @@ impl<const C: usize> Mailboxes<C> {
     /// when more came than the box holds. True if there was anything.
     pub fn service(&self, me: usize, mut apply: impl FnMut(&Request), apply_all: impl FnOnce()) -> bool {
         let Some(b) = self.boxes.get(me) else { return false };
-        // Before looking: a request posted from now on interrupts again.
-        b.interrupted.store(false, Ordering::SeqCst);
-        if b.done.load(Ordering::Acquire) == b.posted.load(Ordering::Acquire) {
-            return false;
-        }
-        let (taken, n, overflow, upto) = b.with(|(items, n, overflow)| {
-            let r = (*items, *n, *overflow, b.posted.load(Ordering::Acquire));
-            *n = 0;
-            *overflow = false;
-            r
-        });
-        if overflow {
-            apply_all();
-        } else {
-            for r in &taken[..n] {
-                apply(r);
+        let mut apply_all = Some(apply_all);
+        let mut did_any = false;
+        loop {
+            // Serialize servicing per CPU without spinning: a nested IPI or concurrent
+            // caller returns immediately instead of advancing `done` before `apply` completes.
+            if b.servicing.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+                return did_any;
+            }
+            let guard = FlagGuard(&b.servicing, Ordering::SeqCst);
+            let mut can_continue = true;
+            loop {
+                // Before looking: a request posted from now on interrupts again.
+                b.interrupted.store(false, Ordering::SeqCst);
+                if b.done.load(Ordering::Acquire) == b.posted.load(Ordering::SeqCst) {
+                    break;
+                }
+                let taken = b.with(|(items, n, overflow)| {
+                    if *overflow && apply_all.is_none() {
+                        return None;
+                    }
+                    let r = (*items, *n, *overflow, b.posted.load(Ordering::SeqCst));
+                    *n = 0;
+                    *overflow = false;
+                    Some(r)
+                });
+                let Some((taken, n, overflow, upto)) = taken else {
+                    can_continue = false;
+                    break;
+                };
+                if !overflow && n == 0 {
+                    break;
+                }
+                if overflow {
+                    if let Some(f) = apply_all.take() {
+                        f();
+                    }
+                } else {
+                    for r in &taken[..n] {
+                        apply(r);
+                    }
+                }
+                // Everything numbered up to `upto` was in the box when it was emptied.
+                b.done.fetch_max(upto, Ordering::AcqRel);
+                self.served.fetch_add(1, Ordering::Relaxed);
+                did_any = true;
+            }
+            drop(guard);
+            if !can_continue || b.done.load(Ordering::Acquire) == b.posted.load(Ordering::SeqCst) {
+                return did_any;
             }
         }
-        // Everything numbered up to `upto` was in the box when it was emptied.
-        b.done.fetch_max(upto, Ordering::AcqRel);
-        self.served.fetch_add(1, Ordering::Relaxed);
-        true
     }
 
     /// Whether every target of `t` has carried its request out.
@@ -461,5 +508,110 @@ mod tests {
         }
         let (sent, served) = s.stats();
         assert!(sent > 0 && served > 0);
+    }
+
+    #[test]
+    fn flush_top_4k_page_promotes_to_all_instead_of_dropping() {
+        let mut f = Flush::None;
+        f.add_page(u64::MAX - PAGE + 1);
+        assert_eq!(f, Flush::All);
+
+        let mut f2 = Flush::None;
+        f2.add_range(u64::MAX - PAGE + 1, u64::MAX);
+        assert_eq!(f2, Flush::All);
+
+        let mut f3 = Flush::None;
+        f3.add_range(0x1000, u64::MAX);
+        assert_eq!(f3, Flush::All);
+    }
+
+    #[test]
+    fn reentrant_service_does_not_complete_ticket_before_outer_apply_finishes() {
+        let s = Mailboxes::<2>::new();
+        let t1 = s.post(0, CpuSet::one(1), Request { space: 1, flush: Flush::All }, |_| {}).unwrap();
+        let mut applied_spaces = std::vec::Vec::new();
+        let inner_ran = AtomicUsize::new(0);
+        let mut t2_opt = None;
+        assert!(s.service(
+            1,
+            |r| {
+                if r.space == 1 {
+                    // Simulate a nested IPI arriving while outer `apply` is still running,
+                    // along with a second request posted concurrently.
+                    t2_opt = s.post(0, CpuSet::one(1), Request { space: 2, flush: Flush::All }, |_| {});
+                    assert!(!s.service(
+                        1,
+                        |_| {
+                            inner_ran.fetch_add(1, Ordering::Relaxed);
+                        },
+                        || {
+                            inner_ran.fetch_add(1, Ordering::Relaxed);
+                        },
+                    ));
+                    // Ticket t1 must NOT be complete yet because outer `apply` hasn't returned!
+                    assert!(!s.complete(&t1), "nested service must not advance done early");
+                }
+                applied_spaces.push(r.space);
+            },
+            || {},
+        ));
+        assert_eq!(applied_spaces, [1, 2]);
+        assert_eq!(inner_ran.load(Ordering::Relaxed), 0);
+        // Because outer service loops until drained, both t1 and the nested t2 were applied.
+        assert!(s.complete(&t1));
+        assert!(s.complete(&t2_opt.unwrap()));
+        assert!(!s.is_pending(1));
+    }
+
+    #[test]
+    fn concurrent_same_cpu_service_stress_never_completes_early() {
+        use core::sync::atomic::AtomicBool;
+        let s = Mailboxes::<4>::new();
+        let stop = AtomicBool::new(false);
+        let applied = core::array::from_fn::<_, 4, _>(|_| AtomicU64::new(0));
+        let done_shooters = AtomicUsize::new(0);
+        let s_ref = &s;
+        let stop_ref = &stop;
+        let applied_ref = &applied;
+        let done_ref = &done_shooters;
+        std::thread::scope(|scope| {
+            // Two threads concurrently servicing CPU 1 to stress the `servicing` guard.
+            for _ in 0..2 {
+                scope.spawn(move || {
+                    while !stop_ref.load(Ordering::Relaxed) {
+                        s_ref.service(
+                            1,
+                            |r| {
+                                applied_ref[1].fetch_max(r.space, Ordering::SeqCst);
+                                std::thread::yield_now();
+                            },
+                            || {
+                                applied_ref[1].store(u64::MAX >> 1, Ordering::SeqCst);
+                            },
+                        );
+                    }
+                });
+            }
+            // Shooters from CPU 0, 2, 3 targeting CPU 1.
+            for shooter in [0usize, 2, 3] {
+                scope.spawn(move || {
+                    for id in 1u64..=150 {
+                        let tag = ((shooter as u64) << 32) | id;
+                        let t = s_ref
+                            .post(shooter, CpuSet::one(1), Request { space: tag, flush: Flush::All }, |_| {})
+                            .unwrap();
+                        while !s_ref.complete(&t) {
+                            std::thread::yield_now();
+                        }
+                        assert!(applied_ref[1].load(Ordering::SeqCst) > 0);
+                    }
+                    done_ref.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+            while done_ref.load(Ordering::SeqCst) < 3 {
+                std::thread::yield_now();
+            }
+            stop_ref.store(true, Ordering::Relaxed);
+        });
     }
 }

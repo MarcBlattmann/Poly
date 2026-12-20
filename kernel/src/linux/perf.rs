@@ -99,6 +99,6 @@ pub fn counter(k: &Thread<'_>, fd: i32) -> Result<Option<Arc<Counter>>, Errno> {
 /// memory, by the personality's rules (`EINVAL`).
 pub fn mapping(file: &OpenFile, offset: u64, len: u64, shared: bool) -> Option<Result<Arc<dyn PageSource>, Errno>> {
     let perf = file.object_as::<PerfFile>()?;
-    let ring = perf.counter.map(len, offset, shared, super::uring::ring_mapped, |len| Ok(super::uring::ring(len)));
+    let ring = perf.counter.map(len, offset, shared, super::uring::ring_mapped, super::uring::ring);
     Some(ring.and_then(|r| super::uring::ring_pages(&r).ok_or(Errno::EINVAL)))
 }

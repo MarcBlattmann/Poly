@@ -240,8 +240,8 @@ impl Image {
         let iw = self.width as i32;
         let ih = self.height as i32;
 
-        let gx_start = (-dst_x0).max(0);
-        let gy_start = (-dst_y0).max(0);
+        let gx_start = dst_x0.saturating_neg().max(0);
+        let gy_start = dst_y0.saturating_neg().max(0);
         let gx_end = gw.min(iw.saturating_sub(dst_x0));
         let gy_end = gh.min(ih.saturating_sub(dst_y0));
         if gx_start >= gx_end || gy_start >= gy_end {

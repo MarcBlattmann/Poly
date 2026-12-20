@@ -672,7 +672,7 @@ impl Desktop {
             None => {
                 use poly_shell::theme::settings as t;
                 let (lw, lh) = server.scene().logical_size();
-                let size = (t::WIDTH.min(lw - 40), t::HEIGHT.min(lh - 80));
+                let size = (t::WIDTH.min(lw.saturating_sub(40)).max(1), t::HEIGHT.min(lh.saturating_sub(80)).max(1));
                 let id = server.add_internal_window("Settings", "poly.settings", size.0, size.1);
                 self.settings_win = Some(SettingsWin { id, size });
                 println!("poly-compositor: settings window opened");
@@ -686,6 +686,9 @@ impl Desktop {
         let s = server.output().scale;
         let (lw, lh) = w.size;
         let (bw, bh) = s.buffer_size(lw, lh);
+        if bw <= 0 || bh <= 0 {
+            return;
+        }
         let mut fb = MemoryFramebuffer::new(bw as u32, bh as u32);
         self.shell.draw_settings(&mut fb, lw, lh, s, &self.info, realtime_secs());
         server.set_internal_pixels(w.id, fb.width_px(), fb.height_px(), fb.pixels(), None);

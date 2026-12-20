@@ -219,7 +219,20 @@ impl MacOsSurfaces {
                 }
             }
             ToCompositor::AttachBuffer { surface, buffer, width, height, stride, format, shm_len: _ } => {
-                if let Some(s) = self.surfaces.get_mut(&(client, *surface)) {
+                const MAX_SURFACE_BYTES: usize = 64 * 1024 * 1024;
+                let valid_dims = *width > 0
+                    && *height > 0
+                    && *width <= 16_384
+                    && *height <= 16_384
+                    && (*width as usize)
+                        .checked_mul(*height as usize)
+                        .and_then(|p| p.checked_mul(4))
+                        .is_some_and(|b| b <= MAX_SURFACE_BYTES)
+                    && (*stride as usize) >= (*width as usize) * 4;
+                if !valid_dims {
+                    actions.push(Action::DropBuffer(client, *buffer));
+                    actions.push(Action::Send(client, FromCompositor::BufferReleased { buffer: *buffer }));
+                } else if let Some(s) = self.surfaces.get_mut(&(client, *surface)) {
                     if let Some((old, ..)) = s.buffer.replace((*buffer, *width, *height, *stride, *format)) {
                         actions.push(Action::DropBuffer(client, old));
                         actions.push(Action::Send(client, FromCompositor::BufferReleased { buffer: old }));
@@ -474,7 +487,12 @@ fn blit_damage(
     }
     let x1 = x.saturating_add(width).min(bw);
     let y1 = y.saturating_add(height).min(bh);
-    let d = Rect::new(x as i32, y as i32, x1.saturating_sub(x) as i32, y1.saturating_sub(y) as i32);
+    let (Ok(dx), Ok(dy), Ok(dw), Ok(dh)) =
+        (i32::try_from(x), i32::try_from(y), i32::try_from(x1.saturating_sub(x)), i32::try_from(y1.saturating_sub(y)))
+    else {
+        return;
+    };
+    let d = Rect::new(dx, dy, dw, dh);
     if d.is_empty() {
         return;
     }
@@ -488,22 +506,33 @@ fn blit_damage(
     let Some(content) = scene.content_mut(window) else { return };
     let cw = content.width as usize;
     let n = d.width as usize;
+    let Some(row_bytes) = n.checked_mul(4) else { return };
     let (ptr, len) = src;
     let mut done = 0i32;
 
     for row in 0..d.height as usize {
-        let at = (d.y as usize + row).saturating_mul(stride as usize).saturating_add((d.x as usize).saturating_mul(4));
-        if at.checked_add(n * 4).is_none_or(|end| end > len) {
+        let Some(at) = (d.y as usize)
+            .checked_add(row)
+            .and_then(|r| r.checked_mul(stride as usize))
+            .and_then(|o| (d.x as usize).checked_mul(4).and_then(|x4| o.checked_add(x4)))
+        else {
+            break;
+        };
+        if at.checked_add(row_bytes).is_none_or(|end| end > len) {
             break;
         }
-        let start = (d.y as usize + row) * cw + d.x as usize;
-        let out = &mut content.pixels[start..start + n];
+        let Some(start) =
+            (d.y as usize).checked_add(row).and_then(|r| r.checked_mul(cw)).and_then(|o| o.checked_add(d.x as usize))
+        else {
+            break;
+        };
+        let Some(out) = content.pixels.get_mut(start..start + n) else { break };
         if counting {
             gone += not_opaque(out);
         }
-        // SAFETY: `at .. at + n * 4` is checked inside `len` bytes at `ptr`,
+        // SAFETY: `at .. at + row_bytes` is checked inside `len` bytes at `ptr`,
         // which remain mapped for this call; `out` is disjoint scene memory.
-        unsafe { core::ptr::copy_nonoverlapping(ptr.add(at), out.as_mut_ptr() as *mut u8, n * 4) };
+        unsafe { core::ptr::copy_nonoverlapping(ptr.add(at), out.as_mut_ptr() as *mut u8, row_bytes) };
         if opaque != 0 {
             for p in out.iter_mut() {
                 *p |= opaque;
@@ -561,6 +590,14 @@ struct MacClient {
     pending_fds: Vec<poly_wayland::wire::Fd>,
 }
 
+impl Drop for MacClient {
+    fn drop(&mut self) {
+        for fd in self.pending_fds.drain(..) {
+            os::close(fd.0);
+        }
+    }
+}
+
 /// Unix-socket listener bridging macOS `AppKit.framework` clients into
 /// `poly-compositor`.
 #[derive(Debug)]
@@ -573,7 +610,9 @@ pub struct MacOsLink {
     mappings: ClientBuffers,
     staged: StagedBuffers,
     clip_events: Vec<MacClipEvent>,
-    drag_starts: Vec<DndOffer>,
+    drag_starts: Vec<(ClientId, DndOffer)>,
+    drag_owner: Option<ClientId>,
+    drag_cancelled: bool,
     read_buf: Vec<u8>,
 }
 
@@ -596,6 +635,8 @@ impl MacOsLink {
                     staged: StagedBuffers::default(),
                     clip_events: Vec::new(),
                     drag_starts: Vec::new(),
+                    drag_owner: None,
+                    drag_cancelled: false,
                     read_buf: vec![0u8; 16 * 1024],
                 })
             }
@@ -665,14 +706,19 @@ impl MacOsLink {
                 if let ToCompositor::AttachBuffer { buffer, shm_len, .. } = &rec
                     && let Some(fd) = client.pending_fds.first().copied()
                 {
+                    const MAX_SHM_LEN: usize = 64 << 20;
                     client.pending_fds.remove(0);
-                    let mut host = os::UnixHost::default();
-                    use poly_wayland::server::Host;
-                    if let Some(map) = host.map_shm(fd, *shm_len as usize) {
-                        self.mappings.0.insert((*client_id, *buffer), map);
-                        self.staged.0.insert((*client_id, *buffer), vec![0u8; *shm_len as usize]);
-                    } else {
+                    let len = *shm_len as usize;
+                    if len == 0 || len > MAX_SHM_LEN {
                         os::close(fd.0);
+                    } else {
+                        let mut host = os::UnixHost::default();
+                        use poly_wayland::server::Host;
+                        // Note: `UnixHost::map_shm` closes `fd.0` on failure, so we must not close it again.
+                        if let Some(map) = host.map_shm(fd, len) {
+                            self.mappings.0.insert((*client_id, *buffer), map);
+                            self.staged.0.insert((*client_id, *buffer), vec![0u8; len]);
+                        }
                     }
                 }
                 if let ToCompositor::CommitDamage { buffer, .. } = &rec
@@ -696,8 +742,8 @@ impl MacOsLink {
                         Action::PasteboardClear { client: cid } => {
                             self.clip_events.push(MacClipEvent::Clear { client: cid });
                         }
-                        Action::DragStart { offer, .. } => {
-                            self.drag_starts.push(offer);
+                        Action::DragStart { client: cid, offer, .. } => {
+                            self.drag_starts.push((cid, offer));
                         }
                     }
                 }
@@ -705,10 +751,11 @@ impl MacOsLink {
         }
 
         for cid in disconnected {
-            if let Some(c) = self.clients.remove(&cid) {
-                for fd in c.pending_fds {
-                    os::close(fd.0);
-                }
+            self.clients.remove(&cid);
+            self.drag_starts.retain(|(c, _)| *c != cid);
+            if self.drag_owner == Some(cid) {
+                self.drag_owner = None;
+                self.drag_cancelled = true;
             }
             for act in self.surfaces.clear_client(cid, server.scene_mut()) {
                 if let Action::DropBuffer(c, b) = act {
@@ -716,6 +763,10 @@ impl MacOsLink {
                     self.staged.0.remove(&(c, b));
                 }
             }
+            // Also drop any orphan SHM mappings/staging buffers belonging to this client
+            // that were never attached to a valid surface.
+            self.mappings.0.retain(|&(c, _), _| c != cid);
+            self.staged.0.retain(|&(c, _), _| c != cid);
         }
 
         let after = self.surfaces.all_windows();
@@ -758,9 +809,19 @@ impl MacOsLink {
         core::mem::take(&mut self.clip_events)
     }
 
+    /// Whether the macOS client owning the active drag disconnected.
+    pub fn take_drag_cancelled(&mut self) -> bool {
+        core::mem::take(&mut self.drag_cancelled)
+    }
+
     /// Drain pending cross-world drag sessions started by macOS clients.
     pub fn take_drag_starts(&mut self) -> Vec<DndOffer> {
-        core::mem::take(&mut self.drag_starts)
+        let mut out = Vec::with_capacity(self.drag_starts.len());
+        for (cid, offer) in core::mem::take(&mut self.drag_starts) {
+            self.drag_owner = Some(cid);
+            out.push(offer);
+        }
+        out
     }
 
     /// Broadcast all macOS-compatible formats from `hub` to connected macOS
@@ -1300,5 +1361,118 @@ mod tests {
         // Leave event works cleanly.
         assert_eq!(mac.handle_drag_leave(w_mac), Some((1, FromCompositor::DragLeave { surface: 7 })));
         assert!(mac.handle_drag_leave(WindowId(999)).is_none());
+    }
+
+    #[test]
+    fn client_disconnect_reclamation_stress_zero_leaks() {
+        let mut scene = Scene::new(1280, 800, 1);
+        let mut mac = MacOsSurfaces::new();
+
+        for cycle in 1..=200u32 {
+            let mut bufs = TestBuffers(BTreeMap::new());
+            let bid: BufferId = cycle;
+            bufs.0.insert((cycle, bid), vec![0x99; 32 * 32 * 4]);
+            mac.apply(
+                cycle,
+                &mut scene,
+                &ToCompositor::CreateSurface { surface: 1, style_mask: 1, scale: 1, framed: true },
+                &bufs,
+            );
+            mac.apply(
+                cycle,
+                &mut scene,
+                &ToCompositor::SetGeometry { surface: 1, x: 10, y: 10, width: 32, height: 32 },
+                &bufs,
+            );
+            mac.apply(cycle, &mut scene, &ToCompositor::SetVisible { surface: 1, visible: true }, &bufs);
+            mac.apply(
+                cycle,
+                &mut scene,
+                &ToCompositor::AttachBuffer {
+                    surface: 1,
+                    buffer: bid,
+                    width: 32,
+                    height: 32,
+                    stride: 32 * 4,
+                    format: PixelFormat::Bgra8888,
+                    shm_len: 32 * 32 * 4,
+                },
+                &bufs,
+            );
+            mac.apply(
+                cycle,
+                &mut scene,
+                &ToCompositor::CommitDamage { surface: 1, buffer: bid, x: 0, y: 0, width: 32, height: 32 },
+                &bufs,
+            );
+            assert!(mac.window(cycle, 1).is_some());
+
+            // Simulate abrupt client disconnect: every surface and buffer must be reclaimed.
+            let drop_acts = mac.clear_client(cycle, &mut scene);
+            assert!(drop_acts.iter().any(|a| matches!(a, Action::DropBuffer(c, b) if *c == cycle && *b == bid)));
+            assert!(mac.window(cycle, 1).is_none());
+            assert!(mac.all_windows().is_empty());
+            assert_eq!(scene.windows().len(), 0);
+        }
+    }
+
+    #[test]
+    fn blit_damage_overflow_inputs_do_not_panic() {
+        let mut scene = Scene::new(640, 480, 1);
+        let mut mac = MacOsSurfaces::new();
+        let mut bufs = TestBuffers(BTreeMap::new());
+        bufs.0.insert((1, 1), vec![0xffu8; 4 * 4 * 4]);
+        mac.apply(
+            1,
+            &mut scene,
+            &ToCompositor::CreateSurface { surface: 1, style_mask: 1, scale: 1, framed: true },
+            &bufs,
+        );
+        mac.apply(
+            1,
+            &mut scene,
+            &ToCompositor::AttachBuffer {
+                surface: 1,
+                buffer: 1,
+                width: 4,
+                height: 4,
+                stride: 16,
+                format: PixelFormat::Bgra8888,
+                shm_len: 64,
+            },
+            &bufs,
+        );
+        let win = mac.window(1, 1).unwrap();
+        let translucent = core::cell::RefCell::new(BTreeMap::new());
+        let src = (bufs.0[&(1, 1)].as_ptr(), bufs.0[&(1, 1)].len());
+
+        blit_damage(
+            &mut scene,
+            win,
+            &translucent,
+            src,
+            (4, 4, u32::MAX, PixelFormat::Bgra8888),
+            (0, 0, u32::MAX, u32::MAX),
+        );
+        blit_damage(&mut scene, win, &translucent, src, (4, 4, 16, PixelFormat::Bgra8888), (u32::MAX, u32::MAX, 4, 4));
+        blit_damage(&mut scene, win, &translucent, src, (4, 4, 16, PixelFormat::Bgra8888), (0, 0, 0, 0));
+        blit_damage(&mut scene, win, &translucent, src, (0, 0, 0, PixelFormat::Bgrx8888), (0, 0, 4, 4));
+        // Adversarial AttachBuffer with u32::MAX dims must be rejected without RawVec capacity overflow.
+        let acts = mac.apply(
+            1,
+            &mut scene,
+            &ToCompositor::AttachBuffer {
+                surface: 1,
+                buffer: 99,
+                width: u32::MAX,
+                height: u32::MAX,
+                stride: u32::MAX,
+                format: PixelFormat::Bgra8888,
+                shm_len: u32::MAX,
+            },
+            &bufs,
+        );
+        assert!(acts.iter().any(|a| matches!(a, Action::DropBuffer(1, 99))));
+        mac.clear_client(1, &mut scene);
     }
 }

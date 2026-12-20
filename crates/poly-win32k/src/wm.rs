@@ -334,6 +334,25 @@ struct ZPlan {
     raised: Vec<u32>,
 }
 
+/// Diagnostic snapshot of [`Wm`] resource table sizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WmResourceCounts {
+    pub live_windows: usize,
+    pub queues: usize,
+    pub sends: usize,
+    pub timers: usize,
+    pub attached: usize,
+    pub fg_seen: usize,
+    pub fg_right: usize,
+    pub proc_dpi: usize,
+    pub thread_dpi: usize,
+    pub layered_children: usize,
+    pub tracking: usize,
+    pub dirty_paint: u32,
+    pub ime_ctxs: usize,
+    pub ime_defaults: usize,
+}
+
 /// The session's window manager.
 #[derive(Debug)]
 pub struct Wm {
@@ -1201,6 +1220,9 @@ impl Wm {
         if self.hover.is_some_and(|h| h.0 == hwnd) {
             self.hover = None;
         }
+        if self.last_click.is_some_and(|c| c.1 == hwnd) {
+            self.last_click = None;
+        }
         self.pointer.transparent.retain(|&t| t != hwnd);
         self.clip.window_gone(hwnd);
         for q in self.queues.values_mut() {
@@ -1208,6 +1230,7 @@ impl Wm {
         }
         for q in self.queues.values_mut() {
             q.posted.retain(|m| m.hwnd != hwnd);
+            q.raw.retain(|m| m.hwnd != hwnd);
         }
         self.timers.retain(|t| t.hwnd != hwnd);
         // Children not destroyed with it (another thread's) are freed too.
@@ -1995,13 +2018,16 @@ impl Wm {
         let matches =
             |m: &Msg| in_range(m.msg) && if thread_only { m.hwnd == 0 } else { filter == 0 || m.hwnd == filter_hwnd };
         {
-            let q = self.queue(key);
+            let q = self.queues.entry(key).or_default();
             q.changed = 0;
             // Messages other threads sent come first, whatever the filter.
-            if let Some(id) = q.sent.pop_front() {
-                q.receiving.push(id);
-                let incoming = self.sends.get(&id).map(|s| s.incoming.clone()).unwrap_or_default();
-                return Reply::Incoming { incoming };
+            // Skip stale IDs whose sender exited and removed its `Send` record.
+            while let Some(id) = q.sent.pop_front() {
+                if let Some(s) = self.sends.get(&id) {
+                    let incoming = s.incoming.clone();
+                    q.receiving.push(id);
+                    return Reply::Incoming { incoming };
+                }
             }
             if want(QS_POSTMESSAGE) {
                 if !q.posted.is_empty()
@@ -2066,7 +2092,7 @@ impl Wm {
                     private: 0,
                 };
                 if remove {
-                    t.due = ctx.now + t.period;
+                    t.due = ctx.now.saturating_add(t.period);
                     t.flagged = false;
                 }
                 return Reply::Message { msg: m };
@@ -2132,10 +2158,12 @@ impl Wm {
             Some(_) => {}
         }
         let key = ctx.key();
-        if let Some(next) = self.queue(key).sent.pop_front() {
-            self.queue(key).receiving.push(next);
-            let incoming = self.sends.get(&next).map(|s| s.incoming.clone()).unwrap_or_default();
-            return Reply::Incoming { incoming };
+        while let Some(next) = self.queue(key).sent.pop_front() {
+            if let Some(s) = self.sends.get(&next) {
+                let incoming = s.incoming.clone();
+                self.queue(key).receiving.push(next);
+                return Reply::Incoming { incoming };
+            }
         }
         Reply::Pending {}
     }
@@ -2177,6 +2205,7 @@ impl Wm {
 
     fn set_timer(&mut self, ctx: Ctx, hwnd: u64, id: u64, elapse: u32, proc_: u64) -> Reply {
         let period = u64::from(elapse.clamp(TIMER_MINIMUM, 0x7FFF_FFFF));
+        let due = ctx.now.saturating_add(period);
         if hwnd != 0 {
             let Some(w) = self.get(hwnd) else { return err(ERROR_INVALID_WINDOW_HANDLE) };
             let thread = w.thread;
@@ -2184,19 +2213,11 @@ impl Wm {
             match self.timers.iter_mut().find(|t| t.hwnd == h && t.id == id) {
                 Some(t) => {
                     t.period = period;
-                    t.due = ctx.now + period;
+                    t.due = due;
                     t.proc_ = proc_;
                     t.flagged = false;
                 }
-                None => self.timers.push(Timer {
-                    thread,
-                    hwnd: h,
-                    id,
-                    period,
-                    due: ctx.now + period,
-                    proc_,
-                    flagged: false,
-                }),
+                None => self.timers.push(Timer { thread, hwnd: h, id, period, due, proc_, flagged: false }),
             }
             return Reply::Value { value: if id == 0 { 1 } else { id } };
         }
@@ -2205,14 +2226,14 @@ impl Wm {
             && let Some(t) = self.timers.iter_mut().find(|t| t.hwnd == 0 && t.thread == key && t.id == id)
         {
             t.period = period;
-            t.due = ctx.now + period;
+            t.due = due;
             t.proc_ = proc_;
             t.flagged = false;
             return Reply::Value { value: id };
         }
         let id = self.next_thread_timer;
         self.next_thread_timer += 1;
-        self.timers.push(Timer { thread: key, hwnd: 0, id, period, due: ctx.now + period, proc_, flagged: false });
+        self.timers.push(Timer { thread: key, hwnd: 0, id, period, due, proc_, flagged: false });
         Reply::Value { value: id }
     }
 
@@ -2251,6 +2272,8 @@ impl Wm {
         }
         self.timers.retain(|t| t.thread != key);
         self.fg_right.remove(&key);
+        self.attached.retain(|&k, &mut v| k != key && v != key);
+        self.thread_dpi.remove(&key);
         self.clip.thread_gone(pid, tid);
         self.ime.thread_gone(key);
         if let Some(q) = self.queues.remove(&key) {
@@ -2261,20 +2284,64 @@ impl Wm {
                 }
             }
         }
-        self.sends.retain(|_, s| s.from != key && !(s.from == DESKTOP_SENDER && s.to == key));
+        self.sends.retain(|_, s| {
+            s.from != key && !(s.from == DESKTOP_SENDER && s.to == key) && !(s.to == key && s.collected)
+        });
     }
 
-    /// A process ended: its threads' state and its classes go.
+    /// A process ended: its threads' state, per-process metadata, and classes go.
     pub fn process_exited(&mut self, pid: u32, fx: &mut Effects) {
         self.clip.process_gone(pid);
+        self.ime.process_gone(pid);
         if self.shell_owner.is_some_and(|k| k.0 == pid) {
             self.shell_owner = None;
         }
         self.input_idle.forget(pid);
-        let threads: Vec<u32> = self.queues.keys().filter(|k| k.0 == pid).map(|k| k.1).collect();
+        self.fg_seen.remove(&pid);
+        self.proc_dpi.remove(&pid);
+        self.layered_children.remove(&pid);
+        let mut threads = alloc::collections::BTreeSet::new();
+        for &k in self.queues.keys() {
+            if k.0 == pid {
+                threads.insert(k.1);
+            }
+        }
+        for t in &self.timers {
+            if t.thread.0 == pid {
+                threads.insert(t.thread.1);
+            }
+        }
+        for s in self.sends.values() {
+            if s.from.0 == pid {
+                threads.insert(s.from.1);
+            }
+            if s.to.0 == pid {
+                threads.insert(s.to.1);
+            }
+        }
+        for &k in &self.fg_right {
+            if k.0 == pid {
+                threads.insert(k.1);
+            }
+        }
+        for (&k, &v) in &self.attached {
+            if k.0 == pid {
+                threads.insert(k.1);
+            }
+            if v.0 == pid {
+                threads.insert(v.1);
+            }
+        }
+        for &k in self.thread_dpi.keys() {
+            if k.0 == pid {
+                threads.insert(k.1);
+            }
+        }
         for t in threads {
             self.thread_exited(pid, t, fx);
         }
+        self.attached.retain(|&k, &mut v| k.0 != pid && v.0 != pid);
+        self.thread_dpi.retain(|k, _| k.0 != pid);
         let owned: Vec<u32> = (1..self.slots.len())
             .filter(|&i| self.slots[i].as_ref().is_some_and(|w| w.thread.0 == pid))
             .map(|i| (u32::from(self.gens[i]) << 16) | i as u32)
@@ -2289,13 +2356,35 @@ impl Wm {
         }
     }
 
+    /// Snapshot of resource counts for leak diagnostics and stress tests.
+    pub fn resource_counts(&self) -> WmResourceCounts {
+        let live_windows = self.slots.iter().filter(|s| s.is_some()).count();
+        let (ime_ctxs, ime_defaults) = self.ime.counts();
+        WmResourceCounts {
+            live_windows,
+            queues: self.queues.len(),
+            sends: self.sends.len(),
+            timers: self.timers.len(),
+            attached: self.attached.len(),
+            fg_seen: self.fg_seen.len(),
+            fg_right: self.fg_right.len(),
+            proc_dpi: self.proc_dpi.len(),
+            thread_dpi: self.thread_dpi.len(),
+            layered_children: self.layered_children.len(),
+            tracking: self.tracking.len(),
+            dirty_paint: self.dirty_paint,
+            ime_ctxs,
+            ime_defaults,
+        }
+    }
+
     /// Whether a thread has something its event should report: posted or
     /// sent messages, a quit request, a reply to its send.
     pub fn has_pending(&self, key: Key) -> bool {
         self.queues
             .get(&key)
             .is_some_and(|q| !q.posted.is_empty() || !q.sent.is_empty() || q.quit.is_some() || !q.raw.is_empty())
-            || self.sends.values().any(|s| s.from == key && s.result.is_some())
+            || self.sends.values().any(|s| s.from == key && s.result.is_some() && !s.collected)
     }
 
     /// The thread that owns a queue with this id, if one has a queue.
@@ -3518,5 +3607,166 @@ mod pointer_tests {
         assert_eq!(drop_env.got.get(), Some((plain, WM_DROPFILES, 0xBEEF, 0)));
         assert_eq!(drop_env.done.get(), Some(1));
         assert_eq!(drop_env.hdrop.take().as_deref(), Some(bytes));
+    }
+
+    #[test]
+    fn process_exit_churn_reclaims_all_wm_resources_including_queueless_threads() {
+        let mut wm = Wm::new();
+        let baseline = wm.resource_counts();
+
+        for cycle in 0u32..120 {
+            let pid = 100 + cycle;
+            let t_main = Ctx { pid, tid: 1, now: u64::from(cycle) * 10 };
+            let t_queueless = Ctx { pid, tid: 2, now: u64::from(cycle) * 10 };
+            let mut fx = Effects::default();
+
+            let cls = alloc::format!("StressCls_{cycle}");
+            let spec = ClassSpec {
+                name: cls.encode_utf16().collect(),
+                wndproc: 0x1000,
+                unicode: true,
+                ..ClassSpec::default()
+            };
+            let _ = wm.handle(t_main, Request::RegisterClass { spec }, &mut fx);
+
+            let hwnd = create(&mut wm, t_main, &cls, WS_POPUP | WS_VISIBLE, 0, 0);
+            let _child = create(&mut wm, t_main, &cls, WS_CHILD | WS_VISIBLE, u64::from(hwnd), 0);
+            let _ = wm.handle(t_main, Request::AcceptFiles { hwnd, accept: true }, &mut fx);
+            let _ = wm.handle(t_main, Request::TrackMouse { hwnd, flags: 2, hover: 50 }, &mut fx);
+            let _ = wm.handle(t_main, Request::LayeredChildren {}, &mut fx);
+            let _ = wm.handle(
+                t_main,
+                Request::SetTimer { hwnd: u64::from(hwnd), id: 1, elapse: 25, timer_proc: 0 },
+                &mut fx,
+            );
+            // Queue-less thread sets a thread timer + DPI + AttachInput without ever peeking a queue.
+            let _ = wm.handle(t_queueless, Request::SetTimer { hwnd: 0, id: 0, elapse: 50, timer_proc: 0 }, &mut fx);
+            let _ = wm.handle(t_queueless, Request::Dpi { set: true, process: false, awareness: 2 }, &mut fx);
+            let _ = wm.handle(t_main, Request::Dpi { set: true, process: true, awareness: 2 }, &mut fx);
+            let _ = wm.handle(t_queueless, Request::AttachInput { tid: t_main.tid, attach: true }, &mut fx);
+
+            // Abruptly kill the process without calling DestroyWindow/KillTimer/UnregisterClass.
+            wm.process_exited(pid, &mut fx);
+
+            let after = wm.resource_counts();
+            assert_eq!(after, baseline, "WM resource leak on cycle {cycle}: {after:?} != {baseline:?}");
+        }
+    }
+
+    #[test]
+    fn stale_sender_exit_and_reply_message_receiver_exit_never_corrupt_or_leak_sends() {
+        let mut wm = Wm::new();
+        let a = Ctx { pid: 10, tid: 1, now: 1 };
+        let b = Ctx { pid: 11, tid: 2, now: 1 };
+        let mut fx = Effects::default();
+        let spec =
+            ClassSpec { name: "C".encode_utf16().collect(), wndproc: 0x1000, unicode: true, ..ClassSpec::default() };
+        let _ = wm.handle(b, Request::RegisterClass { spec }, &mut fx);
+
+        let hwnd_b = create(&mut wm, b, "C", WS_POPUP, 0, 0);
+
+        // Case 1: Sender A sends to B, then A exits BEFORE B peeks.
+        let Reply::Started { id: id1 } =
+            wm.handle(a, Request::SendStart { hwnd: u64::from(hwnd_b), msg: 0x0401, w: 1, l: 2 }, &mut fx)
+        else {
+            panic!("expected Started");
+        };
+        assert_ne!(id1, 0);
+        wm.thread_exited(a.pid, a.tid, &mut fx);
+        // B peeks: must skip the dead send cleanly (NOT deliver bogus Incoming::default()!).
+        assert!(matches!(
+            wm.handle(b, Request::Peek { filter: 0, min: 0, max: 0, flags: PM_REMOVE }, &mut fx),
+            Reply::Empty { .. }
+        ));
+        assert!(wm.queues.get(&b.key()).unwrap().receiving.is_empty());
+
+        // Case 2: Sender A2 sends to B, B peeks, B calls ReplyMessage, A2 collects, then B exits before SendDone.
+        let a2 = Ctx { pid: 12, tid: 3, now: 2 };
+        let Reply::Started { id: id2 } =
+            wm.handle(a2, Request::SendStart { hwnd: u64::from(hwnd_b), msg: 0x0402, w: 3, l: 4 }, &mut fx)
+        else {
+            panic!("expected Started");
+        };
+        assert!(matches!(
+            wm.handle(b, Request::Peek { filter: 0, min: 0, max: 0, flags: PM_REMOVE }, &mut fx),
+            Reply::Incoming { incoming } if incoming.id == id2
+        ));
+        assert_eq!(wm.handle(b, Request::Reply { result: 42 }, &mut fx), Reply::Bool { value: true });
+        assert_eq!(wm.handle(a2, Request::SendWait { id: id2 }, &mut fx), Reply::Done { result: 42 });
+        // Once A2 collected the reply, has_pending(a2) must NOT spin true!
+        assert!(!wm.has_pending(a2.key()));
+        // Now B exits before SendDone: the collected send record must not leak.
+        wm.thread_exited(b.pid, b.tid, &mut fx);
+        assert!(wm.sends.is_empty(), "collected send leaked after receiver exit");
+        assert!(!wm.has_pending(a2.key()));
+    }
+
+    #[test]
+    fn set_timer_near_u64_max_does_not_overflow() {
+        let mut wm = Wm::new();
+        let c = Ctx { pid: 1, tid: 1, now: u64::MAX - 5 };
+        let mut fx = Effects::default();
+        let r = wm.handle(c, Request::SetTimer { hwnd: 0, id: 0, elapse: 100, timer_proc: 0 }, &mut fx);
+        assert!(matches!(r, Reply::Value { value } if value != 0));
+        let c2 = Ctx { pid: 1, tid: 1, now: u64::MAX };
+        let _ = wm.handle(c2, Request::Peek { filter: 0, min: 0, max: 0, flags: PM_REMOVE }, &mut fx);
+    }
+
+    #[test]
+    fn multithreaded_wm_send_peek_reply_exit_stress() {
+        extern crate std;
+        use std::sync::Mutex;
+
+        let wm = Mutex::new(Wm::new());
+        let wm_ref = &wm;
+        std::thread::scope(|scope| {
+            for round in 0u32..4 {
+                scope.spawn(move || {
+                    let base_pid = 200 + round * 10;
+                    for i in 0u32..25 {
+                        let pid = base_pid + (i % 5);
+                        let c1 = Ctx { pid, tid: 1, now: u64::from(i) * 10 };
+                        let c2 = Ctx { pid, tid: 2, now: u64::from(i) * 10 };
+                        let mut fx = Effects::default();
+                        let mut g = wm_ref.lock().unwrap();
+                        let cls = alloc::format!("MT_{round}_{i}");
+                        let spec = ClassSpec {
+                            name: cls.encode_utf16().collect(),
+                            wndproc: 0x1000,
+                            unicode: true,
+                            ..ClassSpec::default()
+                        };
+                        let _ = g.handle(c1, Request::RegisterClass { spec }, &mut fx);
+                        let h = create(&mut g, c1, &cls, WS_POPUP, 0, 0);
+                        let _ =
+                            g.handle(c2, Request::SendStart { hwnd: u64::from(h), msg: 0x0405, w: 1, l: 2 }, &mut fx);
+                        drop(g);
+                        std::thread::yield_now();
+                        let mut g = wm_ref.lock().unwrap();
+                        if let Reply::Incoming { incoming } =
+                            g.handle(c1, Request::Peek { filter: 0, min: 0, max: 0, flags: PM_REMOVE }, &mut fx)
+                        {
+                            let _ = g.handle(c1, Request::Reply { result: 7 }, &mut fx);
+                            let _ = g.handle(c1, Request::SendDone { id: incoming.id, result: 7 }, &mut fx);
+                        }
+                        if i % 3 == 0 {
+                            g.process_exited(pid, &mut fx);
+                        }
+                    }
+                    let mut fx = Effects::default();
+                    let mut g = wm_ref.lock().unwrap();
+                    for off in 0..5 {
+                        g.process_exited(base_pid + off, &mut fx);
+                    }
+                });
+            }
+        });
+
+        let g = wm.lock().unwrap();
+        let counts = g.resource_counts();
+        assert_eq!(counts.queues, 0);
+        assert_eq!(counts.sends, 0);
+        assert_eq!(counts.timers, 0);
+        assert_eq!(counts.attached, 0);
     }
 }

@@ -601,7 +601,12 @@ fn commit<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtStatus, NtStat
     if size.is_none() {
         return commit_child(k, hwnd, pixels, width, height, stride);
     }
-    if size != Some((width, height)) || width > MAX_SIDE || height > MAX_SIDE || stride < u64::from(width) * 4 {
+    if size != Some((width, height))
+        || width > MAX_SIDE
+        || height > MAX_SIDE
+        || stride < u64::from(width) * 4
+        || stride > u64::from(MAX_SIDE) * 4
+    {
         return Err(STATUS_INVALID_PARAMETER);
     }
     // In pieces of whole rows: a maximized window's surface is larger than
@@ -614,7 +619,9 @@ fn commit<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtStatus, NtStat
         let n = piece.min(height - y) as usize;
         let part = &mut bytes[..n * row];
         for (i, chunk) in part.chunks_mut(row).enumerate() {
-            abi::read(k, pixels + (u64::from(y) + i as u64) * stride, chunk)?;
+            let off = (u64::from(y) + i as u64).checked_mul(stride).ok_or(STATUS_INVALID_PARAMETER)?;
+            let src = pixels.checked_add(off).ok_or(poly_ntobj::status::STATUS_ACCESS_VIOLATION)?;
+            abi::read(k, src, chunk)?;
         }
         let ok = k.with_state(|sys, _, _| {
             let w = &mut sys.win32k;
@@ -644,7 +651,12 @@ fn commit_area<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtStatus, N
     if size.is_none() {
         return commit_child(k, hwnd, pixels, width, height, stride);
     }
-    if size != Some((width, height)) || width > MAX_SIDE || height > MAX_SIDE || stride < u64::from(width) * 4 {
+    if size != Some((width, height))
+        || width > MAX_SIDE
+        || height > MAX_SIDE
+        || stride < u64::from(width) * 4
+        || stride > u64::from(MAX_SIDE) * 4
+    {
         return Err(STATUS_INVALID_PARAMETER);
     }
     let mut r = [0u8; 16];
@@ -664,7 +676,12 @@ fn commit_area<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtStatus, N
         let n = piece.min(bottom - y) as usize;
         let part = &mut bytes[..n * span];
         for (i, chunk) in part.chunks_mut(span).enumerate() {
-            abi::read(k, pixels + (u64::from(y) + i as u64) * stride + u64::from(left) * 4, chunk)?;
+            let row_off = (u64::from(y) + i as u64).checked_mul(stride).ok_or(STATUS_INVALID_PARAMETER)?;
+            let src = pixels
+                .checked_add(row_off)
+                .and_then(|p| p.checked_add(u64::from(left) * 4))
+                .ok_or(poly_ntobj::status::STATUS_ACCESS_VIOLATION)?;
+            abi::read(k, src, chunk)?;
         }
         let ok = k.with_state(|sys, _, _| {
             let w = &mut sys.win32k;
@@ -769,6 +786,7 @@ fn commit_child<K: NtKernel>(
         || width > MAX_SIDE
         || height > MAX_SIDE
         || stride < u64::from(width) * 4
+        || stride > u64::from(MAX_SIDE) * 4
     {
         return Err(STATUS_INVALID_PARAMETER);
     }
@@ -780,7 +798,9 @@ fn commit_child<K: NtKernel>(
         let n = piece.min(height - y) as usize;
         let part = &mut bytes[..n * row];
         for (i, chunk) in part.chunks_mut(row).enumerate() {
-            abi::read(k, pixels + (u64::from(y) + i as u64) * stride, chunk)?;
+            let off = (u64::from(y) + i as u64).checked_mul(stride).ok_or(STATUS_INVALID_PARAMETER)?;
+            let src = pixels.checked_add(off).ok_or(poly_ntobj::status::STATUS_ACCESS_VIOLATION)?;
+            abi::read(k, src, chunk)?;
         }
         let ok = k.with_state(|sys, _, _| {
             let w = &mut sys.win32k;

@@ -250,10 +250,10 @@ impl WindowsSurfaces {
             .into_iter()
             .map(|(surface, (x, y, width, height))| FromCompositor::Configure {
                 surface,
-                x: x * u,
-                y: y * u,
-                width: width * u as u32,
-                height: height * u as u32,
+                x: x.saturating_mul(u),
+                y: y.saturating_mul(u),
+                width: width.saturating_mul(u.max(0) as u32),
+                height: height.saturating_mul(u.max(0) as u32),
             })
             .collect()
     }
@@ -286,7 +286,10 @@ impl WindowsSurfaces {
 
     /// The size of layer buffer `id` in bytes (`stride` x `height`), if one of the layers has it.
     pub fn layer_buffer_len(&self, id: BufferId) -> Option<usize> {
-        self.layers.values().find_map(|l| l.buffers.get(&id)).map(|&(_, h, stride)| stride as usize * h as usize)
+        self.layers
+            .values()
+            .find_map(|l| l.buffers.get(&id))
+            .and_then(|&(_, h, stride)| (stride as usize).checked_mul(h as usize))
     }
 
     /// Whether window `window`'s content is known to be opaque (ADR 0232).
@@ -366,13 +369,18 @@ impl WindowsSurfaces {
             let (Some((x, y, clip)), Some(b)) = (l.place, l.current) else { continue };
             let Some(&(lw, lh, stride)) = l.buffers.get(&b) else { continue };
             let Some(src) = buffers.pixels(b) else { continue };
+            let (Ok(lw_i), Ok(lh_i)) = (i32::try_from(lw), i32::try_from(lh)) else { continue };
             // The part of `r` the layer covers, in surface pixels, then in the layer's.
-            let shown = r.intersect(&clip).intersect(&Rect::new(x, y, lw as i32, lh as i32));
+            let shown = r.intersect(&clip).intersect(&Rect::new(x, y, lw_i, lh_i));
             if shown.is_empty() {
                 continue;
             }
-            let from = ((shown.x - x) as u32, (shown.y - y) as u32);
-            blit(scene, window, src, stride, from, shown, opaque, &self.translucent);
+            let (Ok(fx), Ok(fy)) =
+                (u32::try_from(i64::from(shown.x) - i64::from(x)), u32::try_from(i64::from(shown.y) - i64::from(y)))
+            else {
+                continue;
+            };
+            blit(scene, window, src, stride, (fx, fy), shown, opaque, &self.translucent);
         }
     }
 
@@ -458,7 +466,20 @@ impl WindowsSurfaces {
                 }
             }
             ToCompositor::Buffer { surface, buffer, width, height, stride, format } => {
-                if let Some(s) = self.surfaces.get_mut(&surface) {
+                const MAX_SURFACE_BYTES: usize = 64 * 1024 * 1024;
+                let valid_dims = width > 0
+                    && height > 0
+                    && width <= 16_384
+                    && height <= 16_384
+                    && (width as usize)
+                        .checked_mul(height as usize)
+                        .and_then(|p| p.checked_mul(4))
+                        .is_some_and(|b| b <= MAX_SURFACE_BYTES)
+                    && (stride as usize) >= (width as usize) * 4;
+                if !valid_dims {
+                    actions.push(Action::DropBuffer(buffer));
+                    actions.push(Action::Send(FromCompositor::Released { buffer }));
+                } else if let Some(s) = self.surfaces.get_mut(&surface) {
                     if let Some((old, ..)) = s.buffer.replace((buffer, width, height, stride, format)) {
                         actions.push(Action::DropBuffer(old));
                         actions.push(Action::Send(FromCompositor::Released { buffer: old }));
@@ -490,7 +511,11 @@ impl WindowsSurfaces {
                 {
                     copy(scene, window, &self.translucent, src, (bw, bh, stride, format), (x, y, width, height));
                     // Its layers stay over it.
-                    let r = Rect::new(x as i32, y as i32, width.min(bw) as i32, height.min(bh) as i32);
+                    let rx = i32::try_from(x).unwrap_or(i32::MAX);
+                    let ry = i32::try_from(y).unwrap_or(i32::MAX);
+                    let rw = i32::try_from(width.min(bw)).unwrap_or(i32::MAX);
+                    let rh = i32::try_from(height.min(bh)).unwrap_or(i32::MAX);
+                    let r = Rect::new(rx, ry, rw, rh);
                     self.overlay(scene, surface, r, buffers, None);
                 }
             }
@@ -502,7 +527,12 @@ impl WindowsSurfaces {
                 }
             }
             ToCompositor::LayerPlace { surface, layer, x, y, clip } => {
-                let clip = Rect::new(clip.0 as i32, clip.1 as i32, clip.2 as i32, clip.3 as i32);
+                let clip = Rect::new(
+                    i32::try_from(clip.0).unwrap_or(i32::MAX),
+                    i32::try_from(clip.1).unwrap_or(i32::MAX),
+                    i32::try_from(clip.2).unwrap_or(i32::MAX),
+                    i32::try_from(clip.3).unwrap_or(i32::MAX),
+                );
                 let Some(l) = self.layers.get_mut(&(surface, layer)) else { return actions };
                 let old = l.place.replace((x, y, clip));
                 if old != Some((x, y, clip)) {
@@ -520,7 +550,11 @@ impl WindowsSurfaces {
                 }
                 l.current = Some(buffer);
                 let Some((lx, ly, _)) = l.place else { return actions };
-                let r = Rect::new(lx + x as i32, ly + y as i32, width as i32, height as i32);
+                let rx = lx.saturating_add(i32::try_from(x).unwrap_or(i32::MAX));
+                let ry = ly.saturating_add(i32::try_from(y).unwrap_or(i32::MAX));
+                let rw = i32::try_from(width).unwrap_or(i32::MAX);
+                let rh = i32::try_from(height).unwrap_or(i32::MAX);
+                let r = Rect::new(rx, ry, rw, rh);
                 self.overlay(scene, surface, r, buffers, Some(layer));
             }
             ToCompositor::LayerDrop { surface, layer, buffer } => {
@@ -655,31 +689,47 @@ fn blit(
     let mut gone = 0u64;
     let mut came = 0u64;
     let Some(content) = scene.content_mut(window) else { return };
-    let cw = content.width as i32;
-    let d = dst.intersect(&Rect::new(0, 0, cw, content.height as i32));
+    let (Ok(cw), Ok(ch)) = (i32::try_from(content.width), i32::try_from(content.height)) else { return };
+    let d = dst.intersect(&Rect::new(0, 0, cw, ch));
     if d.is_empty() {
         return;
     }
-    // The source moves with the clipped destination.
-    let (sx, sy) = (sx as usize + (d.x - dst.x) as usize, sy as usize + (d.y - dst.y) as usize);
+    // The source moves with the clipped destination (checked in i64 to avoid i32 underflow/overflow).
+    let (Ok(dx), Ok(dy)) =
+        (usize::try_from(i64::from(d.x) - i64::from(dst.x)), usize::try_from(i64::from(d.y) - i64::from(dst.y)))
+    else {
+        return;
+    };
+    let (Some(sx), Some(sy)) = ((sx as usize).checked_add(dx), (sy as usize).checked_add(dy)) else { return };
     let n = d.width as usize;
+    let Some(row_bytes) = n.checked_mul(4) else { return };
+    let Some(sx_bytes) = sx.checked_mul(4) else { return };
     let (ptr, len) = src;
     let mut done = 0;
     for row in 0..d.height as usize {
-        let at = (sy + row) * stride as usize + sx * 4;
-        if at + n * 4 > len {
+        let Some(at) =
+            sy.checked_add(row).and_then(|r| r.checked_mul(stride as usize)).and_then(|o| o.checked_add(sx_bytes))
+        else {
+            break;
+        };
+        if at.checked_add(row_bytes).is_none_or(|end| end > len) {
             break;
         }
-        let start = (d.y as usize + row) * cw as usize + d.x as usize;
-        let out = &mut content.pixels[start..start + n];
+        let Some(start) = (d.y as usize)
+            .checked_add(row)
+            .and_then(|r| r.checked_mul(cw as usize))
+            .and_then(|o| o.checked_add(d.x as usize))
+        else {
+            break;
+        };
+        let Some(out) = content.pixels.get_mut(start..start + n) else { break };
         if counting {
             gone += not_opaque(out);
         }
-        // SAFETY: `at .. at + 4n` is inside the `len` bytes at `ptr` (checked above), which stay
-        // mapped (or allocated) during this call; `out` is `n` pixels of 4 bytes in the scene's
-        // own memory, so they do not overlap. The bytes land as little-endian words, as the
-        // per-pixel copy read them.
-        unsafe { core::ptr::copy_nonoverlapping(ptr.add(at), out.as_mut_ptr() as *mut u8, n * 4) };
+        // SAFETY: `at .. at + row_bytes` is checked inside the `len` bytes at `ptr` using checked
+        // arithmetic above; `out` is `n` pixels (`row_bytes` bytes) in the scene's own memory, so
+        // they do not overlap.
+        unsafe { core::ptr::copy_nonoverlapping(ptr.add(at), out.as_mut_ptr() as *mut u8, row_bytes) };
         if opaque != 0 {
             for p in out.iter_mut() {
                 *p |= opaque;
@@ -816,6 +866,7 @@ impl Link {
         }
         if let Err(e) = os::write(fd, &out) {
             println!("poly-compositor: {DEVICE}: {e}");
+            os::close(fd);
             return None;
         }
         println!("poly-compositor: desktop link to Windows apps on {DEVICE} ({units} Windows pixels a logical pixel)");
@@ -1072,17 +1123,24 @@ impl Link {
             match r {
                 ToCompositor::Welcome { .. } => self.clip_in.reset(),
                 ToCompositor::Buffer { buffer, height, stride, .. } => {
-                    self.copies.0.insert(buffer, vec![0u8; stride as usize * height as usize]);
+                    const MAX_BUF_BYTES: usize = 64 << 20;
+                    if let Some(len) = (stride as usize).checked_mul(height as usize).filter(|&l| l <= MAX_BUF_BYTES) {
+                        self.copies.0.insert(buffer, vec![0u8; len]);
+                    }
                 }
                 ToCompositor::Damage { surface, y, height, .. } => self.fetch(surface, y, height),
                 // A layer's buffer: the app's section, mapped from the device (ADR 0224).
                 ToCompositor::LayerBuffer { buffer, height, stride, .. } => {
-                    let len = stride as usize * height as usize;
-                    match os::DeviceView::map(self.fd, layer_buffer_offset(buffer), len) {
-                        Ok(v) => {
-                            self.views.insert(buffer, v);
+                    const MAX_BUF_BYTES: usize = 64 << 20;
+                    if let Some(len) =
+                        (stride as usize).checked_mul(height as usize).filter(|&l| l > 0 && l <= MAX_BUF_BYTES)
+                    {
+                        match os::DeviceView::map(self.fd, layer_buffer_offset(buffer), len) {
+                            Ok(v) => {
+                                self.views.insert(buffer, v);
+                            }
+                            Err(e) => eprintln!("poly-compositor: layer buffer {buffer}: {e}"),
                         }
-                        Err(e) => eprintln!("poly-compositor: layer buffer {buffer}: {e}"),
                     }
                 }
                 ToCompositor::Shell { show, ref path } => self.shell.push((show, path.clone())),
@@ -1132,8 +1190,9 @@ impl Link {
         let mut row = y;
         while row < end {
             let n = per.min(end - row);
-            let at = row as usize * stride as usize;
-            if copy.len() < at + n as usize * stride as usize {
+            let Some(at) = (row as usize).checked_mul(stride as usize) else { return };
+            let Some(chunk_bytes) = (n as usize).checked_mul(stride as usize) else { return };
+            if at.checked_add(chunk_bytes).is_none_or(|e| e > copy.len()) {
                 return;
             }
             let arg = ReadBuffer { buffer: b, row, rows: n, dst: copy[at..].as_mut_ptr() as u64 }.to_bytes();
@@ -1145,6 +1204,12 @@ impl Link {
             }
             row += n;
         }
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        os::close(self.fd);
     }
 }
 
@@ -1653,5 +1718,129 @@ mod tests {
         // decode_win32_clipboard helper decodes CF_HDROP cleanly.
         let decoded = decode_win32_clipboard(ClipboardFormat::WinHdrop, &hdrop, &home).unwrap();
         assert_eq!(decoded.files.unwrap(), vec!["/home/alice/Desktop/pic.png", "/tmp/doc.txt"]);
+    }
+
+    #[test]
+    fn disconnect_reclamation_stress_zero_leaks() {
+        let mut scene = Scene::new(1280, 800, 1);
+        let mut ws = WindowsSurfaces::new();
+
+        for cycle in 0..200u32 {
+            let mut d = Desktop::new();
+            let mut mem = Memory(BTreeMap::new());
+            d.receive(&encode_all(&greeting(1280, 800, 1, 1)));
+            let s = d.create(SurfaceKind::TopLevel, 0, true);
+            d.set_visible(s, true);
+            d.set_geometry(s, 10 + (cycle % 20) as i32, 20, 64, 48);
+            let buf_id = d.attach_buffer(s, 64, 48, 64 * 4, PixelFormat::Argb8888).unwrap();
+            mem.0.insert(buf_id, vec![0xaa; 64 * 48 * 4]);
+            d.damage(s, 0, 0, 64, 48);
+            // Attach a child layer too.
+            let layer_buf = d.layer_buffer(s, 1, 16, 16, 16 * 4).unwrap();
+            mem.0.insert(layer_buf, vec![0x55; 16 * 16 * 4]);
+            pump(&mut d, &mut ws, &mut scene, &mem);
+            ws.apply(
+                &mut scene,
+                &ToCompositor::LayerPlace { surface: s, layer: 1, x: 4, y: 4, clip: (0, 0, 16, 16) },
+                &mem,
+            );
+            ws.apply(
+                &mut scene,
+                &ToCompositor::LayerDamage {
+                    surface: s,
+                    layer: 1,
+                    buffer: layer_buf,
+                    x: 0,
+                    y: 0,
+                    width: 16,
+                    height: 16,
+                },
+                &mem,
+            );
+            assert!(ws.window(s).is_some());
+
+            // Simulate abrupt disconnect / reset of the Windows desktop link.
+            ws.clear(&mut scene);
+            assert!(ws.window(s).is_none());
+            assert_eq!(scene.windows().len(), 0);
+        }
+    }
+
+    #[test]
+    fn blit_and_damage_overflow_inputs_do_not_panic() {
+        let mut scene = Scene::new(640, 480, 1);
+        let mut ws = WindowsSurfaces::new();
+        let mut mem = Memory(BTreeMap::new());
+        let b: BufferId = 1;
+        mem.0.insert(b, vec![0x77; 16]); // 2x2 RGBA
+
+        // Create a valid 2x2 window first so blit hits the live window path.
+        let sid: SurfaceId = 1;
+        ws.apply(
+            &mut scene,
+            &ToCompositor::Create { surface: sid, kind: SurfaceKind::TopLevel, owner: 0, framed: true },
+            &mem,
+        );
+        ws.apply(
+            &mut scene,
+            &ToCompositor::Buffer {
+                surface: sid,
+                buffer: b,
+                width: 2,
+                height: 2,
+                stride: 8,
+                format: PixelFormat::Argb8888,
+            },
+            &mem,
+        );
+        let win = ws.window(sid).unwrap();
+        let translucent = core::cell::RefCell::new(BTreeMap::new());
+
+        // Adversarial blit with extreme signed coords, u32::MAX stride, and huge src offsets.
+        let src = (mem.0[&b].as_ptr(), mem.0[&b].len());
+        blit(
+            &mut scene,
+            win,
+            src,
+            u32::MAX,
+            (0, 0),
+            Rect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX),
+            0,
+            &translucent,
+        );
+        blit(&mut scene, win, src, 8, (u32::MAX, u32::MAX), Rect::new(0, 0, 2, 2), 0, &translucent);
+        blit(&mut scene, win, src, 8, (0, 0), Rect::new(i32::MAX, i32::MAX, 2, 2), 0, &translucent);
+        blit(&mut scene, win, src, 8, (0, 0), Rect::new(0, 0, 0, 0), 0, &translucent);
+
+        // Adversarial huge surface / layer buffer dimensions must be ignored without OOM or panic.
+        ws.apply(
+            &mut scene,
+            &ToCompositor::Buffer {
+                surface: sid,
+                buffer: b,
+                width: u32::MAX,
+                height: u32::MAX,
+                stride: u32::MAX,
+                format: PixelFormat::Argb8888,
+            },
+            &mem,
+        );
+        ws.apply(
+            &mut scene,
+            &ToCompositor::Damage { surface: sid, x: u32::MAX, y: u32::MAX, width: u32::MAX, height: u32::MAX },
+            &mem,
+        );
+        ws.apply(
+            &mut scene,
+            &ToCompositor::LayerPlace {
+                surface: sid,
+                layer: 1,
+                x: i32::MAX,
+                y: i32::MAX,
+                clip: (u32::MAX, u32::MAX, u32::MAX, u32::MAX),
+            },
+            &mem,
+        );
+        ws.clear(&mut scene);
     }
 }

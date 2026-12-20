@@ -173,10 +173,18 @@ pub fn mapping(file: &OpenFile, offset: u64, len: u64) -> Option<Result<Arc<dyn 
 }
 
 /// New ring memory of `len` bytes (rounded up to pages), as io_uring's
-/// (also a perf event's ring, `perf.rs`).
-pub fn ring(len: usize) -> Arc<dyn RingMemory> {
-    let rounded = len.div_ceil(PAGE).max(1) * PAGE;
-    Arc::new(Region { pages: Arc::new(AnonShared::new(rounded as u64)), len: rounded })
+/// (also a perf event's ring, `perf.rs`). Pre-allocates every physical frame
+/// up front so later ring reads/writes cannot panic on frame OOM.
+pub fn ring(len: usize) -> Result<Arc<dyn RingMemory>, Errno> {
+    let rounded = len.max(1).checked_next_multiple_of(PAGE).ok_or(Errno::ENOMEM)?;
+    let pages = Arc::new(AnonShared::new(rounded as u64));
+    for off in (0..rounded).step_by(PAGE) {
+        match pages.shared_frame(off as u64) {
+            Some(Ok(_)) => {}
+            _ => return Err(Errno::ENOMEM),
+        }
+    }
+    Ok(Arc::new(Region { pages, len: rounded }))
 }
 
 /// The pages behind ring memory made by [`ring`], to map.
@@ -227,7 +235,7 @@ impl Watch for FileWatch {
 
 impl UringKernel for Thread<'_> {
     fn ring_memory(&mut self, len: usize) -> Result<Arc<dyn RingMemory>, Errno> {
-        Ok(ring(len))
+        ring(len)
     }
 
     fn install_ring(&mut self, instance: Arc<Instance>) -> Result<i32, Errno> {

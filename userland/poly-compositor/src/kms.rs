@@ -228,7 +228,16 @@ pub fn probe(drm: &mut dyn Drm) -> io::Result<Output> {
                 break;
             }
             if crtc.is_none() {
-                crtc = crtcs.iter().enumerate().find(|(i, _)| enc.possible_crtcs & (1 << i) != 0).map(|(_, id)| *id);
+                crtc = crtcs
+                    .iter()
+                    .enumerate()
+                    .find(|(i, _)| {
+                        u32::try_from(*i)
+                            .ok()
+                            .and_then(|s| 1u32.checked_shl(s))
+                            .is_some_and(|m| enc.possible_crtcs & m != 0)
+                    })
+                    .map(|(_, id)| *id);
             }
         }
         let Some(crtc) = crtc else { continue };
@@ -401,11 +410,36 @@ impl<D: Drm> Kms<D> {
         let mut c = CreateDumb { width: w, height: h, bpp: 32, ..CreateDumb::default() }.to_bytes();
         self.drm.ioctl(ioctl::MODE_CREATE_DUMB, &mut c)?;
         let c = CreateDumb::decode(&c);
+        let destroy = |drm: &mut D, handle: u32| {
+            let mut h = handle.to_ne_bytes();
+            let _ = drm.ioctl(ioctl::MODE_DESTROY_DUMB, &mut h);
+        };
+        let min_pitch = (w as usize).checked_mul(4);
+        let needed = (c.pitch as usize).checked_mul(h as usize);
+        let len = usize::try_from(c.size).ok();
+        if w == 0
+            || h == 0
+            || !(c.pitch as usize).is_multiple_of(4)
+            || min_pitch.is_none_or(|m| (c.pitch as usize) < m)
+            || needed.is_none_or(|need| len.is_none_or(|l| l < need))
+        {
+            destroy(&mut self.drm, c.handle);
+            return Err(io::Error::new(io::ErrorKind::Io, "invalid dumb buffer layout"));
+        }
+        let len = len.expect("checked");
         let mut m = MapDumb { handle: c.handle, ..MapDumb::default() }.to_bytes();
-        self.drm.ioctl(ioctl::MODE_MAP_DUMB, &mut m)?;
+        if let Err(e) = self.drm.ioctl(ioctl::MODE_MAP_DUMB, &mut m) {
+            destroy(&mut self.drm, c.handle);
+            return Err(e);
+        }
         let offset = MapDumb::decode(&m).offset;
-        let len = c.size as usize;
-        let ptr = self.drm.map(offset, len)?;
+        let ptr = match self.drm.map(offset, len) {
+            Ok(p) => p,
+            Err(e) => {
+                destroy(&mut self.drm, c.handle);
+                return Err(e);
+            }
+        };
         let mut f = FbCmd2 {
             width: w,
             height: h,
@@ -415,7 +449,11 @@ impl<D: Drm> Kms<D> {
             ..FbCmd2::default()
         }
         .to_bytes();
-        self.drm.ioctl(ioctl::MODE_ADDFB2, &mut f)?;
+        if let Err(e) = self.drm.ioctl(ioctl::MODE_ADDFB2, &mut f) {
+            self.drm.unmap(ptr, len);
+            destroy(&mut self.drm, c.handle);
+            return Err(e);
+        }
         let fb = FbCmd2::decode(&f).fb_id;
         Ok(Buffer { handle: c.handle, fb, ptr: ptr.cast(), len, stride: c.pitch as usize / 4 })
     }
@@ -500,12 +538,10 @@ impl<D: Drm> Kms<D> {
         let mut copied_bytes = 0u64;
         for r in core::mem::take(&mut self.stale[back]) {
             let r = r.intersect(&screen);
-            if redrawn.iter().any(|d| d.intersect(&r) == r) {
+            if r.is_empty() || redrawn.iter().any(|d| d.intersect(&r) == r) {
                 continue;
             }
-            if !r.is_empty() {
-                self.copied.push(r);
-            }
+            self.copied.push(r);
             copied_bytes = copied_bytes.saturating_add(r.width.max(0) as u64 * r.height.max(0) as u64 * 4);
             for y in r.y..r.bottom() {
                 let (src, dst) = (&self.buffers[front], &self.buffers[back]);
@@ -604,7 +640,9 @@ impl<D: Drm> Kms<D> {
                     self.hotplug = true;
                 }
                 if e.ty == event::FLIP_COMPLETE {
-                    let ns = u64::from(e.tv_sec) * 1_000_000_000 + u64::from(e.tv_usec) * 1000;
+                    let ns = u64::from(e.tv_sec)
+                        .saturating_mul(1_000_000_000)
+                        .saturating_add(u64::from(e.tv_usec).saturating_mul(1000));
                     done = Some(Flip { monotonic_ns: ns, sequence: e.sequence });
                     self.pending = false;
                     self.flips += 1;

@@ -260,6 +260,14 @@ struct Connection {
     out_fds: Vec<Fd>,
 }
 
+impl Drop for Connection {
+    fn drop(&mut self) {
+        for fd in self.out_fds.drain(..) {
+            os::close(fd.0);
+        }
+    }
+}
+
 /// Send what is queued; false if the connection is broken.
 fn flush(conn: &mut Connection) -> bool {
     while !conn.out.is_empty() {
@@ -491,16 +499,17 @@ fn damaged_area(rects: &[Rect]) -> u64 {
             match merged {
                 Some((lo, hi)) if left <= hi => merged = Some((lo, hi.max(right))),
                 Some((lo, hi)) => {
-                    row_width += (hi - lo).max(0) as u64;
+                    row_width = row_width.saturating_add((i64::from(hi) - i64::from(lo)).max(0) as u64);
                     merged = Some((left, right));
                 }
                 None => merged = Some((left, right)),
             }
         }
         if let Some((lo, hi)) = merged {
-            row_width += (hi - lo).max(0) as u64;
+            row_width = row_width.saturating_add((i64::from(hi) - i64::from(lo)).max(0) as u64);
         }
-        area = area.saturating_add(row_width.saturating_mul((bottom - top) as u64));
+        let span_y = (i64::from(bottom) - i64::from(top)).max(0) as u64;
+        area = area.saturating_add(row_width.saturating_mul(span_y));
     }
     area
 }
@@ -1266,6 +1275,9 @@ fn sync_macos_bridge(
     clip_bridge: &mut clipboard::ClipboardBridge,
 ) {
     clip_bridge.sync_from_macos(server, maclink, winlink);
+    if maclink.take_drag_cancelled() {
+        clip_bridge.cancel_drag();
+    }
     for offer in maclink.take_drag_starts() {
         clip_bridge.begin_drag_with_offer(offer);
     }
@@ -1589,5 +1601,29 @@ mod tests {
         clip_bridge.clear_from_macos(&mut server, None);
         assert!(clip_bridge.offered_wayland_mimes().is_empty());
         assert!(clip_bridge.offered_macos_utis().is_empty());
+    }
+
+    #[test]
+    fn damaged_area_extreme_rects_and_drag_cancel_churn() {
+        use poly_bridge::clipboard::ClipboardFormat;
+        use poly_bridge::dnd::NS_DRAG_OPERATION_COPY;
+        use poly_bridge::home::{HomeConfig, World};
+
+        // Must never overflow i32 when intersecting extreme coordinates.
+        let huge = [
+            poly_wayland::compose::Rect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX),
+            poly_wayland::compose::Rect::new(i32::MAX - 5, i32::MAX - 5, 100, 100),
+            poly_wayland::compose::Rect::new(-10, -10, 0, 0),
+        ];
+        let _ = damaged_area(&huge);
+
+        // 200 begin_drag -> cancel_drag cycles must leave zero dangling drag state.
+        let mut bridge = clipboard::ClipboardBridge::with_home(HomeConfig::new("poly"));
+        for _ in 0..200 {
+            bridge.begin_drag(World::MacOs, NS_DRAG_OPERATION_COPY, ClipboardFormat::MacUtf8Text, b"drag").unwrap();
+            assert!(bridge.active_drag().is_some());
+            bridge.cancel_drag();
+            assert!(bridge.active_drag().is_none());
+        }
     }
 }

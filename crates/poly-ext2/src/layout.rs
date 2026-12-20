@@ -528,7 +528,7 @@ impl Inode {
 
     /// Bytes past 128 the inode uses, if it may use any.
     pub fn extra(raw: &[u8]) -> usize {
-        if raw.len() <= GOOD_OLD_INODE_SIZE as usize {
+        if raw.len() < GOOD_OLD_INODE_SIZE as usize + 2 {
             return 0;
         }
         let e = le16(raw, ino::EXTRA_ISIZE) as usize;
@@ -714,7 +714,7 @@ impl RawEntry {
     /// well formed: inside the block, `rec_len` a multiple of 4 holding at
     /// least the header and the name. `None` if it is not.
     pub fn decode(block: &[u8], off: usize, filetype: bool) -> Option<RawEntry> {
-        if !off.is_multiple_of(4) || off + DIRENT_HEADER > block.len() {
+        if !off.is_multiple_of(4) || off.checked_add(DIRENT_HEADER).is_none_or(|e| e > block.len()) {
             return None;
         }
         let inode = le32(block, off);
@@ -723,7 +723,7 @@ impl RawEntry {
             if filetype { (block[off + 6] as usize, block[off + 7]) } else { (le16(block, off + 6) as usize, 0) };
         if rec_len < DIRENT_HEADER
             || !rec_len.is_multiple_of(4)
-            || off + rec_len > block.len()
+            || off.checked_add(rec_len).is_none_or(|e| e > block.len())
             || name_len > 255
             || DIRENT_HEADER + name_len > rec_len
         {
@@ -765,13 +765,13 @@ impl RawEntry {
 
 /// Whether a directory block ends with a checksum tail.
 pub fn has_dir_tail(block: &[u8]) -> bool {
-    let t = block.len() - DIR_TAIL;
+    let Some(t) = block.len().checked_sub(DIR_TAIL) else { return false };
     le32(block, t) == 0 && le16(block, t + 4) == DIR_TAIL as u16 && block[t + 6] == 0 && block[t + 7] == DIR_TAIL_TYPE
 }
 
 /// Writes an (unchecksummed) tail at the end of a directory block.
 pub fn put_dir_tail(block: &mut [u8]) {
-    let t = block.len() - DIR_TAIL;
+    let Some(t) = block.len().checked_sub(DIR_TAIL) else { return };
     block[t..].fill(0);
     put16(block, t + 4, DIR_TAIL as u16);
     block[t + 7] = DIR_TAIL_TYPE;

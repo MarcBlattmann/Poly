@@ -97,17 +97,21 @@ impl Program {
 }
 
 fn read_upto(read: ReadAt<'_>, at: u64, len: usize) -> Vec<u8> {
-    let mut buf = alloc::vec![0u8; len];
-    let mut got = 0;
+    const CHUNK: usize = 64 * 1024;
+    let mut out = Vec::new();
+    let mut chunk = alloc::vec![0u8; len.min(CHUNK)];
+    let mut got = 0usize;
     while got < len {
-        let n = read(at + got as u64, &mut buf[got..]);
+        let Some(pos) = at.checked_add(got as u64) else { break };
+        let want = (len - got).min(chunk.len());
+        let n = read(pos, &mut chunk[..want]).min(want);
         if n == 0 {
             break;
         }
+        out.extend_from_slice(&chunk[..n]);
         got += n;
     }
-    buf.truncate(got);
-    buf
+    out
 }
 
 /// An image file opened for its resources.
@@ -506,11 +510,17 @@ pub fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
         _ => return None,
     };
     let palette = header;
-    let pixels = palette + colours * 4;
-    let stride = (w * usize::from(bits)).div_ceil(32) * 4;
-    let mask = pixels + stride * h;
-    let mask_stride = w.div_ceil(32) * 4;
-    let mut rgba = alloc::vec![0u8; w * h * 4];
+    let palette_bytes = colours.checked_mul(4)?;
+    let pixels = palette.checked_add(palette_bytes)?;
+    let stride = w.checked_mul(usize::from(bits))?.div_ceil(32).checked_mul(4)?;
+    let pixel_bytes = stride.checked_mul(h)?;
+    let mask = pixels.checked_add(pixel_bytes)?;
+    if dib.len() < mask {
+        return None;
+    }
+    let mask_stride = w.div_ceil(32).checked_mul(4)?;
+    let rgba_len = w.checked_mul(h)?.checked_mul(4)?;
+    let mut rgba = alloc::vec![0u8; rgba_len];
     let mut any_alpha = false;
     for y in 0..h {
         // Bottom-up rows.
@@ -555,8 +565,14 @@ pub fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
 /// An RGBA image as a PNG file (8-bit RGBA, no filter, stored deflate
 /// blocks: RFC 1950/1951, the PNG specification).
 pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
-    let mut raw = Vec::with_capacity(rgba.len() + height as usize);
-    for row in rgba.chunks(width as usize * 4) {
+    let Some(row_bytes) = (width as usize).checked_mul(4).filter(|&r| r > 0) else {
+        return Vec::new();
+    };
+    if height == 0 {
+        return Vec::new();
+    }
+    let mut raw = Vec::with_capacity(rgba.len().saturating_add(height as usize));
+    for row in rgba.chunks(row_bytes) {
         raw.push(0);
         raw.extend_from_slice(row);
     }

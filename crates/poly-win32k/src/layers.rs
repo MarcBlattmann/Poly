@@ -132,6 +132,9 @@ impl Layers {
         }
         let same = |b: &Buf| b.section == section;
         if !e.bufs.iter().any(same) {
+            if !desktop.has_surface(surface) {
+                return None;
+            }
             out.adopted = !e.bufs.iter().any(|b| b.section.object == section.object);
             // A buffer of another size (the swap chain was resized), the same object with another
             // picture, and the oldest past the limit go.
@@ -188,6 +191,12 @@ impl Layers {
     /// Process `pid` ended: its layers go.
     pub fn remove_process(&mut self, desktop: &mut Desktop, pid: u32) -> Vec<u64> {
         let keys: Vec<(u32, u32)> = self.entries.keys().filter(|k| k.1 == pid).copied().collect();
+        keys.into_iter().flat_map(|(h, p)| self.remove(desktop, h, p)).collect()
+    }
+
+    /// Window `hwnd` was destroyed: remove all layers targeting it (regardless of owning process).
+    pub fn remove_window(&mut self, desktop: &mut Desktop, hwnd: u32) -> Vec<u64> {
+        let keys: Vec<(u32, u32)> = self.entries.keys().filter(|k| k.0 == hwnd).copied().collect();
         keys.into_iter().flat_map(|(h, p)| self.remove(desktop, h, p)).collect()
     }
 

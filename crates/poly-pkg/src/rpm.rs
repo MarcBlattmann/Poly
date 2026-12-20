@@ -443,9 +443,16 @@ pub fn read_info(bytes: &[u8]) -> Result<RpmInfo, Error> {
     }
 
     if !basenames.is_empty() && basenames.len() == dirindexes.len() {
+        const MAX_PATHS_BYTES: usize = 16 << 20;
+        let mut total_bytes = 0usize;
         info.files.reserve(basenames.len().min(1024));
         for (base, &idx) in basenames.iter().zip(&dirindexes) {
             let dir = dirnames.get(idx as usize).ok_or(Error::Corrupt)?;
+            let add = dir.len().saturating_add(base.len());
+            total_bytes = total_bytes.saturating_add(add);
+            if total_bytes > MAX_PATHS_BYTES {
+                return Err(Error::Corrupt);
+            }
             info.files.push(format!("{dir}{base}"));
         }
     }

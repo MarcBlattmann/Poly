@@ -123,7 +123,7 @@ impl TextGrid<'_> {
             // bottom are marked dirty already, and the cursor moved with
             // the pixels, so erase it where it went.
             let shift = (self.scrolled as u32).saturating_mul(ch);
-            let rest = Rect::new(x, y.saturating_add_unsigned(shift), area.width, area.height - shift);
+            let rest = Rect::new(x, y.saturating_add_unsigned(shift), area.width, area.height.saturating_sub(shift));
             canvas.copy_within(rest, x, y);
             changed = area;
             if let Some((c, r)) = self.drawn_cursor.take()
@@ -147,9 +147,9 @@ impl TextGrid<'_> {
             let (lo, hi) = (span.lo as usize, span.hi as usize);
             self.draw_cells(canvas, x, y, font, palette, row, lo..hi, cursor);
             let cells = Rect::new(
-                x.saturating_add_unsigned(lo as u32 * cw),
-                y.saturating_add_unsigned(row as u32 * ch),
-                (hi - lo) as u32 * cw,
+                x.saturating_add_unsigned((lo as u32).saturating_mul(cw)),
+                y.saturating_add_unsigned((row as u32).saturating_mul(ch)),
+                ((hi - lo) as u32).saturating_mul(cw),
                 ch,
             );
             changed = changed.union(&cells);
@@ -173,14 +173,14 @@ impl TextGrid<'_> {
     ) {
         let (cw, ch) = (font.width(), font.height());
         let line = self.line(self.visible_ring(row));
-        let py = y.saturating_add_unsigned(row as u32 * ch);
+        let py = y.saturating_add_unsigned((row as u32).saturating_mul(ch));
         // An underline sits just below the baseline, a strike-through
         // around the middle of a lowercase letter.
         let underline = font.ascent().min(ch.saturating_sub(1));
         let strike = font.ascent() * 2 / 3;
         for col in cols {
             let cell = line[col];
-            let px = x.saturating_add_unsigned(col as u32 * cw);
+            let px = x.saturating_add_unsigned((col as u32).saturating_mul(cw));
             let (mut fg, mut bg) = palette.colors(cell.style);
             let at_cursor = cursor == Some((col, row));
             if at_cursor && self.cursor_shape == CursorShape::Block {

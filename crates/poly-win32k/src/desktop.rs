@@ -349,6 +349,11 @@ impl Desktop {
 
     /// A new buffer for layer `layer` of the surface (made with the layer if it is new): memory of
     /// the app's that the compositor maps (ADR 0224). `None` for an unknown surface.
+    /// Whether `id` is currently a live desktop surface.
+    pub fn has_surface(&self, id: SurfaceId) -> bool {
+        self.surfaces.contains_key(&id)
+    }
+
     pub fn layer_buffer(
         &mut self,
         id: SurfaceId,

@@ -1097,6 +1097,7 @@ impl Registry {
         p.subkeys.retain(|(_, k)| *k != root);
         p.last_write = now;
         let h = &mut self.hives[hive.0 as usize];
+        h.file = String::new();
         h.unloaded = true;
         h.dirty = false;
         self.bump_gen();
