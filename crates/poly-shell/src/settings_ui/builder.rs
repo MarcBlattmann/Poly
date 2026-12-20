@@ -10,6 +10,12 @@ pub(super) enum Control {
     Toggle(bool, Option<Target>),
     /// One or more right-aligned ghost action buttons (e.g. Remove, Switch now).
     Buttons(Vec<(String, Target)>),
+    /// A live inline progress bar with status text and optional cancel button.
+    Progress {
+        percent: Option<u8>,
+        label: String,
+        cancel: Option<Target>,
+    },
     /// A shortcut: its caps (or "Press a shortcut"), its reset, Set.
     Binding {
         action: Action,
@@ -63,10 +69,21 @@ impl Builder<'_, '_> {
         self.y += 16 + 8;
     }
 
+    /// A compact card of rows (`52` px when described, `48` otherwise) with
+    /// tighter bottom spacing so dense lists like Settings -> Desktop fit
+    /// cleanly inside the window without clipping.
+    pub(super) fn compact_rows(&mut self, rows: Vec<(String, Option<String>, Control)>) {
+        self.rows_inner(rows, 52, 20);
+    }
+
     /// A card of rows (Alpine's group card: `px-3.5 py-2.5`, at least 48
     /// pixels, hairlines between): (label, description, control).
     pub(super) fn rows(&mut self, rows: Vec<(String, Option<String>, Control)>) {
-        let heights: Vec<i32> = rows.iter().map(|r| if r.1.is_some() { 58 } else { 48 }).collect();
+        self.rows_inner(rows, 58, 32);
+    }
+
+    fn rows_inner(&mut self, rows: Vec<(String, Option<String>, Control)>, desc_h: i32, gap_after: i32) {
+        let heights: Vec<i32> = rows.iter().map(|r| if r.1.is_some() { desc_h } else { 48 }).collect();
         let total: i32 = heights.iter().sum();
         let card = Rect::new(self.left, self.y, self.right - self.left, total);
         self.items.push(Item::Card(card));
@@ -77,17 +94,21 @@ impl Builder<'_, '_> {
                 self.items.push(Item::Line(Rect::new(r.x, r.y, r.width, 1)));
             }
             let x = r.x + t::ROW_PADDING;
-            let max = r.right() - 200;
+            let reserve = if matches!(control, Control::Progress { .. }) { 260 } else { 200 };
+            let max = r.right() - reserve;
+            let desc_error = matches!(&desc, Some(d) if d.starts_with("Failed · "));
             match &desc {
                 None => {
                     let b = self.baseline(r.y, r.height, LABEL);
                     self.text(x, b, max, &label, LABEL, pal().ink_primary);
                 }
                 Some(d) => {
-                    let b = self.baseline(r.y + 10, 20, LABEL);
+                    let top_pad = if desc_h <= 52 { 7 } else { 10 };
+                    let b = self.baseline(r.y + top_pad, 20, LABEL);
                     self.text(x, b, max, &label, LABEL, pal().ink_primary);
-                    let b = self.baseline(r.y + 32, 16, DESC);
-                    let rgb = if matches!(control, Control::Binding { refused: true, .. }) {
+                    let desc_y = if desc_h <= 52 { r.y + 28 } else { r.y + 32 };
+                    let b = self.baseline(desc_y, 16, DESC);
+                    let rgb = if matches!(control, Control::Binding { refused: true, .. }) || desc_error {
                         pal().danger
                     } else {
                         pal().quiet
@@ -98,7 +119,7 @@ impl Builder<'_, '_> {
             self.control(r, control);
             y += h;
         }
-        self.y = card.bottom() + 32;
+        self.y = card.bottom() + gap_after;
     }
 
     pub(super) fn control(&mut self, r: Rect, c: Control) {
@@ -192,6 +213,29 @@ impl Builder<'_, '_> {
                     self.targets.push((rect, target));
                     x -= 8;
                 }
+            }
+            Control::Progress { percent, label, cancel } => {
+                let mut x = right;
+                if let Some(tg) = cancel {
+                    let bst = Style::new(Face::Medium, t::DENSE_SIZE);
+                    let cl = String::from("Cancel");
+                    let bw = self.cx.text.measure(&cl, bst) as i32 + 20;
+                    x -= bw;
+                    let rect = Rect::new(x, mid - 14, bw, 28);
+                    let hover = self.hover == Some(tg);
+                    self.items.push(Item::Button { rect, label: cl, hover });
+                    self.targets.push((rect, tg));
+                    x -= 10;
+                }
+                let lw = self.cx.text.measure(&label, DESC) as i32;
+                let b = self.baseline(r.y, r.height, DESC);
+                let lx = x - lw;
+                self.text(lx, b, x + 1, &label, DESC, pal().ink_primary);
+                x = lx - 10;
+                let bar_w = 96;
+                let bar = Rect::new(x - bar_w, mid - 3, bar_w, 6);
+                let value = percent.map_or(35, |p| u32::from(p.min(100)));
+                self.items.push(Item::Bar { rect: bar, value });
             }
         }
     }
@@ -312,5 +356,29 @@ impl Builder<'_, '_> {
         let b = self.baseline(self.y - 24, 16, DESC);
         self.text(self.left + 4, b, self.right, text, DESC, pal().faint);
         self.y += 8;
+    }
+
+    /// A status note positioned directly below a compact section (plain or error).
+    pub(super) fn status_note(&mut self, text: &str, is_error: bool) {
+        let rgb = if is_error { pal().danger } else { pal().faint };
+        let b = self.baseline(self.y - 12, 16, DESC);
+        self.text(self.left + 4, b, self.right, text, DESC, rgb);
+        self.y += 8;
+    }
+
+    /// A compact page title (used on dense pages like Desktop).
+    pub(super) fn compact_title(&mut self, title: &str) {
+        let st = Style::new(Face::Medium, t::TITLE_SIZE).tracking(-0.025);
+        let b = self.baseline(self.y, 32, st);
+        self.text(self.left, b, self.right, title, st, pal().ink_primary);
+        self.y += 32 + 20;
+    }
+
+    /// A compact section label (`pl-1`, 6 px gap above its card).
+    pub(super) fn compact_label(&mut self, label: &str) {
+        let st = Style::new(Face::Medium, t::EYEBROW_SIZE);
+        let b = self.baseline(self.y, 16, st);
+        self.text(self.left + 4, b, self.right, label, st, pal().quiet);
+        self.y += 16 + 6;
     }
 }

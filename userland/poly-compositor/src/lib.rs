@@ -86,6 +86,7 @@ extern crate std;
 pub mod clipboard;
 mod desk;
 mod desktop;
+mod desktop_job;
 mod evdev;
 mod fbdev;
 pub mod io;
@@ -1027,6 +1028,33 @@ fn run(args: &[String]) -> Result<u8, String> {
                 }
             }
             d.sync(&mut server);
+            if let Some(switch) = d.take_pending_switch() {
+                let supervised = poly_rt::env::var("POLY_GREETER_SUPERVISED").is_some_and(|v| v == "1");
+                if supervised {
+                    println!(
+                        "poly-compositor: supervised handoff to {} ({}); exiting for poly-greeter",
+                        switch.target_id, switch.handoff_path
+                    );
+                    d.input.ungrab_all();
+                    if let Some(k) = screen.kms() {
+                        if k.is_pending() {
+                            let _ = k.dispatch();
+                        }
+                        let _ = k.drop_drm_master();
+                    }
+                    let _ = fs::remove_file(&path);
+                    return Ok(0);
+                }
+                execute_direct_switch(
+                    &switch,
+                    &mut screen,
+                    d,
+                    &mut server,
+                    &dir,
+                    bus_address.as_deref(),
+                    xw.as_ref().map(|x| x.display_env()),
+                );
+            }
         }
 
         // Xwayland: a client waiting for it, its window manager, what the
@@ -1282,6 +1310,152 @@ fn sync_macos_bridge(
     }
     for offer in maclink.take_drag_starts() {
         clip_bridge.begin_drag_with_offer(offer);
+    }
+}
+
+/// Execute a direct Poly -> target desktop -> Poly handoff when not supervised
+/// by `poly-greeter`.
+fn execute_direct_switch(
+    switch: &desk::PendingSwitch,
+    screen: &mut Screen,
+    d: &mut desk::Desktop,
+    server: &mut Server,
+    runtime_dir: &str,
+    bus_address: Option<&str>,
+    x_display: Option<String>,
+) {
+    struct LiveHooks<'a> {
+        screen: &'a mut Screen,
+        input: &'a mut evdev::Evdev,
+    }
+    impl session::HandoffHooks for LiveHooks<'_> {
+        fn ungrab_input(&mut self) -> io::Result<()> {
+            self.input.ungrab_all();
+            Ok(())
+        }
+        fn regrab_input(&mut self) -> io::Result<()> {
+            self.input.regrab_all();
+            Ok(())
+        }
+        fn drop_drm_master(&mut self) -> io::Result<()> {
+            if let Some(k) = self.screen.kms() {
+                // Drain a pending page flip briefly before dropping master.
+                for _ in 0..8 {
+                    if !k.is_pending() {
+                        break;
+                    }
+                    let _ = k.dispatch();
+                }
+                k.drop_drm_master()?;
+            }
+            Ok(())
+        }
+        fn acquire_drm_master(&mut self) -> io::Result<()> {
+            if let Some(k) = self.screen.kms() {
+                k.acquire_drm_master()?;
+            }
+            Ok(())
+        }
+        fn restore_display(&mut self) -> io::Result<()> {
+            if let Some(k) = self.screen.kms() {
+                k.restore_mode()?;
+            }
+            Ok(())
+        }
+    }
+
+    struct LiveRunner {
+        env: Vec<String>,
+    }
+    impl session::DirectSwitchRunner for LiveRunner {
+        fn start_bridge(&mut self) -> Option<os::Pid> {
+            let candidates = ["/bin/poly-foreign-bridged", "/usr/local/bin/poly-foreign-bridged"];
+            let bin = candidates.iter().find(|p| fs::metadata(p).is_ok())?;
+            let argv = vec![(*bin).to_string()];
+            match os::spawn(&argv, &self.env) {
+                Ok(pid) => {
+                    println!("poly-compositor: started {bin} (pid {pid}) for foreign session");
+                    Some(pid)
+                }
+                Err(e) => {
+                    eprintln!("poly-compositor: failed to start {bin}: {e}");
+                    None
+                }
+            }
+        }
+        fn stop_bridge(&mut self, pid: os::Pid) {
+            os::terminate(pid);
+            let _ = os::try_wait(pid);
+        }
+        fn spawn_session(&mut self, target_id: &str, argv: &[String]) -> io::Result<os::Pid> {
+            if argv.is_empty() {
+                return Err(io::Error::other("empty session Exec command"));
+            }
+            let pid = os::spawn(argv, &self.env)?;
+            println!("poly-compositor: switched to {target_id} (pid {pid})");
+            Ok(pid)
+        }
+        fn wait_session(&mut self, pid: os::Pid) -> io::Result<i32> {
+            os::wait(pid)
+        }
+    }
+
+    let mut target_env = vec![
+        format!("XDG_RUNTIME_DIR={runtime_dir}"),
+        format!("HOME={}", switch.home),
+        format!("USER={}", switch.user),
+        format!("LOGNAME={}", switch.user),
+        format!("XDG_SESSION_TYPE={}", switch.kind.xdg_session_type()),
+        format!("XDG_SESSION_DESKTOP={}", switch.target_id),
+        format!("XDG_CURRENT_DESKTOP={}", switch.desktop_names),
+        String::from("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+        String::from("TERM=xterm-256color"),
+    ];
+    if let Some(addr) = bus_address {
+        target_env.push(format!("DBUS_SESSION_BUS_ADDRESS={addr}"));
+    }
+    if let Some(disp) = x_display
+        && switch.kind == poly_session::SessionKind::X11
+    {
+        target_env.push(disp);
+    }
+
+    let mut hooks = LiveHooks { screen, input: &mut d.input };
+    let mut runner = LiveRunner { env: target_env };
+    let outcome = session::run_direct_switch(&switch.target_id, &switch.exec, &mut hooks, &mut runner);
+    let _ = fs::remove_file(&switch.handoff_path);
+    server.scene_mut().damage_all();
+
+    match outcome {
+        session::DirectSwitchOutcome::Returned { exit_code, .. } => {
+            if exit_code == 0 {
+                d.finish_switch_return(format!("Returned to Poly Desktop from {}", switch.target_name), false, server);
+            } else {
+                d.finish_switch_return(
+                    format!("{} exited with status {exit_code} — returned to Poly Desktop", switch.target_name),
+                    true,
+                    server,
+                );
+            }
+        }
+        session::DirectSwitchOutcome::HandoffFailed { reason } => {
+            d.finish_switch_return(format!("Cannot switch to {}: {reason}", switch.target_name), true, server);
+        }
+        session::DirectSwitchOutcome::SpawnFailed { reason, reclaim_error } => {
+            let msg = match reclaim_error {
+                Some(re) => format!("Failed to launch {}: {reason} (display restore: {re})", switch.target_name),
+                None => format!("Failed to launch {}: {reason}", switch.target_name),
+            };
+            d.finish_switch_return(msg, true, server);
+        }
+        session::DirectSwitchOutcome::ReclaimFailed { exit_code, reason } => {
+            eprintln!("poly-compositor: DRM/input reclaim after {} (exit {exit_code}): {reason}", switch.target_id);
+            d.finish_switch_return(
+                format!("Returned from {}, display restore warning: {reason}", switch.target_name),
+                true,
+                server,
+            );
+        }
     }
 }
 

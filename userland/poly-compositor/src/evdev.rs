@@ -281,6 +281,24 @@ impl Evdev {
         Evdev { devices, queue: InputEventQueue::default() }
     }
 
+    /// Release exclusive evdev grabs (`EVIOCGRAB(0)`) on all open devices so a
+    /// foreign compositor can receive keyboard and pointer input.
+    pub fn ungrab_all(&mut self) {
+        for dev in &self.devices {
+            // SAFETY: EVIOCGRAB takes an integer by value (0 releases the grab).
+            let _ = unsafe { os::control(dev.fd, EVIOCGRAB, 0) };
+        }
+    }
+
+    /// Reacquire exclusive evdev grabs (`EVIOCGRAB(1)`) on all open devices
+    /// after returning from a foreign compositor.
+    pub fn regrab_all(&mut self) {
+        for dev in &self.devices {
+            // SAFETY: EVIOCGRAB takes an integer by value (1 acquires the grab).
+            let _ = unsafe { os::control(dev.fd, EVIOCGRAB, 1) };
+        }
+    }
+
     /// Read what device `index` has (it was readable); `time` is now in ms.
     pub fn read(&mut self, index: usize, geometry: Geometry, time: u32) {
         let Some(dev) = self.devices.get_mut(index) else { return };

@@ -470,6 +470,38 @@ pub fn spawn_keeping(argv: &[String], env: &[String], keep: &[RawFd]) -> io::Res
     Ok(pid)
 }
 
+/// [`spawn`], with stdout and stderr redirected to `stdout_fd` and `stderr_fd`
+/// (which may be the same pipe write end). The parent keeps ownership of those
+/// descriptors and closes them after spawning.
+pub fn spawn_piped(argv: &[String], env: &[String], stdout_fd: RawFd, stderr_fd: RawFd) -> io::Result<Pid> {
+    let program = resolve_program(argv.first().map_or("", String::as_str), env);
+    let mut cmd = Command::new(&program);
+    if let Some(name) = argv.first() {
+        cmd.arg0(name);
+    }
+    cmd.args(argv.iter().skip(1).map(String::as_str))
+        .envs(env.iter().map(String::as_str))
+        .stdout(poly_rt::process::Stdio::Handle(h(stdout_fd)))
+        .stderr(poly_rt::process::Stdio::Handle(h(stderr_fd)));
+    let child = cmd.spawn().map_err(|e| io::Error::new(e, format!("{program}: {e}")))?;
+    let pid = child.id();
+    if let Ok(handle) = child.process_handle() {
+        CHILDREN.with(|c| c.push((pid, handle)));
+    }
+    Ok(pid)
+}
+
+/// Wait for child `pid` to exit (blocking) and reap it.
+pub fn wait(pid: Pid) -> io::Result<i32> {
+    let status = Child::from_pid(pid).wait()?;
+    CHILDREN.with(|c| c.retain(|(p, _)| *p != pid));
+    Ok(match status {
+        abi::ExitStatus::Exited(code) => i32::from(code),
+        abi::ExitStatus::Signaled(s) => 128 + i32::from(s),
+        abi::ExitStatus::Faulted(_) => 128 + 11,
+    })
+}
+
 /// The exit status of child `pid` if it ended (reaping it): its exit code,
 /// or 128 plus the signal that ended it (11, `SIGSEGV`, for a native
 /// child's fault).

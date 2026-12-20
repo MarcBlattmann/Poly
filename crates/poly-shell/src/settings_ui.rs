@@ -147,7 +147,9 @@ impl Page {
             Page::Sound => &["volume", "mute", "audio", "speaker"],
             Page::DateTime => &["clock", "time zone", "timezone", "date"],
             Page::About => &["kernel", "processor", "cpu", "memory", "network", "version"],
-            Page::Desktop => &["session", "switch", "gnome", "kde", "plasma", "wayland", "login"],
+            Page::Desktop => {
+                &["session", "switch", "gnome", "kde", "plasma", "weston", "sway", "xfce", "wayland", "login"]
+            }
             Page::DefaultApps => &["browser", "chromium", "firefox", "chrome", "web", "http", "default"],
         }
     }
@@ -226,6 +228,7 @@ pub enum Target {
     SwitchDesktop(usize),
     InstallDesktop(usize),
     RemoveDesktop(usize),
+    CancelDesktopJob(usize),
     /// Settings -> Default apps browser actions indexed into `cx.info.desktop.browsers`.
     SetDefaultBrowser(usize),
     InstallBrowser(usize),
@@ -767,59 +770,89 @@ impl SettingsWindow {
             }
             Page::Desktop => {
                 use poly_session::catalog::DesktopState;
-                b.title("Desktop");
-                b.label("Installed desktops");
-                let rows: Vec<(String, Option<String>, Control)> = cx
-                    .info
-                    .desktop
-                    .desktops
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, d)| {
-                        let control = match (d.state, d.active) {
-                            (DesktopState::BuiltIn, true) => Control::Value("Active".into()),
-                            (DesktopState::BuiltIn, false) => {
-                                Control::Buttons(vec![("Switch now".into(), Target::SwitchDesktop(idx))])
+                let busy_elsewhere = cx.info.desktop.active_job_desktop();
+                let mut installed_rows: Vec<(String, Option<String>, Control)> = Vec::new();
+                let mut available_rows: Vec<(String, Option<String>, Control)> = Vec::new();
+
+                for (idx, d) in cx.info.desktop.desktops.iter().enumerate() {
+                    let other_busy = busy_elsewhere.is_some_and(|id| id != d.id);
+                    let control = match (d.state, d.active) {
+                        (DesktopState::BuiltIn, true) => Control::Value("Active".into()),
+                        (DesktopState::BuiltIn, false) => {
+                            Control::Buttons(vec![("Switch now".into(), Target::SwitchDesktop(idx))])
+                        }
+                        (DesktopState::Installed, true) => {
+                            if d.removable && !other_busy {
+                                Control::Buttons(vec![("Remove".into(), Target::RemoveDesktop(idx))])
+                            } else {
+                                Control::Value("Active".into())
                             }
-                            (DesktopState::Installed, true) => {
-                                if d.removable {
-                                    Control::Buttons(vec![("Remove".into(), Target::RemoveDesktop(idx))])
-                                } else {
-                                    Control::Value("Active".into())
-                                }
+                        }
+                        (DesktopState::Installed, false) => {
+                            let mut btns = vec![("Switch now".into(), Target::SwitchDesktop(idx))];
+                            if d.removable && !other_busy {
+                                btns.insert(0, ("Remove".into(), Target::RemoveDesktop(idx)));
                             }
-                            (DesktopState::Installed, false) => {
-                                let mut btns = vec![("Switch now".into(), Target::SwitchDesktop(idx))];
-                                if d.removable {
-                                    btns.insert(0, ("Remove".into(), Target::RemoveDesktop(idx)));
-                                }
-                                Control::Buttons(btns)
-                            }
-                            (DesktopState::NotInstalled, _) => {
+                            Control::Buttons(btns)
+                        }
+                        (DesktopState::NotInstalled, _) => {
+                            if other_busy {
+                                Control::Value("Queued".into())
+                            } else {
                                 Control::Buttons(vec![("Install".into(), Target::InstallDesktop(idx))])
                             }
-                            (DesktopState::Broken, _) => {
-                                let mut btns = vec![("Install".into(), Target::InstallDesktop(idx))];
+                        }
+                        (DesktopState::Installing { percent }, _) => {
+                            let label = match percent {
+                                Some(pct) => format!("{pct}%"),
+                                None => String::from("…"),
+                            };
+                            Control::Progress { percent, label, cancel: Some(Target::CancelDesktopJob(idx)) }
+                        }
+                        (DesktopState::Removing, _) => Control::Progress {
+                            percent: None,
+                            label: String::from("Removing"),
+                            cancel: Some(Target::CancelDesktopJob(idx)),
+                        },
+                        (DesktopState::Broken, _) => {
+                            if other_busy {
+                                Control::Value("Broken".into())
+                            } else {
+                                let mut btns = vec![("Reinstall".into(), Target::InstallDesktop(idx))];
                                 if d.removable {
                                     btns.insert(0, ("Remove".into(), Target::RemoveDesktop(idx)));
                                 }
                                 Control::Buttons(btns)
                             }
-                        };
-                        (d.name.clone(), Some(d.subtitle()), control)
-                    })
-                    .collect();
-                b.rows(rows);
-                b.label("Quick switch");
-                b.rows(vec![(
+                        }
+                    };
+                    let row = (d.display_title(), Some(d.subtitle()), control);
+                    let is_installed_group = matches!(d.state, DesktopState::BuiltIn | DesktopState::Installed)
+                        || (d.state == DesktopState::Removing && d.active);
+                    if is_installed_group {
+                        installed_rows.push(row);
+                    } else {
+                        available_rows.push(row);
+                    }
+                }
+
+                b.compact_title("Desktop");
+                b.compact_label("Active & installed desktops");
+                b.compact_rows(installed_rows);
+                if !available_rows.is_empty() {
+                    b.compact_label("Available to install");
+                    b.compact_rows(available_rows);
+                }
+                b.compact_label("Quick switch");
+                b.compact_rows(vec![(
                     "Keep shared settings in sync".into(),
                     Some("Keyboard, language, time zone and display scale follow you across desktops.".into()),
                     Control::Value("On".into()),
                 )]);
                 if let Some(msg) = &cx.info.desktop.status_message {
-                    b.note(msg);
+                    b.status_note(msg, cx.info.desktop.status_error);
                 } else {
-                    b.note("Desktops stay installed side by side — switch without reinstalling.");
+                    b.status_note("Desktops stay installed side by side — switch without reinstalling.", false);
                 }
             }
             Page::DefaultApps => {

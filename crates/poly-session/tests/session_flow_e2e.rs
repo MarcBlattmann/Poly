@@ -47,8 +47,9 @@ fn catalog_discovery_chooser_persistence_and_switch_cycle_end_to_end() {
     }
 
     let statuses = probe_catalog(&entries);
-    assert_eq!(statuses.len(), 3);
-    assert!(statuses.iter().all(|s| s.state.is_usable()));
+    assert_eq!(statuses.len(), 6);
+    assert!(statuses[..3].iter().all(|s| s.state.is_usable()));
+    assert!(statuses[3..].iter().all(|s| s.state == poly_session::catalog::DesktopState::NotInstalled));
 
     let reg = registry_from_catalog(&entries);
     let sys_cfg = SystemSessionConfig::parse("default-session=poly\n");

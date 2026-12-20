@@ -15,6 +15,12 @@ pub const POLY_SESSION_ID: &str = "poly";
 pub const GNOME_SESSION_ID: &str = "gnome";
 /// Canonical ID of KDE Plasma.
 pub const PLASMA_SESSION_ID: &str = "plasma";
+/// Canonical ID of Weston.
+pub const WESTON_SESSION_ID: &str = "weston";
+/// Canonical ID of Sway.
+pub const SWAY_SESSION_ID: &str = "sway";
+/// Canonical ID of Xfce.
+pub const XFCE_SESSION_ID: &str = "xfce";
 
 /// Display server protocol used by a session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -214,6 +220,7 @@ fn normalize_session_id(file_name: &str) -> String {
     match stem {
         "gnome" | "gnome-wayland" => String::from(GNOME_SESSION_ID),
         "plasma" | "plasmawayland" => String::from(PLASMA_SESSION_ID),
+        "xfce" | "xfce4" => String::from(XFCE_SESSION_ID),
         other => String::from(other),
     }
 }
