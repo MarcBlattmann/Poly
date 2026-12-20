@@ -26,37 +26,6 @@ pub const DEFAULT_HOSTNAME: &str = "poly";
 pub const PRIMARY_UID: u32 = 1000;
 pub const PRIMARY_GID: u32 = 1000;
 
-/// Usernames reserved for system accounts and rejected in step 3.
-const RESERVED_USERNAMES: &[&str] = &[
-    "root",
-    "daemon",
-    "bin",
-    "sys",
-    "sync",
-    "games",
-    "man",
-    "lp",
-    "mail",
-    "news",
-    "uucp",
-    "proxy",
-    "www-data",
-    "backup",
-    "list",
-    "irc",
-    "gnats",
-    "nobody",
-    "sudo",
-    "wheel",
-    "admin",
-    "messagebus",
-    "polkitd",
-    "sshd",
-    "systemd-network",
-    "systemd-resolve",
-    "systemd-timesync",
-];
-
 /// The six steps of Poly's lean OS installer, in fixed order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum InstallerStep {
@@ -400,26 +369,14 @@ impl UserAccountInput {
     }
 }
 
-/// Validate a POSIX username according to Debian/POSIX conventions.
+/// Validate a POSIX username according to Debian/POSIX conventions (delegating to `poly-session::users`).
 pub fn validate_username(name: &str) -> Result<(), ValidationError> {
-    let bytes = name.as_bytes();
-    if bytes.is_empty() {
-        return Err(ValidationError::EmptyUsername);
-    }
-    if bytes.len() > 32 {
-        return Err(ValidationError::UsernameTooLong);
-    }
-    let first = bytes[0];
-    if !(first.is_ascii_lowercase() || first == b'_') {
-        return Err(ValidationError::InvalidUsernameChars);
-    }
-    if !bytes.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') {
-        return Err(ValidationError::InvalidUsernameChars);
-    }
-    if RESERVED_USERNAMES.contains(&name) {
-        return Err(ValidationError::ReservedUsername);
-    }
-    Ok(())
+    poly_session::users::validate_username(name).map_err(|err| match err {
+        poly_session::users::AccountError::EmptyUsername => ValidationError::EmptyUsername,
+        poly_session::users::AccountError::UsernameTooLong => ValidationError::UsernameTooLong,
+        poly_session::users::AccountError::ReservedUsername => ValidationError::ReservedUsername,
+        _ => ValidationError::InvalidUsernameChars,
+    })
 }
 
 /// Validate a hostname (RFC 1123 single label, lowercase ASCII).
@@ -502,17 +459,24 @@ impl DesktopChoice {
         matches!(self, DesktopChoice::Poly)
     }
 
-    /// Pinned Debian package set installed for this desktop.
-    pub const fn package_set(self) -> &'static [&'static str] {
-        match self {
-            DesktopChoice::Poly => &[],
-            DesktopChoice::Gnome => {
-                &["gnome-shell", "gnome-session-wayland", "nautilus", "gnome-console", "xdg-desktop-portal-gnome"]
-            }
-            DesktopChoice::Plasma => {
-                &["plasma-workspace-wayland", "kwin-wayland", "dolphin", "konsole", "xdg-desktop-portal-kde"]
-            }
-        }
+    /// Pinned Debian package set installed for this desktop (sourced from `poly-session::catalog`).
+    pub fn package_set(self) -> Vec<&'static str> {
+        poly_session::catalog::find_definition(self.session_id())
+            .map(|d| d.packages.iter().map(|p| p.name).collect())
+            .unwrap_or_default()
+    }
+
+    /// Build the shared `poly-session` install plan for this desktop (supports offline media cache).
+    pub fn package_plan(
+        self,
+        offline_cache: &[&str],
+    ) -> Result<poly_session::catalog::PackagePlan, poly_session::catalog::CatalogError> {
+        let state = if self == DesktopChoice::Poly {
+            poly_session::catalog::DesktopState::BuiltIn
+        } else {
+            poly_session::catalog::DesktopState::NotInstalled
+        };
+        poly_session::catalog::plan_install_with_media(self.session_id(), state, offline_cache)
     }
 }
 
@@ -590,13 +554,22 @@ impl BrowserChoice {
         }
     }
 
-    /// Package to install if not preinstalled.
-    pub const fn package_name(self) -> Option<&'static str> {
-        match self {
-            BrowserChoice::Chromium => None,
-            BrowserChoice::Firefox => Some("firefox-esr"),
-            BrowserChoice::Chrome => Some("google-chrome-stable"),
-        }
+    /// Package to install if not preinstalled (sourced from `poly-session::catalog`).
+    pub fn package_name(self) -> Option<&'static str> {
+        poly_session::catalog::find_browser_definition(self.id()).and_then(|b| b.packages.first().map(|p| p.name))
+    }
+
+    /// Build the shared `poly-session` install plan for this browser (supports offline media cache).
+    pub fn package_plan(
+        self,
+        offline_cache: &[&str],
+    ) -> Result<poly_session::catalog::PackagePlan, poly_session::catalog::CatalogError> {
+        let state = if self.preinstalled() {
+            poly_session::catalog::BrowserState::Preinstalled
+        } else {
+            poly_session::catalog::BrowserState::NotInstalled
+        };
+        poly_session::catalog::plan_browser_install(self.id(), state, offline_cache)
     }
 }
 

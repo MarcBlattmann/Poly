@@ -25,9 +25,12 @@ use poly_session::session::{POLY_SESSION_ID, SessionDescriptor, SessionRegistry,
 use poly_session::switch::{
     LaunchSpec, SwitchError, SwitchRequest, SwitchStore, build_launch_spec, build_session_env, target_launch_argv,
 };
+use poly_session::users::{GROUP_PATH, UserDatabase};
 
 /// Default path of `/etc/passwd`.
 pub const PASSWD_PATH: &str = "/etc/passwd";
+/// Default path of `/etc/group`.
+pub const DEFAULT_GROUP_PATH: &str = GROUP_PATH;
 /// Default path of `/etc/shadow`.
 pub const SHADOW_PATH: &str = "/etc/shadow";
 /// Default path of the one-shot quick-switch handoff token file.
@@ -84,7 +87,10 @@ pub struct LaunchOutcome {
     pub user: String,
     pub uid: u32,
     pub gid: u32,
+    pub supplementary_gids: Vec<u32>,
     pub home: String,
+    pub windows_profile: String,
+    pub macos_home: String,
     pub launch_spec: LaunchSpec,
     pub sync_plan: SyncPlan,
     pub via_quick_switch: bool,
@@ -95,6 +101,7 @@ pub struct LaunchOutcome {
 pub struct GreeterSupervisor {
     pub form: GreeterForm,
     pub desktop_statuses: Vec<DesktopEntryStatus>,
+    user_db: UserDatabase,
     shadow_text: String,
     consumed_tokens: BTreeSet<String>,
     seat: String,
@@ -113,6 +120,10 @@ impl GreeterSupervisor {
         let registry = registry_from_catalog(&session_refs);
 
         let passwd_text = backend.read_file(PASSWD_PATH).unwrap_or_default();
+        let group_text = backend.read_file(DEFAULT_GROUP_PATH).unwrap_or_default();
+        let shadow_text = backend.read_file(SHADOW_PATH).unwrap_or_default();
+        let user_db = UserDatabase::parse(&passwd_text, &group_text, &shadow_text);
+
         let mut user_prefs = Vec::new();
         for user in ChooserState::parse_passwd_users(&passwd_text, &[]) {
             let pref_path = UserSessionConfig::path_for(&user.name);
@@ -122,13 +133,13 @@ impl GreeterSupervisor {
         }
         let users = ChooserState::parse_passwd_users(&passwd_text, &user_prefs);
 
-        let shadow_text = backend.read_file(SHADOW_PATH).unwrap_or_default();
         let chooser = ChooserState::new(registry, system_config, users);
         let form = GreeterForm::new(chooser);
 
         Self {
             form,
             desktop_statuses,
+            user_db,
             shadow_text,
             consumed_tokens: BTreeSet::new(),
             seat: String::from(DEFAULT_SEAT),
@@ -234,14 +245,23 @@ impl GreeterSupervisor {
         let sync_plan = sync_shared_prefs(backend, &user_account.home, &target_desc.id)?;
 
         // Build LaunchSpec directly via poly_session::switch (skip_password_once = true).
+        let supplementary_gids = self.user_db.group_gids_for_user(&user_account.name);
         let mut launch_spec = build_launch_spec(&consumed, &target_desc, login_session_id);
+        launch_spec.uid = user_account.uid;
+        launch_spec.gid = user_account.gid;
+        launch_spec.supplementary_gids = supplementary_gids.clone();
         merge_env_overrides(&mut launch_spec.env, &sync_plan.env_overrides);
 
+        let windows_profile = format!("C:\\Users\\{}", user_account.name);
+        let macos_home = format!("/Users/{}", user_account.name);
         Ok(Some(LaunchOutcome {
             user: user_account.name,
             uid: user_account.uid,
             gid: user_account.gid,
+            supplementary_gids,
             home: user_account.home,
+            windows_profile,
+            macos_home,
             launch_spec,
             sync_plan,
             via_quick_switch: true,
@@ -267,6 +287,12 @@ impl GreeterSupervisor {
             }
         };
 
+        // Never launch a desktop session as root.
+        if user_account.uid == 0 || user_account.gid == 0 {
+            self.form.clear_password();
+            return Err(GreeterError::InvalidCredentials);
+        }
+
         let password_ok = verify_user_password(&self.shadow_text, &user_account.name, self.form.password());
         self.form.clear_password();
 
@@ -281,17 +307,24 @@ impl GreeterSupervisor {
         // Sync shared settings into the target desktop configuration files.
         let sync_plan = sync_shared_prefs(backend, &user_account.home, &target_desc.id)?;
 
+        let supplementary_gids = self.user_db.group_gids_for_user(&user_account.name);
         let mut launch_spec =
             build_interactive_launch_spec(&user_account, &target_desc, &self.seat, self.vtnr, login_session_id);
+        launch_spec.supplementary_gids = supplementary_gids.clone();
         merge_env_overrides(&mut launch_spec.env, &sync_plan.env_overrides);
 
         self.form.status_message = Some(format!("Starting {}", target_desc.name));
 
+        let windows_profile = format!("C:\\Users\\{}", user_account.name);
+        let macos_home = format!("/Users/{}", user_account.name);
         Ok(LaunchOutcome {
             user: user_account.name,
             uid: user_account.uid,
             gid: user_account.gid,
+            supplementary_gids,
             home: user_account.home,
+            windows_profile,
+            macos_home,
             launch_spec,
             sync_plan,
             via_quick_switch: false,
@@ -325,6 +358,9 @@ fn build_interactive_launch_spec(
     pseudo_req.vtnr = vtnr;
     LaunchSpec {
         desktop_id: desc.id.clone(),
+        uid: user.uid,
+        gid: user.gid,
+        supplementary_gids: Vec::new(),
         argv: target_launch_argv(desc),
         env: build_session_env(&pseudo_req, desc, login_session_id),
         seat: seat.to_string(),

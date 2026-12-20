@@ -176,6 +176,24 @@ impl SettingsWindow {
             Target::SwitchDesktop(i) => cx.info.desktop.desktops.get(i).map(|d| Change::SwitchDesktop(d.id.clone())),
             Target::InstallDesktop(i) => cx.info.desktop.desktops.get(i).map(|d| Change::InstallDesktop(d.id.clone())),
             Target::RemoveDesktop(i) => cx.info.desktop.desktops.get(i).map(|d| Change::RemoveDesktop(d.id.clone())),
+            Target::SetDefaultBrowser(i) => {
+                if let Some(b) = cx.info.desktop.browsers.get(i) {
+                    self.pending_browser_action = Some(BrowserAction::SetDefault(b.id.clone()));
+                }
+                return (true, None);
+            }
+            Target::InstallBrowser(i) => {
+                if let Some(b) = cx.info.desktop.browsers.get(i) {
+                    self.pending_browser_action = Some(BrowserAction::Install(b.id.clone()));
+                }
+                return (true, None);
+            }
+            Target::RemoveBrowser(i) => {
+                if let Some(b) = cx.info.desktop.browsers.get(i) {
+                    self.pending_browser_action = Some(BrowserAction::Remove(b.id.clone()));
+                }
+                return (true, None);
+            }
         };
         (true, change)
     }

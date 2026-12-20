@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 poly-crypto.workspace = true
+poly-session.workspace = true
 
 [lints]
 workspace = true

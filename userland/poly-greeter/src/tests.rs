@@ -62,6 +62,17 @@ locked:!:20000:0:99999:7:::
 "
         ),
     );
+    backend.insert_file(
+        DEFAULT_GROUP_PATH,
+        "\
+root:x:0:
+sudo:x:27:poly
+audio:x:29:poly,alice
+video:x:44:poly,alice
+input:x:104:poly
+render:x:105:poly
+",
+    );
     backend.insert_file(SYSTEM_SESSION_CONF, "default-session=poly\n");
     backend.insert_file(UserSessionConfig::path_for("alice"), "last-session=plasma\n");
     backend.insert_file(
@@ -290,4 +301,32 @@ fn quick_switch_missing_file_returns_none_and_malformed_is_purged() {
         Err(GreeterError::SwitchRejected(SwitchError::Malformed))
     );
     assert!(backend.read_file(SWITCH_TOKEN_PATH).is_none());
+}
+
+#[test]
+fn login_sets_non_root_uid_gid_groups_cross_world_profiles_and_locale_env() {
+    let mut backend = fixture_backend("poly-secret", "alice-secret");
+    let mut supervisor = GreeterSupervisor::load(&backend);
+    supervisor.form.set_password("poly-secret");
+    let outcome = supervisor.submit_interactive_login(&mut backend, "9").unwrap();
+
+    assert_eq!(outcome.uid, 1000);
+    assert_eq!(outcome.gid, 1000);
+    assert_eq!(outcome.launch_spec.uid, 1000);
+    assert_eq!(outcome.launch_spec.gid, 1000);
+    assert!(outcome.supplementary_gids.contains(&27));
+    assert!(outcome.supplementary_gids.contains(&44));
+    assert!(outcome.supplementary_gids.contains(&104));
+    assert!(outcome.supplementary_gids.contains(&105));
+    assert_eq!(outcome.launch_spec.supplementary_gids, outcome.supplementary_gids);
+    assert_eq!(outcome.windows_profile, "C:\\Users\\poly");
+    assert_eq!(outcome.macos_home, "/Users/poly");
+
+    assert_eq!(env_get(&outcome.launch_spec.env, "USERNAME"), Some("poly"));
+    assert_eq!(env_get(&outcome.launch_spec.env, "USERPROFILE"), Some("C:\\Users\\poly"));
+    assert_eq!(env_get(&outcome.launch_spec.env, "MACOS_HOME"), Some("/Users/poly"));
+    assert_eq!(env_get(&outcome.launch_spec.env, "LANG"), Some("de_CH.UTF-8"));
+    assert_eq!(env_get(&outcome.launch_spec.env, "LC_ALL"), Some("de_CH.UTF-8"));
+    assert_eq!(env_get(&outcome.launch_spec.env, "XKB_DEFAULT_LAYOUT"), Some("ch"));
+    assert_eq!(env_get(&outcome.launch_spec.env, "TZ"), Some("Europe/Zurich"));
 }

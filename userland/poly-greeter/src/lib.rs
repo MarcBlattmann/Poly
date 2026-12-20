@@ -17,9 +17,9 @@ pub mod ui;
 
 pub use shadow::{ShadowEntry, parse_shadow, verify_user_password};
 pub use supervisor::{
-    DEFAULT_SEAT, DEFAULT_VTNR, GreeterBackend, GreeterError, GreeterSupervisor, HandoffReport, LaunchOutcome,
-    MemoryBackend, PASSWD_PATH, SHADOW_PATH, SWITCH_TOKEN_PATH, SessionHandoffHooks, execute_session_handoff,
-    sync_shared_prefs,
+    DEFAULT_GROUP_PATH, DEFAULT_SEAT, DEFAULT_VTNR, GreeterBackend, GreeterError, GreeterSupervisor, HandoffReport,
+    LaunchOutcome, MemoryBackend, PASSWD_PATH, SHADOW_PATH, SWITCH_TOKEN_PATH, SessionHandoffHooks,
+    execute_session_handoff, sync_shared_prefs,
 };
 pub use ui::{AlpineGreeterTheme, FocusField, GreeterAction, GreeterForm, GreeterUiModel};
 

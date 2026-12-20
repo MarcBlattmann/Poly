@@ -424,3 +424,16 @@ fn end_to_end_mock_install_verifies_gpt_accounts_desktops_browser_and_uefi() {
     assert_eq!(uefi.loader_path, "\\EFI\\POLY\\BOOTX64.EFI");
     assert!(uefi.kernel_cmdline.contains(&uefi.root_partuuid));
 }
+
+#[test]
+fn installer_shares_package_sets_with_poly_session_catalog() {
+    assert_eq!(DesktopChoice::Poly.package_plan(&[]), Err(poly_session::catalog::CatalogError::AlreadyInstalled));
+    let gnome_plan = DesktopChoice::Gnome.package_plan(&[]).unwrap();
+    assert!(gnome_plan.packages.contains(&String::from("gnome-shell")));
+    assert_eq!(gnome_plan.packages, DesktopChoice::Gnome.package_set());
+
+    let ff_offline = BrowserChoice::Firefox.package_plan(&["firefox-esr"]).unwrap();
+    assert!(ff_offline.offline_ready);
+    assert_eq!(ff_offline.download_mb, 0);
+    assert_eq!(BrowserChoice::Chromium.package_plan(&[]), Err(poly_session::catalog::CatalogError::AlreadyInstalled));
+}

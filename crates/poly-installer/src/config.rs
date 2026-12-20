@@ -64,10 +64,7 @@ impl GeneratedConfig {
 
 /// Derive a deterministic Windows domain-local SID for `uid` using `disk_guid`.
 pub fn derive_windows_sid(disk_guid_bytes: [u8; 16], uid: u32) -> String {
-    let a = u32::from_le_bytes(disk_guid_bytes[0..4].try_into().unwrap());
-    let b = u32::from_le_bytes(disk_guid_bytes[4..8].try_into().unwrap());
-    let c = u32::from_le_bytes(disk_guid_bytes[8..12].try_into().unwrap());
-    format!("S-1-5-21-{a}-{b}-{c}-{uid}")
+    poly_session::users::derive_windows_sid(disk_guid_bytes, uid)
 }
 
 /// Generate the full installed configuration tree from a validated [`InstallSummary`]
@@ -80,7 +77,6 @@ pub fn generate_config(
     shadow_day: u64,
     crypt_rounds: Option<u32>,
 ) -> Result<GeneratedConfig, CryptError> {
-    let shadow_hash = sha512_crypt(password.as_bytes(), salt, crypt_rounds)?;
     let user = &summary.username;
     let uid = PRIMARY_UID;
     let gid = PRIMARY_GID;
@@ -88,7 +84,6 @@ pub fn generate_config(
     let esp_uuid = gpt.esp.unique_guid.to_partuuid();
     let root_uuid = gpt.root.unique_guid.to_partuuid();
     let session_id = summary.primary_desktop.session_id();
-    let browser_desktop = summary.browser.desktop_entry();
 
     let uefi_entry = UefiBootEntry {
         label: String::from("Poly"),
@@ -98,33 +93,26 @@ pub fn generate_config(
         kernel_cmdline: format!("root=PARTUUID={root_uuid} rw quiet"),
     };
 
-    let passwd = format!(
-        "root:x:0:0:root:/root:/bin/sh\n\
-         nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n\
-         {user}:x:{uid}:{gid}:{gecos}:{home}:/bin/bash\n",
-        gecos = summary.full_name,
-        home = summary.linux_home,
-    );
+    // Build real multi-user POSIX database via poly-session (same path used by greeter).
+    let mut db = poly_session::users::UserDatabase::new_with_system_defaults();
+    let created = db.create_desktop_user(user, &summary.full_name, password, salt, shadow_day, crypt_rounds).map_err(
+        |e| match e {
+            poly_session::users::AccountError::Crypt(ce) => ce,
+            _ => CryptError::PasswordContainsNul,
+        },
+    )?;
+    debug_assert_eq!(created.uid, uid);
+    debug_assert_eq!(created.gid, gid);
+    let shadow_hash = db
+        .shadow
+        .iter()
+        .find(|s| s.user == *user)
+        .map(|s| s.password_hash.clone())
+        .unwrap_or_else(|| sha512_crypt(password.as_bytes(), salt, crypt_rounds).unwrap_or_default());
 
-    let shadow = format!(
-        "root:*:{shadow_day}:0:99999:7:::\n\
-         nobody:*:{shadow_day}:0:99999:7:::\n\
-         {user}:{shadow_hash}:{shadow_day}:0:99999:7:::\n",
-    );
-
-    let group = format!(
-        "root:x:0:\n\
-         adm:x:4:{user}\n\
-         wheel:x:10:{user}\n\
-         sudo:x:27:{user}\n\
-         audio:x:29:{user}\n\
-         video:x:44:{user}\n\
-         plugdev:x:46:{user}\n\
-         input:x:104:{user}\n\
-         render:x:105:{user}\n\
-         netdev:x:110:{user}\n\
-         {user}:x:{gid}:\n",
-    );
+    let passwd = db.to_passwd_text();
+    let shadow = db.to_shadow_text();
+    let group = db.to_group_text();
 
     let hostname = format!("{}\n", summary.hostname);
     let hosts = format!(
@@ -172,25 +160,9 @@ pub fn generate_config(
         if summary.first_boot_autologin { "true" } else { "false" }
     );
 
-    let homes_conf = format!(
-        "# Unified cross-personality home directory mapping\n\
-         username={user}\n\
-         uid={uid}\n\
-         gid={gid}\n\
-         linux-home={}\n\
-         windows-profile={}\n\
-         windows-sid={windows_sid}\n\
-         macos-home={}\n",
-        summary.linux_home, summary.windows_profile, summary.macos_home
-    );
+    let homes_conf = db.homes_conf(user, Some(gpt.disk_guid.to_bytes_le())).unwrap_or_default();
 
-    let mimeapps = format!(
-        "[Default Applications]\n\
-         x-scheme-handler/http={browser_desktop}\n\
-         x-scheme-handler/https={browser_desktop}\n\
-         text/html={browser_desktop}\n\
-         application/xhtml+xml={browser_desktop}\n",
-    );
+    let mimeapps = poly_session::catalog::generate_mimeapps_list(summary.browser.id()).unwrap_or_default();
 
     // Matches poly-shell::settings keys.
     let shell_conf = format!(

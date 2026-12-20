@@ -1,11 +1,11 @@
 //! Pure-Rust `/etc/shadow` parser and SHA-512 `$6$` password verifier.
 //!
-//! Delegates cryptographic verification directly to
-//! [`poly_installer::crypt::verify_sha512_crypt`].
+//! Delegates directly to [`poly_session::users::ShadowRecord`] and
+//! [`poly_session::crypt::verify_sha512_crypt`].
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
-use poly_installer::crypt::verify_sha512_crypt;
+use poly_session::crypt::verify_sha512_crypt;
 
 /// One parsed entry from `/etc/shadow`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,9 +22,6 @@ impl ShadowEntry {
     }
 
     /// Verify a plaintext password against this entry's stored hash.
-    ///
-    /// Currently supports POSIX SHA-512 `$6$` hashes (with or without `rounds=`).
-    /// Locked, empty, or unsupported hash formats always return `false`.
     pub fn verify_password(&self, password: &str) -> bool {
         if self.is_locked() || !self.password_hash.starts_with("$6$") {
             return false;
@@ -35,29 +32,17 @@ impl ShadowEntry {
 
 /// Parse all well-formed user records from `/etc/shadow` text.
 pub fn parse_shadow(text: &str) -> Vec<ShadowEntry> {
-    let mut entries = Vec::new();
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut fields = line.split(':');
-        let (Some(user), Some(hash)) = (fields.next(), fields.next()) else {
-            continue;
-        };
-        if user.is_empty() {
-            continue;
-        }
-        entries.push(ShadowEntry { user: user.to_string(), password_hash: hash.to_string() });
-    }
-    entries
+    poly_session::users::parse_shadow(text)
+        .into_iter()
+        .map(|rec| ShadowEntry { user: rec.user, password_hash: rec.password_hash })
+        .collect()
 }
 
 /// Verify `password` for `user` against the contents of `/etc/shadow`.
 ///
 /// Returns `false` if the user is missing, locked, or the password does not match.
 pub fn verify_user_password(shadow_text: &str, user: &str, password: &str) -> bool {
-    parse_shadow(shadow_text)
+    poly_session::users::parse_shadow(shadow_text)
         .into_iter()
         .find(|entry| entry.user == user)
         .is_some_and(|entry| entry.verify_password(password))

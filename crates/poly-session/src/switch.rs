@@ -252,6 +252,9 @@ pub enum SwitchPhase {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchSpec {
     pub desktop_id: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub supplementary_gids: Vec<u32>,
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
     pub seat: String,
@@ -536,6 +539,9 @@ pub fn build_session_env(
     env.push((String::from("USER"), req.user.clone()));
     env.push((String::from("LOGNAME"), req.user.clone()));
     env.push((String::from("HOME"), req.home.clone()));
+    env.push((String::from("USERNAME"), req.user.clone()));
+    env.push((String::from("USERPROFILE"), format!("C:\\Users\\{}", req.user)));
+    env.push((String::from("MACOS_HOME"), format!("/Users/{}", req.user)));
     match desc.id.as_str() {
         GNOME_SESSION_ID => {
             env.push((String::from("GDK_BACKEND"), String::from("wayland,x11")));
@@ -554,6 +560,9 @@ pub fn build_session_env(
 pub fn build_launch_spec(req: &SwitchRequest, desc: &SessionDescriptor, login_session_id: &str) -> LaunchSpec {
     LaunchSpec {
         desktop_id: desc.id.clone(),
+        uid: req.uid,
+        gid: req.gid,
+        supplementary_gids: Vec::new(),
         argv: target_launch_argv(desc),
         env: build_session_env(req, desc, login_session_id),
         seat: req.seat.clone(),

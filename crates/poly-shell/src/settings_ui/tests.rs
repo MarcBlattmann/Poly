@@ -222,10 +222,10 @@ fn appearance_tiling_and_shortcuts() {
     assert_eq!(win.button(x, y, true, W, H, &c).1, Some(Change::SnapKeys(false)));
     let (x, y) = at(&win, &c, Target::SnapDrag);
     assert_eq!(win.button(x, y, true, W, H, &c).1, Some(Change::SnapDrag(false)));
-    // The Desktop tab lists Alpine's Desktop pages plus Poly's Desktop switcher.
+    // The Desktop tab lists Alpine's Desktop pages plus Poly's Desktop switcher and Default apps.
     assert_eq!(
         win.nav().iter().map(|n| n.1).collect::<Vec<_>>(),
-        [Page::Search, Page::Tiling, Page::Shortcuts, Page::Desktop]
+        [Page::Search, Page::Tiling, Page::Shortcuts, Page::Desktop, Page::DefaultApps]
     );
     win.page = Page::Shortcuts;
     let (items, _) = win.layout(W, H, &c);
@@ -388,4 +388,48 @@ fn desktop_page_lists_sessions_installs_removes_and_switches() {
     assert!(i.desktop.plan_package_action("plasma", true).is_ok());
     assert!(i.desktop.plan_package_action("gnome", false).is_ok());
     assert!(i.desktop.plan_package_action("poly", false).is_err());
+}
+
+#[test]
+fn default_apps_page_manages_browsers_and_shares_package_sets() {
+    let text = Text::new(None);
+    let st = Settings::default();
+    let mut i = info();
+    i.desktop.offline_media_packages.push("firefox-esr".into());
+
+    assert_eq!(search("browser").first().map(|r| r.0), Some(Page::DefaultApps));
+    assert_eq!(search("firefox").first().map(|r| r.0), Some(Page::DefaultApps));
+    assert_eq!(search("chrome").first().map(|r| r.0), Some(Page::DefaultApps));
+
+    let mut win = SettingsWindow { page: Page::DefaultApps, ..SettingsWindow::default() };
+    let c = cx(&st, &i, &text);
+    // Chromium is preinstalled default: no Remove button.
+    let (_, targets) = win.layout(W, H, &c);
+    assert!(!targets.iter().any(|(_, t)| matches!(t, Target::RemoveBrowser(0))));
+
+    // Click Install on Firefox.
+    let (fx, fy) = at(&win, &c, Target::InstallBrowser(1));
+    assert_eq!(win.button(fx, fy, true, W, H, &c), (true, None));
+    assert_eq!(win.take_browser_action(), Some(BrowserAction::Install("firefox".into())));
+    assert!(win.take_browser_action().is_none());
+
+    // Offline media cache marks Firefox install offline-ready.
+    let ff_plan = i.desktop.plan_browser_action("firefox", true).unwrap();
+    assert!(ff_plan.offline_ready);
+    assert_eq!(ff_plan.download_mb, 0);
+    assert!(i.desktop.plan_browser_action("chromium", false).is_err());
+
+    // Mark Firefox installed and make it default -> emits mimeapps.list.
+    i.desktop.mark_browser_installed("firefox", true).unwrap();
+    let mime = i.desktop.set_default_browser("firefox").unwrap();
+    assert!(mime.contains("x-scheme-handler/https=firefox-esr.desktop"));
+    assert_eq!(i.desktop.default_browser, "firefox");
+
+    // Removing the default browser falls back to Chromium.
+    let c = cx(&st, &i, &text);
+    let (rx, ry) = at(&win, &c, Target::RemoveBrowser(1));
+    win.button(rx, ry, true, W, H, &c);
+    assert_eq!(win.take_browser_action(), Some(BrowserAction::Remove("firefox".into())));
+    i.desktop.mark_browser_installed("firefox", false).unwrap();
+    assert_eq!(i.desktop.default_browser, "chromium");
 }

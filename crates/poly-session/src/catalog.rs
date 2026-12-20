@@ -109,6 +109,118 @@ pub const DESKTOP_DEFINITIONS: &[DesktopDefinition] = &[
     },
 ];
 
+/// Alias emphasizing that each desktop definition is a pinned package set.
+pub type DesktopPackageSet = DesktopDefinition;
+
+/// Canonical IDs of the built-in browser choices.
+pub const CHROMIUM_BROWSER_ID: &str = "chromium";
+pub const FIREFOX_BROWSER_ID: &str = "firefox";
+pub const CHROME_BROWSER_ID: &str = "chrome";
+
+/// Declarative definition of a chooseable default browser package set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BrowserPackageSet {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub description: &'static str,
+    /// XDG desktop file ID written to `/etc/xdg/mimeapps.list`.
+    pub desktop_entry: &'static str,
+    pub download_mb: u32,
+    pub installed_mb: u32,
+    pub preinstalled: bool,
+    pub removable: bool,
+    pub requires_network: bool,
+    /// Optional third-party apt repository URL (e.g. Google Chrome).
+    pub apt_source: Option<&'static str>,
+    pub packages: &'static [PinnedPackage],
+}
+
+/// Pinned Firefox ESR package (Debian 13 trixie).
+const FIREFOX_PACKAGES: &[PinnedPackage] = &[PinnedPackage { name: "firefox-esr", version: "128.*" }];
+
+/// Pinned Google Chrome package (Google Debian repo).
+const CHROME_PACKAGES: &[PinnedPackage] = &[PinnedPackage { name: "google-chrome-stable", version: "131.*" }];
+
+/// All declarative browser package sets in canonical display order (Chromium default first).
+pub const BROWSER_DEFINITIONS: &[BrowserPackageSet] = &[
+    BrowserPackageSet {
+        id: CHROMIUM_BROWSER_ID,
+        display_name: "Chromium",
+        description: "Preinstalled default, ready offline.",
+        desktop_entry: "chromium.desktop",
+        download_mb: 0,
+        installed_mb: 0,
+        preinstalled: true,
+        removable: false,
+        requires_network: false,
+        apt_source: None,
+        packages: &[],
+    },
+    BrowserPackageSet {
+        id: FIREFOX_BROWSER_ID,
+        display_name: "Firefox",
+        description: "Firefox ESR from Debian packages (~110 MB download).",
+        desktop_entry: "firefox-esr.desktop",
+        download_mb: 110,
+        installed_mb: 420,
+        preinstalled: false,
+        removable: true,
+        requires_network: true,
+        apt_source: None,
+        packages: FIREFOX_PACKAGES,
+    },
+    BrowserPackageSet {
+        id: CHROME_BROWSER_ID,
+        display_name: "Google Chrome",
+        description: "Installed on request from Google (~153 MB download).",
+        desktop_entry: "google-chrome.desktop",
+        download_mb: 153,
+        installed_mb: 380,
+        preinstalled: false,
+        removable: true,
+        requires_network: true,
+        apt_source: Some("https://dl.google.com/linux/chrome/deb/"),
+        packages: CHROME_PACKAGES,
+    },
+];
+
+/// Return all declarative browser package sets.
+pub fn browser_definitions() -> &'static [BrowserPackageSet] {
+    BROWSER_DEFINITIONS
+}
+
+/// Look up a browser package set by canonical ID.
+pub fn find_browser_definition(id: &str) -> Option<&'static BrowserPackageSet> {
+    BROWSER_DEFINITIONS.iter().find(|b| b.id == id)
+}
+
+/// Installed state of a browser package set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserState {
+    Preinstalled,
+    Installed,
+    NotInstalled,
+}
+
+impl BrowserState {
+    pub const fn is_usable(self) -> bool {
+        matches!(self, BrowserState::Preinstalled | BrowserState::Installed)
+    }
+}
+
+/// Where packages in a [`PackagePlan`] will be sourced from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PackageSource {
+    /// Built into the base OS image (zero downloads).
+    BuiltIn,
+    /// Every required package is present in the offline install medium cache.
+    OfflineCache { cached_packages: Vec<String> },
+    /// Every required package must be downloaded over the network.
+    Network,
+    /// Some packages are cached offline and the rest must be downloaded.
+    Mixed { cached: Vec<String>, download: Vec<String> },
+}
+
 /// Return all declarative desktop definitions.
 pub fn desktop_definitions() -> &'static [DesktopDefinition] {
     DESKTOP_DEFINITIONS
@@ -237,7 +349,7 @@ pub enum PackagePlanKind {
     Remove,
 }
 
-/// Actionable `apt-get` plan for installing or removing a desktop side by side.
+/// Actionable `apt-get` plan for installing or removing a desktop or browser package set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackagePlan {
     pub desktop_id: &'static str,
@@ -248,44 +360,88 @@ pub struct PackagePlan {
     pub download_mb: u32,
     pub disk_delta_mb: i32,
     pub fallback_session_id: Option<&'static str>,
+    pub source: PackageSource,
+    pub offline_ready: bool,
 }
 
-/// Errors returned when planning desktop installation or removal.
+/// Errors returned when planning desktop or browser installation or removal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CatalogError {
     UnknownDesktop,
+    UnknownBrowser,
     CannotRemoveBuiltIn,
     AlreadyInstalled,
     NotInstalled,
 }
 
+/// Compute package source resolution against an offline install-medium package list.
+fn resolve_source(packages: &[PinnedPackage], offline_cache: &[&str]) -> (PackageSource, bool) {
+    if packages.is_empty() {
+        return (PackageSource::BuiltIn, true);
+    }
+    let mut cached = Vec::new();
+    let mut download = Vec::new();
+    for pkg in packages {
+        let pinned = alloc::format!("{}={}", pkg.name, pkg.version);
+        if offline_cache.iter().any(|&c| c == pkg.name || c == pinned) {
+            cached.push(pkg.name.to_string());
+        } else {
+            download.push(pkg.name.to_string());
+        }
+    }
+    if download.is_empty() {
+        (PackageSource::OfflineCache { cached_packages: cached }, true)
+    } else if cached.is_empty() {
+        (PackageSource::Network, false)
+    } else {
+        (PackageSource::Mixed { cached, download }, false)
+    }
+}
+
 /// Generate a side-by-side install plan for `desktop_id`.
 pub fn plan_install(desktop_id: &str, current_state: DesktopState) -> Result<PackagePlan, CatalogError> {
+    plan_install_with_media(desktop_id, current_state, &[])
+}
+
+/// Generate a side-by-side install plan for `desktop_id`, checking `offline_cache`
+/// for pinned Debian packages available on the install medium.
+pub fn plan_install_with_media(
+    desktop_id: &str,
+    current_state: DesktopState,
+    offline_cache: &[&str],
+) -> Result<PackagePlan, CatalogError> {
     let def = find_definition(desktop_id).ok_or(CatalogError::UnknownDesktop)?;
     if current_state.is_usable() {
         return Err(CatalogError::AlreadyInstalled);
     }
     let packages: Vec<String> = def.packages.iter().map(|p| p.name.to_string()).collect();
+    let (source, offline_ready) = resolve_source(def.packages, offline_cache);
     let mut apt_args = vec![
         String::from("apt-get"),
         String::from("install"),
         String::from("--no-install-recommends"),
         String::from("-y"),
     ];
+    if offline_ready && !packages.is_empty() {
+        apt_args.push(String::from("--no-download"));
+    }
     apt_args.extend(packages.iter().cloned());
+    let download_mb = if offline_ready { 0 } else { def.download_mb };
     Ok(PackagePlan {
         desktop_id: def.id,
         kind: PackagePlanKind::Install,
         packages,
         apt_args,
         post_remove_autoremove: false,
-        download_mb: def.download_mb,
+        download_mb,
         disk_delta_mb: def.installed_mb as i32,
         fallback_session_id: None,
+        source,
+        offline_ready,
     })
 }
 
-/// Generate a side-by-side removal plan for `desktop_id` (plus `autoremove`).
+/// Generate a side-by-side removal plan for `desktop_id` (`apt-get remove --auto-remove -y`).
 pub fn plan_remove(desktop_id: &str, current_state: DesktopState) -> Result<PackagePlan, CatalogError> {
     let def = find_definition(desktop_id).ok_or(CatalogError::UnknownDesktop)?;
     if !def.removable {
@@ -295,7 +451,8 @@ pub fn plan_remove(desktop_id: &str, current_state: DesktopState) -> Result<Pack
         return Err(CatalogError::NotInstalled);
     }
     let packages: Vec<String> = def.packages.iter().map(|p| p.name.to_string()).collect();
-    let mut apt_args = vec![String::from("apt-get"), String::from("remove"), String::from("-y")];
+    let mut apt_args =
+        vec![String::from("apt-get"), String::from("remove"), String::from("--auto-remove"), String::from("-y")];
     apt_args.extend(packages.iter().cloned());
     Ok(PackagePlan {
         desktop_id: def.id,
@@ -306,7 +463,86 @@ pub fn plan_remove(desktop_id: &str, current_state: DesktopState) -> Result<Pack
         download_mb: 0,
         disk_delta_mb: -(def.installed_mb as i32),
         fallback_session_id: Some(POLY_SESSION_ID),
+        source: PackageSource::BuiltIn,
+        offline_ready: true,
     })
+}
+
+/// Generate an install plan for a browser package set, checking `offline_cache`.
+pub fn plan_browser_install(
+    browser_id: &str,
+    current_state: BrowserState,
+    offline_cache: &[&str],
+) -> Result<PackagePlan, CatalogError> {
+    let def = find_browser_definition(browser_id).ok_or(CatalogError::UnknownBrowser)?;
+    if current_state.is_usable() {
+        return Err(CatalogError::AlreadyInstalled);
+    }
+    let packages: Vec<String> = def.packages.iter().map(|p| p.name.to_string()).collect();
+    let (source, offline_ready) = resolve_source(def.packages, offline_cache);
+    let mut apt_args = vec![
+        String::from("apt-get"),
+        String::from("install"),
+        String::from("--no-install-recommends"),
+        String::from("-y"),
+    ];
+    if offline_ready && !packages.is_empty() {
+        apt_args.push(String::from("--no-download"));
+    }
+    apt_args.extend(packages.iter().cloned());
+    let download_mb = if offline_ready { 0 } else { def.download_mb };
+    Ok(PackagePlan {
+        desktop_id: def.id,
+        kind: PackagePlanKind::Install,
+        packages,
+        apt_args,
+        post_remove_autoremove: false,
+        download_mb,
+        disk_delta_mb: def.installed_mb as i32,
+        fallback_session_id: None,
+        source,
+        offline_ready,
+    })
+}
+
+/// Generate a removal plan for a browser package set (Chromium is protected as built-in).
+pub fn plan_browser_remove(browser_id: &str, current_state: BrowserState) -> Result<PackagePlan, CatalogError> {
+    let def = find_browser_definition(browser_id).ok_or(CatalogError::UnknownBrowser)?;
+    if !def.removable {
+        return Err(CatalogError::CannotRemoveBuiltIn);
+    }
+    if current_state == BrowserState::NotInstalled {
+        return Err(CatalogError::NotInstalled);
+    }
+    let packages: Vec<String> = def.packages.iter().map(|p| p.name.to_string()).collect();
+    let mut apt_args =
+        vec![String::from("apt-get"), String::from("remove"), String::from("--auto-remove"), String::from("-y")];
+    apt_args.extend(packages.iter().cloned());
+    Ok(PackagePlan {
+        desktop_id: def.id,
+        kind: PackagePlanKind::Remove,
+        packages,
+        apt_args,
+        post_remove_autoremove: true,
+        download_mb: 0,
+        disk_delta_mb: -(def.installed_mb as i32),
+        fallback_session_id: Some(CHROMIUM_BROWSER_ID),
+        source: PackageSource::BuiltIn,
+        offline_ready: true,
+    })
+}
+
+/// Generate `/etc/xdg/mimeapps.list` assigning `browser_id` as the default web browser.
+pub fn generate_mimeapps_list(browser_id: &str) -> Result<String, CatalogError> {
+    let def = find_browser_definition(browser_id).ok_or(CatalogError::UnknownBrowser)?;
+    let entry = def.desktop_entry;
+    Ok(alloc::format!(
+        "[Default Applications]\n\
+         x-scheme-handler/http={entry}\n\
+         x-scheme-handler/https={entry}\n\
+         text/html={entry}\n\
+         application/xhtml+xml={entry}\n"
+    ))
 }
 
 /// If a removed desktop was the user's last session or the system default,
@@ -404,5 +640,49 @@ mod tests {
         assert!(reg.get("poly").unwrap().available);
         assert!(reg.get("gnome").unwrap().available);
         assert!(!reg.get("plasma").unwrap().available);
+    }
+
+    #[test]
+    fn browser_package_sets_and_offline_media_cache_plans() {
+        assert_eq!(browser_definitions().len(), 3);
+        assert!(find_browser_definition("chromium").unwrap().preinstalled);
+        assert_eq!(
+            plan_browser_install("chromium", BrowserState::Preinstalled, &[]),
+            Err(CatalogError::AlreadyInstalled)
+        );
+        assert_eq!(plan_browser_remove("chromium", BrowserState::Preinstalled), Err(CatalogError::CannotRemoveBuiltIn));
+        assert_eq!(plan_browser_install("unknown", BrowserState::NotInstalled, &[]), Err(CatalogError::UnknownBrowser));
+
+        let ff_net = plan_browser_install("firefox", BrowserState::NotInstalled, &[]).unwrap();
+        assert_eq!(ff_net.source, PackageSource::Network);
+        assert!(!ff_net.offline_ready);
+        assert_eq!(ff_net.download_mb, 110);
+        assert!(ff_net.apt_args.contains(&String::from("--no-install-recommends")));
+
+        let ff_offline = plan_browser_install("firefox", BrowserState::NotInstalled, &["firefox-esr"]).unwrap();
+        assert!(ff_offline.offline_ready);
+        assert_eq!(ff_offline.download_mb, 0);
+        assert!(ff_offline.apt_args.contains(&String::from("--no-download")));
+
+        let chrome_rm = plan_browser_remove("chrome", BrowserState::Installed).unwrap();
+        assert!(chrome_rm.apt_args.contains(&String::from("--auto-remove")));
+        assert_eq!(chrome_rm.fallback_session_id, Some("chromium"));
+
+        let mime = generate_mimeapps_list("firefox").unwrap();
+        assert!(mime.contains("x-scheme-handler/http=firefox-esr.desktop\n"));
+        assert!(mime.contains("x-scheme-handler/https=firefox-esr.desktop\n"));
+
+        // Mixed offline cache for GNOME desktop.
+        let gnome_mixed =
+            plan_install_with_media("gnome", DesktopState::NotInstalled, &["gnome-shell", "mutter"]).unwrap();
+        assert!(!gnome_mixed.offline_ready);
+        assert!(matches!(gnome_mixed.source, PackageSource::Mixed { .. }));
+
+        // Full offline cache for GNOME desktop.
+        let all_gnome: Vec<&str> = find_definition("gnome").unwrap().packages.iter().map(|p| p.name).collect();
+        let gnome_offline = plan_install_with_media("gnome", DesktopState::NotInstalled, &all_gnome).unwrap();
+        assert!(gnome_offline.offline_ready);
+        assert_eq!(gnome_offline.download_mb, 0);
+        assert!(gnome_offline.apt_args.contains(&String::from("--no-download")));
     }
 }
