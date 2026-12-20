@@ -114,11 +114,11 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::ops::BitOr;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// Size of a page. Every region starts and ends on a page boundary.
 pub const PAGE_SIZE: u64 = 4096;
@@ -759,12 +759,55 @@ pub enum FaultAction<F> {
     UserFault { page: u64, uffd: u32 },
 }
 
+/// Last-matched VMA index hint for O(1) lookup/fault locality without breaking `Sync`.
+#[derive(Default)]
+struct MruHint(AtomicUsize);
+
+impl MruHint {
+    #[inline]
+    fn new(v: usize) -> Self {
+        Self(AtomicUsize::new(v))
+    }
+
+    #[inline]
+    fn load(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn store(&self, v: usize) {
+        self.0.store(v, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut usize {
+        self.0.get_mut()
+    }
+}
+
+impl Clone for MruHint {
+    fn clone(&self) -> Self {
+        Self::new(self.load())
+    }
+}
+
+impl fmt::Debug for MruHint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("MruHint").field(&self.load()).finish()
+    }
+}
+
 /// The regions of one address space. See the crate docs.
 #[derive(Clone, Debug)]
 pub struct VmMap<F> {
     layout: Layout,
-    /// Regions keyed by their start address.
-    vmas: BTreeMap<u64, Vma<F>>,
+    /// Sorted start addresses parallel to [`vmas`](Self::vmas), packed tightly
+    /// so binary search stays in L1 cache even with thousands of mappings.
+    starts: Vec<u64>,
+    /// Regions sorted by their start address (`vmas[i].start == starts[i]`).
+    vmas: Vec<Vma<F>>,
+    /// Index of the most recently hit VMA for O(1) fault/lookup locality.
+    last_idx: MruHint,
     brk: Option<BrkState>,
     /// mlockall(2) `MCL_FUTURE`: new regions start locked; the value says
     /// whether only on fault (`MCL_ONFAULT`), i.e. whether the kernel
@@ -805,7 +848,14 @@ impl<F: Clone + PartialEq> VmMap<F> {
     /// page-aligned and ordered.
     pub fn new(layout: Layout) -> Result<VmMap<F>, Error> {
         layout.check()?;
-        Ok(VmMap { layout, vmas: BTreeMap::new(), brk: None, lock_future: None })
+        Ok(VmMap {
+            layout,
+            starts: Vec::new(),
+            vmas: Vec::new(),
+            last_idx: MruHint::new(0),
+            brk: None,
+            lock_future: None,
+        })
     }
 
     pub fn layout(&self) -> &Layout {
@@ -819,12 +869,52 @@ impl<F: Clone + PartialEq> VmMap<F> {
 
     /// All regions in address order.
     pub fn regions(&self) -> impl Iterator<Item = &Vma<F>> {
-        self.vmas.values()
+        self.vmas.iter()
+    }
+
+    /// Branchless lower-bound search on the L1-packed `starts` array: returns
+    /// the index of the region containing `addr`, if any.
+    #[inline]
+    pub(crate) fn find_idx_uncached(&self, addr: u64) -> Option<usize> {
+        let starts = self.starts.as_slice();
+        let mut len = starts.len();
+        if len == 0 || starts[0] > addr {
+            return None;
+        }
+        let mut base = 0usize;
+        while len > 1 {
+            let half = len >> 1;
+            let mid = base + half;
+            // SAFETY: `base + half < starts.len()` because `base + len <= starts.len()` and `half < len`.
+            let s = unsafe { *starts.get_unchecked(mid) };
+            // Pure bitmask update guarantees branchless codegen (zero branch mispredictions).
+            let take = 0usize.wrapping_sub(usize::from(s <= addr));
+            base += half & take;
+            len -= half;
+        }
+        // SAFETY: `base < starts.len() == self.vmas.len()`.
+        let v = unsafe { self.vmas.get_unchecked(base) };
+        (addr < v.end).then_some(base)
+    }
+
+    /// Index of the region containing `addr`, checking the MRU hint first.
+    #[inline]
+    pub(crate) fn find_idx(&self, addr: u64) -> Option<usize> {
+        let hint = self.last_idx.load();
+        if let Some(v) = self.vmas.get(hint)
+            && v.contains(addr)
+        {
+            return Some(hint);
+        }
+        let idx = self.find_idx_uncached(addr)?;
+        self.last_idx.store(idx);
+        Some(idx)
     }
 
     /// The region containing `addr`.
+    #[inline]
     pub fn find(&self, addr: u64) -> Option<&Vma<F>> {
-        self.vmas.range(..=addr).next_back().map(|(_, v)| v).filter(|v| v.contains(addr))
+        self.find_idx(addr).map(|idx| &self.vmas[idx])
     }
 
     /// Give file-backed regions another handle: each region whose handle
@@ -833,7 +923,7 @@ impl<F: Clone + PartialEq> VmMap<F> {
     /// forked copy of a map uses it for handles that must not be shared
     /// with the parent (a System V attachment is each process's own).
     pub fn replace_files(&mut self, mut f: impl FnMut(&F) -> Option<F>) {
-        for v in self.vmas.values_mut() {
+        for v in &mut self.vmas {
             if let Backing::File { file, .. } = &mut v.backing
                 && let Some(new) = f(file)
             {
@@ -842,10 +932,25 @@ impl<F: Clone + PartialEq> VmMap<F> {
         }
     }
 
+    /// Contiguous slice range `lo..hi` of regions overlapping `[start, end)`.
+    #[inline]
+    pub(crate) fn overlap_bounds(&self, start: u64, end: u64) -> core::ops::Range<usize> {
+        if start >= end || self.vmas.is_empty() {
+            return 0..0;
+        }
+        let first_ge = self.starts.partition_point(|&s| s < start);
+        let lo = if first_ge > 0 && self.vmas[first_ge - 1].end > start { first_ge - 1 } else { first_ge };
+        let mut hi = first_ge;
+        while hi < self.starts.len() && self.starts[hi] < end {
+            hi += 1;
+        }
+        lo..hi
+    }
+
     /// The regions overlapping `[start, end)`, in address order.
     pub fn regions_in(&self, start: u64, end: u64) -> impl Iterator<Item = &Vma<F>> {
-        let first = self.vmas.range(..start).next_back().map(|(_, v)| v).filter(|v| v.end > start && start < end);
-        first.into_iter().chain(self.vmas.range(start..end.max(start)).map(|(_, v)| v))
+        let range = self.overlap_bounds(start, end);
+        self.vmas[range].iter()
     }
 }
 
