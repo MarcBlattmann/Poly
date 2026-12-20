@@ -190,6 +190,8 @@ enum E {
     ClearRefs,
     /// `/proc/<pid>/net`: the files of the process's network namespace.
     NetDir,
+    /// `/proc/<pid>/cgroup`: the unified cgroup v2 path (`0::<path>\n`).
+    Cgroup,
 }
 
 /// The files of `/proc/<pid>/net`, in listing order.
@@ -295,6 +297,7 @@ const PID_ENTRIES: &[(&[u8], E, u16)] = &[
     (b"oom_score", E::OomScore, 0o444),
     (b"clear_refs", E::ClearRefs, 0o200),
     (b"net", E::NetDir, 0o555),
+    (b"cgroup", E::Cgroup, 0o444),
 ];
 
 /// The files of `/proc/<pid>/task/<tid>`, in listing order.
@@ -685,6 +688,7 @@ impl ProcFs {
                     // adjustment added. Poly does not kill for memory: only
                     // the adjustment counts.
                     E::OomScore => format::line(&decimal(src.oom_score_adj(p).clamp(0, 1000) as u64)),
+                    E::Cgroup => format::cgroup(&src.cgroup(p)),
                     // Write-only (proc_pid_clear_refs(5)).
                     E::ClearRefs => return Err(Errno::EINVAL),
                     E::Exe | E::Cwd | E::Root | E::FdDir | E::FdinfoDir | E::NsDir | E::TaskDir | E::NetDir => {

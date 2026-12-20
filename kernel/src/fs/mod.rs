@@ -36,6 +36,7 @@
 //! blocks never stalls the process's other descriptors.
 
 pub mod cache;
+pub mod cgroup;
 pub mod devices;
 pub mod disk;
 mod disk_tests;

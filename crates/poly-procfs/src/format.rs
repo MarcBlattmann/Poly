@@ -613,6 +613,14 @@ pub fn line(text: &[u8]) -> Vec<u8> {
     v
 }
 
+/// `/proc/<pid>/cgroup` for the unified cgroup v2 hierarchy (`0::<path>\n`).
+pub fn cgroup(path: &str) -> Vec<u8> {
+    let p = if path.is_empty() { "/" } else { path };
+    let mut o = Out::default();
+    let _ = writeln!(o, "0::{p}");
+    o.0
+}
+
 /// A UUID in its text form, `6fd5a44b-35f4-4ad4-a9b9-6b9be13e1fe9`
 /// (random(4)), from 16 random bytes made a version 4 (random) UUID of
 /// the RFC 4122 variant (RFC 4122 section 4.4: the version in the top

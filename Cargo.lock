@@ -173,6 +173,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "poly-cgroup"
+version = "0.0.1"
+dependencies = [
+ "poly-vfs",
+]
+
+[[package]]
 name = "poly-cmd"
 version = "0.0.1"
 
@@ -722,6 +729,13 @@ dependencies = [
 [[package]]
 name = "poly-seh"
 version = "0.0.1"
+
+[[package]]
+name = "poly-session"
+version = "0.0.1"
+dependencies = [
+ "poly-dbus",
+]
 
 [[package]]
 name = "poly-shell"

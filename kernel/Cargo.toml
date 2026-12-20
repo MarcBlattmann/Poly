@@ -23,6 +23,7 @@ poly-backtrace = { path = "../crates/poly-backtrace" }
 poly-binfmt = { path = "../crates/poly-binfmt" }
 poly-block = { path = "../crates/poly-block" }
 poly-bochs-vbe = { path = "../crates/poly-bochs-vbe" }
+poly-cgroup = { path = "../crates/poly-cgroup" }
 poly-elf = { path = "../crates/poly-elf" }
 poly-squashfs = { path = "../crates/poly-squashfs" }
 poly-ext2 = { path = "../crates/poly-ext2" }

@@ -598,6 +598,13 @@ pub trait ProcSource: Send + Sync {
         let _ = (pid, value);
         Err(Errno::EROFS)
     }
+
+    /// `/proc/<pid>/cgroup`: the unified cgroup v2 path of process `pid`
+    /// (e.g. `"/"` or `"/user.slice/session-1.scope"`).
+    fn cgroup(&self, pid: u32) -> String {
+        let _ = pid;
+        String::from("/")
+    }
 }
 
 /// The names `/proc/sys/kernel` lets a write set.

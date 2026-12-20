@@ -29,6 +29,7 @@ pub const FILE_SYSTEM_TYPES: &[(&str, bool)] = &[
     ("squashfs", false),
     ("overlay", false),
     ("fuse", true),
+    ("cgroup2", true),
 ];
 
 /// sysfs(option, ...): option 1, the index of the type named by the
