@@ -28,11 +28,13 @@ const PKCS_SIGNED_DATA: u16 = 2;
 const SECURITY_DIRECTORY: usize = 4;
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
+    let end = at.checked_add(2)?;
+    Some(u16::from_le_bytes(b.get(at..end)?.try_into().ok()?))
 }
 
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+    let end = at.checked_add(4)?;
+    Some(u32::from_le_bytes(b.get(at..end)?.try_into().ok()?))
 }
 
 /// The certificate table of a PE image whose first bytes are `headers`: `(file offset, size)`,
@@ -42,21 +44,23 @@ pub fn certificate_table(headers: &[u8]) -> Option<(u64, u32)> {
         return None;
     }
     let pe = u32_at(headers, 0x3C)? as usize;
-    if headers.get(pe..pe + 4)? != b"PE\0\0" {
+    if headers.get(pe..pe.checked_add(4)?)? != b"PE\0\0" {
         return None;
     }
-    let optional = pe + 24;
-    let directories = match u16_at(headers, optional)? {
-        0x10B => optional + 96,
-        0x20B => optional + 112,
+    let optional = pe.checked_add(24)?;
+    let magic = u16_at(headers, optional)?;
+    let (dir_off, count_off) = match magic {
+        0x10B => (96usize, 92usize),
+        0x20B => (112usize, 108usize),
         _ => return None,
     };
-    let count = u32_at(headers, optional + if u16_at(headers, optional)? == 0x10B { 92 } else { 108 })? as usize;
+    let directories = optional.checked_add(dir_off)?;
+    let count = u32_at(headers, optional.checked_add(count_off)?)? as usize;
     if count <= SECURITY_DIRECTORY {
         return None;
     }
-    let at = directories + 8 * SECURITY_DIRECTORY;
-    let (offset, size) = (u32_at(headers, at)?, u32_at(headers, at + 4)?);
+    let at = directories.checked_add(8 * SECURITY_DIRECTORY)?;
+    let (offset, size) = (u32_at(headers, at)?, u32_at(headers, at.checked_add(4)?)?);
     (offset != 0 && size >= 8).then_some((u64::from(offset), size))
 }
 
@@ -69,17 +73,21 @@ pub const MAX_TABLE: u32 = 1 << 20;
 pub type ReadAt<'a> = &'a mut dyn FnMut(u64, &mut [u8]) -> usize;
 
 fn read_upto(read: ReadAt<'_>, at: u64, len: usize) -> Vec<u8> {
-    let mut buf = alloc::vec![0u8; len];
-    let mut got = 0;
+    const CHUNK: usize = 16 * 1024;
+    let mut out = Vec::new();
+    let mut chunk = alloc::vec![0u8; len.min(CHUNK)];
+    let mut got = 0usize;
     while got < len {
-        let n = read(at + got as u64, &mut buf[got..]);
+        let Some(pos) = at.checked_add(got as u64) else { break };
+        let want = (len - got).min(chunk.len());
+        let n = read(pos, &mut chunk[..want]).min(want);
         if n == 0 {
             break;
         }
+        out.extend_from_slice(&chunk[..n]);
         got += n;
     }
-    buf.truncate(got);
-    buf
+    out
 }
 
 /// The publisher of the PE file `read` reads: its headers, then its certificate table, then the
@@ -106,10 +114,10 @@ pub fn publisher_label(name: &str) -> String {
 /// The publisher named by the first `PKCS_SIGNED_DATA` entry of a certificate table.
 pub fn publisher(table: &[u8]) -> Option<String> {
     let mut at = 0usize;
-    while at + 8 <= table.len() {
+    while table.len().saturating_sub(at) >= 8 {
         let len = u32_at(table, at)? as usize;
-        let kind = u16_at(table, at + 6)?;
-        if len < 8 || at + len > table.len() {
+        let kind = u16_at(table, at.checked_add(6)?)?;
+        if len < 8 || len > table.len() - at {
             return None;
         }
         if kind == PKCS_SIGNED_DATA
@@ -117,7 +125,8 @@ pub fn publisher(table: &[u8]) -> Option<String> {
         {
             return Some(name);
         }
-        at += (len + 7) & !7;
+        let step = len.checked_next_multiple_of(8)?;
+        at = at.checked_add(step)?;
     }
     None
 }

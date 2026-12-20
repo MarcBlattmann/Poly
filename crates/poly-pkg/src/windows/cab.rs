@@ -175,7 +175,11 @@ impl<'a> Cabinet<'a> {
         }
 
         let folder_stride = 8usize.checked_add(cb_cffolder).ok_or(Error::Corrupt)?;
-        let mut folders = Vec::with_capacity(c_folders);
+        let max_folders = data.len().saturating_sub(pos) / folder_stride;
+        if c_folders > max_folders {
+            return Err(Error::Truncated);
+        }
+        let mut folders = Vec::with_capacity(c_folders.min(1024));
         for _ in 0..c_folders {
             let end = pos.checked_add(folder_stride).ok_or(Error::Corrupt)?;
             if end > data.len() {
@@ -189,7 +193,11 @@ impl<'a> Cabinet<'a> {
         }
 
         let mut file_pos = coff_files;
-        let mut files = Vec::with_capacity(c_files);
+        let max_files = data.len().saturating_sub(file_pos) / 17;
+        if c_files > max_files {
+            return Err(Error::Truncated);
+        }
+        let mut files = Vec::with_capacity(c_files.min(1024));
         for _ in 0..c_files {
             if file_pos.checked_add(16).is_none_or(|e| e > data.len()) {
                 return Err(Error::Truncated);
@@ -290,6 +298,8 @@ impl<'a> Cabinet<'a> {
         W: FnMut(&str) -> bool,
         F: FnMut(&str, Vec<u8>) -> Result<(), Error>,
     {
+        const MAX_TOTAL_EXTRACTED: usize = 256 << 20;
+        let mut total_extracted = 0usize;
         for folder_idx in 0..self.folders.len() {
             let matching: Vec<&CabFile> =
                 self.files.iter().filter(|f| usize::from(f.folder_index) == folder_idx && want(&f.name)).collect();
@@ -299,7 +309,12 @@ impl<'a> Cabinet<'a> {
             let buf = self.decompress_folder(folder_idx)?;
             for file in matching {
                 let start = file.folder_offset as usize;
-                let end = start.checked_add(file.size as usize).ok_or(Error::Corrupt)?;
+                let size = file.size as usize;
+                let end = start.checked_add(size).ok_or(Error::Corrupt)?;
+                total_extracted = total_extracted.saturating_add(size);
+                if total_extracted > MAX_TOTAL_EXTRACTED {
+                    return Err(Error::TooLarge);
+                }
                 let slice = buf.get(start..end).ok_or(Error::Truncated)?;
                 on_file(&file.name, slice.to_vec())?;
             }

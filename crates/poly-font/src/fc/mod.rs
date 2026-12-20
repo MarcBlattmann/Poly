@@ -173,7 +173,10 @@ fn score(p: &Pattern, f: &Pattern) -> [f64; 7] {
         fams.iter().position(|pf| f.strings("family").any(|ff| family_eq(pf, ff))).unwrap_or(fams.len()) as f64
     };
     let dist = |name: &str, font_default: f64| match p.get_f64(name) {
-        Some(want) => (want - f.get_f64(name).unwrap_or(font_default)).abs(),
+        Some(want) => {
+            let d = (want - f.get_f64(name).unwrap_or(font_default)).abs();
+            if d.is_finite() { d } else { f64::MAX }
+        }
         None => 0.0,
     };
     let pixelsize = if f.get_bool("scalable") == Some(true) { 0.0 } else { dist("pixelsize", 0.0) };
@@ -188,9 +191,9 @@ fn score(p: &Pattern, f: &Pattern) -> [f64; 7] {
 
 fn compare(a: &[f64; 7], b: &[f64; 7]) -> Ordering {
     for (x, y) in a.iter().zip(b) {
-        match x.partial_cmp(y) {
-            Some(Ordering::Equal) | None => {}
-            Some(o) => return o,
+        let ord = x.total_cmp(y);
+        if ord != Ordering::Equal {
+            return ord;
         }
     }
     Ordering::Equal

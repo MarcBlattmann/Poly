@@ -156,7 +156,11 @@ impl Journal {
         }
         let bs = ctx.geo.bs;
         let len = i.size / bs as u64;
+        if len == 0 || len > ctx.geo.blocks.min(u32::MAX as u64) {
+            return Err(bad);
+        }
         let mut map: Vec<(u64, u64, u64)> = Vec::new();
+        let mut seen: BTreeSet<u64> = BTreeSet::new();
         let mut l = 0;
         while l < len {
             let (p, n) = if i.flags & FL_EXTENTS != 0 {
@@ -167,9 +171,22 @@ impl Journal {
             } else {
                 (ctx.bmap(&i, l).map_err(|_| bad)?.ok_or(bad)?, 1)
             };
+            if n == 0 || !ctx.block_ok(p) || p.checked_add(n).is_none_or(|e| e > ctx.geo.blocks) {
+                return Err(bad);
+            }
+            for blk in p..p + n {
+                if !seen.insert(blk) {
+                    return Err(bad);
+                }
+            }
             match map.last_mut() {
                 Some(last) if last.0 + last.2 == l && last.1 + last.2 == p => last.2 += n,
-                _ => map.push((l, p, n)),
+                _ => {
+                    if map.len() >= 65_536 {
+                        return Err(bad);
+                    }
+                    map.push((l, p, n));
+                }
             }
             l += n;
         }
@@ -183,7 +200,11 @@ impl Journal {
             return Err(MountError::Corrupt("journal superblock"));
         }
         let (maxlen, first) = (be32(&sb, jsb::MAXLEN), be32(&sb, jsb::FIRST));
-        if be32(&sb, jsb::BLOCKSIZE) as usize != bs || maxlen as u64 > len || first == 0 || first + 64 > maxlen {
+        if be32(&sb, jsb::BLOCKSIZE) as usize != bs
+            || maxlen as u64 > len
+            || first == 0
+            || first.checked_add(64).is_none_or(|min_max| min_max > maxlen)
+        {
             return Err(MountError::Corrupt("journal superblock"));
         }
         let (incompat, compat) =

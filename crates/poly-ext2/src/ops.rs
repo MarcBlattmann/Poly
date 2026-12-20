@@ -471,7 +471,10 @@ impl<D: BlockIo> Ctx<'_, D> {
             if from <= keep {
                 break;
             }
-            end = from;
+            end = if stepped { self.ext_end(i)?.min(from) } else { from };
+            if end <= keep {
+                break;
+            }
             if self.journal_tight() {
                 if !listed && !self.st.orphans.contains(&ino) {
                     self.orphan_add(ino, i);
@@ -793,11 +796,12 @@ impl<D: BlockIo> Ctx<'_, D> {
         let n = buf.len().min((i.size - offset).min(usize::MAX as u64) as usize);
         if i.flags & FL_INLINE_DATA != 0 {
             let data = self.inline_data(&i)?;
-            let end = offset as usize + n;
+            let off = usize::try_from(offset).map_err(|_| self.corrupt())?;
+            let end = off.checked_add(n).ok_or_else(|| self.corrupt())?;
             if end > data.len() {
                 return Err(self.corrupt());
             }
-            buf[..n].copy_from_slice(&data[offset as usize..end]);
+            buf[..n].copy_from_slice(&data[off..end]);
             return Ok(n);
         }
         let bs = self.geo.bs;
@@ -832,7 +836,9 @@ impl<D: BlockIo> Ctx<'_, D> {
         }
         // Access time as relatime does: when older than the last change or
         // a day old.
-        if !self.st.read_only && (i.atime <= i.mtime || i.atime <= i.ctime || i.atime.sec + 86400 <= self.now.sec) {
+        if !self.st.read_only
+            && (i.atime <= i.mtime || i.atime <= i.ctime || i.atime.sec.saturating_add(86400) <= self.now.sec)
+        {
             i.atime = self.now;
             self.write_inode(ino, &i)?;
         }

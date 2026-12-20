@@ -523,16 +523,31 @@ impl<D: BlockIo> Ctx<'_, D> {
         self.drop_run(inode, block, 1, freed);
     }
 
-    /// Frees everything under (and including) node `node`.
-    fn free_subtree(&mut self, inode: &mut Inode, node: &Node, freed: &mut Vec<u64>) -> Result<()> {
+    /// Frees everything under (and including) node `node`, rejecting DAG cycles/duplicates.
+    fn free_subtree(
+        &mut self,
+        inode: &mut Inode,
+        node: &Node,
+        freed: &mut Vec<u64>,
+        visited: &mut alloc::collections::BTreeSet<u64>,
+    ) -> Result<()> {
+        if node.block != 0 && !visited.insert(node.block) {
+            return Err(self.corrupt());
+        }
         if node.depth == 0 {
             for e in &node.ents {
+                if (freed.len() as u64).saturating_add(e.len as u64) > self.geo.blocks {
+                    return Err(self.corrupt());
+                }
                 self.drop_run(inode, e.ptr, e.len as u64, freed);
             }
         } else {
             for e in &node.ents {
+                if visited.contains(&e.ptr) {
+                    return Err(self.corrupt());
+                }
                 match self.load(inode, e.ptr, node.depth - 1) {
-                    Ok(child) => self.free_subtree(inode, &child, freed)?,
+                    Ok(child) => self.free_subtree(inode, &child, freed, visited)?,
                     Err(Errno::EUCLEAN | Errno::EBADMSG) => {}
                     Err(e) => return Err(e),
                 }
@@ -569,10 +584,11 @@ impl<D: BlockIo> Ctx<'_, D> {
             }
             return Ok(changed);
         }
+        let mut visited = alloc::collections::BTreeSet::new();
         while let Some(last) = node.ents.last().copied() {
             let mut child = self.load(inode, last.ptr, node.depth - 1)?;
             if last.lblk as u64 >= keep {
-                self.free_subtree(inode, &child, freed)?;
+                self.free_subtree(inode, &child, freed, &mut visited)?;
                 node.ents.pop();
                 changed = true;
                 continue;

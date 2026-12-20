@@ -442,6 +442,7 @@ impl<D: BlockIo> Ctx<'_, D> {
                 self.ind_set(i, s, 0);
             }
         }
+        let mut visited = alloc::collections::BTreeSet::new();
         for at in first..p as usize {
             let i = self.ind_get(b)?;
             let child = self.ind_entry(i, at);
@@ -449,7 +450,7 @@ impl<D: BlockIo> Ctx<'_, D> {
                 continue;
             }
             if level > 1 {
-                self.free_tree(inode, child, level - 1, freed)?;
+                self.free_tree(inode, child, level - 1, freed, &mut visited)?;
             } else {
                 self.release_one(inode, child, freed);
             }
@@ -463,11 +464,17 @@ impl<D: BlockIo> Ctx<'_, D> {
         Ok(false)
     }
 
-    /// Frees a whole subtree.
-    fn free_tree(&mut self, inode: &mut Inode, b: u64, level: u32, freed: &mut Vec<u64>) -> Result<()> {
-        if !self.block_ok(b) {
-            self.corrupt();
-            return Ok(());
+    /// Frees a whole subtree, rejecting cycles and duplicate indirect blocks.
+    fn free_tree(
+        &mut self,
+        inode: &mut Inode,
+        b: u64,
+        level: u32,
+        freed: &mut Vec<u64>,
+        visited: &mut alloc::collections::BTreeSet<u64>,
+    ) -> Result<()> {
+        if !self.block_ok(b) || !visited.insert(b) || freed.len() as u64 >= self.geo.blocks {
+            return Err(self.corrupt());
         }
         let data = match self.ind.items.iter().find(|it| it.block == b) {
             Some(it) => it.data.clone(),
@@ -479,8 +486,11 @@ impl<D: BlockIo> Ctx<'_, D> {
                 continue;
             }
             if level > 1 {
-                self.free_tree(inode, child, level - 1, freed)?;
+                self.free_tree(inode, child, level - 1, freed, visited)?;
             } else {
+                if freed.len() as u64 >= self.geo.blocks {
+                    return Err(self.corrupt());
+                }
                 self.release_one(inode, child, freed);
             }
         }

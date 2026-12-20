@@ -186,6 +186,8 @@ impl PkgPackage {
             return Err(Error::NotFound("flat .pkg contains no Payload entry"));
         }
 
+        let mut remaining_payload = limits.max_payload_bytes;
+        let mut remaining_entries = limits.max_entries;
         for pl_entry in &payload_entries {
             let component_prefix = pl_entry.path.rfind('/').map(|idx| &pl_entry.path[..idx]).unwrap_or("");
             let install_loc = package_infos
@@ -195,9 +197,16 @@ impl PkgPackage {
                 .unwrap_or("");
             let norm_loc = normalize_install_location(install_loc);
 
-            let raw_payload = xar.extract(pl_entry, limits.max_payload_bytes)?;
-            let cpio_bytes = decode_payload(&raw_payload, limits)?;
-            let mut parsed = parse_cpio(&cpio_bytes, limits)?;
+            let sub_limits = Limits { max_payload_bytes: remaining_payload, max_entries: remaining_entries, ..*limits };
+            let raw_payload = xar.extract(pl_entry, remaining_payload)?;
+            let cpio_bytes = decode_payload(&raw_payload, &sub_limits)?;
+            let mut parsed = parse_cpio(&cpio_bytes, &sub_limits)?;
+            let payload_sum: usize = parsed.iter().map(|i| i.data.len()).sum();
+            if payload_sum > remaining_payload || parsed.len() > remaining_entries {
+                return Err(Error::LimitExceeded("cumulative .pkg payload limit exceeded"));
+            }
+            remaining_payload -= payload_sum;
+            remaining_entries -= parsed.len();
             for item in &mut parsed {
                 if !norm_loc.is_empty() && !is_under_applications(&item.path) {
                     item.path = format!("{norm_loc}/{}", item.path);

@@ -154,7 +154,8 @@ fn pair_subtable(sub: &[u8], left: GlyphId, right: GlyphId) -> Option<i16> {
                 return Some(0);
             }
             let rec = value_size(vf1) + value_size(vf2);
-            let at = 16 + rec * (usize::from(class1) * usize::from(count2) + usize::from(class2));
+            let idx = usize::from(class1).checked_mul(usize::from(count2))?.checked_add(usize::from(class2))?;
+            let at = idx.checked_mul(rec)?.checked_add(16)?;
             x_advance(sub.get(at..)?, vf1)
         }
         _ => None,

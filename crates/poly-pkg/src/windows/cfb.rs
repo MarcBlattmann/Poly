@@ -279,6 +279,7 @@ impl Cfb {
 
         // Collect FAT sector locations from header DIFAT (109 entries) + DIFAT chain.
         let mut fat_sector_ids = Vec::with_capacity(num_fat_sectors.min(1024));
+        let mut fat_seen = BTreeSet::new();
         for i in 0..109 {
             if fat_sector_ids.len() >= num_fat_sectors {
                 break;
@@ -287,7 +288,7 @@ impl Cfb {
             if sid == FREESECT || sid == ENDOFCHAIN {
                 break;
             }
-            if sid >= MAXREGSECT {
+            if sid >= MAXREGSECT || !fat_seen.insert(sid) {
                 return Err(Error::Corrupt);
             }
             fat_sector_ids.push(sid);
@@ -312,7 +313,7 @@ impl Cfb {
                 if sid == FREESECT || sid == ENDOFCHAIN {
                     break;
                 }
-                if sid >= MAXREGSECT {
+                if sid >= MAXREGSECT || !fat_seen.insert(sid) {
                     return Err(Error::Corrupt);
                 }
                 fat_sector_ids.push(sid);
@@ -321,7 +322,7 @@ impl Cfb {
         }
 
         // Build flat FAT.
-        let mut fat = Vec::with_capacity(fat_sector_ids.len().saturating_mul(entries_per_sector));
+        let mut fat = Vec::with_capacity(fat_sector_ids.len().min(1024).saturating_mul(entries_per_sector));
         for sid in fat_sector_ids {
             let sec = read_sector(read, sid, sector_shift)?;
             for chunk in sec.chunks_exact(4) {
@@ -443,7 +444,7 @@ impl Cfb {
         }
         let sec_size = 1usize << self.sector_shift;
         let needed_sectors = len.div_ceil(sec_size);
-        let mut out = Vec::with_capacity(len);
+        let mut out = Vec::with_capacity(len.min(64 * 1024));
         let mut cur = start;
         let mut seen = BTreeSet::new();
         for _ in 0..needed_sectors {
@@ -481,7 +482,7 @@ impl Cfb {
                 self.read_fat_chain(self.mini_stream_start, self.mini_stream_size, read, MAX_MINI_STREAM_BYTES)?;
             let mini_size = 1usize << self.mini_sector_shift;
             let needed = len.div_ceil(mini_size);
-            let mut out = Vec::with_capacity(len);
+            let mut out = Vec::with_capacity(len.min(64 * 1024));
             let mut cur = entry.start_sector;
             let mut seen = BTreeSet::new();
             for _ in 0..needed {

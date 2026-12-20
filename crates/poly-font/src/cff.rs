@@ -192,8 +192,16 @@ pub(crate) fn outline(cff: &[u8], glyph: GlyphId) -> Option<Path> {
     let c = Cff::parse(cff)?;
     let cs = c.charstrings.get(usize::from(glyph.0))?;
     let local = *c.local_subrs.get(c.font_dict(glyph.0)?)?;
-    let mut m =
-        Machine { path: Path::new(), stack: Vec::new(), x: 0.0, y: 0.0, open: false, stems: 0, width_done: false };
+    let mut m = Machine {
+        path: Path::new(),
+        stack: Vec::new(),
+        x: 0.0,
+        y: 0.0,
+        open: false,
+        stems: 0,
+        width_done: false,
+        steps: 0,
+    };
     m.run(cs, &c.global_subrs, &local, 0)?;
     if m.open {
         m.path.close();
@@ -212,11 +220,16 @@ struct Machine {
     /// Whether the optional width operand before the first stack-clearing
     /// operator has been dealt with.
     width_done: bool,
+    /// Executed bytecode steps (guards against exponential subroutine DAGs).
+    steps: usize,
 }
 
 /// The argument stack limit and the subroutine nesting limit (TN #5177).
 const MAX_STACK: usize = 48;
 const MAX_CALL_DEPTH: u32 = 10;
+/// Maximum charstring bytecode steps and path segments per glyph.
+const MAX_STEPS: usize = 65_536;
+const MAX_SEGMENTS: usize = 65_536;
 
 /// What [`Machine::run`] stopped at.
 #[derive(PartialEq)]
@@ -269,6 +282,10 @@ impl Machine {
         }
         let mut r = Reader::new(code);
         while let Some(b0) = r.u8() {
+            if self.steps >= MAX_STEPS || self.path.segments.len() >= MAX_SEGMENTS {
+                return None;
+            }
+            self.steps += 1;
             match b0 {
                 32..=246 => self.push(f32::from(i16::from(b0) - 139))?,
                 247..=250 => self.push(f32::from((i16::from(b0) - 247) * 256 + i16::from(r.u8()?) + 108))?,

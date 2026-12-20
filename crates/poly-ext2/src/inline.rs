@@ -40,7 +40,9 @@ fn system_data(raw: &[u8]) -> Option<&[u8]> {
             if value_inum != 0 {
                 return None;
             }
-            return raw.get(base + value_off..base + value_off + value_size);
+            let val_start = base.checked_add(value_off)?;
+            let val_end = val_start.checked_add(value_size)?;
+            return raw.get(val_start..val_end);
         }
         at += (16 + name_len + 3) & !3;
     }

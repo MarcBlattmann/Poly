@@ -183,15 +183,31 @@ impl<'a> DmgArchive<'a> {
         };
 
         let mut last_err = Error::NotFound("no HFS+ volume found in DMG");
+        let mut remaining_budget = limits.max_payload_bytes;
         for idx in candidates {
             let reader = self.partition_reader(idx)?;
-            let volume_bytes = match reader.read_all(limits.max_payload_bytes) {
+            // Probe sector 2 (byte offset 1024) first so non-HFS+ partitions never allocate 256 MiB.
+            if reader.partition().sector_count < 3 {
+                continue;
+            }
+            let probe = match reader.read_sectors(2, 1, remaining_budget) {
                 Ok(b) => b,
                 Err(e) => {
                     last_err = e;
                     continue;
                 }
             };
+            if probe.get(..2).is_none_or(|sig| sig != HFS_PLUS_SIG && sig != HFSX_SIG) {
+                continue;
+            }
+            let volume_bytes = match reader.read_all(remaining_budget) {
+                Ok(b) => b,
+                Err(e) => {
+                    last_err = e;
+                    continue;
+                }
+            };
+            remaining_budget = remaining_budget.saturating_sub(volume_bytes.len());
             if is_hfs_plus(&volume_bytes) {
                 let entries = read_hfs_plus_entries(&volume_bytes, limits)?;
                 let apps = discover_apps(&entries)?;
@@ -399,8 +415,12 @@ pub fn parse_mish(data: &[u8], limits: &Limits) -> Result<(u64, u64, u64, Vec<Bl
     if run_count > limits.max_entries {
         return Err(Error::LimitExceeded("UDIF mish run count exceeds limit"));
     }
+    let table_bytes = run_count.checked_mul(MISH_RUN_SIZE).ok_or(Error::LimitExceeded("mish run table overflow"))?;
+    if MISH_HEADER_SIZE.checked_add(table_bytes).is_none_or(|end| end > data.len()) {
+        return Err(Error::Truncated("UDIF mish run table truncated"));
+    }
 
-    let mut runs = Vec::with_capacity(run_count);
+    let mut runs = Vec::with_capacity(run_count.min(1024));
     for i in 0..run_count {
         let off = MISH_HEADER_SIZE
             .checked_add(i.checked_mul(MISH_RUN_SIZE).ok_or(Error::LimitExceeded("mish run offset overflow"))?)
@@ -470,12 +490,14 @@ pub fn read_hfs_plus_entries(volume: &[u8], limits: &Limits) -> Result<Vec<Paylo
     }
 
     let mut nodes: BTreeMap<u32, HfsNode> = BTreeMap::new();
-    let mut visited = Vec::new();
+    let mut visited: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
     while node_id != 0 {
-        if visited.contains(&node_id) {
+        if visited.len() >= limits.max_entries {
+            return Err(Error::LimitExceeded("HFS+ catalog B-tree node limit exceeded"));
+        }
+        if !visited.insert(node_id) {
             return Err(Error::CorruptData("cycle detected in HFS+ catalog leaf chain"));
         }
-        visited.push(node_id);
         let node_off =
             (node_id as usize).checked_mul(node_size).ok_or(Error::Truncated("HFS+ node offset overflow"))?;
         let node = catalog_bytes
@@ -510,8 +532,9 @@ pub fn read_hfs_plus_entries(volume: &[u8], limits: &Limits) -> Result<Vec<Paylo
         node_id = next_leaf;
     }
 
-    // Reconstruct paths from root folder CNID = 2.
+    // Reconstruct paths from root folder CNID = 2 with a cumulative payload budget.
     let mut entries = Vec::new();
+    let mut remaining_payload = limits.max_payload_bytes;
     for (&cnid, node) in &nodes {
         if cnid == HFS_ROOT_FOLDER_CNID || node.name.is_empty() {
             continue;
@@ -529,7 +552,9 @@ pub fn read_hfs_plus_entries(volume: &[u8], limits: &Limits) -> Result<Vec<Paylo
                 symlink_target: None,
             });
         } else if is_symlink {
-            let target_bytes = read_fork_bytes(volume, block_size, node.logical_size, &node.extents, 4096)?;
+            let target_bytes =
+                read_fork_bytes(volume, block_size, node.logical_size, &node.extents, 4096.min(remaining_payload))?;
+            remaining_payload = remaining_payload.saturating_sub(target_bytes.len());
             let target = String::from(
                 core::str::from_utf8(&target_bytes)
                     .map_err(|_| Error::InvalidFormat("non-UTF-8 HFS+ symlink target"))?,
@@ -542,7 +567,8 @@ pub fn read_hfs_plus_entries(volume: &[u8], limits: &Limits) -> Result<Vec<Paylo
                 symlink_target: Some(target),
             });
         } else {
-            let data = read_fork_bytes(volume, block_size, node.logical_size, &node.extents, limits.max_payload_bytes)?;
+            let data = read_fork_bytes(volume, block_size, node.logical_size, &node.extents, remaining_payload)?;
+            remaining_payload = remaining_payload.saturating_sub(data.len());
             entries.push(PayloadEntry {
                 path,
                 kind: PayloadKind::File,
@@ -658,7 +684,7 @@ fn read_fork_bytes(
     if want > max_bytes {
         return Err(Error::LimitExceeded("HFS+ fork exceeds output limit"));
     }
-    let mut out = Vec::with_capacity(want);
+    let mut out = Vec::with_capacity(want.min(volume.len()).min(64 * 1024));
     for ext in extents {
         if ext.block_count == 0 || out.len() >= want {
             break;
