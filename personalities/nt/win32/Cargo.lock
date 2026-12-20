@@ -588,6 +588,10 @@ name = "poly-taskschd"
 version = "0.0.1"
 
 [[package]]
+name = "poly-uxtheme"
+version = "0.0.1"
+
+[[package]]
 name = "poly-win32-crt"
 version = "0.0.1"
 dependencies = [
@@ -810,6 +814,8 @@ dependencies = [
 name = "uxtheme"
 version = "0.0.1"
 dependencies = [
+ "poly-uxtheme",
+ "poly-win32-gui",
  "poly-win32-rt",
 ]
 

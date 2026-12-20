@@ -103,6 +103,7 @@ members = [
     "crates/poly-tty",
     "crates/poly-udev",
     "crates/poly-unix",
+    "crates/poly-uxtheme",
     "crates/poly-vt",
     "crates/poly-virtio",
     "crates/poly-virtio-blk",
@@ -243,6 +244,7 @@ poly-term = { path = "crates/poly-term" }
 poly-tty = { path = "crates/poly-tty" }
 poly-udev = { path = "crates/poly-udev" }
 poly-unix = { path = "crates/poly-unix" }
+poly-uxtheme = { path = "crates/poly-uxtheme" }
 poly-vt = { path = "crates/poly-vt" }
 poly-virtio = { path = "crates/poly-virtio" }
 poly-virtio-blk = { path = "crates/poly-virtio-blk" }
