@@ -41,10 +41,17 @@ pub(crate) fn fs(k: &mut dyn LinuxKernel) -> Result<&mut dyn LinuxFs, Errno> {
 
 /// The path at `p`, without its NUL (possibly empty).
 pub(crate) fn path_arg(k: &dyn LinuxKernel, p: UserPtr) -> Result<Vec<u8>, Errno> {
-    let mut buf = bounce(PATH_MAX)?;
-    let n = k.strncpy_from_user(p, &mut buf)?;
-    buf.truncate(n);
-    Ok(buf)
+    let mut small = [0u8; 256];
+    match k.strncpy_from_user(p, &mut small) {
+        Ok(n) => Ok(small[..n].to_vec()),
+        Err(Errno::ENAMETOOLONG) => {
+            let mut buf = bounce(PATH_MAX)?;
+            let n = k.strncpy_from_user(p, &mut buf)?;
+            buf.truncate(n);
+            Ok(buf)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// The path at `p`, which must not be empty (`ENOENT`).
@@ -192,9 +199,10 @@ pub fn creat(k: &mut dyn LinuxKernel, a: &Args) -> SysResult {
 /// The owner and group of a file as the caller's user namespace sees them
 /// (the overflow id 65534 where it maps none).
 pub fn view_ids(k: &mut dyn LinuxKernel, uid: &mut u32, gid: &mut u32) {
-    let c = crate::cred::current(k);
-    *uid = c.uid_view(*uid);
-    *gid = c.gid_view(*gid);
+    crate::cred::with_current(k, |c| {
+        *uid = c.uid_view(*uid);
+        *gid = c.gid_view(*gid);
+    });
 }
 
 fn stat_common(k: &mut dyn LinuxKernel, dirfd: i32, p: UserPtr, buf: UserPtr, flags: u32) -> SysResult {
@@ -214,8 +222,15 @@ fn stat_common(k: &mut dyn LinuxKernel, dirfd: i32, p: UserPtr, buf: UserPtr, fl
 /// unchanged").
 fn copy_whole_to_user(k: &mut dyn LinuxKernel, dst: UserPtr, src: &[u8]) -> Result<(), Errno> {
     // What a partial copy could overwrite: the readable start of the buffer.
-    let mut old = alloc::vec![0u8; src.len()];
-    let saved = if k.copy_from_user(dst, &mut old).is_ok() {
+    let mut stack_old = [0u8; 256];
+    let mut heap_old: Vec<u8>;
+    let old: &mut [u8] = if src.len() <= stack_old.len() {
+        &mut stack_old[..src.len()]
+    } else {
+        heap_old = alloc::vec![0u8; src.len()];
+        &mut heap_old
+    };
+    let saved = if k.copy_from_user(dst, old).is_ok() {
         src.len()
     } else {
         let mut n = 0;

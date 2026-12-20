@@ -174,13 +174,45 @@ pub fn wait_many(
     }
 }
 
+/// Small inline buffer for woken waiter TIDs (avoids heap allocations for `<= 16` wakes).
+struct WokenBuf {
+    inline: [Waiter; 16],
+    len: usize,
+    overflow: Vec<Waiter>,
+}
+
+impl WokenBuf {
+    #[inline]
+    fn new() -> Self {
+        Self { inline: [0; 16], len: 0, overflow: Vec::new() }
+    }
+
+    #[inline]
+    fn push(&mut self, w: Waiter) {
+        if self.len < self.inline.len() {
+            self.inline[self.len] = w;
+            self.len += 1;
+        } else {
+            self.overflow.push(w);
+        }
+    }
+
+    #[inline]
+    fn unblock_all(self, k: &mut dyn LinuxKernel) {
+        for &w in &self.inline[..self.len] {
+            k.unblock(w);
+        }
+        for w in self.overflow {
+            k.unblock(w);
+        }
+    }
+}
+
 /// Wake up to `max` waiters on `key` that match `bitset`; returns how many.
 pub fn wake(k: &mut dyn LinuxKernel, key: FutexKey, max: usize, bitset: u32) -> usize {
-    let mut woken = Vec::new();
+    let mut woken = WokenBuf::new();
     let n = with_futexes(k, |t, _| t.wake(key, max, bitset, &mut |w| woken.push(w)));
-    for w in woken {
-        k.unblock(w);
-    }
+    woken.unblock_all(k);
     n
 }
 
@@ -199,7 +231,7 @@ pub fn requeue(
     if cmp.is_some() {
         k.futex_load(addr)?;
     }
-    let mut woken = Vec::new();
+    let mut woken = WokenBuf::new();
     let r = with_futexes(k, |t, k| {
         if let Some(expected) = cmp
             && k.futex_load(addr)? != expected
@@ -208,9 +240,7 @@ pub fn requeue(
         }
         Ok(t.requeue(from, to, max_wake, max_requeue, &mut |w| woken.push(w)))
     });
-    for w in woken {
-        k.unblock(w);
-    }
+    woken.unblock_all(k);
     r
 }
 
@@ -304,7 +334,7 @@ pub fn wake_op(
     op: WakeOp,
 ) -> Result<usize, Errno> {
     k.futex_load(addr2)?;
-    let mut woken = Vec::new();
+    let mut woken = WokenBuf::new();
     let r = with_futexes(k, |t, k| {
         let old = fetch_op(k, addr2, &op)?;
         let mut n = t.wake(key1, max1, FUTEX_BITSET_MATCH_ANY, &mut |w| woken.push(w));
@@ -313,9 +343,7 @@ pub fn wake_op(
         }
         Ok(n)
     });
-    for w in woken {
-        k.unblock(w);
-    }
+    woken.unblock_all(k);
     r
 }
 

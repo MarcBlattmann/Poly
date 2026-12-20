@@ -211,19 +211,42 @@ fn poll_fds(k: &mut dyn LinuxKernel, ptr: UserPtr, nfds: u64, wait: WaitTime, ma
         return Err(Errno::EINVAL);
     }
     let n = nfds as usize;
-    let mut raw = bounce(n * PollFd::SIZE)?;
-    if n > 0 {
-        k.copy_from_user(ptr, &mut raw)?;
+    const STACK_FDS: usize = 16;
+    if n <= STACK_FDS {
+        let mut raw = [0u8; STACK_FDS * PollFd::SIZE];
+        let raw_slice = &mut raw[..n * PollFd::SIZE];
+        if n > 0 {
+            k.copy_from_user(ptr, raw_slice)?;
+        }
+        let mut fds = [PollFd::default(); STACK_FDS];
+        for (dst, chunk) in fds[..n].iter_mut().zip(raw_slice.chunks_exact(PollFd::SIZE)) {
+            *dst = PollFd::from_bytes(chunk);
+        }
+        return match wait_with_signals(k, mask, wait, |io, w| io.poll(&mut fds[..n], w, false), |&r| r == 0)? {
+            Waited::Done(ready) => {
+                if n > 0 {
+                    for (chunk, fd) in raw_slice.chunks_exact_mut(PollFd::SIZE).zip(&fds[..n]) {
+                        chunk.copy_from_slice(&fd.to_bytes());
+                    }
+                    k.copy_to_user(ptr, raw_slice)?;
+                }
+                Ok(ready as u64)
+            }
+            Waited::Interrupted => Err(Errno::RESTART_IF_NO_HANDLER),
+        };
     }
-    let mut fds: Vec<PollFd> = raw.chunks_exact(PollFd::SIZE).map(PollFd::from_bytes).collect();
-    match wait_with_signals(k, mask, wait, |io, w| io.poll(&mut fds, w, false), |&n| n == 0)? {
+    let mut raw = bounce(n * PollFd::SIZE)?;
+    k.copy_from_user(ptr, &mut raw)?;
+    let mut fds: Vec<PollFd> = Vec::with_capacity(n);
+    for chunk in raw.chunks_exact(PollFd::SIZE) {
+        fds.push(PollFd::from_bytes(chunk));
+    }
+    match wait_with_signals(k, mask, wait, |io, w| io.poll(&mut fds, w, false), |&r| r == 0)? {
         Waited::Done(ready) => {
             for (chunk, fd) in raw.chunks_exact_mut(PollFd::SIZE).zip(&fds) {
                 chunk.copy_from_slice(&fd.to_bytes());
             }
-            if n > 0 {
-                k.copy_to_user(ptr, &raw)?;
-            }
+            k.copy_to_user(ptr, &raw)?;
             Ok(ready as u64)
         }
         Waited::Interrupted => Err(Errno::RESTART_IF_NO_HANDLER),
@@ -288,21 +311,145 @@ fn select_fds(
         return Err(Errno::EINVAL);
     }
     let words = nfds.div_ceil(64);
+    // Stack fast path for standard `FD_SETSIZE` (`nfds <= 1024`, i.e., `words <= 16`).
+    const STACK_WORDS: usize = 16;
+    const STACK_POLL: usize = 16;
+    if words <= STACK_WORDS {
+        let mut input = [[0u64; STACK_WORDS]; 3];
+        let mut raw = [0u8; STACK_WORDS * 8];
+        let byte_len = words * 8;
+        if words > 0 {
+            for (set, ptr) in input.iter_mut().zip(sets) {
+                if ptr.is_null() {
+                    continue;
+                }
+                k.copy_from_user(ptr, &mut raw[..byte_len])?;
+                for (dst, chunk) in set[..words].iter_mut().zip(raw[..byte_len].chunks_exact(8)) {
+                    *dst = crate::abi::le_u64(chunk);
+                }
+            }
+            // Mask off bits at or above `nfds` in the final word.
+            let rem = nfds % 64;
+            if rem != 0 {
+                let valid_mask = (1u64 << rem) - 1;
+                for set in &mut input {
+                    set[words - 1] &= valid_mask;
+                }
+            }
+        }
+        let mut stack_fds = [PollFd::default(); STACK_POLL];
+        let mut stack_len = 0usize;
+        let mut heap_fds: Vec<PollFd> = Vec::new();
+        for (w, ((&w0, &w1), &w2)) in
+            input[0][..words].iter().zip(&input[1][..words]).zip(&input[2][..words]).enumerate()
+        {
+            let mut combined = w0 | w1 | w2;
+            while combined != 0 {
+                let b = combined.trailing_zeros() as usize;
+                let bit_mask = 1u64 << b;
+                combined &= combined - 1;
+                let mut events = 0u16;
+                if w0 & bit_mask != 0 {
+                    events |= SET_EVENTS[0];
+                }
+                if w1 & bit_mask != 0 {
+                    events |= SET_EVENTS[1];
+                }
+                if w2 & bit_mask != 0 {
+                    events |= SET_EVENTS[2];
+                }
+                let entry = PollFd { fd: (w * 64 + b) as i32, events, revents: 0 };
+                if heap_fds.is_empty() && stack_len < STACK_POLL {
+                    stack_fds[stack_len] = entry;
+                    stack_len += 1;
+                } else {
+                    if heap_fds.is_empty() {
+                        heap_fds.reserve(stack_len + 16);
+                        heap_fds.extend_from_slice(&stack_fds[..stack_len]);
+                    }
+                    heap_fds.push(entry);
+                }
+            }
+        }
+        let fds: &mut [PollFd] = if heap_fds.is_empty() { &mut stack_fds[..stack_len] } else { &mut heap_fds };
+        let waited = wait_with_signals(k, mask, wait, |io, w| io.poll(fds, w, true), |&n| n == 0)?;
+        if matches!(waited, Waited::Interrupted) {
+            return Err(Errno::RESTART_IF_NO_HANDLER);
+        }
+        if fds.iter().any(|f| f.revents & POLLNVAL != 0) {
+            return Err(Errno::EBADF);
+        }
+        let mut output = [[0u64; STACK_WORDS]; 3];
+        let mut count = 0u64;
+        for f in fds.iter() {
+            if f.revents == 0 {
+                continue;
+            }
+            let fd = f.fd as usize;
+            let wi = fd / 64;
+            let bm = 1u64 << (fd % 64);
+            for s in 0..3 {
+                if input[s][wi] & bm != 0 && f.revents & SET_EVENTS[s] != 0 {
+                    output[s][wi] |= bm;
+                    count += 1;
+                }
+            }
+        }
+        if words > 0 {
+            for (set, ptr) in output.iter().zip(sets) {
+                if ptr.is_null() {
+                    continue;
+                }
+                for (chunk, &w) in raw[..byte_len].chunks_exact_mut(8).zip(&set[..words]) {
+                    chunk.copy_from_slice(&w.to_le_bytes());
+                }
+                k.copy_to_user(ptr, &raw[..byte_len])?;
+            }
+        }
+        return Ok(count);
+    }
+
     let mut input: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut raw = bounce(words * 8)?;
     for (set, ptr) in input.iter_mut().zip(sets) {
-        if ptr.is_null() || words == 0 {
+        if ptr.is_null() {
             continue;
         }
-        let mut raw = bounce(words * 8)?;
         k.copy_from_user(ptr, &mut raw)?;
         *set = raw.chunks_exact(8).map(crate::abi::le_u64).collect();
     }
-    let mut fds: Vec<PollFd> = (0..nfds)
-        .filter_map(|fd| {
-            let events = (0..3).filter(|&s| bit(&input[s], fd)).fold(0, |e, s| e | SET_EVENTS[s]);
-            (events != 0).then_some(PollFd { fd: fd as i32, events, revents: 0 })
-        })
-        .collect();
+    let rem = nfds % 64;
+    if rem != 0 {
+        let valid_mask = (1u64 << rem) - 1;
+        for set in &mut input {
+            if let Some(last) = set.last_mut() {
+                *last &= valid_mask;
+            }
+        }
+    }
+    let mut fds: Vec<PollFd> = Vec::new();
+    for w in 0..words {
+        let w0 = input[0].get(w).copied().unwrap_or(0);
+        let w1 = input[1].get(w).copied().unwrap_or(0);
+        let w2 = input[2].get(w).copied().unwrap_or(0);
+        let mut combined = w0 | w1 | w2;
+        while combined != 0 {
+            let b = combined.trailing_zeros() as usize;
+            let bm = 1u64 << b;
+            combined &= combined - 1;
+            let mut events = 0u16;
+            if w0 & bm != 0 {
+                events |= SET_EVENTS[0];
+            }
+            if w1 & bm != 0 {
+                events |= SET_EVENTS[1];
+            }
+            if w2 & bm != 0 {
+                events |= SET_EVENTS[2];
+            }
+            fds.push(PollFd { fd: (w * 64 + b) as i32, events, revents: 0 });
+        }
+    }
     let waited = wait_with_signals(k, mask, wait, |io, w| io.poll(&mut fds, w, true), |&n| n == 0)?;
     if matches!(waited, Waited::Interrupted) {
         return Err(Errno::RESTART_IF_NO_HANDLER);
@@ -313,6 +460,9 @@ fn select_fds(
     let mut output: [Vec<u64>; 3] = [alloc::vec![0; words], alloc::vec![0; words], alloc::vec![0; words]];
     let mut count = 0u64;
     for f in &fds {
+        if f.revents == 0 {
+            continue;
+        }
         let fd = f.fd as usize;
         for s in 0..3 {
             if bit(&input[s], fd) && f.revents & SET_EVENTS[s] != 0 {
@@ -322,11 +472,13 @@ fn select_fds(
         }
     }
     for (set, ptr) in output.iter().zip(sets) {
-        if ptr.is_null() || words == 0 {
+        if ptr.is_null() {
             continue;
         }
-        let bytes: Vec<u8> = set.iter().flat_map(|w| w.to_le_bytes()).collect();
-        k.copy_to_user(ptr, &bytes)?;
+        for (chunk, &w) in raw.chunks_exact_mut(8).zip(set) {
+            chunk.copy_from_slice(&w.to_le_bytes());
+        }
+        k.copy_to_user(ptr, &raw)?;
     }
     Ok(count)
 }

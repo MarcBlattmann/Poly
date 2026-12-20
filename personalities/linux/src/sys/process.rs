@@ -50,34 +50,24 @@ pub fn getppid(k: &mut dyn LinuxKernel, _: &Args) -> SysResult {
     pid_result(view(k, k.ppid()))
 }
 
-/// The calling thread's credentials, for the id getters: their ids are
-/// kernel ids, reported as its user namespace sees them (ADR 0054).
-fn creds(k: &mut dyn LinuxKernel) -> crate::cred::Creds {
-    crate::cred::current(k)
-}
-
 /// getuid(): the real user id. getuid(2): "always successful".
 pub fn getuid(k: &mut dyn LinuxKernel, _: &Args) -> SysResult {
-    let c = creds(k);
-    Ok(u64::from(c.uid_view(c.uid)))
+    Ok(u64::from(crate::cred::with_current(k, |c| c.uid_view(c.uid))))
 }
 
 /// geteuid(): the effective user id.
 pub fn geteuid(k: &mut dyn LinuxKernel, _: &Args) -> SysResult {
-    let c = creds(k);
-    Ok(u64::from(c.uid_view(c.euid)))
+    Ok(u64::from(crate::cred::with_current(k, |c| c.uid_view(c.euid))))
 }
 
 /// getgid(): the real group id. getgid(2): "always successful".
 pub fn getgid(k: &mut dyn LinuxKernel, _: &Args) -> SysResult {
-    let c = creds(k);
-    Ok(u64::from(c.gid_view(c.gid)))
+    Ok(u64::from(crate::cred::with_current(k, |c| c.gid_view(c.gid))))
 }
 
 /// getegid(): the effective group id.
 pub fn getegid(k: &mut dyn LinuxKernel, _: &Args) -> SysResult {
-    let c = creds(k);
-    Ok(u64::from(c.gid_view(c.egid)))
+    Ok(u64::from(crate::cred::with_current(k, |c| c.gid_view(c.egid))))
 }
 
 /// set_tid_address(tidptr): stores `tidptr` as the thread's

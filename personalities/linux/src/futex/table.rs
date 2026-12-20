@@ -45,13 +45,44 @@ struct Entry {
     bitset: u32,
 }
 
+/// The key(s) a queued waiter is waiting on: inline for the common single-futex
+/// wait (zero heap allocation), heap `Vec` only for `futex_waitv` with >1 keys.
+#[derive(Clone, Debug)]
+enum WaiterKeys {
+    One(FutexKey),
+    Many(Vec<FutexKey>),
+}
+
+impl WaiterKeys {
+    #[inline]
+    fn first(&self) -> Option<FutexKey> {
+        match self {
+            WaiterKeys::One(k) => Some(*k),
+            WaiterKeys::Many(v) => v.first().copied(),
+        }
+    }
+
+    #[inline]
+    fn set_slot(&mut self, slot: usize, key: FutexKey) {
+        match self {
+            WaiterKeys::One(k) if slot == 0 => *k = key,
+            WaiterKeys::Many(v) => {
+                if let Some(s) = v.get_mut(slot) {
+                    *s = key;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Every waiting thread, by key, in arrival order.
 #[derive(Clone, Debug, Default)]
 pub struct FutexTable {
     queues: BTreeMap<FutexKey, VecDeque<Entry>>,
     /// The key of each of a queued waiter's slots.
-    keys: BTreeMap<Waiter, Vec<FutexKey>>,
-    /// The slot a wake took a waiter off with, until it asks
+    keys: BTreeMap<Waiter, WaiterKeys>,
+    /// The slot a wake took a multi-key waiter off with, until it asks
     /// ([`FutexTable::take_woken_slot`]).
     woken: BTreeMap<Waiter, u32>,
 }
@@ -65,7 +96,15 @@ impl FutexTable {
     /// changes nothing, if the waiter is already queued somewhere: a thread
     /// waits on one futex at a time.
     pub fn enqueue(&mut self, key: FutexKey, waiter: Waiter, bitset: u32) -> bool {
-        self.enqueue_all(&[key], waiter, bitset)
+        if self.keys.contains_key(&waiter) {
+            return false;
+        }
+        if !self.woken.is_empty() {
+            self.woken.remove(&waiter);
+        }
+        self.queues.entry(key).or_default().push_back(Entry { waiter, slot: 0, bitset });
+        self.keys.insert(waiter, WaiterKeys::One(key));
+        true
     }
 
     /// Queue `waiter` on every key of `keys` at once (futex_waitv(2)): slot
@@ -77,11 +116,14 @@ impl FutexTable {
         if keys.is_empty() || self.keys.contains_key(&waiter) {
             return false;
         }
-        self.woken.remove(&waiter);
+        if !self.woken.is_empty() {
+            self.woken.remove(&waiter);
+        }
         for (slot, &key) in keys.iter().enumerate() {
             self.queues.entry(key).or_default().push_back(Entry { waiter, slot: slot as u32, bitset });
         }
-        self.keys.insert(waiter, keys.to_vec());
+        let stored = if keys.len() == 1 { WaiterKeys::One(keys[0]) } else { WaiterKeys::Many(keys.to_vec()) };
+        self.keys.insert(waiter, stored);
         true
     }
 
@@ -89,11 +131,23 @@ impl FutexTable {
     /// was queued.
     fn unlink(&mut self, waiter: Waiter) -> bool {
         let Some(keys) = self.keys.remove(&waiter) else { return false };
-        for key in keys {
-            if let Some(queue) = self.queues.get_mut(&key) {
-                queue.retain(|e| e.waiter != waiter);
-                if queue.is_empty() {
-                    self.queues.remove(&key);
+        match keys {
+            WaiterKeys::One(key) => {
+                if let Some(queue) = self.queues.get_mut(&key) {
+                    queue.retain(|e| e.waiter != waiter);
+                    if queue.is_empty() {
+                        self.queues.remove(&key);
+                    }
+                }
+            }
+            WaiterKeys::Many(keys) => {
+                for key in keys {
+                    if let Some(queue) = self.queues.get_mut(&key) {
+                        queue.retain(|e| e.waiter != waiter);
+                        if queue.is_empty() {
+                            self.queues.remove(&key);
+                        }
+                    }
                 }
             }
         }
@@ -104,14 +158,71 @@ impl FutexTable {
     /// `bitset`, oldest first, calling `woken` for each. Returns how many.
     /// A waiter on several futexes leaves all of them.
     pub fn wake(&mut self, key: FutexKey, max: usize, bitset: u32, woken: &mut dyn FnMut(Waiter)) -> usize {
-        let mut n = 0;
-        while n < max {
-            let Some(queue) = self.queues.get(&key) else { break };
-            let Some(e) = queue.iter().find(|e| e.bitset & bitset != 0).copied() else { break };
-            self.unlink(e.waiter);
-            self.woken.insert(e.waiter, e.slot);
-            woken(e.waiter);
-            n += 1;
+        if max == 0 {
+            return 0;
+        }
+        let Some(queue) = self.queues.get_mut(&key) else { return 0 };
+        let mut n = 0usize;
+        let mut multi_keys: Vec<FutexKey> = Vec::new();
+        if bitset == u32::MAX {
+            // Fast path: match any bitset — pop directly from front in O(1) per waiter.
+            while n < max {
+                let Some(e) = queue.pop_front() else { break };
+                let Some(wkeys) = self.keys.remove(&e.waiter) else {
+                    // Duplicate entry of a multi-key waiter already woken on this same key.
+                    continue;
+                };
+                if let WaiterKeys::Many(ks) = wkeys {
+                    self.woken.insert(e.waiter, e.slot);
+                    for k in ks {
+                        if k != key {
+                            multi_keys.push(k);
+                        }
+                    }
+                }
+                woken(e.waiter);
+                n += 1;
+            }
+            if !multi_keys.is_empty() {
+                // Remove any remaining duplicate entries on `key` for waiters already removed from `self.keys`.
+                queue.retain(|e| self.keys.contains_key(&e.waiter));
+            }
+        } else {
+            // Single O(Q) pass over `queue` matching `bitset`.
+            let mut i = 0;
+            while i < queue.len() && n < max {
+                let e = queue[i];
+                if e.bitset & bitset != 0 {
+                    queue.remove(i);
+                    let Some(wkeys) = self.keys.remove(&e.waiter) else { continue };
+                    if let WaiterKeys::Many(ks) = wkeys {
+                        self.woken.insert(e.waiter, e.slot);
+                        for k in ks {
+                            if k != key {
+                                multi_keys.push(k);
+                            }
+                        }
+                    }
+                    woken(e.waiter);
+                    n += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            if !multi_keys.is_empty() {
+                queue.retain(|e| self.keys.contains_key(&e.waiter));
+            }
+        }
+        if queue.is_empty() {
+            self.queues.remove(&key);
+        }
+        for other in multi_keys {
+            if let Some(q) = self.queues.get_mut(&other) {
+                q.retain(|e| self.keys.contains_key(&e.waiter));
+                if q.is_empty() {
+                    self.queues.remove(&other);
+                }
+            }
         }
         n
     }
@@ -131,36 +242,51 @@ impl FutexTable {
         let n_woken = self.wake(from, max_wake, u32::MAX, woken);
         let Some(queue) = self.queues.get_mut(&from) else { return (n_woken, 0) };
         let n = max_requeue.min(queue.len());
-        if from == to {
+        if from == to || n == 0 {
             return (n_woken, n);
         }
-        let moved: VecDeque<Entry> = queue.drain(..n).collect();
+        let mut stack_moved = [Entry { waiter: 0, slot: 0, bitset: 0 }; 16];
+        let mut heap_moved = Vec::new();
+        if n <= stack_moved.len() {
+            for item in &mut stack_moved[..n] {
+                *item = queue.pop_front().expect("n <= queue.len()");
+            }
+        } else {
+            heap_moved.reserve(n);
+            heap_moved.extend(queue.drain(..n));
+        }
         if queue.is_empty() {
             self.queues.remove(&from);
         }
-        for e in &moved {
-            if let Some(slot) = self.keys.get_mut(&e.waiter).and_then(|k| k.get_mut(e.slot as usize)) {
-                *slot = to;
+        let slice = if n <= stack_moved.len() { &stack_moved[..n] } else { &heap_moved[..] };
+        for e in slice {
+            if let Some(k) = self.keys.get_mut(&e.waiter) {
+                k.set_slot(e.slot as usize, to);
             }
         }
-        self.queues.entry(to).or_default().extend(moved);
+        self.queues.entry(to).or_default().extend(slice.iter().copied());
         (n_woken, n)
     }
 
     /// Take `waiter` off its queues (after a timeout or a signal). Returns
     /// whether it was still queued; false means someone woke it.
     pub fn remove(&mut self, waiter: Waiter) -> bool {
-        self.woken.remove(&waiter);
+        if !self.woken.is_empty() {
+            self.woken.remove(&waiter);
+        }
         self.unlink(waiter)
     }
 
     /// The key `waiter` is queued on (its first slot's), if it is.
     pub fn key_of(&self, waiter: Waiter) -> Option<FutexKey> {
-        self.keys.get(&waiter).and_then(|k| k.first().copied())
+        self.keys.get(&waiter).and_then(WaiterKeys::first)
     }
 
     /// The slot through which the last wake took `waiter` off, once.
     pub fn take_woken_slot(&mut self, waiter: Waiter) -> Option<u32> {
+        if self.woken.is_empty() {
+            return None;
+        }
         self.woken.remove(&waiter)
     }
 
@@ -293,6 +419,24 @@ mod tests {
         assert_eq!(t.waiters(A).collect::<Vec<_>>(), [2, 3, 4]);
         assert!(t.remove(3));
         assert_eq!(t.take_woken_slot(3), None);
+    }
+
+    #[test]
+    fn mixed_single_and_multi_key_wake_with_bitsets() {
+        let mut t = FutexTable::new();
+        assert!(t.enqueue(A, 1, 0b01));
+        assert!(t.enqueue_all(&[A, B, A], 2, 0b10));
+        assert!(t.enqueue(A, 3, 0b10));
+        assert!(t.enqueue(B, 4, 0b10));
+        // Selective bitset wakes waiter 2 (multi-key, duplicate A) and waiter 3 (single-key).
+        assert_eq!(wake(&mut t, A, 5, 0b10), [2, 3]);
+        assert_eq!(t.take_woken_slot(2), Some(0));
+        assert_eq!(t.waiters(A).collect::<Vec<_>>(), [1]);
+        assert_eq!(t.waiters(B).collect::<Vec<_>>(), [4]);
+        // Waking remaining single-key waiters empties the table cleanly.
+        assert_eq!(wake(&mut t, A, 5, u32::MAX), [1]);
+        assert_eq!(wake(&mut t, B, 5, u32::MAX), [4]);
+        assert!(t.is_empty() && t.queues.is_empty());
     }
 
     /// A small deterministic generator (xorshift64*), so the model test is
