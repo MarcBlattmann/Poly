@@ -1,0 +1,27 @@
+[workspace]
+
+[package]
+name = "accelerate"
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "accelerate"
+crate-type = ["staticlib"]
+
+[dependencies]
+poly-accelerate = { path = "../../../../crates/poly-accelerate" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+codegen-units = 1
+debug = false
+
+[profile.dev]
+panic = "abort"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

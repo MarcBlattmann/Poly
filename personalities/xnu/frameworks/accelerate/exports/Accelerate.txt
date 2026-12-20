@@ -1,0 +1,12 @@
+_vDSP_conv
+_vDSP_deq22D
+_vDSP_maxmgv
+_vDSP_svesq
+_vDSP_vadd
+_vDSP_vclip
+_vDSP_vmul
+_vDSP_vsadd
+_vDSP_vsma
+_vDSP_vsmul
+_vDSP_vsub
+_vDSP_zvmul
