@@ -54,17 +54,25 @@ impl<'a> Back<'a> {
         Ok(Back { data, pos: (data.len() - 1) * 8 + top, over: false })
     }
 
+    #[inline(always)]
     fn bits(&self, start: usize, n: u32) -> u64 {
         let first = start / 8;
-        let mut x = 0u64;
-        for k in 0..8 {
-            if let Some(&b) = self.data.get(first + k) {
-                x |= u64::from(b) << (8 * k);
+        let x = if first + 8 <= self.data.len() {
+            // SAFETY: `first + 8 <= self.data.len()`.
+            unsafe { (self.data.as_ptr().add(first) as *const u64).read_unaligned() }.to_le()
+        } else {
+            let mut x = 0u64;
+            for k in 0..8 {
+                if let Some(&b) = self.data.get(first + k) {
+                    x |= u64::from(b) << (8 * k);
+                }
             }
-        }
+            x
+        };
         (x >> (start % 8)) & ((1u64 << n) - 1)
     }
 
+    #[inline(always)]
     fn peek(&self, n: u32) -> u32 {
         if n == 0 {
             return 0;
@@ -77,6 +85,7 @@ impl<'a> Back<'a> {
         }
     }
 
+    #[inline(always)]
     fn read(&mut self, n: u32) -> u32 {
         if n == 0 {
             return 0;
@@ -89,6 +98,16 @@ impl<'a> Back<'a> {
             self.over = true;
         }
         v
+    }
+
+    #[inline(always)]
+    fn advance(&mut self, n: u32) {
+        if self.pos >= n as usize {
+            self.pos -= n as usize;
+        } else {
+            self.pos = 0;
+            self.over = true;
+        }
     }
 
     /// Whether more bits were asked for than the stream held.
@@ -357,11 +376,12 @@ impl Huf {
     /// Decodes `count` symbols from one backward stream.
     fn decode(&self, stream: &[u8], count: usize, out: &mut Vec<u8>) -> Result<(), Error> {
         let mut bs = Back::new(stream)?;
+        out.reserve(count);
         for _ in 0..count {
             let idx = bs.peek(self.bits) as usize;
             let (sym, nb) = self.table[idx];
             out.push(sym);
-            bs.read(u32::from(nb));
+            bs.advance(u32::from(nb));
             if bs.exhausted() {
                 return Err(Error::Corrupt);
             }
@@ -598,11 +618,7 @@ fn compressed_block(
         if off > out.len() - frame_start {
             return Err(Error::Corrupt);
         }
-        let from = out.len() - off;
-        for k in 0..mlen {
-            let b = out[from + k];
-            out.push(b);
-        }
+        crate::copy_match(out, off, mlen);
     }
     if bs.pos != 0 {
         return Err(Error::Corrupt);

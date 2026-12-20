@@ -54,11 +54,7 @@ pub fn decompress(src: &[u8], max_out: usize) -> Result<Vec<u8>, Error> {
         if out.len() + len > max_out {
             return Err(Error::TooLarge);
         }
-        let start = out.len() - off;
-        for k in 0..len {
-            let b = out[start + k];
-            out.push(b);
-        }
+        crate::copy_match(&mut out, off, len);
     }
     Ok(out)
 }

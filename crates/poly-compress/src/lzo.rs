@@ -61,11 +61,7 @@ fn copy_match(out: &mut Vec<u8>, dist: usize, len: usize, max_out: usize) -> Res
     if out.len() + len > max_out {
         return Err(Error::TooLarge);
     }
-    let start = out.len() - dist;
-    for k in 0..len {
-        let b = out[start + k];
-        out.push(b);
-    }
+    crate::copy_match(out, dist, len);
     Ok(())
 }
 
