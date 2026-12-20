@@ -76,7 +76,11 @@ pub fn ensure() -> Result<PathBuf> {
 }
 
 fn inputs(root: &Path) -> Result<Vec<PathBuf>> {
-    ntdll::inputs_from(root, &[CRATE, "crates/poly-appkit"], &["rust-toolchain.toml", "tools/xtask/src/quartzcore.rs"])
+    ntdll::inputs_from(
+        root,
+        &[CRATE, "crates/poly-appkit", "crates/poly-cg", "crates/poly-iosurface", "crates/poly-ct"],
+        &["rust-toolchain.toml", "tools/xtask/src/quartzcore.rs"],
+    )
 }
 
 fn hash_inputs(root: &Path) -> Result<u64> {
@@ -249,5 +253,19 @@ mod tests {
         for s in read_exports().unwrap() {
             assert!(sdk.contains(&map_name(&s)), "{s} is not in the SDK's QuartzCore list");
         }
+    }
+
+    #[test]
+    fn quartzcore_cache_inputs_include_cg_and_iosurface() {
+        let root = root();
+        let files = inputs(&root).unwrap();
+        let has_dir = |prefix: &str| {
+            let p = Path::new(prefix);
+            files.iter().any(|f| f.starts_with(p))
+        };
+        assert!(has_dir("crates/poly-cg"), "missing crates/poly-cg in quartzcore cache inputs");
+        assert!(has_dir("crates/poly-iosurface"), "missing crates/poly-iosurface in quartzcore cache inputs");
+        assert!(has_dir("crates/poly-ct"), "missing crates/poly-ct in quartzcore cache inputs");
+        assert!(has_dir("crates/poly-appkit"), "missing crates/poly-appkit in quartzcore cache inputs");
     }
 }

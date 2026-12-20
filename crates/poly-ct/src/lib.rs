@@ -29,6 +29,10 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod line;
+
+pub use line::{CtFont, CtLine, CtRun};
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use poly_cg::{AffineTransform, Path, Point, Rect, Size};

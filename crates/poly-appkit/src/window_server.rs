@@ -1542,6 +1542,35 @@ impl WindowServerBridge {
         );
     }
 
+    /// Commit a rendered `backing` frame (or partial `damage` rect) to the
+    /// compositor. Alias for [`Self::flush_window`].
+    pub fn commit_frame(
+        &mut self,
+        window: &Window,
+        backing: &BackingStore,
+        damage: Option<DamageRect>,
+        transport: &mut impl Transport,
+    ) -> Option<BufferId> {
+        self.flush_window(window, backing, damage, transport)
+    }
+
+    /// Render `window` and `scene` through `poly_cg::ca_layer::LayerTree` and
+    /// `poly_ct`, sync its in-window menu bar titles (ADR 0107), and commit the
+    /// resulting premultiplied BGRA8 framebuffer to the compositor.
+    pub fn commit_rendered_window(
+        &mut self,
+        window: &Window,
+        scene: &crate::render::WindowRenderScene<'_>,
+        transport: &mut impl Transport,
+    ) -> Option<(BufferId, crate::render::RenderedFrame)> {
+        let frame = crate::render::render_window_frame(window, scene)?;
+        if !frame.menu_titles.is_empty() {
+            self.set_menu_bar(window.id, frame.menu_titles.clone(), transport);
+        }
+        let buf = self.commit_frame(window, &frame.backing, Some(frame.damage), transport)?;
+        Some((buf, frame))
+    }
+
     /// Commit `backing` pixels (or just `damage`) to the compositor.
     /// Attaches a new shared-memory buffer if none is attached or if the
     /// dimensions/stride/format changed.

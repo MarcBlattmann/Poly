@@ -120,6 +120,8 @@ name = "poly-appkit"
 version = "0.0.1"
 dependencies = [
  "poly-bridge",
+ "poly-cg",
+ "poly-ct",
 ]
 
 [[package]]

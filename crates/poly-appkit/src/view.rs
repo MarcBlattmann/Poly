@@ -146,6 +146,8 @@ pub struct View {
     pub overrides_draw_rect: bool,
     pub opaque: bool,
     pub clips_to_bounds: bool,
+    pub background_color: Option<Color>,
+    pub corner_radius: f64,
     pub accepts_first_responder: bool,
     pub tag: i64,
     pub superview: Option<ViewId>,
@@ -178,6 +180,8 @@ impl View {
             overrides_draw_rect: false,
             opaque: false,
             clips_to_bounds: false,
+            background_color: None,
+            corner_radius: 0.0,
             accepts_first_responder: false,
             tag: -1,
             superview: None,
@@ -1003,5 +1007,107 @@ impl TextField {
         self.delegate_events.push(TextDelegateEvent::DidEnd);
         self.is_editing = false;
         self.has_typed_in_session = false;
+    }
+}
+
+/// `NSBoxType` (`<AppKit/NSBox.h>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u64)]
+pub enum BoxType {
+    Primary = 0,
+    Separator = 2,
+    Custom = 4,
+}
+
+/// `NSBox` model (titled container box or horizontal/vertical separator rule).
+#[derive(Debug, Clone)]
+pub struct BoxView {
+    pub frame: Rect,
+    pub title: String,
+    pub box_type: BoxType,
+    pub border_width: f64,
+    pub corner_radius: f64,
+    pub fill_color: Color,
+    pub border_color: Color,
+    pub title_font: Font,
+    pub transparent: bool,
+}
+
+impl BoxView {
+    pub fn new(frame: Rect) -> Self {
+        Self {
+            frame: frame.standardize(),
+            title: String::new(),
+            box_type: BoxType::Primary,
+            border_width: 1.0,
+            corner_radius: 4.0,
+            fill_color: Color::catalog(SystemColor::ControlBackground),
+            border_color: Color::catalog(SystemColor::Separator),
+            title_font: Font::system_font(11.0),
+            transparent: false,
+        }
+    }
+
+    pub fn separator(frame: Rect) -> Self {
+        Self {
+            box_type: BoxType::Separator,
+            border_width: 1.0,
+            corner_radius: 0.0,
+            transparent: true,
+            ..Self::new(frame)
+        }
+    }
+
+    pub fn custom(frame: Rect, fill_color: Color, border_color: Color, corner_radius: f64) -> Self {
+        Self { box_type: BoxType::Custom, fill_color, border_color, corner_radius, ..Self::new(frame) }
+    }
+}
+
+/// `NSBorderType` (`<AppKit/NSView.h>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u64)]
+pub enum BorderType {
+    None = 0,
+    Line = 1,
+    Bezel = 2,
+    Groove = 3,
+}
+
+/// `NSScrollView` model (clipped viewport with document offset and scrollbars).
+#[derive(Debug, Clone)]
+pub struct ScrollView {
+    pub frame: Rect,
+    pub document_size: Size,
+    pub content_offset: Point,
+    pub has_vertical_scroller: bool,
+    pub has_horizontal_scroller: bool,
+    pub draws_background: bool,
+    pub background_color: Color,
+    pub border_type: BorderType,
+}
+
+impl ScrollView {
+    pub fn new(frame: Rect) -> Self {
+        let f = frame.standardize();
+        Self {
+            frame: f,
+            document_size: f.size,
+            content_offset: Point::ZERO,
+            has_vertical_scroller: true,
+            has_horizontal_scroller: false,
+            draws_background: true,
+            background_color: Color::catalog(SystemColor::TextBackground),
+            border_type: BorderType::Bezel,
+        }
+    }
+
+    /// Clamped scroll offset within `[0, max(0, document_size - frame.size)]`.
+    pub fn clamped_offset(&self) -> Point {
+        let max_x = crate::math::max(0.0, self.document_size.width - self.frame.size.width);
+        let max_y = crate::math::max(0.0, self.document_size.height - self.frame.size.height);
+        Point::new(
+            crate::math::clamp(self.content_offset.x, 0.0, max_x),
+            crate::math::clamp(self.content_offset.y, 0.0, max_y),
+        )
     }
 }
