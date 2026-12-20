@@ -339,7 +339,7 @@ fn call<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtStatus, NtStatus
     } else {
         call_wm(k, &caller, ctx, req)
     };
-    let out = wire::encode(&reply);
+    let out = wire::encode_small(&reply);
     abi::write_u64(k, out_len_ptr, out.len() as u64)?;
     if out.len() as u64 > out_cap {
         return Ok(STATUS_BUFFER_TOO_SMALL);

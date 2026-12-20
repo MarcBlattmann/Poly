@@ -376,6 +376,9 @@ pub struct Wm {
     shell_owner: Option<Key>,
     /// Which processes have looked at, or blocked on, an empty queue (ADR 0245).
     input_idle: crate::idle::InputIdle,
+    /// Number of live windows with a non-empty update region or `RDW_INTERNALPAINT`.
+    /// Lets idle `PeekMessage`/`QueueStatus` skip scanning the window tree in O(1).
+    dirty_paint: u32,
 }
 
 impl Default for Wm {
@@ -390,6 +393,13 @@ pub fn upcase(s: &[u16]) -> Vec<u16> {
     s.iter().map(|&c| upcase_char(c)).collect()
 }
 
+/// Case-insensitive UTF-16 equality matching [`upcase`] without allocating.
+#[inline]
+pub(crate) fn eq_upcase(a: &[u16], b: &[u16]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(&x, &y)| upcase_char(x) == upcase_char(y))
+}
+
+#[inline]
 fn upcase_char(c: u16) -> u16 {
     match c {
         0x61..=0x7A => c - 0x20,
@@ -447,6 +457,7 @@ impl Wm {
             monitor_dpi: 96,
             shell_owner: None,
             input_idle: crate::idle::InputIdle::default(),
+            dirty_paint: 0,
         };
         // Index 0 is never a window.
         wm.slots.push(None);
@@ -552,6 +563,19 @@ impl Wm {
     }
 
     fn atom_for(&mut self, name: &[u16]) -> u16 {
+        if name.len() <= 256 {
+            let mut buf = [0u16; 256];
+            for (dst, &c) in buf[..name.len()].iter_mut().zip(name.iter()) {
+                *dst = upcase_char(c);
+            }
+            if let Some(&a) = self.atoms.get(&buf[..name.len()]) {
+                return a;
+            }
+            let a = self.next_atom;
+            self.next_atom = self.next_atom.wrapping_add(1).max(0xC000);
+            self.atoms.insert(buf[..name.len()].to_vec(), a);
+            return a;
+        }
         let key = upcase(name);
         if let Some(&a) = self.atoms.get(&key) {
             return a;
@@ -560,6 +584,15 @@ impl Wm {
         self.next_atom = self.next_atom.wrapping_add(1).max(0xC000);
         self.atoms.insert(key, a);
         a
+    }
+
+    #[inline]
+    pub(super) fn adjust_dirty_paint(&mut self, before: bool, after: bool) {
+        if !before && after {
+            self.dirty_paint += 1;
+        } else if before && !after {
+            self.dirty_paint = self.dirty_paint.saturating_sub(1);
+        }
     }
 
     // ----- handles
@@ -634,7 +667,12 @@ impl Wm {
     /// The desktop's children, topmost first (the desktop link's
     /// candidates for a surface).
     pub fn top_levels(&self) -> Vec<u32> {
-        self.get(u64::from(self.desktop)).map_or_else(Vec::new, |d| d.children.clone())
+        self.top_levels_slice().to_vec()
+    }
+
+    /// Borrowed view of the desktop's top-level children, topmost first.
+    pub fn top_levels_slice(&self) -> &[u32] {
+        self.get(u64::from(self.desktop)).map_or(&[], |d| d.children.as_slice())
     }
 
     /// A window's layered attributes: (colour key, alpha, flags, any
@@ -734,12 +772,19 @@ impl Wm {
     fn find_class(&self, pid: u32, class: &ClassRef) -> Option<usize> {
         let matches = |c: &Class| match class {
             ClassRef::Atom { atom } => c.atom == *atom,
-            ClassRef::Name { name } => upcase(&c.name) == upcase(name),
+            ClassRef::Name { name } => eq_upcase(&c.name, name),
         };
-        let local = self.classes.iter().position(|c| c.as_ref().is_some_and(|c| c.pid == pid && matches(c)));
-        local.or_else(|| {
-            self.classes.iter().position(|c| c.as_ref().is_some_and(|c| c.pid == SYSTEM_DESKTOP_PID && matches(c)))
-        })
+        let mut system_hit = None;
+        for (i, slot) in self.classes.iter().enumerate() {
+            let Some(c) = slot else { continue };
+            if c.pid == pid && matches(c) {
+                return Some(i);
+            }
+            if system_hit.is_none() && c.pid == SYSTEM_DESKTOP_PID && matches(c) {
+                system_hit = Some(i);
+            }
+        }
+        system_hit
     }
 
     fn class_info(c: &Class) -> ClassInfo {
@@ -760,10 +805,8 @@ impl Wm {
     }
 
     fn register_class(&mut self, ctx: Ctx, s: ClassSpec) -> Reply {
-        let exists = self
-            .classes
-            .iter()
-            .any(|c| c.as_ref().is_some_and(|c| c.pid == ctx.pid && upcase(&c.name) == upcase(&s.name)));
+        let exists =
+            self.classes.iter().any(|c| c.as_ref().is_some_and(|c| c.pid == ctx.pid && eq_upcase(&c.name, &s.name)));
         if exists {
             return err(ERROR_CLASS_ALREADY_EXISTS);
         }
@@ -800,7 +843,7 @@ impl Wm {
                 c.pid == ctx.pid
                     && match &class {
                         ClassRef::Atom { atom } => c.atom == *atom,
-                        ClassRef::Name { name } => upcase(&c.name) == upcase(name),
+                        ClassRef::Name { name } => eq_upcase(&c.name, name),
                     }
             })
         });
@@ -987,11 +1030,8 @@ impl Wm {
         // thread's first window) takes part in the z order of the
         // interactive session: it is in its owner's band and is made
         // directly below it (GetFocus.yaml `ime_window`).
-        let helper = self.display.interactive
-            && parent == self.desktop
-            && owner != 0
-            && class_name.len() == 3
-            && upcase(&class_name) == [73, 77, 69];
+        let helper =
+            self.display.interactive && parent == self.desktop && owner != 0 && eq_upcase(&class_name, &[73, 77, 69]);
         if helper && self.get(u64::from(owner)).is_some_and(|o| o.ex_style & WS_EX_TOPMOST != 0) {
             win.ex_style |= WS_EX_TOPMOST;
         }
@@ -1011,9 +1051,8 @@ impl Wm {
             let new = crate::zorder::Top { hwnd, queue: self.input_key(ctx.key()), flags, owner };
             let list = self.tops();
             // The text services' window lies directly above the default IME window that owns it.
-            let ime_ui = self.display.interactive
-                && owner != 0
-                && upcase(&class_name) == upcase(&"MSCTFIME UI".encode_utf16().collect::<Vec<u16>>());
+            const MSCTFIME_UI: [u16; 11] = [77, 83, 67, 84, 70, 73, 77, 69, 32, 85, 73];
+            let ime_ui = self.display.interactive && owner != 0 && eq_upcase(&class_name, &MSCTFIME_UI);
             let slot = match list.iter().position(|t| t.hwnd == owner) {
                 Some(i) if ime_ui => i,
                 _ => crate::zorder::new_slot(&list, &new, self.barrier(ctx.key())),
@@ -1062,7 +1101,8 @@ impl Wm {
             .copied()
             .find(|&h| {
                 self.get(u64::from(h)).is_some_and(|w| {
-                    w.thread.1 == tid && self.classes[w.class].as_ref().is_some_and(|c| upcase(&c.name) == [73, 77, 69])
+                    w.thread.1 == tid
+                        && self.classes[w.class].as_ref().is_some_and(|c| eq_upcase(&c.name, &[73, 77, 69]))
                 })
             })
             .unwrap_or(0)
@@ -1107,6 +1147,9 @@ impl Wm {
         let Some(idx) = self.index(u64::from(hwnd)) else { return };
         self.rehome_helpers(hwnd);
         let w = self.slots[idx].take().expect("valid");
+        if w.paint.is_dirty() {
+            self.dirty_paint = self.dirty_paint.saturating_sub(1);
+        }
         self.free.push(idx);
         if let Some(p) = self.get_mut(u64::from(w.parent)) {
             p.children.retain(|&c| c != hwnd);
@@ -1406,7 +1449,6 @@ impl Wm {
                 },
             },
         };
-        let title = title.map(|t| upcase(&t));
         let start = if after == 0 {
             0
         } else {
@@ -1442,7 +1484,7 @@ impl Wm {
                 continue;
             }
             if let Some(t) = &title
-                && upcase(&w.text) != *t
+                && !eq_upcase(&w.text, t)
             {
                 continue;
             }
@@ -1456,7 +1498,7 @@ impl Wm {
         self.classes.iter().flatten().find_map(|c| {
             let hit = match class {
                 ClassRef::Atom { atom } => c.atom == *atom,
-                ClassRef::Name { name } => upcase(&c.name) == upcase(name),
+                ClassRef::Name { name } => eq_upcase(&c.name, name),
             };
             hit.then_some(c.atom)
         })
@@ -1824,6 +1866,9 @@ impl Wm {
 
     /// Mark the caller's timers that fell due (once each) in `changed`.
     fn refresh_timers(&mut self, key: Key, now: u64) {
+        if self.timers.is_empty() {
+            return;
+        }
         let mut new = false;
         for t in self.timers.iter_mut().filter(|t| t.thread == key) {
             if t.due <= now && !t.flagged {
@@ -1846,27 +1891,24 @@ impl Wm {
                 bits |= QS_SENDMESSAGE;
             }
         }
-        if self.timers.iter().any(|t| t.thread == key && t.due <= now) {
+        if !self.timers.is_empty() && self.timers.iter().any(|t| t.thread == key && t.due <= now) {
             bits |= QS_TIMER;
         }
         bits | self.paint_status(key) | self.raw_status(key)
     }
 
     fn peek(&mut self, ctx: Ctx, filter: u64, min: u32, max: u32, flags: u32) -> Reply {
-        self.check_hover(ctx, &mut Effects::default());
+        if self.hover.is_some() {
+            self.check_hover(ctx, &mut Effects::default());
+        }
         let cursor = self.cursor;
         let key = ctx.key();
         let thread_only = filter as u32 == u32::MAX;
         if filter != 0 && !thread_only && !self.is_window(filter) {
             return err(ERROR_INVALID_WINDOW_HANDLE);
         }
-        self.refresh_timers(key, ctx.now);
-        self.queue(key).changed = 0;
-        // Messages other threads sent come first, whatever the filter.
-        if let Some(id) = self.queue(key).sent.pop_front() {
-            self.queue(key).receiving.push(id);
-            let incoming = self.sends.get(&id).map(|s| s.incoming.clone()).unwrap_or_default();
-            return Reply::Incoming { incoming };
+        if !self.timers.is_empty() {
+            self.refresh_timers(key, ctx.now);
         }
         let qs = flags >> 16;
         let want = |bit: u32| qs == 0 || qs & bit != 0;
@@ -1875,28 +1917,39 @@ impl Wm {
         let filter_hwnd = filter as u32;
         let matches =
             |m: &Msg| in_range(m.msg) && if thread_only { m.hwnd == 0 } else { filter == 0 || m.hwnd == filter_hwnd };
-        if want(QS_POSTMESSAGE) {
+        {
             let q = self.queue(key);
-            if let Some(i) = q.posted.iter().position(matches) {
-                let m = if remove { q.posted.remove(i).expect("found") } else { q.posted[i].clone() };
-                return Reply::Message { msg: m };
+            q.changed = 0;
+            // Messages other threads sent come first, whatever the filter.
+            if let Some(id) = q.sent.pop_front() {
+                q.receiving.push(id);
+                let incoming = self.sends.get(&id).map(|s| s.incoming.clone()).unwrap_or_default();
+                return Reply::Incoming { incoming };
             }
-            if let Some(code) = q.quit {
-                if remove {
-                    q.quit = None;
+            if want(QS_POSTMESSAGE) {
+                if !q.posted.is_empty()
+                    && let Some(i) = q.posted.iter().position(matches)
+                {
+                    let m = if remove { q.posted.remove(i).expect("found") } else { q.posted[i].clone() };
+                    return Reply::Message { msg: m };
                 }
-                return Reply::Message {
-                    msg: Msg {
-                        hwnd: 0,
-                        msg: WM_QUIT,
-                        w: u64::from(code),
-                        l: 0,
-                        time: ctx.now as u32,
-                        x: cursor.0,
-                        y: cursor.1,
-                        private: 0,
-                    },
-                };
+                if let Some(code) = q.quit {
+                    if remove {
+                        q.quit = None;
+                    }
+                    return Reply::Message {
+                        msg: Msg {
+                            hwnd: 0,
+                            msg: WM_QUIT,
+                            w: u64::from(code),
+                            l: 0,
+                            time: ctx.now as u32,
+                            x: cursor.0,
+                            y: cursor.1,
+                            private: 0,
+                        },
+                    };
+                }
             }
         }
         if (want(raw::QS_KEY) || want(raw::QS_MOUSEMOVE) || want(raw::QS_MOUSEBUTTON))
@@ -1904,13 +1957,14 @@ impl Wm {
         {
             return Reply::Message { msg: m };
         }
-        if want(QS_PAINT)
+        if self.dirty_paint > 0
+            && want(QS_PAINT)
             && in_range(WM_PAINT)
             && let Some(m) = self.paint_message(ctx, filter, thread_only)
         {
             return Reply::Message { msg: m };
         }
-        if want(QS_TIMER) && in_range(WM_TIMER) {
+        if !self.timers.is_empty() && want(QS_TIMER) && in_range(WM_TIMER) {
             let due = self
                 .timers
                 .iter()
@@ -1941,7 +1995,11 @@ impl Wm {
                 return Reply::Message { msg: m };
             }
         }
-        let next = self.timers.iter().filter(|t| t.thread == key).map(|t| t.due.saturating_sub(ctx.now)).min();
+        let next = if self.timers.is_empty() {
+            None
+        } else {
+            self.timers.iter().filter(|t| t.thread == key).map(|t| t.due.saturating_sub(ctx.now)).min()
+        };
         let next = match (next, self.hover_due(ctx.now)) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -2213,11 +2271,19 @@ impl Wm {
                 if let Some(r) = window_rel {
                     w.window_rel = r;
                 }
+                let mut dirty_delta = None;
                 if let Some(r) = client_rel {
                     w.client_rel = r;
                     // What is invalid stays inside the client area.
-                    let client = crate::rgn::Rgn::rect(Rect::new(0, 0, r.width().max(0), r.height().max(0)));
-                    w.paint.upd = w.paint.upd.intersect(&client);
+                    if !w.paint.upd.is_empty() {
+                        let before = w.paint.is_dirty();
+                        let client = crate::rgn::Rgn::rect(Rect::new(0, 0, r.width().max(0), r.height().max(0)));
+                        w.paint.upd = w.paint.upd.intersect(&client);
+                        dirty_delta = Some((before, w.paint.is_dirty()));
+                    }
+                }
+                if let Some((before, after)) = dirty_delta {
+                    self.adjust_dirty_paint(before, after);
                 }
                 Reply::Ok {}
             }
@@ -2529,15 +2595,20 @@ impl Wm {
                 let key = ctx.key();
                 // A hover that is due is posted now, so that a wait for input ends with it
                 // (WM_MOUSEHOVER.yaml `timing`).
-                self.check_hover(ctx, fx);
+                if self.hover.is_some() {
+                    self.check_hover(ctx, fx);
+                }
                 self.refresh_timers(key, ctx.now);
                 let now = self.status_now(key, ctx.now);
-                let next_timer_ms = self
-                    .timers
-                    .iter()
-                    .filter(|t| t.thread == key && !t.flagged)
-                    .map(|t| t.due.saturating_sub(ctx.now))
-                    .min();
+                let next_timer_ms = if self.timers.is_empty() {
+                    None
+                } else {
+                    self.timers
+                        .iter()
+                        .filter(|t| t.thread == key && !t.flagged)
+                        .map(|t| t.due.saturating_sub(ctx.now))
+                        .min()
+                };
                 let next_timer_ms = match (next_timer_ms, self.hover_due(ctx.now)) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
@@ -3048,6 +3119,77 @@ mod tests {
         assert_eq!(wm.handle(B, Request::SendWait { id }, &mut fx), Reply::Done { result: 77 });
         wm.handle(A, Request::SendDone { id, result: 99 }, &mut fx);
         assert_eq!(wm.handle(A, Request::InSend {}, &mut fx), Reply::Bool { value: false });
+    }
+
+    #[test]
+    fn dirty_paint_tracks_all_paint_mutations_accurately() {
+        let mut wm = Wm::new();
+        wm.set_display(crate::metrics::Display::INTERACTIVE);
+        reg(&mut wm, "C");
+        let mut fx = Effects::default();
+        assert_eq!(wm.dirty_paint, 0);
+
+        let h1 = create(&mut wm, A, "C", WS_POPUP | WS_VISIBLE, 0, 0);
+        let h2 = create(&mut wm, A, "C", WS_POPUP | WS_VISIBLE, 0, 0);
+        let r = Some(Rect::new(0, 0, 100, 100));
+        wm.handle(A, Request::SetRects { hwnd: h1, window_rel: r, client_rel: r }, &mut fx);
+        wm.handle(A, Request::SetRects { hwnd: h2, window_rel: r, client_rel: r }, &mut fx);
+        assert_eq!(wm.dirty_paint, 0);
+
+        // Invalidate both -> dirty_paint == 2.
+        wm.handle(A, Request::Redraw { hwnd: h1, rects: vec![], whole: true, flags: paint::RDW_INVALIDATE }, &mut fx);
+        wm.handle(A, Request::Redraw { hwnd: h2, rects: vec![], whole: true, flags: paint::RDW_INVALIDATE }, &mut fx);
+        assert_eq!(wm.dirty_paint, 2);
+
+        // Peek finds WM_PAINT while dirty_paint > 0.
+        assert!(matches!(
+            wm.handle(A, Request::Peek { filter: 0, min: 0, max: 0, flags: PM_REMOVE }, &mut fx),
+            Reply::Message { msg } if msg.msg == WM_PAINT
+        ));
+
+        // Shrink h1's client rect to empty -> clips update region to empty -> dirty_paint == 1.
+        wm.handle(
+            A,
+            Request::SetRects { hwnd: h1, window_rel: None, client_rel: Some(Rect::new(0, 0, 0, 0)) },
+            &mut fx,
+        );
+        assert_eq!(wm.dirty_paint, 1);
+
+        // Hide h2 -> clear_paint_tree -> dirty_paint == 0, Peek returns Empty.
+        wm.handle(
+            A,
+            Request::SetState {
+                hwnd: h2,
+                visible: Some(false),
+                minimized: None,
+                maximized: None,
+                normal: None,
+                size_move_pending: None,
+            },
+            &mut fx,
+        );
+        assert_eq!(wm.dirty_paint, 0);
+        assert!(matches!(
+            wm.handle(A, Request::Peek { filter: 0, min: 0, max: 0, flags: PM_REMOVE }, &mut fx),
+            Reply::Empty { .. }
+        ));
+
+        // Show h2 (marks dirty) then Free it -> dirty_paint returns to 0.
+        wm.handle(
+            A,
+            Request::SetState {
+                hwnd: h2,
+                visible: Some(true),
+                minimized: None,
+                maximized: None,
+                normal: None,
+                size_move_pending: None,
+            },
+            &mut fx,
+        );
+        assert_eq!(wm.dirty_paint, 1);
+        wm.handle(A, Request::Free { hwnd: h2 }, &mut fx);
+        assert_eq!(wm.dirty_paint, 0);
     }
 }
 

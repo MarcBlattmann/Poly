@@ -10,11 +10,12 @@
 //! are opaque 64-bit values the kernel only stores and returns.
 
 use crate::frame::Rect;
-use crate::wire::{Reader, Wire};
+use crate::wire::{Reader, SmallBuf, Wire};
 use alloc::vec::Vec;
 
 impl Wire for Rect {
-    fn put(&self, out: &mut Vec<u8>) {
+    #[inline]
+    fn put(&self, out: &mut SmallBuf) {
         self.left.put(out);
         self.top.put(out);
         self.right.put(out);

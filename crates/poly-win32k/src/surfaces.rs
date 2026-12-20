@@ -27,7 +27,6 @@ use crate::link::{BufferId, PixelFormat, SurfaceId, SurfaceKind};
 use crate::metrics::WS_CAPTION;
 use crate::wm::Wm;
 use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -253,14 +252,18 @@ impl Surfaces {
         if !desktop.is_connected() && !wm.display().interactive && self.windows.is_empty() {
             return;
         }
-        let tops = wm.top_levels();
+        let tops = wm.top_levels_slice();
         // Gone, or no longer top-level: the surface goes.
-        let gone: Vec<u32> = self.windows.keys().filter(|h| !tops.contains(h)).copied().collect();
-        self.scales.retain(|h, _| tops.contains(h));
-        for h in gone {
-            if let Some(s) = self.windows.remove(&h) {
-                desktop.destroy(s);
+        if self.windows.keys().any(|h| !tops.contains(h)) {
+            let gone: Vec<u32> = self.windows.keys().filter(|h| !tops.contains(h)).copied().collect();
+            for h in gone {
+                if let Some(s) = self.windows.remove(&h) {
+                    desktop.destroy(s);
+                }
             }
+        }
+        if self.scales.keys().any(|h| !tops.contains(h)) {
+            self.scales.retain(|h, _| tops.contains(h));
         }
         // Bottom to top, so an owner has its surface before what it owns.
         for &h in tops.iter().rev() {
@@ -347,7 +350,7 @@ impl Surfaces {
                 }
             }
             if let Some(text) = wm.text(h) {
-                desktop.set_title(s, &String::from_utf16_lossy(text));
+                desktop.set_title_utf16(s, text);
             }
             // The compositor tells a minimized window from a hidden one by this, and shows it
             // again through the window's own restore (`Request::Restore`).
@@ -755,6 +758,7 @@ mod tests {
     use crate::link::{FromCompositor, Stream, ToCompositor, VERSION, encode_all};
     use crate::proto::{ClassRef, ClassSpec, CreateSpec, Reply, Request};
     use crate::wm::{Ctx, Effects};
+    use alloc::string::String;
 
     const CTX: Ctx = Ctx { pid: 7, tid: 8, now: 0 };
 
