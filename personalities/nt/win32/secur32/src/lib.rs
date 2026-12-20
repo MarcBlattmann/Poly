@@ -17,6 +17,10 @@ use poly_win32_netrt as rt;
 const SEC_E_OK: i32 = 0;
 const SEC_E_INVALID_HANDLE: i32 = 0x8009_0301_u32 as i32;
 const SEC_E_SECPKG_NOT_FOUND: i32 = 0x8009_0305_u32 as i32;
+const SEC_E_INVALID_TOKEN: i32 = 0x8009_0308_u32 as i32;
+/// `SECPKG_ATTR_*` (`sspi.h`, `schannel.h`).
+pub const SECPKG_ATTR_STREAM_SIZES: u32 = 4;
+pub const SECPKG_ATTR_CONNECTION_INFO: u32 = 0x5A;
 /// `STATUS_NOT_IMPLEMENTED`, `STATUS_ACCESS_DENIED` (`ntstatus.h`).
 const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002_u32 as i32;
 
@@ -94,6 +98,22 @@ pub unsafe extern "system" fn QuerySecurityPackageInfoW(_package: *const u16, in
     SEC_E_SECPKG_NOT_FOUND
 }
 
+/// `AcquireCredentialsHandleA`: ANSI counterpart of `AcquireCredentialsHandleW`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn AcquireCredentialsHandleA(
+    _principal: *const u8,
+    _package: *const u8,
+    _use: u32,
+    _logon_id: *const u8,
+    _auth_data: *const u8,
+    _get_key_fn: usize,
+    _get_key_arg: *const u8,
+    _credential: *mut u8,
+    _expiry: *mut u8,
+) -> i32 {
+    SEC_E_SECPKG_NOT_FOUND
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn InitializeSecurityContextW(
     _credential: *const u8,
@@ -112,9 +132,46 @@ pub unsafe extern "system" fn InitializeSecurityContextW(
     SEC_E_INVALID_HANDLE
 }
 
+/// `InitializeSecurityContextA`: ANSI counterpart of `InitializeSecurityContextW`.
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn QueryContextAttributesW(_context: *const u8, _attribute: u32, _buffer: *mut u8) -> i32 {
+pub unsafe extern "system" fn InitializeSecurityContextA(
+    _credential: *const u8,
+    _context: *const u8,
+    _target: *const u8,
+    _flags: u32,
+    _reserved1: u32,
+    _data_rep: u32,
+    _input: *const u8,
+    _reserved2: u32,
+    _new_context: *mut u8,
+    _output: *mut u8,
+    _attrs: *mut u32,
+    _expiry: *mut u8,
+) -> i32 {
     SEC_E_INVALID_HANDLE
+}
+
+/// `QueryContextAttributesW`: validates handle and buffer; since Poly has no
+/// active SSPI/Schannel contexts yet, any handle returns `SEC_E_INVALID_HANDLE`
+/// (and a null output buffer for `SECPKG_ATTR_STREAM_SIZES` or
+/// `SECPKG_ATTR_CONNECTION_INFO` returns `SEC_E_INVALID_TOKEN` if the handle is
+/// null).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn QueryContextAttributesW(context: *const u8, attribute: u32, buffer: *mut u8) -> i32 {
+    if context.is_null() {
+        return SEC_E_INVALID_HANDLE;
+    }
+    if buffer.is_null() && matches!(attribute, SECPKG_ATTR_STREAM_SIZES | SECPKG_ATTR_CONNECTION_INFO) {
+        return SEC_E_INVALID_TOKEN;
+    }
+    SEC_E_INVALID_HANDLE
+}
+
+/// `QueryContextAttributesA`: ANSI counterpart of `QueryContextAttributesW`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn QueryContextAttributesA(context: *const u8, attribute: u32, buffer: *mut u8) -> i32 {
+    // SAFETY: forwarded directly; no string buffers are read without a live context.
+    unsafe { QueryContextAttributesW(context, attribute, buffer) }
 }
 
 #[unsafe(no_mangle)]

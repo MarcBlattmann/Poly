@@ -293,6 +293,10 @@ pub const IGNORE_INVALID_BASIC_CONSTRAINTS_FLAG: u32 = 0x8;
 pub const ALLOW_UNKNOWN_CA_FLAG: u32 = 0x10;
 pub const IGNORE_WRONG_USAGE_FLAG: u32 = 0x20;
 pub const IGNORE_INVALID_NAME_FLAG: u32 = 0x40;
+pub const IGNORE_END_REV_UNKNOWN_FLAG: u32 = 0x100;
+pub const IGNORE_CTL_SIGNER_REV_UNKNOWN_FLAG: u32 = 0x200;
+pub const IGNORE_CA_REV_UNKNOWN_FLAG: u32 = 0x400;
+pub const IGNORE_ROOT_REV_UNKNOWN_FLAG: u32 = 0x800;
 pub const IGNORE_ALL_REV_UNKNOWN_FLAGS: u32 = 0xF00;
 // `HTTPSPolicyCallbackData.fdwChecks` (`wininet.h`).
 pub const SECURITY_FLAG_IGNORE_UNKNOWN_CA: u32 = 0x100;
@@ -352,12 +356,28 @@ pub fn verify_policy(
     if flags & IGNORE_INVALID_BASIC_CONSTRAINTS_FLAG == 0 {
         steps.push((TRUST_E_BASIC_CONSTRAINTS, trust::INVALID_BASIC_CONSTRAINTS));
     }
-    if flags & IGNORE_ALL_REV_UNKNOWN_FLAGS != IGNORE_ALL_REV_UNKNOWN_FLAGS {
-        steps.push((CRYPT_E_NO_REVOCATION_CHECK, trust::REVOCATION_STATUS_UNKNOWN));
-    }
     for (error, bit) in steps {
         if let Some(s) = fail(error, bit) {
             return s;
+        }
+    }
+    // Check revocation status per element against its matching ignore flag.
+    if flags & IGNORE_ALL_REV_UNKNOWN_FLAGS != IGNORE_ALL_REV_UNKNOWN_FLAGS {
+        let last = elements.len().saturating_sub(1);
+        for (i, &e) in elements.iter().enumerate() {
+            if e & trust::REVOCATION_STATUS_UNKNOWN == 0 {
+                continue;
+            }
+            let ignored = if i == 0 {
+                flags & IGNORE_END_REV_UNKNOWN_FLAG != 0
+            } else if i == last {
+                flags & IGNORE_ROOT_REV_UNKNOWN_FLAG != 0
+            } else {
+                flags & IGNORE_CA_REV_UNKNOWN_FLAG != 0
+            };
+            if !ignored {
+                return PolicyStatus { error: CRYPT_E_NO_REVOCATION_CHECK, chain_index: 0, element_index: i as i32 };
+            }
         }
     }
     if policy == CERT_CHAIN_POLICY_SSL
@@ -454,6 +474,66 @@ mod tests {
         assert_eq!(
             verify_policy(CERT_CHAIN_POLICY_BASIC_CONSTRAINTS, &bc, &leaf, 0, None).error,
             TRUST_E_BASIC_CONSTRAINTS
+        );
+    }
+
+    #[test]
+    fn ssl_policy_san_wildcard_cn_fallback_expired_and_revocation_flags() {
+        let leaf = cert(LEAF);
+        let self_signed = cert(include_str!("../../poly-x509/src/testdata/self.pem"));
+        let good = [0, 0, 0];
+
+        // Wildcard SAN match (*.api.example.test in leaf.pem) and subdomain rejection.
+        let wc = SslPara { checks: 0, server_name: Some("sub.api.example.test".into()) };
+        assert_eq!(verify_policy(CERT_CHAIN_POLICY_SSL, &good, &leaf, 0, Some(&wc)).error, 0);
+        let deep = SslPara { checks: 0, server_name: Some("a.b.api.example.test".into()) };
+        assert_eq!(verify_policy(CERT_CHAIN_POLICY_SSL, &good, &leaf, 0, Some(&deep)).error, CERT_E_CN_NO_MATCH);
+
+        // CN fallback for certificate without SANs.
+        let cn_ok = SslPara { checks: 0, server_name: Some("Self Signed, Inc.".into()) };
+        assert_eq!(verify_policy(CERT_CHAIN_POLICY_SSL, &[0], &self_signed, 0, Some(&cn_ok)).error, 0);
+
+        // Expired certificate rejected unless date check ignored.
+        let expired = [trust::IS_NOT_TIME_VALID];
+        assert_eq!(verify_policy(CERT_CHAIN_POLICY_SSL, &expired, &leaf, 0, Some(&wc)).error, CERT_E_EXPIRED);
+        assert_eq!(
+            verify_policy(CERT_CHAIN_POLICY_SSL, &expired, &leaf, IGNORE_NOT_TIME_VALID_FLAG, Some(&wc)).error,
+            0
+        );
+        let ignore_date = SslPara { checks: SECURITY_FLAG_IGNORE_CERT_DATE_INVALID, ..wc.clone() };
+        assert_eq!(verify_policy(CERT_CHAIN_POLICY_SSL, &expired, &leaf, 0, Some(&ignore_date)).error, 0);
+
+        // Per-element revocation ignore flags.
+        let rev_end = [trust::REVOCATION_STATUS_UNKNOWN, 0, 0];
+        assert_eq!(
+            verify_policy(CERT_CHAIN_POLICY_SSL, &rev_end, &leaf, 0, Some(&wc)),
+            PolicyStatus { error: CRYPT_E_NO_REVOCATION_CHECK, chain_index: 0, element_index: 0 }
+        );
+        assert_eq!(
+            verify_policy(CERT_CHAIN_POLICY_SSL, &rev_end, &leaf, IGNORE_END_REV_UNKNOWN_FLAG, Some(&wc)).error,
+            0
+        );
+        let rev_all = [trust::REVOCATION_STATUS_UNKNOWN; 3];
+        assert_eq!(
+            verify_policy(
+                CERT_CHAIN_POLICY_SSL,
+                &rev_all,
+                &leaf,
+                IGNORE_END_REV_UNKNOWN_FLAG | IGNORE_ROOT_REV_UNKNOWN_FLAG,
+                Some(&wc)
+            ),
+            PolicyStatus { error: CRYPT_E_NO_REVOCATION_CHECK, chain_index: 0, element_index: 1 }
+        );
+        assert_eq!(
+            verify_policy(
+                CERT_CHAIN_POLICY_SSL,
+                &rev_all,
+                &leaf,
+                IGNORE_END_REV_UNKNOWN_FLAG | IGNORE_CA_REV_UNKNOWN_FLAG | IGNORE_ROOT_REV_UNKNOWN_FLAG,
+                Some(&wc),
+            )
+            .error,
+            0
         );
     }
 }

@@ -13,13 +13,10 @@ poly_win32_rt::fail_exports!(
     value(0x80090302),
     [
         AcceptSecurityContext,
-        AcquireCredentialsHandleA,
         ApplyControlToken,
         CompleteAuthToken,
         DecryptMessage,
         EncryptMessage,
-        InitializeSecurityContextA,
-        QueryContextAttributesA,
         QuerySecurityContextToken,
         SetContextAttributesA,
         SetCredentialsAttributesW,

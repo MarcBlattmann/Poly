@@ -218,12 +218,15 @@ pub fn host_matches(pattern: &str, name: &str) -> bool {
 }
 
 /// Whether the certificate is for host `name` (RFC 6125 6.4): its dNSName
-/// SANs if it has any, else its subject's common names; an IP address
-/// literal matches an iPAddress SAN.
+/// SANs if it has any, else its subject's common names; an IPv4 or IPv6
+/// address literal matches an iPAddress SAN.
 pub fn certificate_matches_host(c: &Certificate, name: &str) -> bool {
     use crate::name::GeneralName;
     let sans = c.subject_alt_names();
     if let Some(ip) = parse_ipv4(name) {
+        return sans.iter().any(|g| matches!(g, GeneralName::Ip(a) if a[..] == ip[..]));
+    }
+    if let Some(ip) = parse_ipv6(name) {
         return sans.iter().any(|g| matches!(g, GeneralName::Ip(a) if a[..] == ip[..]));
     }
     let dns: Vec<&String> = sans
@@ -250,6 +253,54 @@ fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
         *o = parts.next()?.parse().ok()?;
     }
     if parts.next().is_some() { None } else { Some(out) }
+}
+
+fn parse_ipv6_groups(s: &str) -> Option<Vec<u16>> {
+    if s.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut groups = Vec::new();
+    for part in s.split(':') {
+        if part.is_empty() || part.len() > 4 {
+            return None;
+        }
+        groups.push(u16::from_str_radix(part, 16).ok()?);
+    }
+    Some(groups)
+}
+
+fn parse_ipv6(s: &str) -> Option<[u8; 16]> {
+    let s = s.strip_prefix('[').and_then(|t| t.strip_suffix(']')).unwrap_or(s);
+    if !s.contains(':') {
+        return None;
+    }
+    let mut words = [0u16; 8];
+    if let Some((head, tail)) = s.split_once("::") {
+        if tail.contains("::") {
+            return None;
+        }
+        let left = parse_ipv6_groups(head)?;
+        let right = parse_ipv6_groups(tail)?;
+        if left.len() + right.len() > 7 {
+            return None;
+        }
+        words[..left.len()].copy_from_slice(&left);
+        let rstart = 8 - right.len();
+        words[rstart..].copy_from_slice(&right);
+    } else {
+        let all = parse_ipv6_groups(s)?;
+        if all.len() != 8 {
+            return None;
+        }
+        words.copy_from_slice(&all);
+    }
+    let mut out = [0u8; 16];
+    for (i, w) in words.iter().enumerate() {
+        let b = w.to_be_bytes();
+        out[2 * i] = b[0];
+        out[2 * i + 1] = b[1];
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -342,5 +393,13 @@ mod tests {
         // The self-signed certificate has no SANs: its CN counts.
         let ss = cert(SELF_SIGNED);
         assert!(certificate_matches_host(&ss, "Self Signed, Inc."));
+        // Trailing dot and IPv6 literal parsing.
+        assert!(host_matches("www.example.test.", "www.example.test"));
+        assert!(!host_matches("*.example.test", "example.test"));
+        assert_eq!(parse_ipv6("::1"), Some([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
+        assert_eq!(parse_ipv6("[::1]"), Some([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
+        assert_eq!(parse_ipv6("2001:db8::1"), Some([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
+        assert_eq!(parse_ipv6("1::2::3"), None);
+        assert_eq!(parse_ipv6("1:2:3:4:5:6:7"), None);
     }
 }
