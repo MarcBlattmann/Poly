@@ -564,6 +564,12 @@ impl<const N: usize, const C: usize> Scheduler<N, C> {
     pub fn set_online(&mut self, cpu: usize, online: bool) -> Result<(), Error> {
         let c = self.cpus.get_mut(cpu).filter(|c| c.exists()).ok_or(Error::NoSuchCpu)?;
         c.online = online;
+        if online {
+            c.draining = false;
+            if c.is_idle() && self.has_runnable(cpu) {
+                self.kicks.insert(cpu);
+            }
+        }
         Ok(())
     }
 
@@ -617,7 +623,7 @@ impl<const N: usize, const C: usize> Scheduler<N, C> {
     /// Whether `cpu` could switch to another thread now: one on its own
     /// queue, or one it would take from another CPU's.
     pub fn has_runnable(&self, cpu: usize) -> bool {
-        self.first_own(cpu).is_some() || self.find_steal(cpu, self.steal_threshold(cpu)).is_some()
+        self.first_own(cpu).is_some() || self.find_steal(cpu, 1).is_some()
     }
 
     /// Slots in use, boot and idle threads included.
@@ -751,6 +757,9 @@ impl<const N: usize, const C: usize> Scheduler<N, C> {
         c.draining = on;
         c.online = !on;
         if !on {
+            if self.cpus[cpu].is_idle() && self.has_runnable(cpu) {
+                self.kicks.insert(cpu);
+            }
             return Ok(());
         }
         let mut q = core::mem::take(&mut self.cpus[cpu].run);
@@ -915,7 +924,7 @@ impl<const N: usize, const C: usize> Scheduler<N, C> {
             return;
         }
         let queue = usize::from(s.cpu);
-        if self.cpus[queue].is_idle() {
+        if self.cpus[queue].online && !self.cpus[queue].draining && self.cpus[queue].is_idle() {
             self.kicks.insert(queue);
             return;
         }

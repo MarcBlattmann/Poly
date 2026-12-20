@@ -500,3 +500,104 @@ fn invariants_hold_on_random_operations_across_cpus() {
         run_random(seeds.next() | 1, 4000);
     }
 }
+
+#[test]
+fn undrain_kicks_idle_cpu_with_pinned_thread_and_set_online_clears_draining() {
+    let mut s = machine::<16, 3>(3);
+    let pinned = s.spawn(1, CpuSet::one(1)).unwrap();
+    s.drain(1, true).unwrap();
+    let _ = s.take_kicks();
+    assert!(s.is_draining(1));
+    assert!(s.is_idle(1));
+
+    // Undraining must kick CPU 1 so it picks up its pinned thread.
+    s.drain(1, false).unwrap();
+    assert!(s.take_kicks().contains(1), "undraining idle CPU with runnable work must kick it");
+    assert_eq!(s.yield_now(1).map(|sw| sw.to), Some(pinned));
+
+    // Re-drain, yield pinned back to queue, then bring online via set_online: must clear draining too.
+    s.drain(1, true).unwrap();
+    let _ = s.yield_now(1);
+    s.saved(1);
+    let _ = s.take_kicks();
+    s.set_online(1, true).unwrap();
+    assert!(!s.is_draining(1));
+    assert!(s.take_kicks().contains(1));
+}
+
+#[test]
+fn multithreaded_scheduler_stress() {
+    use std::sync::{Arc, Mutex};
+    let sched = Arc::new(Mutex::new(machine::<64, 4>(4)));
+    let wq = Arc::new(Mutex::new(WaitQueue::new()));
+
+    std::thread::scope(|scope| {
+        for cpu in 0..4usize {
+            let sched = Arc::clone(&sched);
+            let wq = Arc::clone(&wq);
+            scope.spawn(move || {
+                let mut rng = Rng(0x5c4e_d000_0000_0001u64 ^ ((cpu as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+                let mut spawned = std::vec::Vec::new();
+                for step in 0..400u32 {
+                    // Always acquire sched before wq to enforce lock ordering.
+                    let mut s = sched.lock().unwrap();
+                    let mut q = wq.lock().unwrap();
+                    match rng.below(10) {
+                        0..=2 => {
+                            let aff = CpuSet::from_bits(1 | (rng.next() & 0xf));
+                            if let Ok(t) = s.spawn(cpu, aff) {
+                                spawned.push(t);
+                            }
+                        }
+                        3 => {
+                            if s.tick(cpu) {
+                                s.yield_now(cpu);
+                            }
+                        }
+                        4 => {
+                            let _ = s.yield_now(cpu);
+                        }
+                        5 => {
+                            let _ = s.block_current(cpu, &mut q);
+                        }
+                        6 => {
+                            let _ = s.wake_one(&mut q);
+                        }
+                        7 => {
+                            s.saved(cpu);
+                            while let Some(t) = s.unreaped() {
+                                let _ = s.reap(t);
+                            }
+                        }
+                        8 if !spawned.is_empty() => {
+                            let t = spawned[rng.below(spawned.len())];
+                            let aff = CpuSet::from_bits(1 | (rng.next() & 0xf));
+                            let _ = s.set_affinity(t, aff);
+                        }
+                        _ => {
+                            if step % 37 == 0 && cpu > 0 {
+                                let draining = s.is_draining(cpu);
+                                let _ = s.drain(cpu, !draining);
+                            } else {
+                                let _ = s.exit_current(cpu, 0);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // Final cleanup: ensure all CPUs undrained, wake all, and invariants hold.
+    let mut s = sched.lock().unwrap();
+    let mut q = wq.lock().unwrap();
+    for cpu in 0..4 {
+        let _ = s.drain(cpu, false);
+        s.saved(cpu);
+    }
+    let _ = s.wake_all(&mut q);
+    while let Some(t) = s.unreaped() {
+        let _ = s.reap(t);
+    }
+    assert_eq!(s.online(), CpuSet::first_n(4));
+}

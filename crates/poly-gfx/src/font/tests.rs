@@ -91,3 +91,14 @@ fn hex_decodes_pairs() {
     assert_eq!(hex::<3>("00a5ff"), [0x00, 0xa5, 0xff]);
     assert_eq!(hex::<0>(""), []);
 }
+
+#[test]
+fn glyph_row_extreme_indices_do_not_overflow_or_panic() {
+    let g = SPLEEN_8X16.glyph('A');
+    assert_eq!(g.row(u32::MAX), 0);
+    assert!(!g.is_set(u32::MAX, u32::MAX));
+    // Synthetic wide glyph (> 32px) with short slice must never shift-overflow or OOB.
+    let wide = Glyph { width: 64, height: 1, row_bytes: 8, bits: &[0xff; 8] };
+    let _ = wide.row(0);
+    assert_eq!(wide.row(u32::MAX), 0);
+}

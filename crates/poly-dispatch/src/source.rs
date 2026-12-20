@@ -286,8 +286,9 @@ impl Source {
         let fires = usize::try_from(fires_u64).unwrap_or(usize::MAX);
         self.pending_data = self.pending_data.saturating_add(fires);
 
-        let advance = fires_u64.saturating_mul(timer.interval_ns);
-        match timer.next_fire_ns.checked_add(advance) {
+        let next_fire =
+            fires_u64.checked_mul(timer.interval_ns).and_then(|advance| timer.next_fire_ns.checked_add(advance));
+        match next_fire {
             Some(next) => timer.next_fire_ns = next,
             None => self.timer = None,
         }
@@ -534,5 +535,22 @@ mod tests {
             assert!(src.is_cancelled());
             assert_eq!(src.cancel(), None);
         }
+    }
+
+    #[test]
+    fn poll_timer_overflow_disarms_instead_of_saturating() {
+        let mut s = Source::new(SourceType::Timer, 0, 0, 1).unwrap();
+        s.set_timer(TimerConfig {
+            next_fire_ns: 0,
+            interval_ns: (u64::MAX / 2) + 1,
+            leeway_ns: 0,
+            walltime: false,
+            one_shot: false,
+        });
+        assert!(s.poll_timer(u64::MAX, 0));
+        assert_eq!(s.pending_data, 2);
+        // Overflowing next_fire_ns must disarm the timer so a follow-up poll does not fire again.
+        assert!(!s.poll_timer(u64::MAX, 0));
+        assert_eq!(s.pending_data, 2);
     }
 }
