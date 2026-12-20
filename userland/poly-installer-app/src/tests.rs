@@ -698,6 +698,7 @@ fn msi_app() -> (InstallerApp, Rc<RefCell<Fake>>) {
         manufacturer: "Widget Corp".into(),
         summary: "Design widgets".into(),
         product_code: "{11111111-2222-3333-4444-555555555555}".into(),
+        upgrade_code: "{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}".into(),
         size: 120_000,
         installed_size: 450_000,
         file_count: 3,

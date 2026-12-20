@@ -1411,6 +1411,7 @@ Description: scientific calculator\n A GTK 3 calculator.\n";
             manufacturer: "Widget Corp".into(),
             summary: "Design widgets".into(),
             product_code: "{1111}".into(),
+            upgrade_code: "{2222}".into(),
             size: 50_000,
             installed_size: 450_000,
             file_count: 3,
