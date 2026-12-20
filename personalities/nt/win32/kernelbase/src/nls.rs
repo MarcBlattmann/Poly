@@ -93,19 +93,22 @@ pub unsafe extern "system" fn MultiByteToWideChar(
     dst: *mut u16,
     dst_len: i32,
 ) -> i32 {
+    if dst_len < 0 || (dst_len > 0 && dst.is_null()) {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
     // SAFETY: the caller's string.
-    let r = unsafe { input(src, src_len) }.and_then(|s| nls::multi_byte_to_wide(code_page, flags, s));
-    let out = match r {
-        Ok(o) => o,
+    let s = match unsafe { input(src, src_len) } {
+        Ok(s) => s,
         Err(e) => return fail(e, 0),
     };
-    match nls::fits(out.len(), dst_len) {
-        Ok(true) => {
-            // SAFETY: the caller's buffer holds `dst_len` >= `out.len()`.
-            unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), dst, out.len()) };
-            out.len() as i32
-        }
-        Ok(false) => out.len() as i32,
+    let out = if dst_len == 0 {
+        None
+    } else {
+        // SAFETY: `dst` is non-null and holds `dst_len` `u16` elements per Win32 contract.
+        Some(unsafe { core::slice::from_raw_parts_mut(dst, dst_len as usize) })
+    };
+    match nls::multi_byte_to_wide_into(code_page, flags, s, out) {
+        Ok(n) => n as i32,
         Err(e) => fail(e, 0),
     }
 }
@@ -122,25 +125,27 @@ pub unsafe extern "system" fn WideCharToMultiByte(
     default_char: *const u8,
     used_default: *mut i32,
 ) -> i32 {
-    // SAFETY: the caller's string and optional default character.
-    let r = unsafe { input(src, src_len) }.and_then(|s| {
-        let d = if default_char.is_null() { None } else { Some(unsafe { *default_char }) };
-        nls::wide_to_multi_byte(code_page, flags, s, d, !used_default.is_null())
-    });
-    let out = match r {
-        Ok(o) => o,
+    if dst_len < 0 || (dst_len > 0 && dst.is_null()) {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    // SAFETY: the caller's string.
+    let s = match unsafe { input(src, src_len) } {
+        Ok(s) => s,
         Err(e) => return fail(e, 0),
     };
-    let n = out.bytes.len();
-    match nls::fits(n, dst_len) {
-        Ok(fits) => {
-            if fits {
-                // SAFETY: the caller's buffer holds `dst_len` >= `n` bytes.
-                unsafe { core::ptr::copy_nonoverlapping(out.bytes.as_ptr(), dst, n) };
-            }
+    // SAFETY: optional default character pointer.
+    let d = if default_char.is_null() { None } else { Some(unsafe { *default_char }) };
+    let out = if dst_len == 0 {
+        None
+    } else {
+        // SAFETY: `dst` is non-null and holds `dst_len` bytes per Win32 contract.
+        Some(unsafe { core::slice::from_raw_parts_mut(dst, dst_len as usize) })
+    };
+    match nls::wide_to_multi_byte_into(code_page, flags, s, out, d, !used_default.is_null()) {
+        Ok((n, used)) => {
             if !used_default.is_null() {
                 // SAFETY: the caller's out-pointer.
-                unsafe { used_default.write(out.used_default as i32) };
+                unsafe { used_default.write(used as i32) };
             }
             n as i32
         }

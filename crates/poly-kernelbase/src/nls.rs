@@ -156,12 +156,7 @@ pub fn is_lead_byte(id: u32, b: u8) -> Result<bool, u32> {
     code_page(id).map(|cp| cp.is_lead(b))
 }
 
-/// `MultiByteToWideChar` on its input (the length already resolved: with
-/// `cbMultiByte == -1` the caller includes the NUL). Returns the UTF-16
-/// result or the Win32 error.
-pub fn multi_byte_to_wide(cp: u32, flags: u32, bytes: &[u8]) -> Result<Vec<u16>, u32> {
-    let cp = code_page(cp)?;
-    let strict = flags & MB_ERR_INVALID_CHARS != 0;
+fn validate_mb_flags(cp: CodePage, flags: u32) -> Result<bool, u32> {
     if cp.is_utf8() {
         // Learn: for UTF-8 the flags must be 0 or MB_ERR_INVALID_CHARS.
         if flags & !MB_ERR_INVALID_CHARS != 0 {
@@ -173,6 +168,30 @@ pub fn multi_byte_to_wide(cp: u32, flags: u32, bytes: &[u8]) -> Result<Vec<u16>,
             return Err(ERROR_INVALID_FLAGS);
         }
     }
+    Ok(flags & MB_ERR_INVALID_CHARS != 0)
+}
+
+fn map_into_error(e: cp::IntoError) -> u32 {
+    match e {
+        cp::IntoError::InvalidChars => ERROR_NO_UNICODE_TRANSLATION,
+        cp::IntoError::InsufficientBuffer => ERROR_INSUFFICIENT_BUFFER,
+    }
+}
+
+/// Zero-allocation `MultiByteToWideChar`: converts `bytes` directly into `dst` (or counts the
+/// needed UTF-16 code units when `dst` is `None`).
+pub fn multi_byte_to_wide_into(cp_id: u32, flags: u32, bytes: &[u8], dst: Option<&mut [u16]>) -> Result<usize, u32> {
+    let cp = code_page(cp_id)?;
+    let strict = validate_mb_flags(cp, flags)?;
+    cp.decode_into(bytes, strict, dst).map_err(map_into_error)
+}
+
+/// `MultiByteToWideChar` on its input (the length already resolved: with
+/// `cbMultiByte == -1` the caller includes the NUL). Returns the UTF-16
+/// result or the Win32 error.
+pub fn multi_byte_to_wide(cp: u32, flags: u32, bytes: &[u8]) -> Result<Vec<u16>, u32> {
+    let cp = code_page(cp)?;
+    let strict = validate_mb_flags(cp, flags)?;
     cp.decode(bytes, strict).map_err(|()| ERROR_NO_UNICODE_TRANSLATION)
 }
 
@@ -182,6 +201,35 @@ pub fn multi_byte_to_wide(cp: u32, flags: u32, bytes: &[u8]) -> Result<Vec<u16>,
 pub struct Narrowed {
     pub bytes: Vec<u8>,
     pub used_default: bool,
+}
+
+/// Zero-allocation `WideCharToMultiByte`: converts `units` directly into `dst` (or counts the
+/// needed bytes when `dst` is `None`), returning `(len, used_default)`.
+pub fn wide_to_multi_byte_into(
+    cp_id: u32,
+    flags: u32,
+    units: &[u16],
+    dst: Option<&mut [u8]>,
+    default_char: Option<u8>,
+    wants_used_default: bool,
+) -> Result<(usize, bool), u32> {
+    let cp = code_page(cp_id)?;
+    if cp.is_utf8() {
+        if flags & !WC_ERR_INVALID_CHARS != 0 {
+            return Err(ERROR_INVALID_FLAGS);
+        }
+        if default_char.is_some() || wants_used_default {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        let n = cp::utf16_to_utf8_into(units, flags & WC_ERR_INVALID_CHARS != 0, dst).map_err(map_into_error)?;
+        return Ok((n, false));
+    }
+    const KNOWN: u32 =
+        WC_COMPOSITECHECK | WC_DISCARDNS | WC_SEPCHARS | WC_DEFAULTCHAR | WC_NO_BEST_FIT_CHARS | WC_ERR_INVALID_CHARS;
+    if flags & !KNOWN != 0 || flags & WC_ERR_INVALID_CHARS != 0 {
+        return Err(ERROR_INVALID_FLAGS);
+    }
+    cp.encode_into(units, default_char.unwrap_or(codepage::DEFAULT_CHAR), dst).map_err(map_into_error)
 }
 
 /// `WideCharToMultiByte` on its input (length resolved as for
@@ -383,5 +431,100 @@ mod tests {
         assert_eq!(&a[24..24 + 4], b"437 ");
         assert_eq!(&a[24..24 + 25], b"437 (OEM - United States)");
         assert_eq!(a[24 + 25], 0);
+    }
+
+    #[test]
+    fn zero_alloc_into_variants_match_allocating_paths_and_errors() {
+        // UTF-8 ASCII, non-ASCII, supplementary plane, invalid sequences (strict & non-strict)
+        let utf8_samples: &[(&[u8], u32)] = &[
+            (b"plain ASCII path\\file.txt\0", 0),
+            ("a\u{E9}\u{20AC}\u{1F600}".as_bytes(), 0),
+            ("a\u{E9}\u{20AC}\u{1F600}".as_bytes(), MB_ERR_INVALID_CHARS),
+            (&[b'x', 0xC0, 0x80, 0xE2, 0x82, b'y', 0xED, 0xA0, 0x80], 0),
+            (&[b'x', 0xC0, 0x80, 0xE2, 0x82, b'y'], MB_ERR_INVALID_CHARS),
+        ];
+        for &(bytes, flags) in utf8_samples {
+            let expected = multi_byte_to_wide(CP_UTF8, flags, bytes);
+            let counted = multi_byte_to_wide_into(CP_UTF8, flags, bytes, None);
+            match &expected {
+                Ok(v) => {
+                    assert_eq!(counted, Ok(v.len()));
+                    let mut buf = alloc::vec![0u16; v.len()];
+                    assert_eq!(multi_byte_to_wide_into(CP_UTF8, flags, bytes, Some(&mut buf)), Ok(v.len()));
+                    assert_eq!(buf, *v);
+                    if !v.is_empty() {
+                        let mut small = alloc::vec![0u16; v.len() - 1];
+                        assert_eq!(
+                            multi_byte_to_wide_into(CP_UTF8, flags, bytes, Some(&mut small)),
+                            Err(ERROR_INSUFFICIENT_BUFFER)
+                        );
+                    }
+                }
+                Err(e) => {
+                    assert_eq!(counted, Err(*e));
+                    let mut small = [0u16; 1];
+                    assert_eq!(multi_byte_to_wide_into(CP_UTF8, flags, bytes, Some(&mut small)), Err(*e));
+                }
+            }
+        }
+
+        // SBCS (1252, 437, 1253 unassigned) & DBCS (932, 936)
+        for &(cp_id, flags, bytes) in &[
+            (CP_ACP, 0, b"caf\xE9 \x80".as_slice()),
+            (1253, 0, b"A\xAA".as_slice()),
+            (1253, MB_ERR_INVALID_CHARS, b"A\xAA".as_slice()),
+            (936, 0, b"\xC4\xE3\xBA\xC3".as_slice()),
+            (932, MB_ERR_INVALID_CHARS, b"\x81".as_slice()),
+            (932, 0, b"\x81".as_slice()),
+        ] {
+            let expected = multi_byte_to_wide(cp_id, flags, bytes);
+            let counted = multi_byte_to_wide_into(cp_id, flags, bytes, None);
+            match &expected {
+                Ok(v) => {
+                    assert_eq!(counted, Ok(v.len()));
+                    let mut buf = alloc::vec![0u16; v.len()];
+                    assert_eq!(multi_byte_to_wide_into(cp_id, flags, bytes, Some(&mut buf)), Ok(v.len()));
+                    assert_eq!(buf, *v);
+                }
+                Err(e) => assert_eq!(counted, Err(*e)),
+            }
+        }
+
+        // WideCharToMultiByte into variants (UTF-8, 1252, 437, 936)
+        let w_samples: &[(u32, u32, &[u16], Option<u8>, bool)] = &[
+            (CP_UTF8, 0, &[0x41, 0xE9, 0x20AC, 0xD83D, 0xDE00], None, false),
+            (CP_UTF8, 0, &[0x41, 0xD800, 0x42], None, false),
+            (CP_UTF8, WC_ERR_INVALID_CHARS, &[0x41, 0xD800, 0x42], None, false),
+            (CP_ACP, 0, &[0x41, 0x4E2D, 0xD83D, 0xDE00], None, true),
+            (CP_OEMCP, 0, &[0xE9, 0x20AC], Some(b'*'), true),
+            (936, 0, &[0x4F60, 0x41, 0x0416], None, true),
+        ];
+        for &(cp_id, flags, units, def, wants) in w_samples {
+            let expected = wide_to_multi_byte(cp_id, flags, units, def, wants);
+            let counted = wide_to_multi_byte_into(cp_id, flags, units, None, def, wants);
+            match &expected {
+                Ok(n) => {
+                    assert_eq!(counted, Ok((n.bytes.len(), n.used_default)));
+                    let mut buf = alloc::vec![0u8; n.bytes.len()];
+                    assert_eq!(
+                        wide_to_multi_byte_into(cp_id, flags, units, Some(&mut buf), def, wants),
+                        Ok((n.bytes.len(), n.used_default))
+                    );
+                    assert_eq!(buf, n.bytes);
+                    if !n.bytes.is_empty() {
+                        let mut small = alloc::vec![0u8; n.bytes.len() - 1];
+                        assert_eq!(
+                            wide_to_multi_byte_into(cp_id, flags, units, Some(&mut small), def, wants),
+                            Err(ERROR_INSUFFICIENT_BUFFER)
+                        );
+                    }
+                }
+                Err(e) => {
+                    assert_eq!(counted, Err(*e));
+                    let mut small = [0u8; 1];
+                    assert_eq!(wide_to_multi_byte_into(cp_id, flags, units, Some(&mut small), def, wants), Err(*e));
+                }
+            }
+        }
     }
 }

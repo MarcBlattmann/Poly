@@ -679,15 +679,19 @@ impl Heap {
         // SAFETY: the caller's contract; everything below runs locked.
         unsafe {
             self.locked(p, call_flags, || {
+                // Check segment-backed small/medium blocks first so small frees do not walk
+                // the `big` linked list (a `BigBlock` lives outside every segment and carries `BIG`).
+                if let Some((b, seg)) = self.busy_block(ptr as usize) {
+                    (*b).flags = 0;
+                    self.release_block(b, heap_flags & flags::DISABLE_COALESCE_ON_FREE == 0);
+                    self.trim_segment(p, seg);
+                    return true;
+                }
                 if let Some(bb) = self.big_of(ptr as usize) {
                     self.free_big(p, bb);
                     return true;
                 }
-                let Some((b, seg)) = self.busy_block(ptr as usize) else { return false };
-                (*b).flags = 0;
-                self.release_block(b, heap_flags & flags::DISABLE_COALESCE_ON_FREE == 0);
-                self.trim_segment(p, seg);
-                true
+                false
             })
         }
     }
@@ -728,11 +732,13 @@ impl Heap {
         // SAFETY: the caller's contract.
         unsafe {
             self.locked(p, call_flags, || {
+                if let Some((b, _)) = self.busy_block(ptr as usize) {
+                    return Ok((*b).size as usize * UNIT - HEADER - (*b).unused as usize);
+                }
                 if let Some(bb) = self.big_of(ptr as usize) {
                     return Ok((*bb).requested);
                 }
-                let (b, _) = self.busy_block(ptr as usize).ok_or(HeapError::InvalidPointer)?;
-                Ok((*b).size as usize * UNIT - HEADER - (*b).unused as usize)
+                Err(HeapError::InvalidPointer)
             })
         }
     }
@@ -760,6 +766,24 @@ impl Heap {
         // SAFETY: the caller's contract; runs locked.
         let done = unsafe {
             self.locked(p, call_flags, || -> Result<(Option<*mut u8>, usize), HeapError> {
+                if let Some((b, _)) = self.busy_block(ptr as usize) {
+                    let old = (*b).size as usize * UNIT - HEADER - (*b).unused as usize;
+                    if units > (*b).size {
+                        let n = Heap::next(b);
+                        if (*n).flags & BUSY != 0 || u64::from((*b).size) + u64::from((*n).size) < u64::from(units) {
+                            return Ok((None, old));
+                        }
+                        self.unlink(n);
+                        (*b).size += (*n).size;
+                        (*Heap::next(b)).prev_size = (*b).size;
+                    }
+                    self.split(b, units, coalesce);
+                    (*b).unused = ((*b).size as usize * UNIT - HEADER - size) as u32;
+                    if zero && size > old {
+                        ptr::write_bytes(ptr.add(old), 0, size - old);
+                    }
+                    return Ok((Some(ptr), old));
+                }
                 if let Some(bb) = self.big_of(ptr as usize) {
                     let old = (*bb).requested;
                     if size <= (*bb).alloc_size - BIG_HEADER {
@@ -771,23 +795,7 @@ impl Heap {
                     }
                     return Ok((None, old));
                 }
-                let (b, _) = self.busy_block(ptr as usize).ok_or(HeapError::InvalidPointer)?;
-                let old = (*b).size as usize * UNIT - HEADER - (*b).unused as usize;
-                if units > (*b).size {
-                    let n = Heap::next(b);
-                    if (*n).flags & BUSY != 0 || u64::from((*b).size) + u64::from((*n).size) < u64::from(units) {
-                        return Ok((None, old));
-                    }
-                    self.unlink(n);
-                    (*b).size += (*n).size;
-                    (*Heap::next(b)).prev_size = (*b).size;
-                }
-                self.split(b, units, coalesce);
-                (*b).unused = ((*b).size as usize * UNIT - HEADER - size) as u32;
-                if zero && size > old {
-                    ptr::write_bytes(ptr.add(old), 0, size - old);
-                }
-                Ok((Some(ptr), old))
+                Err(HeapError::InvalidPointer)
             })?
         };
         match done {
@@ -821,7 +829,7 @@ impl Heap {
         unsafe {
             self.locked(p, call_flags, || {
                 if !ptr.is_null() {
-                    return self.big_of(ptr as usize).is_some() || self.busy_block(ptr as usize).is_some();
+                    return self.busy_block(ptr as usize).is_some() || self.big_of(ptr as usize).is_some();
                 }
                 self.check_all()
             })
