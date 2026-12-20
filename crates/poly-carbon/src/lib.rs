@@ -30,8 +30,26 @@ pub const EVENT_HOT_KEY_EXISTS_ERR: i32 = -9878;
 pub const EVENT_HOT_KEY_INVALID_ERR: i32 = -9879;
 
 pub const K_TIS_INPUT_SOURCE_ID_US: &str = "com.apple.keylayout.US";
+pub const K_TIS_LOCALIZED_NAME_US: &str = "U.S.";
+pub const K_TIS_CATEGORY_KEYBOARD_INPUT_SOURCE: &str = "TISCategoryKeyboardInputSource";
+pub const K_TIS_TYPE_KEYBOARD_LAYOUT: &str = "TISTypeKeyboardLayout";
+
 pub const K_TIS_PROPERTY_INPUT_SOURCE_ID: &str = "TISPropertyInputSourceID";
+pub const K_TIS_PROPERTY_LOCALIZED_NAME: &str = "TISPropertyLocalizedName";
 pub const K_TIS_PROPERTY_UNICODE_KEY_LAYOUT_DATA: &str = "TISPropertyUnicodeKeyLayoutData";
+pub const K_TIS_PROPERTY_INPUT_SOURCE_CATEGORY: &str = "TISPropertyInputSourceCategory";
+pub const K_TIS_PROPERTY_INPUT_SOURCE_TYPE: &str = "TISPropertyInputSourceType";
+pub const K_TIS_PROPERTY_INPUT_SOURCE_IS_ASCII_CAPABLE: &str = "TISPropertyInputSourceIsASCIICapable";
+pub const K_TIS_PROPERTY_INPUT_SOURCE_IS_ENABLE_CAPABLE: &str = "TISPropertyInputSourceIsEnableCapable";
+pub const K_TIS_PROPERTY_INPUT_SOURCE_IS_SELECT_CAPABLE: &str = "TISPropertyInputSourceIsSelectCapable";
+pub const K_TIS_PROPERTY_INPUT_SOURCE_LANGUAGES: &str = "TISPropertyInputSourceLanguages";
+
+/// Carbon `modifierKeyState` bits (`(EventModifiers >> 8) & 0xFF`).
+pub const K_UC_MOD_CMD: u32 = 0x01;
+pub const K_UC_MOD_SHIFT: u32 = 0x02;
+pub const K_UC_MOD_CAPS: u32 = 0x04;
+pub const K_UC_MOD_OPTION: u32 = 0x08;
+pub const K_UC_MOD_CONTROL: u32 = 0x10;
 
 /// ANSI keyboard type returned by `LMGetKbdType` / `LMGetKbdLast`.
 pub const K_KEYBOARD_TYPE_ANSI: u8 = 40;
@@ -44,17 +62,24 @@ pub const K_UC_KEY_ACTION_DISPLAY: u16 = 3;
 
 /// `UCKeyTranslate` option bit: ignore dead-key processing.
 pub const K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_BIT: u32 = 0;
+pub const K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK: u32 = 1 << K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_BIT;
 
-/// `UCKeyboardLayout` format tag (`kUCKeyLayoutHeaderFormat`).
+/// `UCKeyboardLayout` format tags (`kUCKeyLayoutHeaderFormat`).
 pub const K_UC_KEY_LAYOUT_HEADER_FORMAT: u16 = 0x0001;
 pub const K_UC_KEY_MODIFIERS_TO_TABLE_NUM_FORMAT: u16 = 0x0001;
 pub const K_UC_KEY_TO_CHAR_TABLE_INDEX_FORMAT: u16 = 0x0001;
 
 // ---------------------------------------------------------------------------
-// US QWERTY keycode -> (unshifted, shifted) UTF-16 table
+// US QWERTY keycode tables (base, shift, caps, option, shift+option, control)
 // ---------------------------------------------------------------------------
 
 const TABLE_SIZE: usize = 128;
+const TABLE_COUNT: usize = 6;
+const MOD_MAP_COUNT: usize = 32;
+
+/// Exact byte length of [`build_us_keyboard_layout`].
+pub const US_KEYBOARD_LAYOUT_BYTE_LEN: usize =
+    12 + 28 + (8 + MOD_MAP_COUNT) + (8 + TABLE_COUNT * 4) + TABLE_COUNT * TABLE_SIZE * 2;
 
 pub const fn us_qwerty_tables() -> ([u16; TABLE_SIZE], [u16; TABLE_SIZE]) {
     let mut base = [0u16; TABLE_SIZE];
@@ -132,21 +157,173 @@ pub const fn us_qwerty_tables() -> ([u16; TABLE_SIZE], [u16; TABLE_SIZE]) {
     (base, shift)
 }
 
+/// Build `(caps, option, shift_option, control)` tables for US QWERTY.
+pub const fn us_qwerty_extended_tables() -> ([u16; TABLE_SIZE], [u16; TABLE_SIZE], [u16; TABLE_SIZE], [u16; TABLE_SIZE])
+{
+    let (base, shift) = us_qwerty_tables();
+    let mut caps = base;
+    let mut opt = [0u16; TABLE_SIZE];
+    let mut shift_opt = [0u16; TABLE_SIZE];
+    let mut ctrl = [0u16; TABLE_SIZE];
+
+    // CapsLock affects ASCII letters only.
+    let mut k = 0;
+    while k < TABLE_SIZE {
+        let ch = base[k];
+        if ch >= b'a' as u16 && ch <= b'z' as u16 {
+            caps[k] = shift[k];
+            ctrl[k] = ch - b'a' as u16 + 1;
+        }
+        k += 1;
+    }
+    // Additional control mappings.
+    ctrl[0x21] = 0x1B; // Ctrl+[
+    ctrl[0x2A] = 0x1C; // Ctrl+\
+    ctrl[0x1E] = 0x1D; // Ctrl+]
+    ctrl[0x16] = 0x1E; // Ctrl+6
+    ctrl[0x1B] = 0x1F; // Ctrl+-
+    ctrl[0x24] = b'\r' as u16;
+    ctrl[0x30] = b'\t' as u16;
+    ctrl[0x33] = 0x08;
+    ctrl[0x35] = 0x1B;
+    ctrl[0x31] = 0x20; // Keep space readable unless explicitly nulled.
+
+    // Standard macOS US Option / Shift+Option character pairs (public layout).
+    let opt_pairs: &[(usize, char, char)] = &[
+        (0x00, '\u{00E5}', '\u{00C5}'), // a -> å / Å
+        (0x01, '\u{00DF}', '\u{00CD}'), // s -> ß / Í
+        (0x02, '\u{2202}', '\u{00CE}'), // d -> ∂ / Î
+        (0x03, '\u{0192}', '\u{00CF}'), // f -> ƒ / Ï
+        (0x04, '\u{02D9}', '\u{00D3}'), // h -> ˙ / Ó
+        (0x05, '\u{00A9}', '\u{02DD}'), // g -> © / ˝
+        (0x06, '\u{03A9}', '\u{00B8}'), // z -> Ω / ¸
+        (0x07, '\u{2248}', '\u{02DB}'), // x -> ≈ / ˛
+        (0x08, '\u{00E7}', '\u{00C7}'), // c -> ç / Ç
+        (0x09, '\u{221A}', '\u{25CA}'), // v -> √ / ◊
+        (0x0B, '\u{222B}', '\u{0131}'), // b -> ∫ / ı
+        (0x0C, '\u{0153}', '\u{0152}'), // q -> œ / Œ
+        (0x0D, '\u{2211}', '\u{201E}'), // w -> ∑ / „
+        (0x0E, '\u{00B4}', '\u{00B4}'), // e -> ´ (dead acute)
+        (0x0F, '\u{00AE}', '\u{2030}'), // r -> ® / ‰
+        (0x10, '\u{00A5}', '\u{00C1}'), // y -> ¥ / Á
+        (0x11, '\u{2020}', '\u{02C7}'), // t -> † / ˇ
+        (0x12, '\u{00A1}', '\u{2044}'), // 1 -> ¡ / ⁄
+        (0x13, '\u{2122}', '\u{20AC}'), // 2 -> ™ / €
+        (0x14, '\u{00A3}', '\u{2039}'), // 3 -> £ / ‹
+        (0x15, '\u{00A2}', '\u{203A}'), // 4 -> ¢ / ›
+        (0x16, '\u{00A7}', '\u{FB02}'), // 6 -> § / ﬂ
+        (0x17, '\u{221E}', '\u{FB01}'), // 5 -> ∞ / ﬁ
+        (0x18, '\u{2260}', '\u{00B1}'), // = -> ≠ / ±
+        (0x19, '\u{00AA}', '\u{00B7}'), // 9 -> ª / ·
+        (0x1A, '\u{00B6}', '\u{2021}'), // 7 -> ¶ / ‡
+        (0x1B, '\u{2013}', '\u{2014}'), // - -> – / —
+        (0x1C, '\u{2022}', '\u{00B0}'), // 8 -> • / °
+        (0x1D, '\u{00BA}', '\u{201A}'), // 0 -> º / ‚
+        (0x1E, '\u{2018}', '\u{2019}'), // ] -> ‘ / ’
+        (0x1F, '\u{00F8}', '\u{00D8}'), // o -> ø / Ø
+        (0x20, '\u{00A8}', '\u{00A8}'), // u -> ¨ (dead diaeresis)
+        (0x21, '\u{201C}', '\u{201D}'), // [ -> “ / ”
+        (0x22, '\u{02C6}', '\u{02C6}'), // i -> ˆ (dead circumflex)
+        (0x23, '\u{03C0}', '\u{220F}'), // p -> π / ∏
+        (0x25, '\u{00AC}', '\u{00D2}'), // l -> ¬ / Ò
+        (0x26, '\u{2206}', '\u{00D4}'), // j -> ∆ / Ô
+        (0x27, '\u{00E6}', '\u{00C6}'), // ' -> æ / Æ
+        (0x28, '\u{02DA}', '\u{0000}'), // k -> ˚ / (no PUA logo)
+        (0x29, '\u{2026}', '\u{00DA}'), // ; -> … / Ú
+        (0x2A, '\u{00AB}', '\u{00BB}'), // \ -> « / »
+        (0x2B, '\u{2264}', '\u{00AF}'), // , -> ≤ / ¯
+        (0x2C, '\u{00F7}', '\u{00BF}'), // / -> ÷ / ¿
+        (0x2D, '\u{02DC}', '\u{02DC}'), // n -> ˜ (dead tilde)
+        (0x2E, '\u{00B5}', '\u{00C2}'), // m -> µ / Â
+        (0x2F, '\u{2265}', '\u{02D8}'), // . -> ≥ / ˘
+        (0x31, '\u{00A0}', '\u{00A0}'), // space -> NBSP
+        (0x32, '`', '`'),               // ` -> ` (dead grave)
+    ];
+
+    let mut j = 0;
+    while j < opt_pairs.len() {
+        let (code, o, so) = opt_pairs[j];
+        opt[code] = o as u16;
+        shift_opt[code] = so as u16;
+        j += 1;
+    }
+
+    (caps, opt, shift_opt, ctrl)
+}
+
+/// Compose a dead-key accent code point with a base character.
+pub const fn compose_dead_key(dead: u32, ch: u16) -> Option<u16> {
+    let out = match (dead, ch) {
+        // Acute ´
+        (0x00B4, 0x0061) => 0x00E1, // á
+        (0x00B4, 0x0041) => 0x00C1, // Á
+        (0x00B4, 0x0065) => 0x00E9, // é
+        (0x00B4, 0x0045) => 0x00C9, // É
+        (0x00B4, 0x0069) => 0x00ED, // í
+        (0x00B4, 0x0049) => 0x00CD, // Í
+        (0x00B4, 0x006F) => 0x00F3, // ó
+        (0x00B4, 0x004F) => 0x00D3, // Ó
+        (0x00B4, 0x0075) => 0x00FA, // ú
+        (0x00B4, 0x0055) => 0x00DA, // Ú
+        // Grave `
+        (0x0060, 0x0061) => 0x00E0, // à
+        (0x0060, 0x0041) => 0x00C0, // À
+        (0x0060, 0x0065) => 0x00E8, // è
+        (0x0060, 0x0045) => 0x00C8, // È
+        (0x0060, 0x0069) => 0x00EC, // ì
+        (0x0060, 0x0049) => 0x00CC, // Ì
+        (0x0060, 0x006F) => 0x00F2, // ò
+        (0x0060, 0x004F) => 0x00D2, // Ò
+        (0x0060, 0x0075) => 0x00F9, // ù
+        (0x0060, 0x0055) => 0x00D9, // Ù
+        // Diaeresis ¨
+        (0x00A8, 0x0061) => 0x00E4, // ä
+        (0x00A8, 0x0041) => 0x00C4, // Ä
+        (0x00A8, 0x0065) => 0x00EB, // ë
+        (0x00A8, 0x0045) => 0x00CB, // Ë
+        (0x00A8, 0x0069) => 0x00EF, // ï
+        (0x00A8, 0x0049) => 0x00CF, // Ï
+        (0x00A8, 0x006F) => 0x00F6, // ö
+        (0x00A8, 0x004F) => 0x00D6, // Ö
+        (0x00A8, 0x0075) => 0x00FC, // ü
+        (0x00A8, 0x0055) => 0x00DC, // Ü
+        // Circumflex ˆ
+        (0x02C6, 0x0061) => 0x00E2, // â
+        (0x02C6, 0x0041) => 0x00C2, // Â
+        (0x02C6, 0x0065) => 0x00EA, // ê
+        (0x02C6, 0x0045) => 0x00CA, // Ê
+        (0x02C6, 0x0069) => 0x00EE, // î
+        (0x02C6, 0x0049) => 0x00CE, // Î
+        (0x02C6, 0x006F) => 0x00F4, // ô
+        (0x02C6, 0x004F) => 0x00D4, // Ô
+        (0x02C6, 0x0075) => 0x00FB, // û
+        (0x02C6, 0x0055) => 0x00DB, // Û
+        // Tilde ˜
+        (0x02DC, 0x0061) => 0x00E3, // ã
+        (0x02DC, 0x0041) => 0x00C3, // Ã
+        (0x02DC, 0x006E) => 0x00F1, // ñ
+        (0x02DC, 0x004E) => 0x00D1, // Ñ
+        (0x02DC, 0x006F) => 0x00F5, // õ
+        (0x02DC, 0x004F) => 0x00D5, // Õ
+        _ => return None,
+    };
+    Some(out)
+}
+
 /// Build a valid little-endian `UCKeyboardLayout` byte blob for US QWERTY.
 ///
 /// Layout:
-/// - 0..12: `UCKeyboardLayout` header (`keyboardTypeCount = 1`)
-/// - 12..40: `UCKeyboardTypeHeader` (28 bytes)
-/// - 40..56: `UCKeyModifiersToTableNum` (8 modifier states: unshifted, shift, caps)
-/// - 56..72: `UCKeyToCharTableIndex` (2 tables of 128 UTF-16 entries each)
-/// - 72..328: table 0 (unshifted)
-/// - 328..584: table 1 (shifted)
+/// - `0..12`: `UCKeyboardLayout` header (`keyboardTypeCount = 1`)
+/// - `12..40`: `UCKeyboardTypeHeader` (28 bytes)
+/// - `40..80`: `UCKeyModifiersToTableNum` (32 modifier states: cmd/shift/caps/option/ctrl)
+/// - `80..112`: `UCKeyToCharTableIndex` (6 tables of 128 UTF-16 entries each)
+/// - `112..`: tables 0=base, 1=shift, 2=caps, 3=option, 4=shift+option, 5=control
 pub fn build_us_keyboard_layout() -> Vec<u8> {
     let mod_offset: u32 = 40;
-    let idx_offset: u32 = 56;
-    let t0_offset: u32 = 72;
-    let t1_offset: u32 = t0_offset + (TABLE_SIZE as u32) * 2;
-    let total = (t1_offset as usize) + TABLE_SIZE * 2;
+    let idx_offset: u32 = mod_offset + 8 + (MOD_MAP_COUNT as u32);
+    let tables_start: u32 = idx_offset + 8 + (TABLE_COUNT as u32) * 4;
+    let table_bytes = (TABLE_SIZE as u32) * 2;
+    let total = (tables_start + (TABLE_COUNT as u32) * table_bytes) as usize;
     let mut out = vec![0u8; total];
 
     // UCKeyboardLayout header
@@ -164,31 +341,45 @@ pub fn build_us_keyboard_layout() -> Vec<u8> {
     out[32..36].copy_from_slice(&0u32.to_le_bytes()); // keyStateTerminatorsOffset
     out[36..40].copy_from_slice(&0u32.to_le_bytes()); // keySequenceDataIndexOffset
 
-    // UCKeyModifiersToTableNum (default=0, modifiersCount=8)
-    // Shift is modifier bit 1 (0x02), CapsLock is bit 2 (0x04).
+    // UCKeyModifiersToTableNum (default=0, modifiersCount=32)
     let mo = mod_offset as usize;
     out[mo..mo + 2].copy_from_slice(&K_UC_KEY_MODIFIERS_TO_TABLE_NUM_FORMAT.to_le_bytes());
     out[mo + 2..mo + 4].copy_from_slice(&0u16.to_le_bytes());
-    out[mo + 4..mo + 8].copy_from_slice(&8u32.to_le_bytes());
-    let table_map: [u8; 8] = [0, 0, 1, 1, 1, 1, 0, 0];
-    out[mo + 8..mo + 16].copy_from_slice(&table_map);
+    out[mo + 4..mo + 8].copy_from_slice(&(MOD_MAP_COUNT as u32).to_le_bytes());
+    for m in 0..MOD_MAP_COUNT {
+        let bits = m as u32;
+        let tbl = if (bits & K_UC_MOD_CONTROL) != 0 {
+            5u8
+        } else if (bits & K_UC_MOD_OPTION) != 0 && (bits & K_UC_MOD_SHIFT) != 0 {
+            4u8
+        } else if (bits & K_UC_MOD_OPTION) != 0 {
+            3u8
+        } else if (bits & K_UC_MOD_SHIFT) != 0 {
+            1u8
+        } else if (bits & K_UC_MOD_CAPS) != 0 {
+            2u8
+        } else {
+            0u8
+        };
+        out[mo + 8 + m] = tbl;
+    }
 
     // UCKeyToCharTableIndex
     let io = idx_offset as usize;
     out[io..io + 2].copy_from_slice(&K_UC_KEY_TO_CHAR_TABLE_INDEX_FORMAT.to_le_bytes());
     out[io + 2..io + 4].copy_from_slice(&(TABLE_SIZE as u16).to_le_bytes());
-    out[io + 4..io + 8].copy_from_slice(&2u32.to_le_bytes());
-    out[io + 8..io + 12].copy_from_slice(&t0_offset.to_le_bytes());
-    out[io + 12..io + 16].copy_from_slice(&t1_offset.to_le_bytes());
+    out[io + 4..io + 8].copy_from_slice(&(TABLE_COUNT as u32).to_le_bytes());
 
     let (base, shift) = us_qwerty_tables();
-    for (i, &ch) in base.iter().enumerate() {
-        let p = (t0_offset as usize) + i * 2;
-        out[p..p + 2].copy_from_slice(&ch.to_le_bytes());
-    }
-    for (i, &ch) in shift.iter().enumerate() {
-        let p = (t1_offset as usize) + i * 2;
-        out[p..p + 2].copy_from_slice(&ch.to_le_bytes());
+    let (caps, opt, shift_opt, ctrl) = us_qwerty_extended_tables();
+    let tables = [base, shift, caps, opt, shift_opt, ctrl];
+    for (ti, tbl) in tables.iter().enumerate() {
+        let t_off = tables_start + (ti as u32) * table_bytes;
+        out[io + 8 + ti * 4..io + 12 + ti * 4].copy_from_slice(&t_off.to_le_bytes());
+        for (i, &ch) in tbl.iter().enumerate() {
+            let p = (t_off as usize) + i * 2;
+            out[p..p + 2].copy_from_slice(&ch.to_le_bytes());
+        }
     }
     out
 }
@@ -201,11 +392,28 @@ fn read_u32(buf: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes(buf.get(off..off + 4)?.try_into().ok()?))
 }
 
+fn is_dead_key_code(virtual_key_code: u16, modifier_key_state: u32) -> Option<u32> {
+    let opt = (modifier_key_state & K_UC_MOD_OPTION) != 0;
+    let ctrl = (modifier_key_state & K_UC_MOD_CONTROL) != 0;
+    if !opt || ctrl {
+        return None;
+    }
+    match virtual_key_code {
+        0x0E => Some(0x00B4), // Option+e -> acute
+        0x20 => Some(0x00A8), // Option+u -> diaeresis
+        0x22 => Some(0x02C6), // Option+i -> circumflex
+        0x2D => Some(0x02DC), // Option+n -> tilde
+        0x32 => Some(0x0060), // Option+` -> grave
+        _ => None,
+    }
+}
+
 /// Clean-room implementation of `UCKeyTranslate`.
 ///
 /// Parses the public `UCKeyboardLayout` header at `layout` and writes UTF-16
 /// code units for `virtual_key_code` + `modifier_key_state` into `out_buf`.
-/// Returns `Ok(written_len)` or `Err(OSStatus)`.
+/// Supports unshifted, Shift, CapsLock (letters only), Option, Shift+Option,
+/// Control, and common dead-key accent compositions.
 #[allow(clippy::too_many_arguments)]
 pub fn uc_key_translate(
     layout: &[u8],
@@ -213,10 +421,11 @@ pub fn uc_key_translate(
     _key_action: u16,
     modifier_key_state: u32,
     keyboard_type: u32,
-    _key_translate_options: u32,
+    key_translate_options: u32,
     dead_key_state: &mut u32,
     out_buf: &mut [u16],
 ) -> Result<usize, i32> {
+    let prev_dead = *dead_key_state;
     *dead_key_state = 0;
     let format = read_u16(layout, 0).ok_or(PARAM_ERR)?;
     if format != K_UC_KEY_LAYOUT_HEADER_FORMAT {
@@ -252,6 +461,14 @@ pub fn uc_key_translate(
     if table_num >= table_count || (virtual_key_code as usize) >= table_size {
         return Ok(0);
     }
+    let no_dead = (key_translate_options & K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK) != 0;
+    if !no_dead
+        && prev_dead == 0
+        && let Some(dead_accent) = is_dead_key_code(virtual_key_code, modifier_key_state)
+    {
+        *dead_key_state = dead_accent;
+        return Ok(0);
+    }
     let table_off = read_u32(layout, idx_off + 8 + table_num * 4).ok_or(PARAM_ERR)? as usize;
     let ch = read_u16(layout, table_off + (virtual_key_code as usize) * 2).ok_or(PARAM_ERR)?;
     if ch == 0 || ch == 0xFFFF {
@@ -259,6 +476,21 @@ pub fn uc_key_translate(
     }
     if out_buf.is_empty() {
         return Ok(0);
+    }
+    if !no_dead && prev_dead != 0 {
+        if let Some(composed) = compose_dead_key(prev_dead, ch) {
+            out_buf[0] = composed;
+            return Ok(1);
+        }
+        if ch == b' ' as u16 {
+            out_buf[0] = prev_dead as u16;
+            return Ok(1);
+        }
+        if out_buf.len() >= 2 {
+            out_buf[0] = prev_dead as u16;
+            out_buf[1] = ch;
+            return Ok(2);
+        }
     }
     out_buf[0] = ch;
     Ok(1)
@@ -451,5 +683,73 @@ mod tests {
         assert_eq!(hk.unregister(h), NO_ERR);
         assert_eq!(hk.unregister(h), EVENT_HOT_KEY_INVALID_ERR);
         assert!(hk.is_empty());
+    }
+
+    #[test]
+    fn uc_key_translate_caps_option_ctrl_and_dead_keys() {
+        let layout = build_us_keyboard_layout();
+        assert_eq!(layout.len(), US_KEYBOARD_LAYOUT_BYTE_LEN);
+        let mut dead = 0u32;
+        let mut out = [0u16; 4];
+
+        // CapsLock turns 'a' -> 'A' but keeps '1' -> '1'
+        let n =
+            uc_key_translate(&layout, 0x00, K_UC_KEY_ACTION_DOWN, K_UC_MOD_CAPS, 40, 0, &mut dead, &mut out).unwrap();
+        assert_eq!(&out[..n], &[b'A' as u16]);
+        let n =
+            uc_key_translate(&layout, 0x12, K_UC_KEY_ACTION_DOWN, K_UC_MOD_CAPS, 40, 0, &mut dead, &mut out).unwrap();
+        assert_eq!(&out[..n], &[b'1' as u16]);
+
+        // Option+a -> å, Shift+Option+a -> Å, Option+p -> π, Option+2 -> ™
+        let n =
+            uc_key_translate(&layout, 0x00, K_UC_KEY_ACTION_DOWN, K_UC_MOD_OPTION, 40, 0, &mut dead, &mut out).unwrap();
+        assert_eq!(&out[..n], &['å' as u16]);
+        let n = uc_key_translate(
+            &layout,
+            0x00,
+            K_UC_KEY_ACTION_DOWN,
+            K_UC_MOD_OPTION | K_UC_MOD_SHIFT,
+            40,
+            0,
+            &mut dead,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(&out[..n], &['Å' as u16]);
+        let n =
+            uc_key_translate(&layout, 0x23, K_UC_KEY_ACTION_DOWN, K_UC_MOD_OPTION, 40, 0, &mut dead, &mut out).unwrap();
+        assert_eq!(&out[..n], &['π' as u16]);
+        let n =
+            uc_key_translate(&layout, 0x13, K_UC_KEY_ACTION_DOWN, K_UC_MOD_OPTION, 40, 0, &mut dead, &mut out).unwrap();
+        assert_eq!(&out[..n], &['™' as u16]);
+
+        // Ctrl+C -> 0x03
+        let n = uc_key_translate(&layout, 0x08, K_UC_KEY_ACTION_DOWN, K_UC_MOD_CONTROL, 40, 0, &mut dead, &mut out)
+            .unwrap();
+        assert_eq!(&out[..n], &[0x03]);
+
+        // Dead key Option+e followed by 'e' -> 'é'
+        let n =
+            uc_key_translate(&layout, 0x0E, K_UC_KEY_ACTION_DOWN, K_UC_MOD_OPTION, 40, 0, &mut dead, &mut out).unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(dead, 0x00B4);
+        let n = uc_key_translate(&layout, 0x0E, K_UC_KEY_ACTION_DOWN, 0, 40, 0, &mut dead, &mut out).unwrap();
+        assert_eq!(&out[..n], &['é' as u16]);
+        assert_eq!(dead, 0);
+
+        // NoDeadKeys option emits acute accent immediately
+        let n = uc_key_translate(
+            &layout,
+            0x0E,
+            K_UC_KEY_ACTION_DOWN,
+            K_UC_MOD_OPTION,
+            40,
+            K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK,
+            &mut dead,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(&out[..n], &[0x00B4]);
+        assert_eq!(dead, 0);
     }
 }

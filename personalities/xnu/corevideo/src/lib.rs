@@ -14,11 +14,11 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::{c_char, c_void};
 use core::sync::atomic::{AtomicU64, Ordering};
 use poly_corevideo::{
-    BufferLayout, CGRect, CVOptionFlags, CVReturn, CVTime, CVTimeStamp, DEFAULT_ROW_ALIGNMENT,
-    DisplayLinkOutputCallback, DisplayLinkState, K_CV_RETURN_ALLOCATION_FAILED, K_CV_RETURN_INVALID_ARGUMENT,
-    K_CV_RETURN_PIXEL_BUFFER_NOT_METAL_COMPATIBLE, K_CV_RETURN_SUCCESS, K_CV_RETURN_WOULD_EXCEED_ALLOCATION_THRESHOLD,
-    LockState, MetalTextureCacheState, OSType, PlaneLayout, PoolConfig, describe_pixel_format,
-    is_compressed_pixel_format_available,
+    ALL_PIXEL_FORMAT_TYPES, BufferLayout, CGRect, CGSize, CVOptionFlags, CVReturn, CVTime, CVTimeStamp,
+    DEFAULT_ROW_ALIGNMENT, DisplayLinkOutputCallback, DisplayLinkState, K_CV_PIXEL_BUFFER_POOL_FLUSH_EXCESS_BUFFERS,
+    K_CV_RETURN_ALLOCATION_FAILED, K_CV_RETURN_INVALID_ARGUMENT, K_CV_RETURN_PIXEL_BUFFER_NOT_METAL_COMPATIBLE,
+    K_CV_RETURN_SUCCESS, K_CV_RETURN_WOULD_EXCEED_ALLOCATION_THRESHOLD, LockState, MetalTextureCacheState, OSType,
+    PlaneLayout, PoolConfig, describe_pixel_format, is_compressed_pixel_format_available,
 };
 
 type Ref = *const c_void;
@@ -100,6 +100,7 @@ unsafe extern "C" {
     static __CFConstantStringClassReference: Class;
     static kCFTypeDictionaryKeyCallBacks: c_void;
     static kCFTypeDictionaryValueCallBacks: c_void;
+    static kCFTypeArrayCallBacks: c_void;
     static kCFBooleanTrue: Ref;
     static kCFBooleanFalse: Ref;
 
@@ -115,10 +116,15 @@ unsafe extern "C" {
     fn CFStringCreateWithBytes(alloc: Ref, bytes: *const u8, len: CFIndex, enc: u32, ext: Boolean) -> Ref;
     fn CFNumberCreate(alloc: Ref, the_type: isize, value_ptr: *const c_void) -> Ref;
     fn CFNumberGetValue(num: Ref, the_type: isize, value_ptr: *mut c_void) -> Boolean;
+    fn CFArrayCreate(alloc: Ref, values: *const Ref, num_values: CFIndex, cb: *const c_void) -> Ref;
     fn CFDictionaryCreateMutable(alloc: Ref, cap: CFIndex, kcb: *const c_void, vcb: *const c_void) -> Ref;
+    fn CFDictionaryCreateCopy(alloc: Ref, dict: Ref) -> Ref;
     fn CFDictionaryGetValue(dict: Ref, key: Ref) -> Ref;
     fn CFDictionaryContainsKey(dict: Ref, key: Ref) -> Boolean;
     fn CFDictionarySetValue(dict: Ref, key: Ref, val: Ref);
+    fn CFDictionaryRemoveValue(dict: Ref, key: Ref);
+    fn CFDictionaryRemoveAllValues(dict: Ref);
+    fn CFDictionaryApplyFunction(dict: Ref, applier: extern "C" fn(Ref, Ref, *mut c_void), context: *mut c_void);
 
     fn IOSurfaceGetTypeID() -> CFTypeID;
     fn IOSurfaceGetWidth(surface: Ref) -> usize;
@@ -401,6 +407,8 @@ struct PixelBufferObj {
     backing: Backing,
     attachments: Ref,
     attachment_modes: Ref,
+    attributes: Ref,
+    pool: Ref,
 }
 
 impl Drop for PixelBufferObj {
@@ -442,10 +450,27 @@ impl Drop for PixelBufferObj {
             // SAFETY: owned dictionary.
             unsafe { CFRelease(self.attachment_modes) };
         }
+        if !self.attributes.is_null() {
+            // SAFETY: owned dictionary.
+            unsafe { CFRelease(self.attributes) };
+        }
+        if !self.pool.is_null() {
+            // SAFETY: retained pool reference.
+            unsafe { release_as::<PoolObj>(self.pool) };
+        }
     }
 }
 
-fn new_pixel_buffer_obj(layout: BufferLayout, backing: Backing) -> Ref {
+fn new_pixel_buffer_obj(layout: BufferLayout, backing: Backing, attributes: Ref) -> Ref {
+    let retained_attrs = if !attributes.is_null()
+        // SAFETY: validates CFDictionary type ID before copying.
+        && unsafe { CFGetTypeID(attributes) == CFDictionaryGetTypeID() }
+    {
+        // SAFETY: copies immutable snapshot of attributes.
+        unsafe { CFDictionaryCreateCopy(core::ptr::null(), attributes) }
+    } else {
+        new_cf_dict()
+    };
     let obj = Box::new(PixelBufferObj {
         header: Header::new(&PIXEL_BUFFER_CLASS, TYPE_PIXEL_BUFFER),
         layout,
@@ -453,6 +478,8 @@ fn new_pixel_buffer_obj(layout: BufferLayout, backing: Backing) -> Ref {
         backing,
         attachments: new_cf_dict(),
         attachment_modes: new_cf_dict(),
+        attributes: retained_attrs,
+        pool: core::ptr::null(),
     });
     Box::into_raw(obj) as Ref
 }
@@ -476,12 +503,57 @@ pub extern "C" fn CVPixelBufferGetTypeID() -> CFTypeID {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn CVPixelBufferRetain(texture: Ref) -> Ref {
+    retain(texture)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CVPixelBufferRelease(texture: Ref) {
+    if texture.is_null() {
+        return;
+    }
+    // SAFETY: validates type ID and recycles pooled buffers before dropping.
+    unsafe {
+        if CFGetTypeID(texture) != TYPE_PIXEL_BUFFER {
+            return;
+        }
+        let h = &*(texture as *const Header);
+        if h.rc.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let pb = &mut *(texture as *mut PixelBufferObj);
+            if !pb.pool.is_null() && !pb.lock_state.is_locked() {
+                let pool_ref = pb.pool;
+                pb.pool = core::ptr::null();
+                let pool = &mut *(pool_ref as *mut PoolObj);
+                pool.allocated = pool.allocated.saturating_sub(1);
+                if pb.layout.width == pool.config.width.max(1)
+                    && pb.layout.height == pool.config.height.max(1)
+                    && pb.layout.pixel_format == pool.config.pixel_format
+                {
+                    if !pb.attachments.is_null() {
+                        CFDictionaryRemoveAllValues(pb.attachments);
+                    }
+                    if !pb.attachment_modes.is_null() {
+                        CFDictionaryRemoveAllValues(pb.attachment_modes);
+                    }
+                    h.rc.store(1, Ordering::Relaxed);
+                    pool.free_list.push(texture);
+                    release_as::<PoolObj>(pool_ref);
+                    return;
+                }
+                release_as::<PoolObj>(pool_ref);
+            }
+            drop(Box::from_raw(texture as *mut PixelBufferObj));
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn CVPixelBufferCreate(
     _allocator: Ref,
     width: usize,
     height: usize,
     pixel_format_type: OSType,
-    _pixel_buffer_attributes: Ref,
+    pixel_buffer_attributes: Ref,
     pixel_buffer_out: *mut Ref,
 ) -> CVReturn {
     if pixel_buffer_out.is_null() {
@@ -500,7 +572,11 @@ pub extern "C" fn CVPixelBufferCreate(
     }
     // SAFETY: `raw` holds `alloc_size` writable bytes.
     unsafe { memset(raw, 0, alloc_size) };
-    let obj = new_pixel_buffer_obj(layout, Backing::Owned { base: raw as *mut u8, size: alloc_size });
+    let obj = new_pixel_buffer_obj(
+        layout,
+        Backing::Owned { base: raw as *mut u8, size: alloc_size },
+        pixel_buffer_attributes,
+    );
     // SAFETY: validated non-null out pointer.
     unsafe { *pixel_buffer_out = obj };
     K_CV_RETURN_SUCCESS
@@ -517,7 +593,7 @@ pub extern "C" fn CVPixelBufferCreateWithBytes(
     bytes_per_row: usize,
     release_callback: ReleaseBytesCb,
     release_ref_con: *mut c_void,
-    _pixel_buffer_attributes: Ref,
+    pixel_buffer_attributes: Ref,
     pixel_buffer_out: *mut Ref,
 ) -> CVReturn {
     if pixel_buffer_out.is_null() || base_address.is_null() {
@@ -534,7 +610,7 @@ pub extern "C" fn CVPixelBufferCreateWithBytes(
         release_planar: None,
         release_ctx: release_ref_con,
     };
-    let obj = new_pixel_buffer_obj(layout, backing);
+    let obj = new_pixel_buffer_obj(layout, backing, pixel_buffer_attributes);
     // SAFETY: validated non-null out pointer.
     unsafe { *pixel_buffer_out = obj };
     K_CV_RETURN_SUCCESS
@@ -556,7 +632,7 @@ pub extern "C" fn CVPixelBufferCreateWithPlanarBytes(
     plane_bytes_per_row: *const usize,
     release_callback: ReleasePlanarCb,
     release_ref_con: *mut c_void,
-    _pixel_buffer_attributes: Ref,
+    pixel_buffer_attributes: Ref,
     pixel_buffer_out: *mut Ref,
 ) -> CVReturn {
     if pixel_buffer_out.is_null()
@@ -591,7 +667,7 @@ pub extern "C" fn CVPixelBufferCreateWithPlanarBytes(
         release_planar: release_callback,
         release_ctx: release_ref_con,
     };
-    let obj = new_pixel_buffer_obj(layout, backing);
+    let obj = new_pixel_buffer_obj(layout, backing, pixel_buffer_attributes);
     // SAFETY: validated non-null out pointer.
     unsafe { *pixel_buffer_out = obj };
     K_CV_RETURN_SUCCESS
@@ -601,7 +677,7 @@ pub extern "C" fn CVPixelBufferCreateWithPlanarBytes(
 pub extern "C" fn CVPixelBufferCreateWithIOSurface(
     _allocator: Ref,
     surface: Ref,
-    _pixel_buffer_attributes: Ref,
+    pixel_buffer_attributes: Ref,
     pixel_buffer_out: *mut Ref,
 ) -> CVReturn {
     if pixel_buffer_out.is_null() || surface.is_null() {
@@ -633,7 +709,7 @@ pub extern "C" fn CVPixelBufferCreateWithIOSurface(
         CFRetain(surface);
         BufferLayout { width, height, pixel_format: fmt, bytes_per_row: bpr, data_size: size, planes }
     };
-    let obj = new_pixel_buffer_obj(layout, Backing::Surface { iosurface: surface });
+    let obj = new_pixel_buffer_obj(layout, Backing::Surface { iosurface: surface }, pixel_buffer_attributes);
     // SAFETY: validated non-null out pointer.
     unsafe { *pixel_buffer_out = obj };
     K_CV_RETURN_SUCCESS
@@ -756,6 +832,110 @@ pub extern "C" fn CVPixelBufferGetHeightOfPlane(pixel_buffer: Ref, plane_index: 
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn CVPixelBufferGetWidthOfPlane(pixel_buffer: Ref, plane_index: usize) -> usize {
+    as_pixel_buffer(pixel_buffer).map_or(0, |pb| pb.layout.width_of_plane(plane_index))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CVPixelBufferGetExtendedPixels(
+    pixel_buffer: Ref,
+    extra_columns_on_left: *mut usize,
+    extra_columns_on_right: *mut usize,
+    extra_rows_on_top: *mut usize,
+    extra_rows_on_bottom: *mut usize,
+) {
+    let ext = as_pixel_buffer(pixel_buffer)
+        .map_or(poly_corevideo::ExtendedPixels::default(), |pb| pb.layout.extended_pixels());
+    // SAFETY: each out pointer is checked non-null before writing.
+    unsafe {
+        if !extra_columns_on_left.is_null() {
+            *extra_columns_on_left = ext.left;
+        }
+        if !extra_columns_on_right.is_null() {
+            *extra_columns_on_right = ext.right;
+        }
+        if !extra_rows_on_top.is_null() {
+            *extra_rows_on_top = ext.top;
+        }
+        if !extra_rows_on_bottom.is_null() {
+            *extra_rows_on_bottom = ext.bottom;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CVPixelBufferFillExtendedPixels(pixel_buffer: Ref) -> CVReturn {
+    let Some(pb) = as_pixel_buffer(pixel_buffer) else {
+        return K_CV_RETURN_INVALID_ARGUMENT;
+    };
+    let Some(desc) = describe_pixel_format(pb.layout.pixel_format) else {
+        return K_CV_RETURN_SUCCESS;
+    };
+    let (base, total_size) = match &pb.backing {
+        Backing::Owned { base, size } => (*base, *size),
+        _ => return K_CV_RETURN_SUCCESS,
+    };
+    if base.is_null() || total_size == 0 {
+        return K_CV_RETURN_SUCCESS;
+    }
+    // SAFETY: `base` owns `total_size` writable bytes.
+    let buf = unsafe { core::slice::from_raw_parts_mut(base, total_size) };
+    let pad_rows = |slice: &mut [u8], height: usize, bpr: usize, active_bytes: usize, px_bytes: usize| {
+        if px_bytes == 0 || active_bytes == 0 || bpr <= active_bytes {
+            return;
+        }
+        for y in 0..height {
+            let row = y * bpr;
+            if row + bpr > slice.len() || active_bytes < px_bytes {
+                break;
+            }
+            let edge = row + active_bytes - px_bytes;
+            let mut off = row + active_bytes;
+            while off + px_bytes <= row + bpr {
+                for i in 0..px_bytes {
+                    slice[off + i] = slice[edge + i];
+                }
+                off += px_bytes;
+            }
+        }
+    };
+    if !desc.planar {
+        let block_bytes = (desc.bits_per_block / 8) as usize;
+        let active_bytes = pb.layout.width.div_ceil(desc.block_width as usize).saturating_mul(block_bytes);
+        pad_rows(buf, pb.layout.height, pb.layout.bytes_per_row, active_bytes, block_bytes);
+    } else {
+        let elem = (desc.bits_per_block / 8).max(1) as usize;
+        for (idx, p) in pb.layout.planes.iter().enumerate() {
+            let comp = if pb.layout.planes.len() == 2 && idx == 1 { elem * 2 } else { elem };
+            if let Some(slice) = buf.get_mut(p.offset..p.offset + p.size) {
+                pad_rows(slice, p.height, p.bytes_per_row, p.width.saturating_mul(comp), comp);
+            }
+        }
+    }
+    K_CV_RETURN_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CVPixelBufferGetAttributes(pixel_buffer: Ref) -> Ref {
+    as_pixel_buffer(pixel_buffer).map_or(core::ptr::null(), |pb| pb.attributes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CVPixelBufferCreateResolvedAttributesDictionary(
+    _allocator: Ref,
+    _attributes: Ref,
+    resolved_dictionary_out: *mut Ref,
+) -> CVReturn {
+    if resolved_dictionary_out.is_null() {
+        return K_CV_RETURN_INVALID_ARGUMENT;
+    }
+    let dict = new_cf_dict();
+    // SAFETY: validated non-null out pointer.
+    unsafe { *resolved_dictionary_out = dict };
+    K_CV_RETURN_SUCCESS
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn CVPixelBufferGetDataSize(pixel_buffer: Ref) -> usize {
     as_pixel_buffer(pixel_buffer).map_or(0, |pb| pb.layout.data_size)
 }
@@ -773,6 +953,16 @@ pub extern "C" fn CVPixelBufferIsPlanar(pixel_buffer: Ref) -> Boolean {
 #[unsafe(no_mangle)]
 pub extern "C" fn CVImageBufferGetCleanRect(image_buffer: Ref) -> CGRect {
     as_pixel_buffer(image_buffer).map_or(CGRect::default(), |pb| pb.layout.clean_rect())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CVImageBufferGetEncodedSize(image_buffer: Ref) -> CGSize {
+    as_pixel_buffer(image_buffer).map_or(CGSize::default(), |pb| pb.layout.encoded_size())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CVImageBufferGetDisplaySize(image_buffer: Ref) -> CGSize {
+    as_pixel_buffer(image_buffer).map_or(CGSize::default(), |pb| pb.layout.display_size())
 }
 
 #[unsafe(no_mangle)]
@@ -836,6 +1026,70 @@ pub extern "C" fn CVBufferHasAttachment(buffer: Ref, key: Ref) -> Boolean {
     unsafe { CFDictionaryContainsKey(pb.attachments, key) }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn CVBufferRemoveAttachment(buffer: Ref, key: Ref) {
+    let Some(pb) = as_pixel_buffer(buffer) else {
+        return;
+    };
+    if key.is_null() {
+        return;
+    }
+    // SAFETY: removes key from owned attachment dictionaries.
+    unsafe {
+        CFDictionaryRemoveValue(pb.attachments, key);
+        CFDictionaryRemoveValue(pb.attachment_modes, key);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CVBufferRemoveAllAttachments(buffer: Ref) {
+    let Some(pb) = as_pixel_buffer(buffer) else {
+        return;
+    };
+    // SAFETY: clears owned attachment dictionaries.
+    unsafe {
+        CFDictionaryRemoveAllValues(pb.attachments);
+        CFDictionaryRemoveAllValues(pb.attachment_modes);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CVBufferGetAttachments(buffer: Ref, _attachment_mode: u32) -> Ref {
+    let Some(pb) = as_pixel_buffer(buffer) else {
+        return core::ptr::null();
+    };
+    pb.attachments
+}
+
+struct SetAttachmentsCtx {
+    buffer: Ref,
+    mode: u32,
+}
+
+extern "C" fn set_attachment_applier(key: Ref, value: Ref, ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: context points to stack `SetAttachmentsCtx` during `CFDictionaryApplyFunction`.
+    let c = unsafe { &*(ctx as *const SetAttachmentsCtx) };
+    CVBufferSetAttachment(c.buffer, key, value, c.mode);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CVBufferSetAttachments(buffer: Ref, the_attachments: Ref, attachment_mode: u32) {
+    if buffer.is_null() || the_attachments.is_null() {
+        return;
+    }
+    // SAFETY: validates CFDictionary type ID before applying.
+    unsafe {
+        if CFGetTypeID(the_attachments) != CFDictionaryGetTypeID() {
+            return;
+        }
+        let mut ctx = SetAttachmentsCtx { buffer, mode: attachment_mode };
+        CFDictionaryApplyFunction(the_attachments, set_attachment_applier, (&raw mut ctx).cast());
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CVPixelBufferPool
 // ---------------------------------------------------------------------------
@@ -845,12 +1099,75 @@ struct PoolObj {
     header: Header,
     config: PoolConfig,
     allocated: usize,
+    free_list: Vec<Ref>,
+    pool_attributes: Ref,
+    pixel_buffer_attributes: Ref,
+}
+
+impl Drop for PoolObj {
+    fn drop(&mut self) {
+        for pb in self.free_list.drain(..) {
+            if !pb.is_null() {
+                // SAFETY: free-list buffers have `pool == null` and `rc == 1`.
+                unsafe { drop(Box::from_raw(pb as *mut PixelBufferObj)) };
+            }
+        }
+        if !self.pool_attributes.is_null() {
+            // SAFETY: owned copy.
+            unsafe { CFRelease(self.pool_attributes) };
+        }
+        if !self.pixel_buffer_attributes.is_null() {
+            // SAFETY: owned copy.
+            unsafe { CFRelease(self.pixel_buffer_attributes) };
+        }
+    }
+}
+
+fn as_pool(pool: Ref) -> Option<&'static mut PoolObj> {
+    if pool.is_null() {
+        return None;
+    }
+    // SAFETY: validates CFTypeID before dereferencing.
+    unsafe { (CFGetTypeID(pool) == TYPE_PIXEL_BUFFER_POOL).then(|| &mut *(pool as *mut PoolObj)) }
+}
+
+fn copy_dict_opt(dict: Ref) -> Ref {
+    if !dict.is_null()
+        // SAFETY: validates CFDictionary type ID.
+        && unsafe { CFGetTypeID(dict) == CFDictionaryGetTypeID() }
+    {
+        // SAFETY: creates immutable copy.
+        unsafe { CFDictionaryCreateCopy(core::ptr::null(), dict) }
+    } else {
+        new_cf_dict()
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CVPixelBufferPoolRetain(pixel_buffer_pool: Ref) -> Ref {
+    retain(pixel_buffer_pool)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CVPixelBufferPoolRelease(pixel_buffer_pool: Ref) {
+    // SAFETY: valid CVPixelBufferPoolRef.
+    unsafe { release_as::<PoolObj>(pixel_buffer_pool) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CVPixelBufferPoolGetAttributes(pool: Ref) -> Ref {
+    as_pool(pool).map_or(core::ptr::null(), |p| p.pool_attributes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CVPixelBufferPoolGetPixelBufferAttributes(pool: Ref) -> Ref {
+    as_pool(pool).map_or(core::ptr::null(), |p| p.pixel_buffer_attributes)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CVPixelBufferPoolCreate(
     _allocator: Ref,
-    _pool_attributes: Ref,
+    pool_attributes: Ref,
     pixel_buffer_attributes: Ref,
     pool_out: *mut Ref,
 ) -> CVReturn {
@@ -861,10 +1178,16 @@ pub extern "C" fn CVPixelBufferPoolCreate(
     let height = dict_get_i64(pixel_buffer_attributes, "Height").unwrap_or(0).max(0) as usize;
     let fmt = dict_get_i64(pixel_buffer_attributes, "PixelFormatType")
         .unwrap_or(poly_corevideo::K_CV_PIXEL_FORMAT_TYPE_32BGRA as i64) as OSType;
+    let min_count = dict_get_i64(pool_attributes, "MinimumBufferCount").unwrap_or(0).max(0) as usize;
+    let mut cfg = PoolConfig::new(width, height, fmt);
+    cfg.min_buffer_count = min_count;
     let obj = Box::into_raw(Box::new(PoolObj {
         header: Header::new(&POOL_CLASS, TYPE_PIXEL_BUFFER_POOL),
-        config: PoolConfig::new(width, height, fmt),
+        config: cfg,
         allocated: 0,
+        free_list: Vec::new(),
+        pool_attributes: copy_dict_opt(pool_attributes),
+        pixel_buffer_attributes: copy_dict_opt(pixel_buffer_attributes),
     })) as Ref;
     // SAFETY: validated non-null out pointer.
     unsafe { *pool_out = obj };
@@ -895,41 +1218,57 @@ pub extern "C" fn CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
     if pixel_buffer_pool.is_null() || pixel_buffer_out.is_null() {
         return K_CV_RETURN_INVALID_ARGUMENT;
     }
-    // SAFETY: checks pool type ID.
-    let pool = unsafe {
-        if CFGetTypeID(pixel_buffer_pool) != TYPE_PIXEL_BUFFER_POOL {
-            return K_CV_RETURN_INVALID_ARGUMENT;
-        }
-        &mut *(pixel_buffer_pool as *mut PoolObj)
+    let Some(pool) = as_pool(pixel_buffer_pool) else {
+        return K_CV_RETURN_INVALID_ARGUMENT;
     };
     let threshold = dict_get_i64(aux_attributes, "AllocationThreshold").map(|v| v.max(0) as usize);
     if !pool.config.can_allocate(pool.allocated, threshold) {
         return K_CV_RETURN_WOULD_EXCEED_ALLOCATION_THRESHOLD;
+    }
+    if let Some(recycled) = pool.free_list.pop() {
+        // SAFETY: recycled buffer belongs to this pool and has `rc == 1`, `pool == null`.
+        unsafe {
+            (*(recycled as *mut PixelBufferObj)).pool = retain(pixel_buffer_pool);
+            *pixel_buffer_out = recycled;
+        }
+        pool.allocated = pool.allocated.saturating_add(1);
+        return K_CV_RETURN_SUCCESS;
     }
     let rc = CVPixelBufferCreate(
         allocator,
         pool.config.width.max(1),
         pool.config.height.max(1),
         pool.config.pixel_format,
-        core::ptr::null(),
+        pool.pixel_buffer_attributes,
         pixel_buffer_out,
     );
     if rc == K_CV_RETURN_SUCCESS {
+        // SAFETY: newly created buffer returned in `pixel_buffer_out`.
+        unsafe {
+            let pb = *pixel_buffer_out;
+            (*(pb as *mut PixelBufferObj)).pool = retain(pixel_buffer_pool);
+        }
         pool.allocated = pool.allocated.saturating_add(1);
     }
     rc
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn CVPixelBufferPoolFlush(pool: Ref, _options: CVOptionFlags) {
-    if pool.is_null() {
+pub extern "C" fn CVPixelBufferPoolFlush(pool: Ref, options: CVOptionFlags) {
+    let Some(p) = as_pool(pool) else {
         return;
-    }
-    // SAFETY: checks pool type ID.
-    unsafe {
-        if CFGetTypeID(pool) == TYPE_PIXEL_BUFFER_POOL {
-            (*(pool as *mut PoolObj)).allocated = 0;
+    };
+    let keep = if options & K_CV_PIXEL_BUFFER_POOL_FLUSH_EXCESS_BUFFERS != 0 { p.config.min_buffer_count } else { 0 };
+    while p.free_list.len() > keep {
+        if let Some(pb) = p.free_list.pop()
+            && !pb.is_null()
+        {
+            // SAFETY: free-list buffers have `pool == null` and `rc == 1`.
+            unsafe { drop(Box::from_raw(pb as *mut PixelBufferObj)) };
         }
+    }
+    if keep == 0 {
+        p.allocated = 0;
     }
 }
 
@@ -940,6 +1279,26 @@ pub extern "C" fn CVPixelBufferPoolFlush(pool: Ref, _options: CVOptionFlags) {
 #[unsafe(no_mangle)]
 pub extern "C" fn CVIsCompressedPixelFormatAvailable(pixel_format_type: OSType) -> Boolean {
     is_compressed_pixel_format_available(pixel_format_type) as Boolean
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CVPixelFormatDescriptionArrayCreateWithAllPixelFormatTypes(_allocator: Ref) -> Ref {
+    let mut vals: Vec<Ref> = Vec::with_capacity(ALL_PIXEL_FORMAT_TYPES.len());
+    for &fmt in ALL_PIXEL_FORMAT_TYPES {
+        let num = cf_number_i32(fmt as i32);
+        if !num.is_null() {
+            vals.push(num);
+        }
+    }
+    // SAFETY: `vals.as_ptr()` is non-null and holds `vals.len()` valid CFNumbers.
+    let arr = unsafe {
+        CFArrayCreate(core::ptr::null(), vals.as_ptr(), vals.len() as CFIndex, &raw const kCFTypeArrayCallBacks)
+    };
+    for num in vals {
+        // SAFETY: array retained each CFNumber.
+        unsafe { CFRelease(num) };
+    }
+    arr
 }
 
 #[unsafe(no_mangle)]
@@ -971,8 +1330,23 @@ pub extern "C" fn CVPixelFormatDescriptionCreateWithPixelFormatType(_allocator: 
 }
 
 // ---------------------------------------------------------------------------
-// CVDisplayLink
+// Host clock & CVDisplayLink
 // ---------------------------------------------------------------------------
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CVGetCurrentHostTime() -> u64 {
+    monotonic_ns()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CVGetHostClockFrequency() -> f64 {
+    DisplayLinkState::host_clock_frequency()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CVGetHostClockMinimumTimeDelta() -> u32 {
+    DisplayLinkState::host_clock_minimum_time_delta()
+}
 
 #[repr(C)]
 struct DisplayLinkObj {
@@ -991,6 +1365,11 @@ fn as_display_link(dl: Ref) -> Option<&'static mut DisplayLinkObj> {
         }
         Some(&mut *(dl as *mut DisplayLinkObj))
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CVDisplayLinkGetTypeID() -> CFTypeID {
+    TYPE_DISPLAY_LINK
 }
 
 #[unsafe(no_mangle)]
@@ -1034,7 +1413,7 @@ pub extern "C" fn CVDisplayLinkStart(display_link: Ref) -> CVReturn {
     let Some(dl) = as_display_link(display_link) else {
         return K_CV_RETURN_INVALID_ARGUMENT;
     };
-    dl.state.start()
+    dl.state.start_at(monotonic_ns())
 }
 
 #[unsafe(no_mangle)]
@@ -1053,6 +1432,11 @@ pub extern "C" fn CVDisplayLinkIsRunning(display_link: Ref) -> Boolean {
 #[unsafe(no_mangle)]
 pub extern "C" fn CVDisplayLinkGetNominalOutputVideoRefreshPeriod(display_link: Ref) -> CVTime {
     as_display_link(display_link).map_or(CVTime::INDEFINITE, |dl| dl.state.nominal_refresh_period())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CVDisplayLinkGetActualOutputVideoRefreshPeriod(display_link: Ref) -> f64 {
+    as_display_link(display_link).map_or(0.0, |dl| dl.state.actual_refresh_period_seconds())
 }
 
 #[unsafe(no_mangle)]

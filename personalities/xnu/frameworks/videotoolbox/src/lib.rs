@@ -16,15 +16,19 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::c_void;
 use core::sync::atomic::AtomicU64;
 use poly_coremedia::{
-    CMTime, FourCharCode, K_VT_INVALID_SESSION_ERR, K_VT_PARAMETER_ERR,
-    K_VT_PIXEL_TRANSFER_NOT_SUPPORTED_ERR, K_VT_VIDEO_DECODER_NOT_AVAILABLE_NOW_ERR,
-    K_VT_VIDEO_ENCODER_NOT_AVAILABLE_NOW_ERR, NO_ERR, OSStatus, VTSessionProps,
+    CMTime, FourCharCode, K_VT_INVALID_SESSION_ERR, K_VT_PARAMETER_ERR, K_VT_PIXEL_TRANSFER_NOT_SUPPORTED_ERR,
+    K_VT_VIDEO_DECODER_NOT_AVAILABLE_NOW_ERR, K_VT_VIDEO_ENCODER_NOT_AVAILABLE_NOW_ERR, NO_ERR, OSStatus,
+    VTSessionProps,
 };
 
 type Ref = *const c_void;
 type CFIndex = isize;
+type CFTypeID = usize;
 
 const CF_TYPE_VT_SESSION: usize = 320;
+const CF_TYPE_VT_DECOMPRESSION_SESSION: usize = 321;
+const CF_TYPE_VT_COMPRESSION_SESSION: usize = 322;
+const CF_TYPE_VT_PIXEL_TRANSFER_SESSION: usize = 323;
 
 unsafe extern "C" {
     fn malloc(n: usize) -> *mut c_void;
@@ -38,8 +42,12 @@ unsafe extern "C" {
     static kCFTypeDictionaryValueCallBacks: c_void;
 
     fn CFRetain(cf: Ref) -> Ref;
+    fn CFRelease(cf: Ref);
+    fn CFGetTypeID(cf: Ref) -> CFTypeID;
+    fn CFDictionaryGetTypeID() -> CFTypeID;
     fn CFDictionaryCreateMutable(alloc: Ref, cap: CFIndex, kcb: *const c_void, vcb: *const c_void) -> Ref;
     fn CFDictionarySetValue(dict: Ref, key: Ref, val: Ref);
+    fn CFDictionaryApplyFunction(dict: Ref, applier: extern "C" fn(Ref, Ref, *mut c_void), context: *mut c_void);
 }
 
 struct Malloc;
@@ -112,6 +120,9 @@ struct Header {
 }
 
 static VT_SESSION_CLASS: Class = Class { objc: [0; 10], type_id: CF_TYPE_VT_SESSION };
+static VT_DEC_CLASS: Class = Class { objc: [0; 10], type_id: CF_TYPE_VT_DECOMPRESSION_SESSION };
+static VT_ENC_CLASS: Class = Class { objc: [0; 10], type_id: CF_TYPE_VT_COMPRESSION_SESSION };
+static VT_XFER_CLASS: Class = Class { objc: [0; 10], type_id: CF_TYPE_VT_PIXEL_TRANSFER_SESSION };
 
 #[repr(C)]
 struct SessionObj {
@@ -119,17 +130,36 @@ struct SessionObj {
     props: VTSessionProps,
 }
 
-fn new_session() -> Ref {
+impl Drop for SessionObj {
+    fn drop(&mut self) {
+        for (&_k, &v) in self.props.iter() {
+            if v != 0 {
+                // SAFETY: retained when stored via `VTSessionSetProperty`.
+                unsafe { CFRelease(v as Ref) };
+            }
+        }
+    }
+}
+
+fn new_session(class: &'static Class, type_id: usize) -> Ref {
+    let _ = (&VT_SESSION_CLASS, &VT_DEC_CLASS, &VT_ENC_CLASS);
     Box::into_raw(Box::new(SessionObj {
-        header: Header {
-            isa: &VT_SESSION_CLASS,
-            info: CF_TYPE_VT_SESSION as u64,
-            rc: AtomicU64::new(1),
-            alloc: core::ptr::null(),
-        },
+        header: Header { isa: class, info: type_id as u64, rc: AtomicU64::new(1), alloc: core::ptr::null() },
         props: VTSessionProps::new(),
     }))
     .cast()
+}
+
+fn check_active_session(session: Ref) -> Result<&'static mut SessionObj, OSStatus> {
+    if session.is_null() {
+        return Err(K_VT_INVALID_SESSION_ERR);
+    }
+    // SAFETY: caller passes a session handle created by this framework.
+    let s = unsafe { &mut *(session as *mut SessionObj) };
+    if s.props.is_invalidated() {
+        return Err(K_VT_INVALID_SESSION_ERR);
+    }
+    Ok(s)
 }
 
 // ----- VideoToolbox functions -----
@@ -144,6 +174,11 @@ pub extern "C" fn VTIsHardwareDecodeSupported(_codec_type: FourCharCode) -> u8 {
 pub extern "C" fn VTRegisterSupplementalVideoDecoderIfAvailable(_codec_type: FourCharCode) {}
 
 #[unsafe(no_mangle)]
+pub extern "C" fn VTDecompressionSessionGetTypeID() -> CFTypeID {
+    CF_TYPE_VT_DECOMPRESSION_SESSION
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn VTDecompressionSessionCreate(
     _allocator: Ref,
     _video_format_description: Ref,
@@ -152,18 +187,19 @@ pub extern "C" fn VTDecompressionSessionCreate(
     _output_callback: *const c_void,
     decompression_session_out: *mut Ref,
 ) -> OSStatus {
-    if !decompression_session_out.is_null() {
-        // SAFETY: checked non-null out pointer.
-        unsafe { *decompression_session_out = core::ptr::null() };
+    if decompression_session_out.is_null() {
+        return K_VT_PARAMETER_ERR;
     }
+    // SAFETY: checked non-null out pointer.
+    unsafe { *decompression_session_out = core::ptr::null() };
     K_VT_VIDEO_DECODER_NOT_AVAILABLE_NOW_ERR
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn VTDecompressionSessionCanAcceptFormatDescription(
-    _session: Ref,
-    _new_format_desc: Ref,
-) -> u8 {
+pub extern "C" fn VTDecompressionSessionCanAcceptFormatDescription(session: Ref, new_format_desc: Ref) -> u8 {
+    if check_active_session(session).is_err() || new_format_desc.is_null() {
+        return 0;
+    }
     0
 }
 
@@ -175,10 +211,26 @@ pub extern "C" fn VTDecompressionSessionDecodeFrame(
     _source_frame_ref_con: *mut c_void,
     _info_flags_out: *mut u32,
 ) -> OSStatus {
-    if session.is_null() {
+    if check_active_session(session).is_err() {
         return K_VT_INVALID_SESSION_ERR;
     }
     K_VT_VIDEO_DECODER_NOT_AVAILABLE_NOW_ERR
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn VTDecompressionSessionWaitForAsynchronousFrames(session: Ref) -> OSStatus {
+    if check_active_session(session).is_err() {
+        return K_VT_INVALID_SESSION_ERR;
+    }
+    NO_ERR
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn VTDecompressionSessionFinishDelayedFrames(session: Ref) -> OSStatus {
+    if check_active_session(session).is_err() {
+        return K_VT_INVALID_SESSION_ERR;
+    }
+    NO_ERR
 }
 
 #[unsafe(no_mangle)]
@@ -190,10 +242,15 @@ pub extern "C" fn VTDecompressionSessionInvalidate(session: Ref) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn VTCompressionSessionGetTypeID() -> CFTypeID {
+    CF_TYPE_VT_COMPRESSION_SESSION
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn VTCompressionSessionCreate(
     _allocator: Ref,
-    _width: i32,
-    _height: i32,
+    width: i32,
+    height: i32,
     _codec_type: FourCharCode,
     _encoder_specification: Ref,
     _source_image_buffer_attributes: Ref,
@@ -202,11 +259,28 @@ pub extern "C" fn VTCompressionSessionCreate(
     _output_callback_ref_con: *mut c_void,
     compression_session_out: *mut Ref,
 ) -> OSStatus {
-    if !compression_session_out.is_null() {
-        // SAFETY: checked non-null out pointer.
-        unsafe { *compression_session_out = core::ptr::null() };
+    if compression_session_out.is_null() {
+        return K_VT_PARAMETER_ERR;
+    }
+    // SAFETY: checked non-null out pointer.
+    unsafe { *compression_session_out = core::ptr::null() };
+    if width <= 0 || height <= 0 {
+        return K_VT_PARAMETER_ERR;
     }
     K_VT_VIDEO_ENCODER_NOT_AVAILABLE_NOW_ERR
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn VTCompressionSessionPrepareToEncodeFrames(session: Ref) -> OSStatus {
+    if check_active_session(session).is_err() {
+        return K_VT_INVALID_SESSION_ERR;
+    }
+    NO_ERR
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn VTCompressionSessionGetPixelBufferPool(_session: Ref) -> Ref {
+    core::ptr::null()
 }
 
 #[unsafe(no_mangle)]
@@ -219,7 +293,7 @@ pub extern "C" fn VTCompressionSessionEncodeFrame(
     _source_frame_ref_con: *mut c_void,
     _info_flags_out: *mut u32,
 ) -> OSStatus {
-    if session.is_null() {
+    if check_active_session(session).is_err() {
         return K_VT_INVALID_SESSION_ERR;
     }
     K_VT_VIDEO_ENCODER_NOT_AVAILABLE_NOW_ERR
@@ -227,7 +301,7 @@ pub extern "C" fn VTCompressionSessionEncodeFrame(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn VTCompressionSessionCompleteFrames(session: Ref, _complete_until_pts: CMTime) -> OSStatus {
-    if session.is_null() {
+    if check_active_session(session).is_err() {
         return K_VT_INVALID_SESSION_ERR;
     }
     NO_ERR
@@ -242,12 +316,17 @@ pub extern "C" fn VTCompressionSessionInvalidate(session: Ref) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn VTPixelTransferSessionGetTypeID() -> CFTypeID {
+    CF_TYPE_VT_PIXEL_TRANSFER_SESSION
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn VTPixelTransferSessionCreate(_allocator: Ref, pixel_transfer_session_out: *mut Ref) -> OSStatus {
     if pixel_transfer_session_out.is_null() {
         return K_VT_PARAMETER_ERR;
     }
     // SAFETY: checked non-null out pointer.
-    unsafe { *pixel_transfer_session_out = new_session() };
+    unsafe { *pixel_transfer_session_out = new_session(&VT_XFER_CLASS, CF_TYPE_VT_PIXEL_TRANSFER_SESSION) };
     NO_ERR
 }
 
@@ -257,7 +336,7 @@ pub extern "C" fn VTPixelTransferSessionTransferImage(
     _source_buffer: Ref,
     _destination_buffer: Ref,
 ) -> OSStatus {
-    if session.is_null() {
+    if check_active_session(session).is_err() {
         return K_VT_INVALID_SESSION_ERR;
     }
     K_VT_PIXEL_TRANSFER_NOT_SUPPORTED_ERR
@@ -273,15 +352,60 @@ pub extern "C" fn VTPixelTransferSessionInvalidate(session: Ref) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn VTSessionSetProperty(session: Ref, property_key: Ref, property_value: Ref) -> OSStatus {
-    if session.is_null() {
-        return K_VT_INVALID_SESSION_ERR;
-    }
+    let s = match check_active_session(session) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
     if property_key.is_null() {
         return K_VT_PARAMETER_ERR;
     }
-    // SAFETY: caller passes a session handle created by this framework.
-    let props = unsafe { &mut (*(session as *mut SessionObj)).props };
-    props.set(property_key as usize, property_value as usize)
+    if let Ok(prev) = s.props.get(property_key as usize)
+        && prev != 0
+    {
+        // SAFETY: previously retained value for this key.
+        unsafe { CFRelease(prev as Ref) };
+    }
+    if !property_value.is_null() {
+        // SAFETY: retains value stored in session property map.
+        unsafe { CFRetain(property_value) };
+    }
+    s.props.set(property_key as usize, property_value as usize)
+}
+
+struct SetPropsCtx {
+    session: Ref,
+    status: OSStatus,
+}
+
+extern "C" fn set_prop_applier(key: Ref, value: Ref, ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: stack `SetPropsCtx` valid for duration of `CFDictionaryApplyFunction`.
+    let c = unsafe { &mut *(ctx as *mut SetPropsCtx) };
+    let st = VTSessionSetProperty(c.session, key, value);
+    if c.status == NO_ERR && st != NO_ERR {
+        c.status = st;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn VTSessionSetProperties(session: Ref, property_dictionary: Ref) -> OSStatus {
+    if check_active_session(session).is_err() {
+        return K_VT_INVALID_SESSION_ERR;
+    }
+    if property_dictionary.is_null() {
+        return K_VT_PARAMETER_ERR;
+    }
+    // SAFETY: validates CFDictionary type ID before iterating.
+    unsafe {
+        if CFGetTypeID(property_dictionary) != CFDictionaryGetTypeID() {
+            return K_VT_PARAMETER_ERR;
+        }
+        let mut ctx = SetPropsCtx { session, status: NO_ERR };
+        CFDictionaryApplyFunction(property_dictionary, set_prop_applier, (&raw mut ctx).cast());
+        ctx.status
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -291,15 +415,14 @@ pub extern "C" fn VTSessionCopyProperty(
     _allocator: Ref,
     property_value_out: *mut Ref,
 ) -> OSStatus {
-    if session.is_null() {
-        return K_VT_INVALID_SESSION_ERR;
-    }
+    let s = match check_active_session(session) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
     if property_key.is_null() || property_value_out.is_null() {
         return K_VT_PARAMETER_ERR;
     }
-    // SAFETY: caller passes a session handle created by this framework.
-    let props = unsafe { &(*(session as *const SessionObj)).props };
-    match props.get(property_key as usize) {
+    match s.props.get(property_key as usize) {
         Ok(val) => {
             let cf = val as Ref;
             // SAFETY: caller owns the returned retained value.
@@ -319,13 +442,14 @@ pub extern "C" fn VTSessionCopySupportedPropertyDictionary(
     session: Ref,
     supported_property_dictionary_out: *mut Ref,
 ) -> OSStatus {
-    if session.is_null() {
-        return K_VT_INVALID_SESSION_ERR;
-    }
+    let s = match check_active_session(session) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
     if supported_property_dictionary_out.is_null() {
         return K_VT_PARAMETER_ERR;
     }
-    // SAFETY: creates an empty CFMutableDictionary with type callbacks.
+    // SAFETY: creates a CFMutableDictionary populated with set property keys.
     let dict = unsafe {
         CFDictionaryCreateMutable(
             core::ptr::null(),
@@ -334,7 +458,12 @@ pub extern "C" fn VTSessionCopySupportedPropertyDictionary(
             &raw const kCFTypeDictionaryValueCallBacks,
         )
     };
-    let _ = CFDictionarySetValue;
+    for (&k, &v) in s.props.iter() {
+        if k != 0 && v != 0 {
+            // SAFETY: valid CF key and value stored in `s.props`.
+            unsafe { CFDictionarySetValue(dict, k as Ref, v as Ref) };
+        }
+    }
     // SAFETY: checked non-null out pointer.
     unsafe { *supported_property_dictionary_out = dict };
     NO_ERR
@@ -375,7 +504,11 @@ key_const!(K_COMP_PROFILE, kVTCompressionPropertyKey_ProfileLevel, "ProfileLevel
 key_const!(K_COMP_REALTIME, kVTCompressionPropertyKey_RealTime, "RealTime");
 key_const!(K_COMP_REF_CNT, kVTCompressionPropertyKey_ReferenceBufferCount, "ReferenceBufferCount");
 key_const!(K_COMP_TF, kVTCompressionPropertyKey_TransferFunction, "TransferFunction");
-key_const!(K_COMP_HW_ENC, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, "UsingHardwareAcceleratedVideoEncoder");
+key_const!(
+    K_COMP_HW_ENC,
+    kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+    "UsingHardwareAcceleratedVideoEncoder"
+);
 key_const!(K_COMP_YCBCR, kVTCompressionPropertyKey_YCbCrMatrix, "YCbCrMatrix");
 key_const!(K_ENC_BASE_QP, kVTEncodeFrameOptionKey_BaseFrameQP, "BaseFrameQP");
 key_const!(K_ENC_FORCE_KF, kVTEncodeFrameOptionKey_ForceKeyFrame, "ForceKeyFrame");
@@ -392,8 +525,24 @@ key_const!(K_QM_CB, kVTSampleAttachmentQualityMetricsKey_ChromaBlueMeanSquaredEr
 key_const!(K_QM_CR, kVTSampleAttachmentQualityMetricsKey_ChromaRedMeanSquaredError, "ChromaRedMeanSquaredError");
 key_const!(K_QM_LUMA, kVTSampleAttachmentQualityMetricsKey_LumaMeanSquaredError, "LumaMeanSquaredError");
 key_const!(K_SM_CROP, kVTScalingMode_CropSourceToCleanAperture, "CropSourceToCleanAperture");
-key_const!(K_DEC_ENABLE_HW, kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder, "EnableHardwareAcceleratedVideoDecoder");
-key_const!(K_DEC_REQ_HW, kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder, "RequireHardwareAcceleratedVideoDecoder");
-key_const!(K_ENC_ENABLE_HW, kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder, "EnableHardwareAcceleratedVideoEncoder");
+key_const!(
+    K_DEC_ENABLE_HW,
+    kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
+    "EnableHardwareAcceleratedVideoDecoder"
+);
+key_const!(
+    K_DEC_REQ_HW,
+    kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
+    "RequireHardwareAcceleratedVideoDecoder"
+);
+key_const!(
+    K_ENC_ENABLE_HW,
+    kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
+    "EnableHardwareAcceleratedVideoEncoder"
+);
 key_const!(K_ENC_LOW_LAT, kVTVideoEncoderSpecification_EnableLowLatencyRateControl, "EnableLowLatencyRateControl");
-key_const!(K_ENC_REQ_HW, kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder, "RequireHardwareAcceleratedVideoEncoder");
+key_const!(
+    K_ENC_REQ_HW,
+    kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
+    "RequireHardwareAcceleratedVideoEncoder"
+);
