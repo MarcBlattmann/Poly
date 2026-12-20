@@ -50,15 +50,31 @@ const STACK_SIZE: u64 = 512 << 10;
 pub struct Loaded {
     pub memory: Arc<Memory>,
     pub entry: Entry,
+    pub dyld: Option<DyldState>,
+}
+
+/// Per-process dynamic loader state kept for runtime `dlopen`.
+#[derive(Clone, Debug)]
+pub struct DyldState {
+    program: Program<VfsFile>,
+    opts: poly_dyld::Options,
+    tlv_thunk: u64,
 }
 
 /// An open VFS file handed to `poly_dyld`: serves random-access reads for
 /// header/metadata parsing and page-by-page fixup walks, and retains its
 /// [`FileSource`] so segments map file-backed without re-opening the file.
+#[derive(Clone)]
 pub(crate) struct VfsFile {
     source: Arc<FileSource>,
     len: u64,
     canonical: Option<String>,
+}
+
+impl core::fmt::Debug for VfsFile {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("VfsFile").field("len", &self.len).field("canonical", &self.canonical).finish()
+    }
 }
 
 impl VfsFile {
@@ -116,7 +132,8 @@ pub fn prepare(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<Loaded, St
     let path = core::str::from_utf8(path).map_err(|_| "the path is not UTF-8".to_string())?;
     let program = poly_dyld::link(&mut VfsFiles, path, &poly_dyld::Options::X86_64).map_err(|e| e.to_string())?;
     let memory = Memory::new(Layout::default()).map_err(|e| format!("no memory: {e:?}"))?;
-    map_images(&memory, &program)?;
+    let all = 0..program.images.len();
+    map_images_range(&memory, &program, all.clone())?;
     let mut failed = None;
     program
         .apply_fixups(&mut |addr, bytes| {
@@ -130,11 +147,14 @@ pub fn prepare(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<Loaded, St
     }
 
     let header = program.images[0].base;
-    let (rip, with_header) = match (program.dynamic, program.entry) {
-        (false, poly_dyld::Entry::Thread { pc, .. }) => (pc, false),
-        (_, entry) => (map_start(&memory, &program, entry)?, true),
+    let (rip, with_header, tlv_thunk) = match (program.dynamic, program.entry) {
+        (false, poly_dyld::Entry::Thread { pc, .. }) => (pc, false, 0),
+        (_, entry) => {
+            let code = map_start(&memory, &program, entry)?;
+            (code, true, code + start::X86_64_TLV_GET)
+        }
     };
-    protect_images(&memory, &program)?;
+    protect_images_range(&memory, &program, all)?;
 
     // The stack: the header address (when dyld runs), argc, argv, envp,
     // apple, the strings.
@@ -148,15 +168,17 @@ pub fn prepare(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<Loaded, St
         return Err("the arguments do not fit the stack".into());
     }
     memory.write(stack.sp, &stack.bytes).map_err(|_| "the stack cannot be written".to_string())?;
-    Ok(Loaded { memory: Arc::new(memory), entry: Entry { rip, rsp: stack.sp, args: [0; 3] } })
+    let dyld = with_header.then_some(DyldState { program, opts: poly_dyld::Options::X86_64, tlv_thunk });
+    Ok(Loaded { memory: Arc::new(memory), entry: Entry { rip, rsp: stack.sp, args: [0; 3] }, dyld })
 }
 
-/// Map every segment file-backed (demand-paged through the page cache) with a
-/// demand-zero anonymous tail for any BSS pages past `file_size`. Read-only
-/// segments (`__TEXT`, `__LINKEDIT`) receive their final protection at once;
-/// writable and `SG_READ_ONLY` segments start `rw-` for fixups.
-fn map_images(memory: &Memory, program: &Program<VfsFile>) -> Result<(), String> {
-    for im in &program.images {
+/// Map every segment of `program.images[range]` file-backed (demand-paged
+/// through the page cache) with a demand-zero anonymous tail for any BSS pages
+/// past `file_size`. Read-only segments (`__TEXT`, `__LINKEDIT`) receive their
+/// final protection at once; writable and `SG_READ_ONLY` segments start `rw-`
+/// for fixups.
+fn map_images_range(memory: &Memory, program: &Program<VfsFile>, range: core::ops::Range<usize>) -> Result<(), String> {
+    for im in &program.images[range] {
         let source = im.file.page_source();
         for s in &im.segments {
             let plan = s.plan(poly_vm::PAGE_SIZE);
@@ -177,8 +199,12 @@ fn map_images(memory: &Memory, program: &Program<VfsFile>) -> Result<(), String>
     Ok(())
 }
 
-fn protect_images(memory: &Memory, program: &Program<VfsFile>) -> Result<(), String> {
-    for im in &program.images {
+fn protect_images_range(
+    memory: &Memory,
+    program: &Program<VfsFile>,
+    range: core::ops::Range<usize>,
+) -> Result<(), String> {
+    for im in &program.images[range] {
         for s in &im.segments {
             let plan = s.plan(poly_vm::PAGE_SIZE);
             if plan.load_prot == plan.final_prot {
@@ -186,6 +212,32 @@ fn protect_images(memory: &Memory, program: &Program<VfsFile>) -> Result<(), Str
             }
             let p = prot(plan.final_prot.read, plan.final_prot.write, plan.final_prot.execute);
             memory.protect(s.addr, s.mem_size, p).map_err(|e| format!("{}: {e:?}", im.path))?;
+        }
+    }
+    Ok(())
+}
+
+fn setup_tlv_range<F>(
+    memory: &Memory,
+    program: &Program<F>,
+    range: core::ops::Range<usize>,
+    thunk: u64,
+) -> Result<(), String> {
+    for i in range {
+        let im = &program.images[i];
+        let Some(t) = &im.tlv else { continue };
+        let size = page_up(t.size.max(1));
+        let block =
+            memory.map_anonymous(Placement::Hint(0), size, Prot::RW).map_err(|e| format!("no memory: {e:?}"))?;
+        if t.init_size > 0 {
+            let mut init = alloc::vec![0u8; t.init_size as usize];
+            memory.read(t.template, &mut init).map_err(|_| format!("{}: thread-local template unreadable", im.path))?;
+            memory.write(block, &init).map_err(|_| format!("{}: thread-local block unwritable", im.path))?;
+        }
+        let mut failed = false;
+        program.tlv_writes(i, block, thunk, &mut |a, v| failed |= memory.write(a, &v.to_le_bytes()).is_err());
+        if failed {
+            return Err(format!("{}: thread-local descriptors cannot be written", im.path));
         }
     }
     Ok(())
@@ -220,23 +272,7 @@ fn map_start<F>(memory: &Memory, program: &Program<F>, entry: poly_dyld::Entry) 
 
     // Thread-local variables: one block per image for the main thread, a
     // copy of its template (as the fixups left it).
-    let thunk = code + start::X86_64_TLV_GET;
-    for (i, im) in program.images.iter().enumerate() {
-        let Some(t) = &im.tlv else { continue };
-        let size = page_up(t.size.max(1));
-        let block =
-            memory.map_anonymous(Placement::Hint(0), size, Prot::RW).map_err(|e| format!("no memory: {e:?}"))?;
-        if t.init_size > 0 {
-            let mut init = alloc::vec![0u8; t.init_size as usize];
-            memory.read(t.template, &mut init).map_err(|_| format!("{}: thread-local template unreadable", im.path))?;
-            w(block, &init)?;
-        }
-        let mut failed = false;
-        program.tlv_writes(i, block, thunk, &mut |a, v| failed |= memory.write(a, &v.to_le_bytes()).is_err());
-        if failed {
-            return Err(format!("{}: thread-local descriptors cannot be written", im.path));
-        }
-    }
+    setup_tlv_range(memory, program, 0..program.images.len(), code + start::X86_64_TLV_GET)?;
     Ok(code)
 }
 
@@ -252,6 +288,9 @@ pub struct XnuState {
     pub no_inherit: SpinLock<alloc::vec::Vec<(u64, u64)>>,
     /// The user and group the process runs as; `None`: root.
     pub ids: SpinLock<Option<(u32, u32)>>,
+    /// Dynamic loader state (loaded images, next library address, TLV thunk)
+    /// for runtime `dlopen`.
+    pub dyld: crate::sync::Mutex<Option<DyldState>>,
 }
 
 impl XnuState {
@@ -291,6 +330,7 @@ impl Default for XnuState {
             pgid: core::sync::atomic::AtomicU32::new(0),
             no_inherit: SpinLock::new(alloc::vec::Vec::new()),
             ids: SpinLock::new(None),
+            dyld: crate::sync::Mutex::new(None),
         }
     }
 }
@@ -312,6 +352,9 @@ pub fn syscall(process: &Process, regs: &mut SyscallRegs) -> Outcome {
     let Some(state) = process.xnu.as_ref() else {
         return <poly_personality_xnu::Xnu as poly_abi::SyscallDispatch>::dispatch(regs);
     };
+    if regs.rax == start::SYS_POLY_DLOPEN {
+        return poly_dlopen_syscall(state, regs);
+    }
     match bsd::dispatch_with(&mut Thread { process, state, flags: Arc::clone(&flags) }, regs) {
         Some(outcome) => outcome,
         // Not a call of the BSD layer (the registers are untouched): the
@@ -870,6 +913,7 @@ impl BsdKernel for Thread<'_> {
             *cs.signals.lock() = signals;
             cs.pgid.store(pgid_of(self.process), core::sync::atomic::Ordering::SeqCst);
             *cs.ids.lock() = *self.state.ids.lock();
+            *cs.dyld.lock() = self.state.dyld.lock().clone();
         }
         // The child returns from the call with its own pid, 1 in rdx and
         // the carry clear.
@@ -904,6 +948,7 @@ impl BsdKernel for Thread<'_> {
         };
         // The point of no return: the new program's memory and registers.
         let _old = user::replace_memory(loaded.memory);
+        *self.state.dyld.lock() = loaded.dyld;
         let mut regs = user::registers();
         regs.rip = loaded.entry.rip;
         regs.rsp = loaded.entry.rsp;
@@ -1027,7 +1072,137 @@ pub fn new_process(ppid: u32, format: poly_binfmt::Format, traced: bool) -> Arc<
 
 /// Start `loaded`'s first thread in `process`.
 pub fn start(process: &Arc<Process>, loaded: Loaded) -> Result<(), thread::SpawnError> {
+    if let Some(state) = process.xnu.as_ref() {
+        *state.dyld.lock() = loaded.dyld;
+    }
     let tid = user::spawn_in(Arc::clone(process), loaded.memory, loaded.entry, user::DEFAULT_HOOK)?;
     let _ = thread::detach(tid);
     Ok(())
+}
+
+/// Helper job for kernel-assisted runtime `dlopen` (runs on a dedicated kernel
+/// thread so deep Mach-O linking never exhausts the 16 KiB syscall stack).
+struct DlopenJob<'a> {
+    state: &'a XnuState,
+    memory: Arc<Memory>,
+    path: &'a str,
+    result: Option<Result<(u64, u64), u32>>,
+}
+
+fn dlopen_job(arg: usize) -> usize {
+    // SAFETY: `arg` points to the `DlopenJob` on the caller's stack in
+    // `poly_dlopen_syscall`, which joins this thread before returning; nothing
+    // else accesses `job` meanwhile.
+    let job = unsafe { &mut *(arg as *mut DlopenJob<'_>) };
+    job.result = Some(do_poly_dlopen(job.state, &job.memory, job.path));
+    0
+}
+
+fn do_poly_dlopen(state: &XnuState, memory: &Memory, path: &str) -> Result<(u64, u64), u32> {
+    let mut guard = state.dyld.lock();
+    let dyld = guard.as_mut().ok_or(errno::ENOEXEC)?;
+    let old_len = dyld.program.images.len();
+    let old_next = dyld.program.next_lib;
+    let res = match dyld.program.dlopen(&mut VfsFiles, path, &dyld.opts) {
+        Ok(r) => r,
+        Err(poly_dyld::Error::LibraryNotFound { name, from }) => {
+            crate::kprintln!("xnu: dlopen({path}): library not found: {name} (from {from})");
+            return Err(errno::ENOENT);
+        }
+        Err(e) => {
+            crate::kprintln!("xnu: dlopen({path}): {e}");
+            return Err(errno::ENOEXEC);
+        }
+    };
+    if res.new_images.is_empty() {
+        return Ok((res.root as u64, 0));
+    }
+    let range = res.new_images.clone();
+    let map_and_fix = || -> Result<u64, String> {
+        map_images_range(memory, &dyld.program, range.clone())?;
+        let mut failed = None;
+        dyld.program
+            .apply_fixups_range(range.clone(), &mut |addr, bytes| {
+                if failed.is_none() && memory.write(addr, bytes).is_err() {
+                    failed = Some(addr);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        if let Some(addr) = failed {
+            return Err(format!("a fixup at {addr:#x} is outside the mapped segments"));
+        }
+        setup_tlv_range(memory, &dyld.program, range.clone(), dyld.tlv_thunk)?;
+        protect_images_range(memory, &dyld.program, range.clone())?;
+        let data = start::DlopenData {
+            first_index: range.start as u64,
+            initializers: res.initializers,
+            images: dyld.program.images[range.clone()]
+                .iter()
+                .map(|im| start::ImageInfo { header: im.base, slide: im.slide, path: im.path.clone() })
+                .collect(),
+        }
+        .to_bytes();
+        let len = page_up(data.len().max(1) as u64);
+        let block = memory.map_anonymous(Placement::Hint(0), len, Prot::RW).map_err(|e| format!("no memory: {e:?}"))?;
+        memory.write(block, &data).map_err(|_| "dlopen block cannot be written".to_string())?;
+        memory.protect(block, len, Prot::READ).map_err(|e| format!("{e:?}"))?;
+        Ok(block)
+    };
+    match map_and_fix() {
+        Ok(block) => {
+            crate::kprintln!(
+                "xnu: dlopen({path}): loaded {} image(s), root=#{} (total {})",
+                range.len(),
+                res.root,
+                dyld.program.images.len()
+            );
+            Ok((res.root as u64, block))
+        }
+        Err(e) => {
+            crate::kprintln!("xnu: dlopen({path}): map/fixup failed: {e}");
+            dyld.program.images.truncate(old_len);
+            dyld.program.next_lib = old_next;
+            Err(errno::ENOEXEC)
+        }
+    }
+}
+
+/// Poly-private XNU syscall `SYS_POLY_DLOPEN` (`0x5000_0001`):
+/// `rdi = path_ptr`, `rsi = path_len`, `rdx = out_block_ptr`.
+/// Returns `root_index` in `rax` (carry clear) and writes the read-only
+/// `DlopenData` block address (or 0 if already loaded) to `*out_block_ptr`.
+fn poly_dlopen_syscall(state: &XnuState, regs: &mut SyscallRegs) -> Outcome {
+    let path_ptr = regs.rdi;
+    let path_len = regs.rsi as usize;
+    let out_ptr = regs.rdx;
+    let run = || -> Result<(u64, u64), u32> {
+        if path_len == 0 || path_len > 4096 {
+            return Err(errno::EINVAL);
+        }
+        let mut buf = alloc::vec![0u8; path_len];
+        user::copy_from_user(&mut buf, path_ptr).map_err(|_| errno::EFAULT)?;
+        let path = core::str::from_utf8(&buf).map_err(|_| errno::EINVAL)?;
+        let memory = user::current_memory().ok_or(errno::ENOMEM)?;
+        let mut job = DlopenJob { state, memory, path, result: None };
+        let addr = &raw mut job as usize;
+        let tid = thread::spawn_named("xnu-dlopen", dlopen_job, addr).map_err(|_| errno::ENOMEM)?;
+        let _ = thread::join(tid);
+        job.result.take().unwrap_or(Err(errno::ENOMEM))
+    };
+    match run() {
+        Ok((root, block)) => {
+            if out_ptr != 0 && user::copy_to_user(out_ptr, &block.to_le_bytes()).is_err() {
+                regs.rax = u64::from(errno::EFAULT);
+                regs.rflags |= RFLAGS_CF;
+            } else {
+                regs.rax = root;
+                regs.rflags &= !RFLAGS_CF;
+            }
+        }
+        Err(e) => {
+            regs.rax = u64::from(e);
+            regs.rflags |= RFLAGS_CF;
+        }
+    }
+    Outcome::Handled
 }

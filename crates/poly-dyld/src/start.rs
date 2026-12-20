@@ -124,6 +124,48 @@ pub struct ImageInfo {
 /// The word that starts the image table after the initializers: "PolyImgs".
 pub const IMAGES_MAGIC: u64 = u64::from_le_bytes(*b"PolyImgs");
 
+/// The word that starts a runtime `dlopen` descriptor block: "PolyDlOp".
+pub const DLOPEN_MAGIC: u64 = u64::from_le_bytes(*b"PolyDlOp");
+
+/// The Poly-private XNU syscall number for kernel-assisted `dlopen`.
+/// Class `0x50` (unused by Mach/BSD/mdep), number `1`.
+pub const SYS_POLY_DLOPEN: u64 = 0x5000_0001;
+
+/// Read-only block mapped into user space by kernel-assisted `dlopen`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DlopenData {
+    /// Index in the process's image table where `images` begins.
+    pub first_index: u64,
+    /// Initializers to run for the newly loaded images, in dependency order.
+    pub initializers: Vec<u64>,
+    /// Newly loaded images to append to libdyld's image table.
+    pub images: Vec<ImageInfo>,
+}
+
+impl DlopenData {
+    /// Serialize as little-endian 64-bit words:
+    /// `[DLOPEN_MAGIC, first_index, images.len(), initializers.len(), inits..., (header, slide, path_off)..., paths\0...]`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32 + 8 * self.initializers.len() + 24 * self.images.len());
+        let header = [DLOPEN_MAGIC, self.first_index, self.images.len() as u64, self.initializers.len() as u64];
+        for w in header.into_iter().chain(self.initializers.iter().copied()) {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut path_at = (out.len() + 24 * self.images.len()) as u64;
+        for im in &self.images {
+            for w in [im.header, im.slide, path_at] {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            path_at += im.path.len() as u64 + 1;
+        }
+        for im in &self.images {
+            out.extend_from_slice(im.path.as_bytes());
+            out.push(0);
+        }
+        out
+    }
+}
+
 impl StartData {
     /// The block as the start code reads it: entry, mode, exit, count,
     /// then the initializers, 64-bit little-endian words. Then the image
@@ -176,6 +218,22 @@ mod tests {
         assert_eq!(path(w(10)), "/bin/a");
         assert_eq!(path(w(13)), "/usr/lib/libSystem.B.dylib");
         assert_eq!(b.len() as u64, w(13) + 27);
+    }
+
+    #[test]
+    fn dlopen_block_layout() {
+        let d = DlopenData {
+            first_index: 3,
+            initializers: alloc::vec![0x1111, 0x2222],
+            images: alloc::vec![ImageInfo { header: 0x9_0000_0000, slide: 0x9_0000_0000, path: "/lib/a.dylib".into() },],
+        };
+        let b = d.to_bytes();
+        let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+        assert_eq!((w(0), w(1), w(2), w(3)), (DLOPEN_MAGIC, 3, 1, 2));
+        assert_eq!((w(4), w(5)), (0x1111, 0x2222));
+        assert_eq!((w(6), w(7)), (0x9_0000_0000, 0x9_0000_0000));
+        let path_off = w(8) as usize;
+        assert_eq!(&b[path_off..], b"/lib/a.dylib\0");
     }
 
     #[test]
