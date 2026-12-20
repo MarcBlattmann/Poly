@@ -88,8 +88,28 @@ pub struct Region {
     rects: Vec<Rect>,
 }
 
-/// One band while combining: top, bottom and the x spans.
-type Band = (i32, i32, Vec<(i32, i32)>);
+/// Append a horizontal band `(y0..y1, spans)` to `out`, merging vertically into the previous
+/// band in place when it touches `y0` and has identical x spans.
+fn push_band(out: &mut Vec<Rect>, last_band: &mut Option<(i32, usize)>, y0: i32, y1: i32, spans: &[(i32, i32)]) {
+    if spans.is_empty() {
+        *last_band = None;
+        return;
+    }
+    if let Some((prev_bottom, start)) = *last_band
+        && prev_bottom == y0
+        && out.len() - start == spans.len()
+        && out[start..].iter().zip(spans).all(|(r, &(l, rr))| r.left == l && r.right == rr)
+    {
+        for r in &mut out[start..] {
+            r.bottom = y1;
+        }
+        *last_band = Some((y1, start));
+        return;
+    }
+    let start = out.len();
+    out.extend(spans.iter().map(|&(l, rr)| Rect::new(l, y0, rr, y1)));
+    *last_band = Some((y1, start));
+}
 
 impl Region {
     /// The empty region.
@@ -106,7 +126,61 @@ impl Region {
 
     /// The union of rectangles (each normalised as in [`Region::from_rect`]).
     pub fn from_rects(rects: &[Rect]) -> Region {
-        rects.iter().fold(Region::new(), |acc, r| acc.union(&Region::from_rect(*r)))
+        if rects.is_empty() {
+            return Region::new();
+        }
+        if rects.len() == 1 {
+            return Region::from_rect(rects[0]);
+        }
+        let mut norm: Vec<Rect> = rects.iter().map(Rect::normalized).filter(|r| !r.is_empty()).collect();
+        if norm.is_empty() {
+            return Region::new();
+        }
+        if norm.len() == 1 {
+            return Region { rects: norm };
+        }
+        norm.sort_unstable_by_key(|r| r.top);
+        let mut ys: Vec<i32> = Vec::with_capacity(norm.len() * 2);
+        for r in &norm {
+            ys.push(r.top);
+            ys.push(r.bottom);
+        }
+        ys.sort_unstable();
+        ys.dedup();
+        let mut out: Vec<Rect> = Vec::new();
+        let mut last_band: Option<(i32, usize)> = None;
+        let mut active: Vec<Rect> = Vec::new();
+        let mut raw_spans: Vec<(i32, i32)> = Vec::new();
+        let mut merged: Vec<(i32, i32)> = Vec::new();
+        let mut next = 0usize;
+        for w in ys.windows(2) {
+            let (y0, y1) = (w[0], w[1]);
+            active.retain(|r| r.bottom > y0);
+            while next < norm.len() && norm[next].top <= y0 {
+                if norm[next].bottom > y0 {
+                    active.push(norm[next]);
+                }
+                next += 1;
+            }
+            if active.is_empty() {
+                last_band = None;
+                continue;
+            }
+            raw_spans.clear();
+            for r in &active {
+                raw_spans.push((r.left, r.right));
+            }
+            raw_spans.sort_unstable();
+            merged.clear();
+            for &(l, rr) in &raw_spans {
+                match merged.last_mut() {
+                    Some(last) if l <= last.1 => last.1 = last.1.max(rr),
+                    _ => merged.push((l, rr)),
+                }
+            }
+            push_band(&mut out, &mut last_band, y0, y1, &merged);
+        }
+        Region { rects: out }
     }
 
     /// `CreateEllipticRgn` (`CreateEllipticRgn.yaml`): the elliptic region of
@@ -184,7 +258,19 @@ impl Region {
 
     /// Whether pixel (`x`, `y`) is in the region (`PtInRegion`).
     pub fn contains_point(&self, x: i32, y: i32) -> bool {
-        self.rects.iter().any(|r| r.contains_point(x, y))
+        let start = self.rects.partition_point(|r| r.bottom <= y);
+        for r in &self.rects[start..] {
+            if r.top > y {
+                return false;
+            }
+            if x >= r.left && x < r.right {
+                return true;
+            }
+            if r.left > x {
+                return false;
+            }
+        }
+        false
     }
 
     /// Whether any part of `r` (normalised) lies in the region
@@ -193,7 +279,16 @@ impl Region {
     /// `PtInRegion.yaml`).
     pub fn intersects_rect(&self, r: Rect) -> bool {
         let r = r.normalized();
-        self.rects.iter().any(|q| q.left < r.right && q.right > r.left && q.top < r.bottom && q.bottom > r.top)
+        let start = self.rects.partition_point(|q| q.bottom <= r.top);
+        for q in &self.rects[start..] {
+            if q.top >= r.bottom {
+                return false;
+            }
+            if q.left < r.right && q.right > r.left {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn union(&self, o: &Region) -> Region {
@@ -201,6 +296,15 @@ impl Region {
     }
 
     pub fn intersect(&self, o: &Region) -> Region {
+        if self.rects.is_empty() || o.rects.is_empty() {
+            return Region::new();
+        }
+        if o.rects.len() == 1 {
+            return self.intersect_rect(o.rects[0]);
+        }
+        if self.rects.len() == 1 {
+            return o.intersect_rect(self.rects[0]);
+        }
         self.op(o, |a, b| a && b)
     }
 
@@ -228,7 +332,37 @@ impl Region {
 
     /// The region within rectangle `r`.
     pub fn intersect_rect(&self, r: Rect) -> Region {
-        self.intersect(&Region::from_rect(r))
+        let r = r.normalized();
+        if r.is_empty() || self.rects.is_empty() {
+            return Region::new();
+        }
+        if self.rects.len() == 1 {
+            let inter = self.rects[0].intersect(&r);
+            return if inter.is_empty() { Region::new() } else { Region { rects: alloc::vec![inter] } };
+        }
+        let mut out: Vec<Rect> = Vec::new();
+        let mut last_band: Option<(i32, usize)> = None;
+        let mut spans: Vec<(i32, i32)> = Vec::new();
+        let mut i = self.rects.partition_point(|q| q.bottom <= r.top);
+        let n = self.rects.len();
+        while i < n && self.rects[i].top < r.bottom {
+            let btop = self.rects[i].top;
+            let bbot = self.rects[i].bottom;
+            spans.clear();
+            while i < n && self.rects[i].top == btop {
+                let q = self.rects[i];
+                let l = q.left.max(r.left);
+                let rr = q.right.min(r.right);
+                if l < rr {
+                    spans.push((l, rr));
+                }
+                i += 1;
+            }
+            let top = btop.max(r.top);
+            let bot = bbot.min(r.bottom);
+            push_band(&mut out, &mut last_band, top, bot, &spans);
+        }
+        Region { rects: out }
     }
 
     /// Move the region by (`dx`, `dy`); false, leaving it as it was, when
@@ -253,32 +387,73 @@ impl Region {
         Region { rects: self.rects.iter().map(|r| r.offset(dx, dy)).collect() }
     }
 
-    /// The x spans of the band covering rows `y0..y1` (canonical regions:
-    /// a band either covers the whole strip or misses it).
-    fn spans(&self, y0: i32, y1: i32) -> impl Iterator<Item = (i32, i32)> + '_ {
-        self.rects.iter().filter(move |r| r.top <= y0 && r.bottom >= y1).map(|r| (r.left, r.right))
+    /// Collect the x spans of the band covering rows `y0..y1`, advancing `cursor` monotonically.
+    fn band_spans(rects: &[Rect], cursor: &mut usize, y0: i32, y1: i32, dst: &mut Vec<(i32, i32)>) {
+        dst.clear();
+        while *cursor < rects.len() && rects[*cursor].bottom <= y0 {
+            *cursor += 1;
+        }
+        let mut j = *cursor;
+        while j < rects.len() && rects[j].top <= y0 {
+            if rects[j].bottom >= y1 {
+                dst.push((rects[j].left, rects[j].right));
+            }
+            j += 1;
+        }
     }
 
     /// The pixels where `keep(in self, in o)` holds, in canonical form: a
     /// sweep over the strips between all band edges, then over the x edges
     /// within each strip; equal neighbouring strips are merged.
     fn op(&self, o: &Region, keep: impl Fn(bool, bool) -> bool) -> Region {
-        let mut ys: Vec<i32> = self.rects.iter().chain(&o.rects).flat_map(|r| [r.top, r.bottom]).collect();
+        if self.rects.is_empty() {
+            return if keep(false, true) { o.clone() } else { Region::new() };
+        }
+        if o.rects.is_empty() {
+            return if keep(true, false) { self.clone() } else { Region::new() };
+        }
+        let mut ys: Vec<i32> = Vec::with_capacity((self.rects.len() + o.rects.len()) * 2);
+        for r in self.rects.iter().chain(&o.rects) {
+            ys.push(r.top);
+            ys.push(r.bottom);
+        }
         ys.sort_unstable();
         ys.dedup();
-        let mut bands: Vec<Band> = Vec::new();
+        let mut out: Vec<Rect> = Vec::new();
+        let mut last_band: Option<(i32, usize)> = None;
+        let mut sa: Vec<(i32, i32)> = Vec::new();
+        let mut sb: Vec<(i32, i32)> = Vec::new();
+        let mut xs: Vec<i32> = Vec::new();
+        let mut spans: Vec<(i32, i32)> = Vec::new();
+        let (mut ca, mut cb) = (0usize, 0usize);
         for w in ys.windows(2) {
             let (y0, y1) = (w[0], w[1]);
-            let sa: Vec<(i32, i32)> = self.spans(y0, y1).collect();
-            let sb: Vec<(i32, i32)> = o.spans(y0, y1).collect();
-            let mut xs: Vec<i32> = sa.iter().chain(&sb).flat_map(|s| [s.0, s.1]).collect();
+            Self::band_spans(&self.rects, &mut ca, y0, y1, &mut sa);
+            Self::band_spans(&o.rects, &mut cb, y0, y1, &mut sb);
+            spans.clear();
+            if sa.is_empty() && sb.is_empty() {
+                last_band = None;
+                continue;
+            }
+            xs.clear();
+            for &(l, rr) in sa.iter().chain(&sb) {
+                xs.push(l);
+                xs.push(rr);
+            }
             xs.sort_unstable();
             xs.dedup();
-            let covers = |s: &[(i32, i32)], x: i32| s.iter().any(|&(l, r)| l <= x && x < r);
-            let mut spans: Vec<(i32, i32)> = Vec::new();
+            let (mut ia, mut ib) = (0usize, 0usize);
             for v in xs.windows(2) {
                 let (x0, x1) = (v[0], v[1]);
-                if !keep(covers(&sa, x0), covers(&sb, x0)) {
+                while ia < sa.len() && sa[ia].1 <= x0 {
+                    ia += 1;
+                }
+                while ib < sb.len() && sb[ib].1 <= x0 {
+                    ib += 1;
+                }
+                let in_a = ia < sa.len() && sa[ia].0 <= x0;
+                let in_b = ib < sb.len() && sb[ib].0 <= x0;
+                if !keep(in_a, in_b) {
                     continue;
                 }
                 match spans.last_mut() {
@@ -286,19 +461,9 @@ impl Region {
                     _ => spans.push((x0, x1)),
                 }
             }
-            if spans.is_empty() {
-                continue;
-            }
-            match bands.last_mut() {
-                Some(last) if last.1 == y0 && last.2 == spans => last.1 = y1,
-                _ => bands.push((y0, y1, spans)),
-            }
+            push_band(&mut out, &mut last_band, y0, y1, &spans);
         }
-        let rects = bands
-            .into_iter()
-            .flat_map(|(t, b, spans)| spans.into_iter().map(move |(l, r)| Rect::new(l, t, r, b)))
-            .collect();
-        Region { rects }
+        Region { rects: out }
     }
 }
 

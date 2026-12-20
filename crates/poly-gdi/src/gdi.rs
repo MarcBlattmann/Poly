@@ -746,30 +746,309 @@ fn copy32(b: &mut Bitmap, clip: &Region, reach: Rect, d: Rect, sb: &Bitmap, s: R
 }
 
 /// [`copy32`] when source and destination are the same 32-bpp bitmap (e.g. `ScrollWindowEx` /
-/// same-DC `BitBlt`). Handles a single clip rectangle directly in place without allocating a
-/// full-surface `Cells` buffer.
+/// same-DC `BitBlt`). Handles single- or multi-rect clip regions directly in place without
+/// allocating a full-surface `Cells` buffer.
 fn copy_self32(b: &mut Bitmap, clip: &Region, reach: Rect, d: Rect, s: Rect) -> bool {
     if b.bpp != 32 {
         return false;
     }
-    let rects = clip.rects();
-    if rects.len() != 1 {
-        return false;
-    }
     let (ox, oy) = (s.left - d.left, s.top - d.top);
     let from = Rect::new(-ox, -oy, b.width - ox, b.height - oy);
-    let r = rects[0].intersect(&reach).intersect(&from);
-    if r.is_empty() {
+    let rects = clip.rects();
+    if rects.is_empty() {
         return true;
     }
-    let down = b.row_address(r.top) > b.row_address(r.top + oy);
-    let mut copy = |y: i32| b.copy_self_row32(r.left, y, r.left + ox, y + oy, r.right - r.left);
-    if down {
-        (r.top..r.bottom).rev().for_each(&mut copy);
+    let rev_rows = oy < 0;
+    // Copy bands bottom-to-top when scrolling down (`oy < 0`), or right-to-left when scrolling
+    // right within the same row (`oy == 0 && ox < 0`), so no source pixel is overwritten before
+    // it is read.
+    let rev_rects = rev_rows || (oy == 0 && ox < 0);
+    let mut run = |piece: &Rect| {
+        let r = piece.intersect(&reach).intersect(&from);
+        if r.is_empty() {
+            return;
+        }
+        let mut copy = |y: i32| b.copy_self_row32(r.left, y, r.left + ox, y + oy, r.right - r.left);
+        if rev_rows {
+            (r.top..r.bottom).rev().for_each(&mut copy);
+        } else {
+            (r.top..r.bottom).for_each(&mut copy);
+        }
+    };
+    if rev_rects {
+        rects.iter().rev().for_each(&mut run);
     } else {
-        (r.top..r.bottom).for_each(&mut copy);
+        rects.iter().for_each(&mut run);
     }
     true
+}
+
+/// Fast 32-bpp stretched/flipped/ROP blit from `sb` to `b` without allocating a `Cells` buffer.
+/// `sb` must not alias `b`'s pixel storage.
+#[allow(clippy::too_many_arguments)]
+fn blit32(
+    b: &mut Bitmap,
+    clip: &Region,
+    reach: Rect,
+    d: Rect,
+    sb: &Bitmap,
+    s: Rect,
+    flip: (bool, bool),
+    code: u8,
+    pattern: u32,
+) {
+    let (sw, sh) = (s.right.wrapping_sub(s.left), s.bottom.wrapping_sub(s.top));
+    let (dw, dh) = (d.right.wrapping_sub(d.left), d.bottom.wrapping_sub(d.top));
+    let rw = (reach.right - reach.left) as usize;
+    // Precompute source X column for every visible destination X column once.
+    let mut x_stack = [0i32; 2048];
+    let mut x_heap = Vec::new();
+    let x_map: &mut [i32] = if rw <= x_stack.len() {
+        &mut x_stack[..rw]
+    } else {
+        x_heap.resize(rw, 0);
+        &mut x_heap
+    };
+    let dw2 = 2 * i64::from(dw);
+    let sw64 = i64::from(sw);
+    for (i, slot) in x_map.iter_mut().enumerate() {
+        let dx_off = reach.left + i as i32 - d.left;
+        let v = if dw == sw { dx_off } else { ((2 * i64::from(dx_off) + 1) * sw64 / dw2) as i32 };
+        let col = if flip.0 { sw - 1 - v } else { v };
+        let qx = s.left.wrapping_add(col);
+        *slot = if qx >= 0 && qx < sb.width { qx } else { -1 };
+    }
+    let dh2 = 2 * i64::from(dh);
+    let sh64 = i64::from(sh);
+    for piece in clip.rects() {
+        let r = piece.intersect(&reach);
+        if r.is_empty() {
+            continue;
+        }
+        let x0 = (r.left - reach.left) as usize;
+        let x1 = (r.right - reach.left) as usize;
+        let cols = &x_map[x0..x1];
+        // Find contiguous valid-source X range inside `cols` (monotonic because `col` is linear).
+        let Some(first_valid) = cols.iter().position(|&qx| qx >= 0) else { continue };
+        let last_valid = cols.iter().rposition(|&qx| qx >= 0).expect("present") + 1;
+        let valid_cols = &cols[first_valid..last_valid];
+        let dst_x0 = r.left + first_valid as i32;
+        let dst_x1 = r.left + last_valid as i32;
+        let mut drawn_top = i32::MAX;
+        let mut drawn_bot = i32::MIN;
+        for dy in r.top..r.bottom {
+            let dy_off = dy - d.top;
+            let v = if dh == sh { dy_off } else { ((2 * i64::from(dy_off) + 1) * sh64 / dh2) as i32 };
+            let row = if flip.1 { sh - 1 - v } else { v };
+            let py = s.top.wrapping_add(row);
+            if py < 0 || py >= sb.height {
+                continue;
+            }
+            drawn_top = drawn_top.min(dy);
+            drawn_bot = drawn_bot.max(dy + 1);
+            let srow = sb.row_ptr(py) as *const u8;
+            // SAFETY: `[dst_x0, dst_x1)` lies inside row `dy` of this 32-bpp bitmap, and every
+            // `qx` in `valid_cols` lies in `0..sb.width` on row `py` of `sb`.
+            unsafe {
+                let drow = b.row_ptr(dy).add(dst_x0 as usize * 4);
+                match code {
+                    0xCC => {
+                        for (k, &qx) in valid_cols.iter().enumerate() {
+                            let sv = (srow.add(qx as usize * 4) as *const u32).read_unaligned();
+                            (drow.add(k * 4) as *mut u32).write_unaligned(sv);
+                        }
+                    }
+                    0xEE => {
+                        for (k, &qx) in valid_cols.iter().enumerate() {
+                            let sv = (srow.add(qx as usize * 4) as *const u32).read_unaligned();
+                            let dp = drow.add(k * 4) as *mut u32;
+                            dp.write_unaligned(sv | dp.read_unaligned());
+                        }
+                    }
+                    0x88 => {
+                        for (k, &qx) in valid_cols.iter().enumerate() {
+                            let sv = (srow.add(qx as usize * 4) as *const u32).read_unaligned();
+                            let dp = drow.add(k * 4) as *mut u32;
+                            dp.write_unaligned(sv & dp.read_unaligned());
+                        }
+                    }
+                    0x66 => {
+                        for (k, &qx) in valid_cols.iter().enumerate() {
+                            let sv = (srow.add(qx as usize * 4) as *const u32).read_unaligned();
+                            let dp = drow.add(k * 4) as *mut u32;
+                            dp.write_unaligned(sv ^ dp.read_unaligned());
+                        }
+                    }
+                    0x33 => {
+                        for (k, &qx) in valid_cols.iter().enumerate() {
+                            let sv = (srow.add(qx as usize * 4) as *const u32).read_unaligned();
+                            (drow.add(k * 4) as *mut u32).write_unaligned(!sv);
+                        }
+                    }
+                    _ => {
+                        for (k, &qx) in valid_cols.iter().enumerate() {
+                            let sv = (srow.add(qx as usize * 4) as *const u32).read_unaligned();
+                            let dp = drow.add(k * 4) as *mut u32;
+                            dp.write_unaligned(rop3(code, pattern, sv, dp.read_unaligned()));
+                        }
+                    }
+                }
+            }
+        }
+        if drawn_top < drawn_bot {
+            b.mark_drawn([dst_x0, drawn_top, dst_x1, drawn_bot]);
+        }
+    }
+}
+
+/// Fast 32-bpp `AlphaBlend` directly from `sb` into `b` (non-aliasing), using precomputed
+/// source X indices and packed integer blending without floating-point or per-pixel division.
+#[allow(clippy::too_many_arguments)]
+fn alpha_blend32(b: &mut Bitmap, clip: &Region, drect: Rect, sb: &Bitmap, srect: Rect, premultiplied: bool, a: u8) {
+    use crate::alphablend::{blend_const32, blend_premul32, blend_premul32_opaque_a, source_index};
+    let area = clip.intersect_rect(drect);
+    if area.is_empty() {
+        return;
+    }
+    let (dw, dh) = ((drect.right - drect.left) as u32, (drect.bottom - drect.top) as u32);
+    let (sw, sh) = ((srect.right - srect.left) as u32, (srect.bottom - srect.top) as u32);
+    let a32 = u32::from(a);
+    let unstretched = dw == sw && dh == sh;
+
+    if unstretched {
+        let (ox, oy) = (srect.left - drect.left, srect.top - drect.top);
+        for piece in area.rects() {
+            let n = (piece.right - piece.left) as usize;
+            if n == 0 {
+                continue;
+            }
+            if !premultiplied && a == 255 {
+                for py in piece.top..piece.bottom {
+                    b.copy_row32(piece.left, py, sb, piece.left + ox, py + oy, n as i32);
+                }
+                continue;
+            }
+            for py in piece.top..piece.bottom {
+                // SAFETY: `piece` is clipped to `b` and `drect`, and `srect` is validated inside
+                // `sb`; `b` and `sb` do not alias.
+                unsafe {
+                    let srow = sb.row_ptr(py + oy).add((piece.left + ox) as usize * 4) as *const u32;
+                    let drow = b.row_ptr(py).add(piece.left as usize * 4) as *mut u32;
+                    if premultiplied && a == 255 {
+                        for k in 0..n {
+                            let sp = srow.add(k).read_unaligned();
+                            let sa = sp >> 24;
+                            if sa == 0 {
+                                continue;
+                            }
+                            let dp = drow.add(k);
+                            if sa == 255 {
+                                dp.write_unaligned(sp);
+                            } else {
+                                dp.write_unaligned(blend_premul32_opaque_a(sp, dp.read_unaligned()));
+                            }
+                        }
+                    } else if premultiplied {
+                        for k in 0..n {
+                            let sp = srow.add(k).read_unaligned();
+                            if sp >> 24 == 0 {
+                                continue;
+                            }
+                            let dp = drow.add(k);
+                            dp.write_unaligned(blend_premul32(sp, dp.read_unaligned(), a32));
+                        }
+                    } else {
+                        for k in 0..n {
+                            let sp = srow.add(k).read_unaligned();
+                            let dp = drow.add(k);
+                            dp.write_unaligned(blend_const32(sp, dp.read_unaligned(), a32));
+                        }
+                    }
+                }
+            }
+            b.mark_drawn([piece.left, piece.top, piece.right, piece.bottom]);
+        }
+        return;
+    }
+
+    // Stretched 32-bpp: precompute X source offsets for the clipped horizontal bounds once.
+    let bounds = area.bounds();
+    let bw = (bounds.right - bounds.left) as usize;
+    let mut x_stack = [0usize; 2048];
+    let mut x_heap = Vec::new();
+    let x_map: &mut [usize] = if bw <= x_stack.len() {
+        &mut x_stack[..bw]
+    } else {
+        x_heap.resize(bw, 0);
+        &mut x_heap
+    };
+    for (i, slot) in x_map.iter_mut().enumerate() {
+        let dx = (bounds.left + i as i32 - drect.left) as u32;
+        *slot = (srect.left as usize + source_index(dx, sw, dw) as usize) * 4;
+    }
+
+    for piece in area.rects() {
+        let x0 = (piece.left - bounds.left) as usize;
+        let x1 = (piece.right - bounds.left) as usize;
+        let cols = &x_map[x0..x1];
+        if cols.is_empty() {
+            continue;
+        }
+        for py in piece.top..piece.bottom {
+            let sy = srect.top + source_index((py - drect.top) as u32, sh, dh) as i32;
+            // SAFETY: `piece` lies inside `b`, `sy` and `cols` lie inside `srect` (validated in
+            // `sb`), and `b` and `sb` do not alias.
+            unsafe {
+                let srow = sb.row_ptr(sy) as *const u8;
+                let drow = b.row_ptr(py).add(piece.left as usize * 4) as *mut u32;
+                if !premultiplied && a == 255 {
+                    for (k, &soff) in cols.iter().enumerate() {
+                        let sp = (srow.add(soff) as *const u32).read_unaligned();
+                        drow.add(k).write_unaligned(sp);
+                    }
+                } else if premultiplied && a == 255 {
+                    for (k, &soff) in cols.iter().enumerate() {
+                        let sp = (srow.add(soff) as *const u32).read_unaligned();
+                        let sa = sp >> 24;
+                        if sa == 0 {
+                            continue;
+                        }
+                        let dp = drow.add(k);
+                        if sa == 255 {
+                            dp.write_unaligned(sp);
+                        } else {
+                            dp.write_unaligned(blend_premul32_opaque_a(sp, dp.read_unaligned()));
+                        }
+                    }
+                } else if premultiplied {
+                    for (k, &soff) in cols.iter().enumerate() {
+                        let sp = (srow.add(soff) as *const u32).read_unaligned();
+                        if sp >> 24 == 0 {
+                            continue;
+                        }
+                        let dp = drow.add(k);
+                        dp.write_unaligned(blend_premul32(sp, dp.read_unaligned(), a32));
+                    }
+                } else {
+                    for (k, &soff) in cols.iter().enumerate() {
+                        let sp = (srow.add(soff) as *const u32).read_unaligned();
+                        let dp = drow.add(k);
+                        dp.write_unaligned(blend_const32(sp, dp.read_unaligned(), a32));
+                    }
+                }
+            }
+        }
+        b.mark_drawn([piece.left, piece.top, piece.right, piece.bottom]);
+    }
+}
+
+/// Whether two bitmaps' pixel buffers overlap in memory.
+fn bitmaps_overlap(a: &Bitmap, b: &Bitmap) -> bool {
+    let a0 = a.bits_address();
+    let b0 = b.bits_address();
+    let alen = (a.stride as u64).saturating_mul(a.height.max(0) as u64);
+    let blen = (b.stride as u64).saturating_mul(b.height.max(0) as u64);
+    a0 < b0.saturating_add(blen) && b0 < a0.saturating_add(alen)
 }
 
 /// The source pixels of a blit, one per destination pixel: (colour, raw
@@ -2287,10 +2566,24 @@ impl Gdi {
             let fore = b.from_rgb(color);
             let back = bk.map(|c| b.from_rgb(c));
             let mask = b.raw_mask();
+            let solid32 = if b.bpp == 32 && hatch.is_none() {
+                match code {
+                    0x00 => Some(0u32),
+                    0xF0 => Some(fore & mask),
+                    0xFF => Some(mask),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             for piece in clip.rects() {
                 for r in area.rects() {
                     let r = r.intersect(piece);
                     if r.is_empty() {
+                        continue;
+                    }
+                    if let Some(v) = solid32 {
+                        b.fill_rect32(r.left, r.top, r.right - r.left, r.bottom - r.top, v);
                         continue;
                     }
                     for y in r.top..r.bottom {
@@ -2426,6 +2719,41 @@ impl Gdi {
             return (true, 0);
         }
         let blank = dw > 0xFFFF || dh > 0xFFFF;
+        let a = f.constant;
+        let premultiplied = f.format == AC_SRC_ALPHA;
+        // Constant alpha 0 leaves every destination pixel untouched for both blend modes.
+        if a == 0 {
+            return (true, 0);
+        }
+        // Fast path: 32-bpp source onto 32-bpp destination without allocating a source copy.
+        if !blank && sbmp.bpp == 32 {
+            let target_h = |d: &Dc| match d.kind {
+                DcKind::Memory => Some(d.bitmap),
+                DcKind::Display { .. } => d.surface,
+            };
+            let same_handle =
+                self.dc(dst).and_then(target_h).zip(self.dc(src).and_then(target_h)).is_some_and(|(a, b)| a == b);
+            if !same_handle {
+                let fast = self
+                    .with_target(dst, |b, _, clip, g| {
+                        if b.bpp != 32 {
+                            return false;
+                        }
+                        let Some(sb) = g.dc(src).and_then(|sdc| g.target(sdc)) else { return false };
+                        if sb.bpp != 32 || bitmaps_overlap(b, sb) {
+                            return false;
+                        }
+                        alpha_blend32(b, clip, drect, sb, srect, premultiplied, a);
+                        true
+                    })
+                    .unwrap_or(false);
+                if fast {
+                    return (true, 0);
+                }
+            }
+        }
+        let Some(s) = self.dc(src) else { return (false, ERROR_INVALID_PARAMETER) };
+        let Some(sbmp) = self.target(s) else { return (false, ERROR_INVALID_PARAMETER) };
         let pixel = |b: &Bitmap, px: i32, py: i32| -> ([u8; 3], u8) {
             let v = b.raw(px, py);
             if b.bpp == 32 {
@@ -2443,8 +2771,6 @@ impl Gdi {
             .map(|(rx, ry)| (pixel(sbmp, rx, ry), sbmp.raw(rx, ry)))
             .collect();
         let source16 = sbmp.bpp == 16;
-        let a = f.constant;
-        let premultiplied = f.format == AC_SRC_ALPHA;
         self.with_target(dst, |b, _, clip, _| {
             let area = clip.intersect_rect(drect);
             for piece in area.rects() {
@@ -3021,16 +3347,16 @@ impl Gdi {
             let v = if dh == sh { j } else { ((2 * i64::from(j) + 1) * i64::from(sh) / (2 * i64::from(dh))) as i32 };
             if flip.1 { sh - 1 - v } else { v }
         };
+        let target_h = |d: &Dc| match d.kind {
+            DcKind::Memory => Some(d.bitmap),
+            DcKind::Display { .. } => d.surface,
+        };
+        let same_target = matches!(src, BlitSrc::Dc(h) if {
+            self.dc(dst).and_then(target_h).zip(self.dc(h).and_then(target_h)).is_some_and(|(a, b)| a == b)
+        });
         // A plain copy between 32-bit pixels of the same size (a swap chain's
         // frame into its window, ADR 0219): row by row, no per-pixel work.
         if code == 0xCC && dw == sw && dh == sh && !flip.0 && !flip.1 {
-            let target_h = |d: &Dc| match d.kind {
-                DcKind::Memory => Some(d.bitmap),
-                DcKind::Display { .. } => d.surface,
-            };
-            let same_target = matches!(src, BlitSrc::Dc(h) if {
-                self.dc(dst).and_then(target_h).zip(self.dc(h).and_then(target_h)).is_some_and(|(a, b)| a == b)
-            });
             let done = match src {
                 BlitSrc::Bitmap(sb) => self.with_target(dst, |b, _, clip, _| copy32(b, clip, reach, d, sb, s)),
                 BlitSrc::Dc(_) if same_target => {
@@ -3047,14 +3373,46 @@ impl Gdi {
                 return;
             }
         }
+        // Fast 32-bpp stretched/flipped/ROP blit when source and destination are distinct 32-bpp
+        // bitmaps: direct row stepping with precomputed X indices, clipped spans, zero `Cells`.
+        let pattern = self.brush_color(dstate.brush, &dstate);
+        if !same_target {
+            let done32 = match src {
+                BlitSrc::Bitmap(sb) if sb.bpp == 32 => self.with_target(dst, |b, _, clip, _| {
+                    if b.bpp != 32 || bitmaps_overlap(b, sb) {
+                        return false;
+                    }
+                    let p = pattern.map_or(0, |c| b.from_rgb(c));
+                    blit32(b, clip, reach, d, sb, s, flip, code, p);
+                    true
+                }),
+                BlitSrc::Dc(h) => self.with_target(dst, |b, _, clip, g| {
+                    if b.bpp != 32 {
+                        return false;
+                    }
+                    let Some(sb) = g.dc(h).and_then(|sdc| g.target(sdc)) else { return false };
+                    if sb.bpp != 32 || bitmaps_overlap(b, sb) {
+                        return false;
+                    }
+                    let p = pattern.map_or(0, |c| b.from_rgb(c));
+                    blit32(b, clip, reach, d, sb, s, flip, code, p);
+                    true
+                }),
+                _ => None,
+            };
+            if done32 == Some(true) {
+                return;
+            }
+        }
         let (rw, rh) = (reach.right - reach.left, reach.bottom - reach.top);
+        let x_cols: Vec<i32> = (0..rw).map(|i| s.left.wrapping_add(col(reach.left + i - d.left))).collect();
         let read = |sb: &Bitmap, bk: Rgb| -> Cells {
             let mut px = Vec::with_capacity((rw as usize) * (rh as usize));
             for j in 0..rh {
                 let py = s.top.wrapping_add(row(reach.top + j - d.top));
-                for i in 0..rw {
-                    let qx = s.left.wrapping_add(col(reach.left + i - d.left));
-                    px.push(if sb.contains(qx, py) {
+                let y_ok = py >= 0 && py < sb.height;
+                for &qx in &x_cols {
+                    px.push(if y_ok && qx >= 0 && qx < sb.width {
                         let raw = sb.raw(qx, py);
                         let rgb = sb.to_rgb(raw);
                         Some((rgb, raw, rgb == bk))
@@ -3074,30 +3432,36 @@ impl Gdi {
             }
             BlitSrc::Bitmap(sb) => read(sb, Rgb::WHITE),
         };
-        let pattern = self.brush_color(dstate.brush, &dstate);
         let text = Rgb::from_colorref(dstate.text);
         let bk = Rgb::from_colorref(dstate.bk);
         self.with_target(dst, |b, _, clip, _| {
             let p = pattern.map_or(0, |c| b.from_rgb(c));
             let mask = b.raw_mask();
-            for j in 0..rh {
-                for i in 0..rw {
-                    let (dx, dy) = (reach.left + i, reach.top + j);
-                    if !clip.contains_point(dx, dy) {
-                        continue;
+            for piece in clip.rects() {
+                let r = piece.intersect(&reach);
+                if r.is_empty() {
+                    continue;
+                }
+                for dy in r.top..r.bottom {
+                    let j = dy - reach.top;
+                    let row_base = (j * rw) as usize;
+                    for dx in r.left..r.right {
+                        let i = dx - reach.left;
+                        let Some((rgb, raw, is_bk)) = cells.px[row_base + i as usize] else { continue };
+                        let s = if cells.mono && !(b.bpp == 1 && !b.dib) {
+                            b.from_rgb(if raw & 1 == 0 { text } else { bk })
+                        } else if b.bpp == 1 && !b.dib && !cells.mono {
+                            u32::from(is_bk)
+                        } else if cells.bpp == b.bpp
+                            && (b.bpp >= 16 || (cells.dib == b.dib && cells.colors == b.colors))
+                        {
+                            raw
+                        } else {
+                            b.from_rgb(rgb)
+                        };
+                        let d = b.raw(dx, dy);
+                        b.set_raw(dx, dy, rop3(code, p, s, d) & mask);
                     }
-                    let Some((rgb, raw, is_bk)) = cells.px[(j * rw + i) as usize] else { continue };
-                    let s = if cells.mono && !(b.bpp == 1 && !b.dib) {
-                        b.from_rgb(if raw & 1 == 0 { text } else { bk })
-                    } else if b.bpp == 1 && !b.dib && !cells.mono {
-                        u32::from(is_bk)
-                    } else if cells.bpp == b.bpp && (b.bpp >= 16 || (cells.dib == b.dib && cells.colors == b.colors)) {
-                        raw
-                    } else {
-                        b.from_rgb(rgb)
-                    };
-                    let d = b.raw(dx, dy);
-                    b.set_raw(dx, dy, rop3(code, p, s, d) & mask);
                 }
             }
         });
@@ -3748,7 +4112,7 @@ impl Gdi {
         let d = b.to_rgb(b.raw(x, y));
         let mix = |f: u8, d: u8, a: u8| {
             let a = u32::from(a);
-            ((u32::from(f) * a + u32::from(d) * (255 - a) + 127) / 255) as u8
+            crate::alphablend::div255(u32::from(f) * a + u32::from(d) * (255 - a)) as u8
         };
         let out = Rgb { r: mix(fg.r, d.r, alpha[0]), g: mix(fg.g, d.g, alpha[1]), b: mix(fg.b, d.b, alpha[2]) };
         let v = b.from_rgb(out);
