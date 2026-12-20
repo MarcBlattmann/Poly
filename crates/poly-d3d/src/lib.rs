@@ -19,6 +19,7 @@ extern crate alloc;
 
 pub mod clear;
 pub mod create;
+pub mod dcomp;
 pub mod format;
 pub mod hr;
 pub mod privdata;

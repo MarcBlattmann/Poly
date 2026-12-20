@@ -12,7 +12,6 @@
 //! always whole. A frame the app redraws whole is not copied at all (ADR 0224 addendum).
 
 use crate::com::*;
-use crate::stubs;
 use crate::texture::{self, BIND_RENDER_TARGET, Tex};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -88,12 +87,15 @@ pub struct SwapChain {
     obj: Obj,
     device: *mut c_void,
     hwnd: usize,
+    composition: bool,
     desc: Desc1,
     back: *mut c_void,
     presents: AtomicU32,
     source: (u32, u32),
     latency: u32,
     matrix: [f32; 6],
+    background: [f32; 4],
+    rotation: u32,
     /// The sections the frames are handed over in (ADR 0224), once a present made them.
     shared: Option<Shared>,
     /// The back buffer's last frame is shown in `hwnd`: a DirectComposition commit that binds the
@@ -364,12 +366,15 @@ pub unsafe fn create(device: *mut c_void, hwnd: usize, desc1: *const u8, out: *m
         obj: Obj::new(SWAP_VTBL.ptr(), &SWAP_IIDS, drop_swap, "IDXGISwapChain1"),
         device,
         hwnd,
+        composition: hwnd == 0,
         desc,
         back,
         presents: AtomicU32::new(0),
         source: (0, 0),
         latency: 1,
         matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        background: [0.0, 0.0, 0.0, 1.0],
+        rotation: 1,
         shared: None,
         shown: false,
     });
@@ -393,10 +398,16 @@ pub unsafe fn from_legacy_desc(device: *mut c_void, desc: *const u8, out: *mut *
     unsafe { create(device, hwnd, d.as_ptr() as *const u8, out) }
 }
 
+/// Whether `p` is one of our swap chains.
+pub unsafe fn is_swap_chain(p: *mut c_void) -> bool {
+    // SAFETY: a COM object's first word is its vtable.
+    !p.is_null() && unsafe { *(p as *const *const c_void) } == SWAP_VTBL.ptr()
+}
+
 /// Bind swap chain `p` (if it is one of ours) to window `hwnd` and show its back buffer there.
 pub unsafe fn bind(p: *mut c_void, hwnd: usize) -> bool {
     // SAFETY: a COM object's first word is its vtable.
-    if p.is_null() || unsafe { *(p as *const *const c_void) } != SWAP_VTBL.ptr() {
+    if !unsafe { is_swap_chain(p) } {
         return false;
     }
     // SAFETY: one of our swap chains.
@@ -473,8 +484,6 @@ unsafe fn chain<'a>(p: *mut c_void) -> &'a mut SwapChain {
     unsafe { &mut *(p as *mut SwapChain) }
 }
 
-stubs!(swap_stubs, "IDXGISwapChain1", [GetContainingOutput, GetCoreWindow]);
-
 /// `IDXGISwapChain4` (dxgi1_5.h): `IDXGISwapChain1` and the methods of `2` .. `4` after it.
 static SWAP_VTBL: Vt<41> = Vt([
     query_interface as *const c_void,
@@ -492,13 +501,13 @@ static SWAP_VTBL: Vt<41> = Vt([
     get_desc as *const c_void,
     resize_buffers as *const c_void,
     resize_target as *const c_void,
-    swap_stubs::GetContainingOutput as *const c_void,
+    get_containing_output as *const c_void,
     get_frame_statistics as *const c_void,
     get_last_present_count as *const c_void,
     get_desc1 as *const c_void,
     get_fullscreen_desc as *const c_void,
     get_hwnd as *const c_void,
-    swap_stubs::GetCoreWindow as *const c_void,
+    get_core_window as *const c_void,
     present1 as *const c_void,
     is_temporary_mono_supported as *const c_void,
     get_restrict_to_output as *const c_void,
@@ -607,18 +616,24 @@ unsafe extern "system" fn get_current_back_buffer_index(_: *mut c_void) -> u32 {
     0
 }
 
-/// `CheckColorSpaceSupport(ColorSpace, pColorSpaceSupport)`: sRGB (G22 P709, 0) is presentable.
-unsafe extern "system" fn check_color_space_support(_: *mut c_void, cs: u32, out: *mut u32) -> HRESULT {
+/// `CheckColorSpaceSupport(ColorSpace, pColorSpaceSupport)`: per `IDXGISwapChain.GetBuffer.yaml`
+/// `colour_space`.
+unsafe extern "system" fn check_color_space_support(this: *mut c_void, cs: u32, out: *mut u32) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
     }
+    // SAFETY: a live swap chain.
+    let s = unsafe { chain(this) };
+    let ok = poly_d3d::swap::color_space_supported(s.desc[2], s.desc[9], cs);
     // SAFETY: the caller's output: DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT (1).
-    unsafe { *out = u32::from(cs == 0) };
+    unsafe { *out = u32::from(ok) };
     S_OK
 }
 
-unsafe extern "system" fn set_color_space1(_: *mut c_void, cs: u32) -> HRESULT {
-    if cs == 0 { S_OK } else { E_INVALIDARG }
+unsafe extern "system" fn set_color_space1(this: *mut c_void, cs: u32) -> HRESULT {
+    // SAFETY: a live swap chain.
+    let s = unsafe { chain(this) };
+    if poly_d3d::swap::color_space_supported(s.desc[2], s.desc[9], cs) { S_OK } else { E_INVALIDARG }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -867,10 +882,31 @@ unsafe extern "system" fn get_desc1(this: *mut c_void, out: *mut Desc1) -> HRESU
     S_OK
 }
 
-/// `GetFullscreenDesc`: `DXGI_SWAP_CHAIN_FULLSCREEN_DESC` of a windowed swap chain.
-unsafe extern "system" fn get_fullscreen_desc(_: *mut c_void, out: *mut [u32; 5]) -> HRESULT {
+/// `GetContainingOutput`: a software/WARP device swap chain has no containing output
+/// (`IDXGISwapChain.GetContainingOutput.yaml`).
+unsafe extern "system" fn get_containing_output(_: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    // SAFETY: the caller's output.
+    unsafe { put(out, core::ptr::null_mut()) };
+    DXGI_ERROR_UNSUPPORTED
+}
+
+/// `GetCoreWindow`: this swap chain is not backed by a CoreWindow
+/// (`IDXGIFactory2.CreateSwapChainForComposition.yaml` `no_window`).
+unsafe extern "system" fn get_core_window(_: *mut c_void, _: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    // SAFETY: the caller's output.
+    unsafe { put(out, core::ptr::null_mut()) };
+    DXGI_ERROR_INVALID_CALL
+}
+
+/// `GetFullscreenDesc`: `DXGI_SWAP_CHAIN_FULLSCREEN_DESC` of a windowed swap chain; invalid on a
+/// composition swap chain.
+unsafe extern "system" fn get_fullscreen_desc(this: *mut c_void, out: *mut [u32; 5]) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
+    }
+    // SAFETY: a live swap chain.
+    if unsafe { chain(this) }.composition {
+        return DXGI_ERROR_INVALID_CALL;
     }
     // SAFETY: the caller's output: refresh rate, scanline ordering, scaling, windowed.
     unsafe { *out = [0, 0, 0, 0, 1] };
@@ -881,8 +917,15 @@ unsafe extern "system" fn get_hwnd(this: *mut c_void, out: *mut usize) -> HRESUL
     if out.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: a live swap chain; the caller's output.
-    unsafe { *out = chain(this).hwnd };
+    // SAFETY: a live swap chain.
+    let s = unsafe { chain(this) };
+    if s.composition {
+        // SAFETY: the caller's output.
+        unsafe { *out = 0 };
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    // SAFETY: the caller's output.
+    unsafe { *out = s.hwnd };
     S_OK
 }
 
@@ -896,22 +939,44 @@ unsafe extern "system" fn get_restrict_to_output(_: *mut c_void, out: *mut *mut 
     S_OK
 }
 
-unsafe extern "system" fn set_background_color(_: *mut c_void, _: *const c_void) -> HRESULT {
+unsafe extern "system" fn set_background_color(this: *mut c_void, color: *const [f32; 4]) -> HRESULT {
+    if color.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: a live swap chain; the caller's DXGI_RGBA.
+    unsafe { chain(this).background = *color };
     S_OK
 }
 
-unsafe extern "system" fn get_background_color(_: *mut c_void, out: *mut [f32; 4]) -> HRESULT {
+unsafe extern "system" fn get_background_color(this: *mut c_void, out: *mut [f32; 4]) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: a live swap chain; the caller's output.
+    unsafe { *out = chain(this).background };
+    S_OK
+}
+
+unsafe extern "system" fn set_rotation(this: *mut c_void, rotation: u32) -> HRESULT {
+    // SAFETY: a live swap chain.
+    let s = unsafe { chain(this) };
+    if let Err(hr) = poly_d3d::swap::check_rotation(s.desc[9], Some(rotation)) {
+        return hr;
+    }
+    s.rotation = rotation;
+    S_OK
+}
+
+unsafe extern "system" fn get_rotation(this: *mut c_void, out: *mut u32) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: a live swap chain.
+    let s = unsafe { chain(this) };
+    if let Err(hr) = poly_d3d::swap::check_rotation(s.desc[9], None) {
+        return hr;
+    }
     // SAFETY: the caller's output.
-    unsafe { put(out, [0.0; 4]) };
-    S_OK
-}
-
-unsafe extern "system" fn set_rotation(_: *mut c_void, rotation: u32) -> HRESULT {
-    if rotation <= 1 { S_OK } else { DXGI_ERROR_UNSUPPORTED }
-}
-
-unsafe extern "system" fn get_rotation(_: *mut c_void, out: *mut u32) -> HRESULT {
-    // SAFETY: the caller's output: DXGI_MODE_ROTATION_IDENTITY.
-    unsafe { put(out, 1) };
+    unsafe { *out = s.rotation };
     S_OK
 }

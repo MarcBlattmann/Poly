@@ -154,6 +154,14 @@ pub unsafe extern "system" fn PolyD3D11CreateSwapChain(
     hr
 }
 
+/// For `dcomp.dll`: whether `swap` is one of this DLL's swap chains (without binding it to a
+/// window).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn PolyD3D11IsSwapChain(swap: *mut c_void) -> i32 {
+    // SAFETY: the caller's object.
+    i32::from(unsafe { swap::is_swap_chain(swap) })
+}
+
 /// For `dcomp.dll`: bind `swap` (when it is one of this DLL's swap chains) to window `hwnd`, where
 /// its `Present` draws from then on; nonzero when it is one.
 #[unsafe(no_mangle)]
