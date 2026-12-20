@@ -33,6 +33,13 @@ unsafe extern "C" fn os_unfair_lock_lock(l: *mut u32) {
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn os_unfair_lock_lock_with_options(l: *mut u32, _options: u32) {
+    // SAFETY: `os_unfair_lock` is a 32-bit word (`<os/lock.h>`); v0 spins
+    // without adaptive backoff.
+    lock(unsafe { word(l) });
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn os_unfair_lock_trylock(l: *mut u32) -> bool {
     // SAFETY: as above.
     try_lock(unsafe { word(l) })

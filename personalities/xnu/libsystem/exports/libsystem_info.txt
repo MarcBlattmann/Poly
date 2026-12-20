@@ -1,0 +1,13 @@
+_freeaddrinfo
+_freeifaddrs
+_gai_strerror
+_getaddrinfo
+_getgrgid
+_getgrnam
+_getifaddrs
+_getpwnam
+_getpwuid
+_if_indextoname
+_if_nametoindex
+_in6addr_any
+_in6addr_loopback

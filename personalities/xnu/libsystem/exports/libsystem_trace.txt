@@ -1,0 +1,6 @@
+__os_log_default
+__os_log_impl
+__os_signpost_emit_with_name_impl
+_os_log_create
+_os_log_type_enabled
+_os_signpost_enabled

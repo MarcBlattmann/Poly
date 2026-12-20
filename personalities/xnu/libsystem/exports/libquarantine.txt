@@ -1,0 +1,2 @@
+_responsibility_get_pid_responsible_for_pid
+_responsibility_spawnattrs_setdisclaim

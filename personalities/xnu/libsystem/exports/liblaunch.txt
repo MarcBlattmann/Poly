@@ -1,0 +1,13 @@
+_bootstrap_check_in
+_bootstrap_look_up
+_bootstrap_register
+_bootstrap_strerror
+_launch_data_alloc
+_launch_data_dict_insert
+_launch_data_dict_lookup
+_launch_data_free
+_launch_data_get_errno
+_launch_data_get_integer
+_launch_data_get_type
+_launch_data_new_string
+_launch_msg
