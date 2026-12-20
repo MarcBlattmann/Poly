@@ -15,6 +15,12 @@ const CTL_SYSCTL: i32 = 0;
 const CTL_KERN: i32 = 1;
 const CTL_HW: i32 = 6;
 
+const KERN_PROC: i32 = 14;
+const KERN_PROC_PID: i32 = 1;
+
+/// Size of Darwin `struct kinfo_proc` on 64-bit (`<sys/sysctl.h>`, `specs/macos/bsd/sysctl.yaml`).
+pub const KINFO_PROC_SIZE: usize = 648;
+
 /// Facts about the machine the values come from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct System {
@@ -127,6 +133,36 @@ pub fn is_name_to_mib(mib: &[i32]) -> bool {
     mib == [CTL_SYSCTL, 3]
 }
 
+/// If `mib` is `{CTL_KERN, KERN_PROC, KERN_PROC_PID, pid}`, return `Some(pid)`.
+pub fn kern_proc_pid(mib: &[i32]) -> Option<i32> {
+    if mib.len() == 4 && mib[0] == CTL_KERN && mib[1] == KERN_PROC && mib[2] == KERN_PROC_PID {
+        Some(mib[3])
+    } else {
+        None
+    }
+}
+
+/// Build a 648-byte Darwin `struct kinfo_proc` (`<sys/sysctl.h>`, `specs/macos/bsd/sysctl.yaml`):
+/// - `+0`: `p_starttime` (`struct timeval`: 16 bytes)
+/// - `+32`: `p_flag` (`i32`, 0 = not traced)
+/// - `+36`: `p_stat` (`u8`, `SRUN = 2`)
+/// - `+40`: `p_pid` (`i32`)
+/// - `+243`: `p_comm` (`[u8; 17]`)
+/// - `+420`: `e_ucred.cr_uid` (`u32`)
+/// - `+560`: `e_ppid` (`i32`)
+pub fn kinfo_proc(pid: u32, ppid: u32, uid: u32, starttime: (i64, i64), comm: &[u8]) -> Vec<u8> {
+    let mut buf = alloc::vec![0u8; KINFO_PROC_SIZE];
+    buf[0..8].copy_from_slice(&starttime.0.to_le_bytes());
+    buf[8..16].copy_from_slice(&starttime.1.to_le_bytes());
+    buf[36] = 2; // SRUN
+    buf[40..44].copy_from_slice(&(pid as i32).to_le_bytes());
+    let n = comm.len().min(16);
+    buf[243..243 + n].copy_from_slice(&comm[..n]);
+    buf[420..424].copy_from_slice(&uid.to_le_bytes());
+    buf[560..564].copy_from_slice(&(ppid as i32).to_le_bytes());
+    buf
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,5 +206,19 @@ mod tests {
         assert_eq!(name_to_mib(b"kern.ostype").unwrap(), [1, 0, 0, 0, 1, 0, 0, 0]);
         assert_eq!(name_to_mib(b"hw.memsize").unwrap(), [6, 0, 0, 0, 24, 0, 0, 0]);
         assert_eq!(name_to_mib(b"kern.nosuch"), Err(ENOENT));
+    }
+
+    #[test]
+    fn kern_proc_pid_record() {
+        assert_eq!(kern_proc_pid(&[1, 14, 1, 42]), Some(42));
+        assert_eq!(kern_proc_pid(&[1, 14, 2, 42]), None);
+        assert_eq!(kern_proc_pid(&[1, 1]), None);
+        let rec = kinfo_proc(42, 7, 501, (1_700_000_000, 123), b"chrome");
+        assert_eq!(rec.len(), KINFO_PROC_SIZE);
+        assert_eq!(rec[36], 2);
+        assert_eq!(i32::from_le_bytes(rec[40..44].try_into().unwrap()), 42);
+        assert_eq!(&rec[243..249], b"chrome");
+        assert_eq!(u32::from_le_bytes(rec[420..424].try_into().unwrap()), 501);
+        assert_eq!(i32::from_le_bytes(rec[560..564].try_into().unwrap()), 7);
     }
 }

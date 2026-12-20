@@ -955,6 +955,20 @@ fn sysctl(k: &mut dyn BsdKernel, a: &[u64; 8]) -> Result<Ret, u32> {
         let v = sysctl::name_to_mib(&n)?;
         return sysctl_out(k, &v, oldp, oldlenp);
     }
+    if let Some(target_pid) = sysctl::kern_proc_pid(&mib) {
+        if newp != 0 {
+            return Err(EPERM);
+        }
+        let exists = target_pid > 0 && (target_pid as u32 == k.pid() || k.process_exists(target_pid as u32));
+        if !exists {
+            return sysctl_out(k, &[], oldp, oldlenp);
+        }
+        let (uid, _) = k.ids();
+        let sys = k.system();
+        let ppid = if target_pid as u32 == k.pid() { k.ppid() } else { 0 };
+        let v = sysctl::kinfo_proc(target_pid as u32, ppid, uid, sys.boottime, b"poly");
+        return sysctl_out(k, &v, oldp, oldlenp);
+    }
     let v = sysctl::by_mib(&k.system(), &mib)?;
     if newp != 0 {
         return Err(EPERM);

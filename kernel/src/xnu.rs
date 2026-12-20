@@ -277,17 +277,11 @@ fn map_start<F>(memory: &Memory, program: &Program<F>, entry: poly_dyld::Entry) 
 }
 
 /// Compact ring buffer of recent XNU syscalls for fault diagnostics.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct RecentSyscalls {
     entries: [(u64, u64, u64, u64, bool); 32],
     next: usize,
     count: usize,
-}
-
-impl Default for RecentSyscalls {
-    fn default() -> Self {
-        Self { entries: [(0, 0, 0, 0, false); 32], next: 0, count: 0 }
-    }
 }
 
 impl RecentSyscalls {
@@ -384,6 +378,8 @@ pub fn syscall(process: &Process, regs: &mut SyscallRegs) -> Outcome {
     let a1 = regs.rsi;
     let outcome = if regs.rax == start::SYS_POLY_DLOPEN {
         poly_dlopen_syscall(state, regs)
+    } else if regs.rax == SYS_POLY_VM_REGION {
+        poly_vm_region_syscall(regs)
     } else {
         match bsd::dispatch_with(&mut Thread { process, state, flags: Arc::clone(&flags) }, regs) {
             Some(outcome) => outcome,
@@ -1276,6 +1272,42 @@ fn do_poly_dlopen(state: &XnuState, memory: &Memory, path: &str) -> Result<(u64,
             Err(errno::ENOEXEC)
         }
     }
+}
+
+/// Poly-private XNU syscall `SYS_POLY_VM_REGION` (`0x5000_0002`):
+/// `rdi = address`, `rsi = out_ptr` (32 bytes: `[start: u64, len: u64, prot: u32, max_prot: u32, shared: u32, pad: u32]`).
+/// Returns `0` (`KERN_SUCCESS`) or `1` (`KERN_INVALID_ADDRESS`) in `rax`.
+const SYS_POLY_VM_REGION: u64 = 0x5000_0002;
+
+fn poly_vm_region_syscall(regs: &mut SyscallRegs) -> Outcome {
+    let addr = regs.rdi;
+    let out_ptr = regs.rsi;
+    regs.rflags &= !RFLAGS_CF;
+    let Some(memory) = user::current_memory() else {
+        regs.rax = 1; // KERN_INVALID_ADDRESS
+        return Outcome::Handled;
+    };
+    let found = memory.regions().into_iter().find(|v| v.end > addr);
+    let Some(v) = found else {
+        regs.rax = 1; // KERN_INVALID_ADDRESS
+        return Outcome::Handled;
+    };
+    let shared = match &v.backing {
+        crate::user::memory::Backing::File { shared, .. } => u32::from(*shared),
+        crate::user::memory::Backing::Anonymous => 0,
+    };
+    let mut out = [0u8; 32];
+    out[0..8].copy_from_slice(&v.start.to_le_bytes());
+    out[8..16].copy_from_slice(&(v.end - v.start).to_le_bytes());
+    out[16..20].copy_from_slice(&(u32::from(v.prot.bits())).to_le_bytes());
+    out[20..24].copy_from_slice(&(u32::from(v.max_prot.bits())).to_le_bytes());
+    out[24..28].copy_from_slice(&shared.to_le_bytes());
+    if user::copy_to_user(out_ptr, &out).is_err() {
+        regs.rax = 1; // KERN_INVALID_ADDRESS
+    } else {
+        regs.rax = 0; // KERN_SUCCESS
+    }
+    Outcome::Handled
 }
 
 /// Poly-private XNU syscall `SYS_POLY_DLOPEN` (`0x5000_0001`):

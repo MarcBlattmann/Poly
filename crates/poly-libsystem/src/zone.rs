@@ -244,7 +244,9 @@ impl ZoneRegistry {
         true
     }
 
-    /// Remove `zone` from the registry while preserving the order of the rest.
+    /// Remove `zone` from the registry by moving the last registered zone into
+    /// its slot (matching Darwin `malloc_zone_unregister`, which swaps the last
+    /// zone into index 0 so an app can replace the default zone).
     ///
     /// Returns `true` if `zone` was registered and removed.
     pub fn unregister(&mut self, zone: *mut MallocZone) -> bool {
@@ -253,10 +255,10 @@ impl ZoneRegistry {
         };
         let slot_idx = self.order[pos];
         self.slots[slot_idx] = ZoneSlot::empty();
-        for i in pos..self.len - 1 {
-            self.order[i] = self.order[i + 1];
-        }
         self.len -= 1;
+        if pos < self.len {
+            self.order[pos] = self.order[self.len];
+        }
         true
     }
 

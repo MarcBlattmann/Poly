@@ -633,7 +633,7 @@ pub fn kill_current(fault: &Fault) -> ! {
     let Some((process, _, _)) = current() else { panic!("{fault} in a kernel thread") };
     kprintln!("user: pid {} thread {} killed: {fault}", process.pid, thread::current());
     if process.personality == poly_abi::Personality::Xnu {
-        crate::xnu::log_fault_image(&process, fault.rip);
+        crate::xnu::log_fault_image(process, fault.rip);
     }
     if process.linux.is_some() {
         // A fault that did not become a signal (a failed return to ring 3):
