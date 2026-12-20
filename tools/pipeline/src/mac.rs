@@ -356,6 +356,36 @@ impl Imports {
     }
 }
 
+/// Extra compiler and linker flags for `imports_kind` (beyond [`CFLAGS`],
+/// `-arch`, `-isysroot` and `-I`). Shared by local `mac build` and remote
+/// `mac remote` so both build with identical flags.
+pub fn compile_extra_flags(imports_kind: Imports, no_arc: bool) -> Vec<&'static str> {
+    let arc_flag = if no_arc { "-fno-objc-arc" } else { "-fobjc-arc" };
+    match imports_kind {
+        Imports::Raw | Imports::LibSystem => Vec::new(),
+        Imports::Objc { arc: false } => vec!["-x", "objective-c", "-lobjc"],
+        Imports::Objc { arc: true } => vec!["-x", "objective-c", "-lobjc", "-fobjc-arc", "-Wl,-dead_strip_dylibs"],
+        Imports::CoreFoundation => vec!["-framework", "CoreFoundation"],
+        Imports::Foundation => vec!["-x", "objective-c", arc_flag, "-framework", "Foundation"],
+        Imports::AppKit => vec![
+            "-x",
+            "objective-c",
+            arc_flag,
+            "-framework",
+            "AppKit",
+            "-framework",
+            "Foundation",
+            "-framework",
+            "QuartzCore",
+        ],
+        Imports::CoreGraphics => vec!["-framework", "CoreGraphics", "-framework", "CoreFoundation"],
+        Imports::CoreText => {
+            vec!["-framework", "CoreText", "-framework", "CoreGraphics", "-framework", "CoreFoundation"]
+        }
+        Imports::IoSurface => vec!["-framework", "IOSurface", "-framework", "IOKit", "-framework", "CoreFoundation"],
+    }
+}
+
 /// The flags every test is compiled with (besides `-arch`, `-isysroot`
 /// and the include directory).
 pub const CFLAGS: [&str; 9] =
@@ -610,11 +640,30 @@ fn command_text(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// `path` relative to the repository, or as it is when outside it (a
-/// held-out directory: recorded only in the held-out store's results).
-fn display_path(repo: &Path, path: &Path) -> String {
+/// `path` relative to the repository (with `/` separators on every host), or
+/// as it is when outside it (a held-out directory: recorded only in the
+/// held-out store's results).
+pub(crate) fn display_path(repo: &Path, path: &Path) -> String {
     let abs = util::absolute(path);
-    abs.strip_prefix(repo).map_or_else(|_| abs.display().to_string(), |p| p.display().to_string())
+    let abs_repo = util::absolute(repo);
+    abs.strip_prefix(&abs_repo).map_or_else(|_| abs.display().to_string(), |p| util::slashed(p).display().to_string())
+}
+
+/// Normalize CRLF (`\r\n`) to LF (`\n`) so Windows checkouts hash and compile
+/// identically to Unix checkouts.
+pub(crate) fn normalize_lf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            out.push(b'\n');
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// Build `sources` for both architectures into `out/<arch>/<name>`.
@@ -631,52 +680,16 @@ pub fn build(repo: &Path, out: &Path, sources: &[Source]) -> Result<BuildManifes
     let include = repo.join(INCLUDE_DIR);
     let mut tests = Vec::new();
     for s in sources {
-        let source_text = String::from_utf8_lossy(&util::read(&s.path)?).into_owned();
+        let source_bytes = util::read(&s.path)?;
+        let source_text = String::from_utf8_lossy(&source_bytes).into_owned();
         let imports_kind = Imports::of_source(&source_text);
-        let arc_flag = if uses_no_arc(&source_text) { "-fno-objc-arc" } else { "-fobjc-arc" };
+        let extra_flags = compile_extra_flags(imports_kind, uses_no_arc(&source_text));
         let mut executables = BTreeMap::new();
         for arch in ARCHES {
             let exe = out.join(arch).join(&s.name);
             util::create_dir(&out.join(arch))?;
             let mut cc = Command::new(&clang);
-            cc.args(["-arch", arch, "-isysroot", &sdk_path]).args(CFLAGS);
-            match imports_kind {
-                Imports::Raw | Imports::LibSystem => {}
-                Imports::Objc { arc } => {
-                    cc.args(["-x", "objective-c", "-lobjc"]);
-                    if arc {
-                        cc.args(["-fobjc-arc", "-Wl,-dead_strip_dylibs"]);
-                    }
-                }
-                Imports::CoreFoundation => {
-                    cc.args(["-framework", "CoreFoundation"]);
-                }
-                Imports::Foundation => {
-                    cc.args(["-x", "objective-c", arc_flag, "-framework", "Foundation"]);
-                }
-                Imports::AppKit => {
-                    cc.args([
-                        "-x",
-                        "objective-c",
-                        arc_flag,
-                        "-framework",
-                        "AppKit",
-                        "-framework",
-                        "Foundation",
-                        "-framework",
-                        "QuartzCore",
-                    ]);
-                }
-                Imports::CoreGraphics => {
-                    cc.args(["-framework", "CoreGraphics", "-framework", "CoreFoundation"]);
-                }
-                Imports::CoreText => {
-                    cc.args(["-framework", "CoreText", "-framework", "CoreGraphics", "-framework", "CoreFoundation"]);
-                }
-                Imports::IoSurface => {
-                    cc.args(["-framework", "IOSurface", "-framework", "IOKit", "-framework", "CoreFoundation"]);
-                }
-            }
+            cc.args(["-arch", arch, "-isysroot", &sdk_path]).args(CFLAGS).args(&extra_flags);
             let o = cc
                 .arg(format!("-ffile-prefix-map={}=.", repo.display()))
                 .arg("-I")
@@ -701,7 +714,7 @@ pub fn build(repo: &Path, out: &Path, sources: &[Source]) -> Result<BuildManifes
         tests.push(BuiltTest {
             name: s.name.clone(),
             source: display_path(repo, &s.path),
-            source_sha256: sha256::hex(&util::read(&s.path)?),
+            source_sha256: sha256::hex(&normalize_lf(&source_bytes)),
             executables,
             fonts: font_files(&source_text),
         });

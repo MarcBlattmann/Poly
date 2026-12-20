@@ -72,6 +72,11 @@
 //!                                                build, run each test on this Mac --runs times per architecture
 //!                                                (x86_64 under Rosetta 2) and require the same result every time;
 //!                                                --record writes macos.json beside the tests (macOS only)
+//! mac remote [--limrun] [--snapshot NAME] [--jurisdiction us|eu] [--tests-dir DIR]... [--tests a,b]
+//!            [--runs 3] [--timeout SECS] [--record] [--keep-bin] [--out FILE]
+//!                                                build and run macOS tests on an ephemeral Limrun cloud macOS VM
+//!                                                (x86_64 via Rosetta 2 and arm64), verify Mach-O binaries locally,
+//!                                                and delete the VM immediately; --record merges into macos.json
 //! mac show <results.json> [--tests a,b]          print a macOS result file (or a macos.json)
 //! ```
 
@@ -83,6 +88,7 @@ mod green;
 mod handoff;
 mod identity;
 mod mac;
+mod mac_remote;
 // The host's shared libraries of a program, found as the dynamic linking
 // boot tests find them (one source for both tools).
 #[path = "../../xtask/src/libsearch.rs"]
@@ -139,15 +145,20 @@ fn timeout(a: &Args, default: Duration) -> Result<Duration> {
     }
 }
 
-/// Commands that observe the real OS. An implementer agent must never run
-/// them (CLEAN_ROOM.md): an implementer's environment sets POLY_ROLE=implementer.
-fn oracle_guard(command: &str) -> Result {
-    if std::env::var("POLY_ROLE").is_ok_and(|r| r == "implementer") {
+/// Check `role` (`POLY_ROLE`) before running a command that observes a real OS.
+pub(crate) fn check_oracle_role(role: Option<&str>, command: &str) -> Result {
+    if role == Some("implementer") {
         return Err(format!(
             "`{command}` observes the real OS or the held-out tests; implementer agents may not run it"
         ));
     }
     Ok(())
+}
+
+/// Commands that observe the real OS. An implementer agent must never run
+/// them (CLEAN_ROOM.md): an implementer's environment sets POLY_ROLE=implementer.
+fn oracle_guard(command: &str) -> Result {
+    check_oracle_role(std::env::var("POLY_ROLE").ok().as_deref(), command)
 }
 
 fn build(repo: &Path, a: &Args) -> Result<u8> {
@@ -1037,9 +1048,43 @@ fn handoff_cmd(repo: &Path, a: &Args) -> Result<u8> {
     }
 }
 
-/// The macOS oracle (ADR 0182): build, run on this Mac, record, show.
+/// Write a `poly-macrun/1` result file, print its summary table, and
+/// optionally merge recordable results into each test directory's `macos.json`.
+fn finish_mac_run(sources: &[mac::Source], results: &mac::RunFile, runs: u32, out: &Path, record: bool) -> Result<u8> {
+    util::write_json(out, results)?;
+    let s = &results.system;
+    println!("macOS {} ({}), Darwin {}, {} runs each:", s.product_version, s.build, s.kernel_release, runs);
+    let mut problems = 0;
+    for t in &results.tests {
+        for (arch, r) in &t.results {
+            println!("  {:<36} {:<7} {}", t.name, arch, mac::describe(r));
+            if r.status != "unavailable" && !r.recordable() {
+                problems += 1;
+            }
+        }
+    }
+    println!("results: {}", out.display());
+    if record {
+        let mut dirs: Vec<&Path> = sources.iter().map(|s| s.dir.as_path()).collect();
+        dirs.dedup();
+        for dir in dirs {
+            let names: Vec<String> = sources.iter().filter(|s| s.dir == dir).map(|s| s.name.clone()).collect();
+            let path = dir.join(mac::RECORDED_RESULTS);
+            let old = if path.exists() { Some(mac::RunFile::load(&path)?) } else { None };
+            let (merged, skipped) = mac::merge_recording(old.as_ref(), results, &names);
+            for (test, arch, why) in &skipped {
+                println!("  not recorded: {test} {arch}: {why}");
+            }
+            util::write_json(&path, &merged)?;
+            println!("recorded {} tests in {}", merged.tests.len(), path.display());
+        }
+    }
+    Ok(if problems == 0 { 0 } else { 1 })
+}
+
+/// The macOS oracle (ADR 0182): build, run on this Mac, run remotely via Limrun, record, show.
 fn mac_cmd(repo: &Path, a: &Args) -> Result<u8> {
-    let usage = "usage: pipeline mac <build|run|show> (see tools/pipeline/src/main.rs)";
+    let usage = "usage: pipeline mac <build|run|remote|show> (see tools/pipeline/src/main.rs)";
     let (sub, rest) = a.positional.split_first().ok_or(usage)?;
     let mac_dir = repo.join(mac::MAC_DIR);
     let sources = || -> Result<Vec<mac::Source>> {
@@ -1079,35 +1124,47 @@ fn mac_cmd(repo: &Path, a: &Args) -> Result<u8> {
                 || mac_dir.join("results").join(format!("macos-{}.json", util::now_stamp())),
                 PathBuf::from,
             );
-            util::write_json(&out, &results)?;
-            let s = &results.system;
-            println!("macOS {} ({}), Darwin {}, {} runs each:", s.product_version, s.build, s.kernel_release, runs);
-            let mut problems = 0;
-            for t in &results.tests {
-                for (arch, r) in &t.results {
-                    println!("  {:<36} {:<7} {}", t.name, arch, mac::describe(r));
-                    if r.status != "unavailable" && !r.recordable() {
-                        problems += 1;
-                    }
-                }
-            }
-            println!("results: {}", out.display());
-            if a.has("record") {
-                let mut dirs: Vec<&Path> = sources.iter().map(|s| s.dir.as_path()).collect();
-                dirs.dedup();
-                for dir in dirs {
-                    let names: Vec<String> = sources.iter().filter(|s| s.dir == dir).map(|s| s.name.clone()).collect();
-                    let path = dir.join(mac::RECORDED_RESULTS);
-                    let old = if path.exists() { Some(mac::RunFile::load(&path)?) } else { None };
-                    let (merged, skipped) = mac::merge_recording(old.as_ref(), &results, &names);
-                    for (test, arch, why) in &skipped {
-                        println!("  not recorded: {test} {arch}: {why}");
-                    }
-                    util::write_json(&path, &merged)?;
-                    println!("recorded {} tests in {}", merged.tests.len(), path.display());
-                }
-            }
-            Ok(if problems == 0 { 0 } else { 1 })
+            finish_mac_run(&sources, &results, runs, &out, a.has("record"))
+        }
+        "remote" if rest.is_empty() => {
+            oracle_guard("mac remote")?;
+            a.only(&[
+                "limrun",
+                "snapshot",
+                "jurisdiction",
+                "tests-dir",
+                "tests",
+                "runs",
+                "timeout",
+                "record",
+                "keep-bin",
+                "out",
+            ])?;
+            let runs: u32 = a.opt("runs").map_or(Ok(mac::DEFAULT_RUNS), str::parse).map_err(|_| "--runs: a number")?;
+            let per_test = timeout(a, DEFAULT_TIMEOUT)?.as_secs();
+            let sources = sources()?;
+            let bin = mac_dir.join("bin");
+            let opts = mac_remote::RemoteOpts {
+                snapshot: a.opt("snapshot").unwrap_or(mac_remote::DEFAULT_SNAPSHOT).to_string(),
+                jurisdiction: a.opt("jurisdiction").map(String::from),
+                runs,
+                timeout_secs: per_test,
+            };
+            let (manifest, results) =
+                mac_remote::run_remote_with(&mac_remote::CliLimClient, repo, &bin, &sources, &opts)?;
+            println!(
+                "built {} macOS test programs for {} with {} ({}) into {}",
+                manifest.tests.len(),
+                mac::ARCHES.join(" and "),
+                manifest.compiler,
+                manifest.sdk,
+                bin.display()
+            );
+            let out = a.opt("out").map_or_else(
+                || mac_dir.join("results").join(format!("macos-{}.json", util::now_stamp())),
+                PathBuf::from,
+            );
+            finish_mac_run(&sources, &results, runs, &out, a.has("record"))
         }
         "show" => {
             oracle_guard("mac show")?;
@@ -1139,7 +1196,8 @@ fn test_list(a: &Args) -> Vec<String> {
 fn run(args: &[String]) -> Result<u8> {
     let repo = repo_root();
     let (cmd, rest) = args.split_first().ok_or("usage: pipeline <command> (see tools/pipeline/src/main.rs)")?;
-    let switches = ["all", "print", "strict", "build-kernel", "replace", "allow-dirty", "record", "diff"];
+    let switches =
+        ["all", "print", "strict", "build-kernel", "replace", "allow-dirty", "record", "diff", "limrun", "keep-bin"];
     let a = Args::parse(rest, &switches)?;
     // The reference system is Linux: its test corpus is built for Linux, run
     // under ptrace and in namespaces, and handed to Poly. A Windows host
