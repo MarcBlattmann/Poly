@@ -243,7 +243,8 @@ fn write_sysroot(sysroot: &Path) -> Result {
 }
 
 fn build_one(fw: &MediaFramework, work: &Path, sysroot: &Path, out: &Path) -> Result {
-    let target_dir = work.join("cargo");
+    let _ = work;
+    let target_dir = crate::macfw::shared_cargo_target_dir();
     step(&format!("build {} (Rust)", fw.file), &mut cargo_for_target(fw, "build", &target_dir)?)?;
     let archive = target_dir.join(TARGET).join("release").join(fw.archive);
     let list = root().join(fw.crate_dir).join("exports").join(fw.exports_file);

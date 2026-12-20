@@ -278,11 +278,7 @@ pub fn command(args: &[String]) -> Result {
         total_exports += exports;
         eprintln!("{} {size} bytes, {exports} exports", fw.install);
     }
-    eprintln!(
-        "macfw-extra: {} libraries, {total_exports} total exports cached at {}",
-        FRAMEWORKS.len(),
-        dir.display()
-    );
+    eprintln!("macfw-extra: {} libraries, {total_exports} total exports cached at {}", FRAMEWORKS.len(), dir.display());
     Ok(())
 }
 
@@ -329,8 +325,8 @@ pub fn ensure() -> Result<PathBuf> {
     let (objc_path, objc_bytes) = libobjc::tree_file()?;
     let objc_lib = write_sysroot_file(&sysroot, &objc_path, &objc_bytes)?;
 
-    // Single shared cargo target directory so `-Zbuild-std` compiles ONCE.
-    let cargo_target_dir = work.join("cargo");
+    // Single shared cargo target directory so `-Zbuild-std` compiles ONCE across all macfw builders.
+    let cargo_target_dir = crate::macfw::shared_cargo_target_dir();
     let manifest = root.join(CRATE_DIR).join("Cargo.toml");
     let vendor = ntdll::vendor_dir()?;
 
@@ -465,12 +461,7 @@ fn sdk_names(fw: &ExtraFramework) -> Result<BTreeSet<String>> {
         }
         let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?;
-        for sym in v
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.get("symbol").and_then(|s| s.as_str()))
-        {
+        for sym in v.as_array().into_iter().flatten().filter_map(|e| e.get("symbol").and_then(|s| s.as_str())) {
             // Some JSON files (e.g. libcups.2.dylib.json) keep a leading `_`.
             names.insert(sym.strip_prefix('_').unwrap_or(sym).to_string());
         }

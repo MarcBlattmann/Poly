@@ -307,7 +307,8 @@ fn write_sysroot_file(sysroot: &Path, rel: &str, bytes: &[u8]) -> Result<PathBuf
 }
 
 fn build_one(lib: &SysLib, work: &Path, sysroot: &Path, cf_lib: &Path, objc_lib: &Path, out: &Path) -> Result {
-    let target_dir = work.join("cargo").join(lib.name);
+    let _ = (work, lib.name);
+    let target_dir = crate::macfw::shared_cargo_target_dir();
     step(&format!("build {} (Rust)", lib.file), &mut cargo_for_target(lib, "build", &target_dir)?)?;
     let archive = target_dir.join(TARGET).join("release").join(lib.archive);
     let list = root().join(lib.crate_dir).join("exports").join(lib.exports_file);

@@ -287,8 +287,16 @@ fn write_sysroot_file(sysroot: &Path, rel: &str, bytes: &[u8]) -> Result<PathBuf
     Ok(to)
 }
 
+/// Shared Cargo `--target-dir` for `-Zbuild-std=core,compiler_builtins,alloc`
+/// across all `x86_64-apple-darwin` macOS framework builders so `core`/`alloc`
+/// compile once instead of once per framework.
+pub fn shared_cargo_target_dir() -> PathBuf {
+    let base = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| root().join("target"));
+    base.join("macfw-std-cargo")
+}
+
 fn build(fw: &Framework, work: &Path, out: &Path) -> Result {
-    let target_dir = work.join("cargo");
+    let target_dir = shared_cargo_target_dir();
     step(&format!("build {} (Rust)", fw.file), &mut cargo_for_target(fw, "build", &target_dir)?)?;
     let archive = target_dir.join(TARGET).join("release").join(fw.archive);
 

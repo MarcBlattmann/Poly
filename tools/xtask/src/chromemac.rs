@@ -764,12 +764,23 @@ pub fn stage_system_for(specs: &BTreeMap<String, LibSpec>, work_dir: &Path) -> R
             crate::quartzcore::tree_file()?,
         )?,
     ];
-    for group in [crate::macfw_media::tree_files()?, crate::macfw_net::tree_files()?, crate::macfw_av::tree_files()?] {
+    for group in [
+        crate::macfw_media::tree_files()?,
+        crate::macfw_net::tree_files()?,
+        crate::macfw_av::tree_files()?,
+        crate::macfw_sys::tree_files()?,
+        crate::macfw_extra::tree_files()?,
+    ] {
         for (rel, bytes) in group {
             let install = format!("/{rel}");
             let stem = short_lib_name(&install);
             let real_install = match install.rsplit_once('/') {
-                Some((dir, _)) => format!("{dir}/R"),
+                Some((dir, name)) => {
+                    let base = name.strip_prefix("lib").unwrap_or(name);
+                    let tag = &base[..base.len().min(4)];
+                    let candidate = format!("{dir}/{tag}R");
+                    if candidate.len() <= install.len() { candidate } else { format!("{dir}/R") }
+                }
                 None => install.clone(),
             };
             real_frameworks.push(load_real_framework(&stem, &install, &real_install, (rel, bytes))?);

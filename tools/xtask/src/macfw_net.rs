@@ -261,7 +261,8 @@ fn stage_sysroot(sysroot: &Path) -> Result {
 }
 
 fn build_one(fw: &NetFramework, fw_work: &Path, sysroot: &Path, out: &Path) -> Result {
-    let target_dir = fw_work.join("cargo");
+    let _ = fw_work;
+    let target_dir = crate::macfw::shared_cargo_target_dir();
     step(&format!("build {} (Rust)", fw.file), &mut cargo_for_target(fw, "build", &target_dir)?)?;
     let archive = target_dir.join(TARGET).join("release").join(fw.archive);
     let list = root().join(fw.crate_dir).join("exports").join(fw.exports_file);

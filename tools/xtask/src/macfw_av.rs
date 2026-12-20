@@ -278,15 +278,9 @@ fn write_sysroot_file(sysroot: &Path, rel: &str, bytes: &[u8]) -> Result<PathBuf
     Ok(to)
 }
 
-fn build_one(
-    fw: &AvFramework,
-    work: &Path,
-    sysroot: &Path,
-    cf_lib: &Path,
-    objc_lib: &Path,
-    out: &Path,
-) -> Result {
-    let target_dir = work.join("cargo").join(fw.name);
+fn build_one(fw: &AvFramework, work: &Path, sysroot: &Path, cf_lib: &Path, objc_lib: &Path, out: &Path) -> Result {
+    let _ = (work, fw.name);
+    let target_dir = crate::macfw::shared_cargo_target_dir();
     step(&format!("build {} (Rust)", fw.file), &mut cargo_for_target(fw, "build", &target_dir)?)?;
     let archive = target_dir.join(TARGET).join("release").join(fw.archive);
     let list = root().join(fw.crate_dir).join("exports").join(fw.exports_file);
