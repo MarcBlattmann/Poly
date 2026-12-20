@@ -608,7 +608,7 @@
 {"symbol":"gets","src":["macos-sdk"]},
 {"symbol":"getsourcefilter","src":["macos-sdk"]},
 {"symbol":"getsubopt","src":["macos-sdk"]},
-{"symbol":"gettimeofday","src":["macos-sdk"]},
+{"symbol":"gettimeofday","status":"claimed","claimed_by":"impl-macos-libsystem","src":["macos-sdk"]},
 {"symbol":"getttyent","src":["macos-sdk"]},
 {"symbol":"getttynam","src":["macos-sdk"]},
 {"symbol":"getusershell","src":["macos-sdk"]},

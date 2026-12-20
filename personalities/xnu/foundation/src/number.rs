@@ -1,0 +1,527 @@
+//! `NSValue`, `NSNumber`, `NSNull`, `NSDate`, `NSURL`, and `NSUUID` (bridged
+//! to CoreFoundation `CFNumber`/`CFBoolean`/`CFNull`/`CFDate`/`CFURL`).
+
+use crate::objc_class::{
+    self, ClassObj, cf_copy_self, cf_hash, cf_is_equal, cf_release, cf_retain, cf_retain_count, define_class, m,
+};
+use crate::string;
+use crate::sys::{self, Ref};
+use core::ffi::{c_char, c_void};
+
+// ---- NSValue ---------------------------------------------------------------
+
+#[repr(C)]
+struct ValueObj {
+    isa: *const ClassObj,
+    ptr: u64,
+}
+
+extern "C" fn cv_nonretained(cls: u64, _cmd: u64, obj: u64) -> u64 {
+    // SAFETY: allocate `NSValue` instance (size 16).
+    let v = unsafe { sys::class_createInstance(cls, 0) };
+    // SAFETY: valid `ValueObj`.
+    unsafe { (*(v as *mut ValueObj)).ptr = obj };
+    objc_class::autorelease(v)
+}
+
+extern "C" fn iv_nonretained(this: u64, _cmd: u64) -> u64 {
+    // SAFETY: valid `ValueObj`.
+    unsafe { (*(this as *const ValueObj)).ptr }
+}
+
+pub mod value {
+    use super::*;
+    define_class! {
+        name: "NSValue",
+        class_sym: "OBJC_CLASS_$_NSValue",
+        meta_sym: "OBJC_METACLASS_$_NSValue",
+        class_ident: CLASS,
+        meta_ident: META,
+        super_class: &raw const sys::OBJC_CLASS_NSOBJECT,
+        super_meta: &raw const sys::OBJC_METACLASS_NSOBJECT,
+        instance_size: 16,
+        instance_methods: [
+            m!("nonretainedObjectValue", "@16@0:8", iv_nonretained),
+            m!("pointerValue", "^v16@0:8", iv_nonretained),
+        ],
+        class_methods: [
+            m!("valueWithNonretainedObject:", "@24@0:8@16", cv_nonretained),
+            m!("valueWithPointer:", "@24@0:8r^v16", cv_nonretained),
+        ]
+    }
+}
+
+// ---- NSNumber --------------------------------------------------------------
+
+pub fn number_with_i64_owned(v: i64) -> u64 {
+    // SAFETY: `v` lives on stack for the call.
+    unsafe { sys::CFNumberCreate(core::ptr::null(), sys::K_CF_NUMBER_SINT64_TYPE, (&raw const v).cast()) as u64 }
+}
+
+pub fn number_with_u64_owned(v: u64) -> u64 {
+    let signed = v as i64;
+    number_with_i64_owned(signed)
+}
+
+extern "C" fn cn_bool(_cls: u64, _cmd: u64, v: i8) -> u64 {
+    // Spec: `@YES == kCFBooleanTrue`, `@NO == kCFBooleanFalse`.
+    // SAFETY: exported immortal CFBoolean singletons.
+    unsafe { if v != 0 { sys::kCFBooleanTrue as u64 } else { sys::kCFBooleanFalse as u64 } }
+}
+
+extern "C" fn cn_char(_cls: u64, _cmd: u64, v: i8) -> u64 {
+    // SAFETY: valid stack value.
+    let cf = unsafe { sys::CFNumberCreate(core::ptr::null(), sys::K_CF_NUMBER_SINT8_TYPE, (&raw const v).cast()) };
+    objc_class::autorelease(cf as u64)
+}
+
+extern "C" fn cn_short(_cls: u64, _cmd: u64, v: i16) -> u64 {
+    // SAFETY: valid stack value.
+    let cf = unsafe { sys::CFNumberCreate(core::ptr::null(), sys::K_CF_NUMBER_SINT16_TYPE, (&raw const v).cast()) };
+    objc_class::autorelease(cf as u64)
+}
+
+extern "C" fn cn_int(_cls: u64, _cmd: u64, v: i32) -> u64 {
+    // SAFETY: valid stack value.
+    let cf = unsafe { sys::CFNumberCreate(core::ptr::null(), sys::K_CF_NUMBER_SINT32_TYPE, (&raw const v).cast()) };
+    objc_class::autorelease(cf as u64)
+}
+
+extern "C" fn cn_uint(_cls: u64, _cmd: u64, v: u32) -> u64 {
+    let wide = i64::from(v);
+    objc_class::autorelease(number_with_i64_owned(wide))
+}
+
+extern "C" fn cn_long_long(_cls: u64, _cmd: u64, v: i64) -> u64 {
+    objc_class::autorelease(number_with_i64_owned(v))
+}
+
+extern "C" fn cn_float(_cls: u64, _cmd: u64, v: f32) -> u64 {
+    // SAFETY: valid stack value.
+    let cf = unsafe { sys::CFNumberCreate(core::ptr::null(), sys::K_CF_NUMBER_FLOAT32_TYPE, (&raw const v).cast()) };
+    objc_class::autorelease(cf as u64)
+}
+
+extern "C" fn cn_double(_cls: u64, _cmd: u64, v: f64) -> u64 {
+    // SAFETY: valid stack value.
+    let cf = unsafe { sys::CFNumberCreate(core::ptr::null(), sys::K_CF_NUMBER_FLOAT64_TYPE, (&raw const v).cast()) };
+    objc_class::autorelease(cf as u64)
+}
+
+fn is_cf_bool(this: u64) -> bool {
+    // SAFETY: `this` is a valid CFNumber or CFBoolean.
+    unsafe { sys::CFGetTypeID(this as Ref) == sys::CF_ID_BOOLEAN }
+}
+
+fn read_i64(this: u64) -> i64 {
+    if is_cf_bool(this) {
+        // SAFETY: `this` is a CFBoolean.
+        return i64::from(unsafe { sys::CFBooleanGetValue(this as Ref) != 0 });
+    }
+    let mut v = 0i64;
+    // SAFETY: `v` is a valid 8-byte out buffer.
+    unsafe { sys::CFNumberGetValue(this as Ref, sys::K_CF_NUMBER_SINT64_TYPE, (&raw mut v).cast::<c_void>()) };
+    v
+}
+
+fn read_f64(this: u64) -> f64 {
+    if is_cf_bool(this) {
+        // SAFETY: `this` is a CFBoolean.
+        return if unsafe { sys::CFBooleanGetValue(this as Ref) != 0 } { 1.0 } else { 0.0 };
+    }
+    let mut v = 0.0f64;
+    // SAFETY: `v` is a valid 8-byte out buffer.
+    unsafe { sys::CFNumberGetValue(this as Ref, sys::K_CF_NUMBER_FLOAT64_TYPE, (&raw mut v).cast::<c_void>()) };
+    v
+}
+
+extern "C" fn in_char(this: u64, _cmd: u64) -> i8 {
+    read_i64(this) as i8
+}
+extern "C" fn in_bool(this: u64, _cmd: u64) -> i8 {
+    i8::from(read_f64(this) != 0.0)
+}
+extern "C" fn in_int(this: u64, _cmd: u64) -> i32 {
+    read_i64(this) as i32
+}
+extern "C" fn in_long_long(this: u64, _cmd: u64) -> i64 {
+    read_i64(this)
+}
+extern "C" fn in_ulong_long(this: u64, _cmd: u64) -> u64 {
+    read_i64(this) as u64
+}
+extern "C" fn in_double(this: u64, _cmd: u64) -> f64 {
+    read_f64(this)
+}
+extern "C" fn in_float(this: u64, _cmd: u64) -> f32 {
+    read_f64(this) as f32
+}
+
+extern "C" fn in_objc_type(this: u64, _cmd: u64) -> *const c_char {
+    if is_cf_bool(this) {
+        return c"c".as_ptr();
+    }
+    // SAFETY: `this` is a CFNumber.
+    let t = unsafe { sys::CFNumberGetType(this as Ref) };
+    match t {
+        sys::K_CF_NUMBER_SINT8_TYPE | sys::K_CF_NUMBER_CHAR_TYPE => c"c".as_ptr(),
+        sys::K_CF_NUMBER_SINT16_TYPE | sys::K_CF_NUMBER_SHORT_TYPE => c"s".as_ptr(),
+        sys::K_CF_NUMBER_SINT32_TYPE | sys::K_CF_NUMBER_INT_TYPE => c"i".as_ptr(),
+        sys::K_CF_NUMBER_FLOAT32_TYPE | sys::K_CF_NUMBER_FLOAT_TYPE => c"f".as_ptr(),
+        sys::K_CF_NUMBER_FLOAT64_TYPE | sys::K_CF_NUMBER_DOUBLE_TYPE => c"d".as_ptr(),
+        _ => c"q".as_ptr(),
+    }
+}
+
+extern "C" fn in_string_value(this: u64, _cmd: u64) -> u64 {
+    if is_cf_bool(this) {
+        return string::from_rust_str(if read_i64(this) != 0 { "1" } else { "0" });
+    }
+    // SAFETY: `this` is a CFNumber.
+    let t = unsafe { sys::CFNumberGetType(this as Ref) };
+    let text = if t == sys::K_CF_NUMBER_FLOAT32_TYPE
+        || t == sys::K_CF_NUMBER_FLOAT64_TYPE
+        || t == sys::K_CF_NUMBER_FLOAT_TYPE
+        || t == sys::K_CF_NUMBER_DOUBLE_TYPE
+    {
+        alloc::format!("{}", read_f64(this))
+    } else {
+        alloc::format!("{}", read_i64(this))
+    };
+    string::from_rust_str(&text)
+}
+
+extern "C" fn in_compare(this: u64, _cmd: u64, other: u64) -> isize {
+    if is_cf_bool(this) || is_cf_bool(other) {
+        let a = read_f64(this);
+        let b = read_f64(other);
+        return if a < b {
+            -1
+        } else if a > b {
+            1
+        } else {
+            0
+        };
+    }
+    // SAFETY: both are CFNumbers.
+    unsafe { sys::CFNumberCompare(this as Ref, other as Ref, core::ptr::null_mut()) }
+}
+
+extern "C" fn in_is_equal(this: u64, _cmd: u64, other: u64) -> i8 {
+    if this == other {
+        return 1;
+    }
+    if other == 0 {
+        return 0;
+    }
+    // SAFETY: check whether `other` is CFNumber or CFBoolean.
+    let ot = unsafe { sys::CFGetTypeID(other as Ref) };
+    if ot != sys::CF_ID_NUMBER && ot != sys::CF_ID_BOOLEAN {
+        return 0;
+    }
+    // Spec: `[@(NAN) isEqual:@(NAN)]` is `YES`.
+    let a = read_f64(this);
+    let b = read_f64(other);
+    if a.is_nan() && b.is_nan() {
+        return 1;
+    }
+    // SAFETY: CFEqual compares numbers and booleans by numeric value.
+    unsafe { i8::from(sys::CFEqual(this as Ref, other as Ref) != 0) }
+}
+
+define_class! {
+    name: "NSNumber",
+    class_sym: "OBJC_CLASS_$_NSNumber",
+    meta_sym: "OBJC_METACLASS_$_NSNumber",
+    class_ident: NUMBER_CLASS,
+    meta_ident: NUMBER_META,
+    super_class: &raw const value::CLASS.0,
+    super_meta: &raw const value::META.0,
+    instance_size: 48,
+    instance_methods: [
+        m!("retain", "@16@0:8", cf_retain),
+        m!("release", "Vv16@0:8", cf_release),
+        m!("retainCount", "Q16@0:8", cf_retain_count),
+        m!("hash", "Q16@0:8", cf_hash),
+        m!("isEqual:", "c24@0:8@16", in_is_equal),
+        m!("isEqualToNumber:", "c24@0:8@16", in_is_equal),
+        m!("copyWithZone:", "@24@0:8^{_NSZone=}16", cf_copy_self),
+        m!("compare:", "q24@0:8@16", in_compare),
+        m!("charValue", "c16@0:8", in_char),
+        m!("boolValue", "c16@0:8", in_bool),
+        m!("intValue", "i16@0:8", in_int),
+        m!("integerValue", "q16@0:8", in_long_long),
+        m!("unsignedIntegerValue", "Q16@0:8", in_ulong_long),
+        m!("longValue", "q16@0:8", in_long_long),
+        m!("longLongValue", "q16@0:8", in_long_long),
+        m!("unsignedLongLongValue", "Q16@0:8", in_ulong_long),
+        m!("floatValue", "f16@0:8", in_float),
+        m!("doubleValue", "d16@0:8", in_double),
+        m!("objCType", "r*16@0:8", in_objc_type),
+        m!("stringValue", "@16@0:8", in_string_value),
+        m!("description", "@16@0:8", in_string_value),
+    ],
+    class_methods: [
+        m!("numberWithBool:", "@20@0:8c16", cn_bool),
+        m!("numberWithChar:", "@20@0:8c16", cn_char),
+        m!("numberWithShort:", "@20@0:8s16", cn_short),
+        m!("numberWithInt:", "@20@0:8i16", cn_int),
+        m!("numberWithUnsignedInt:", "@20@0:8I16", cn_uint),
+        m!("numberWithInteger:", "@24@0:8q16", cn_long_long),
+        m!("numberWithUnsignedInteger:", "@24@0:8Q16", cn_long_long),
+        m!("numberWithLong:", "@24@0:8q16", cn_long_long),
+        m!("numberWithLongLong:", "@24@0:8q16", cn_long_long),
+        m!("numberWithUnsignedLongLong:", "@24@0:8Q16", cn_long_long),
+        m!("numberWithFloat:", "@20@0:8f16", cn_float),
+        m!("numberWithDouble:", "@24@0:8d16", cn_double),
+    ]
+}
+
+// ---- NSNull ----------------------------------------------------------------
+
+extern "C" fn cnull_null(_cls: u64, _cmd: u64) -> u64 {
+    // SAFETY: exported immortal `kCFNull` singleton.
+    unsafe { sys::kCFNull as u64 }
+}
+
+extern "C" fn inull_desc(_this: u64, _cmd: u64) -> u64 {
+    string::from_rust_str("<null>")
+}
+
+pub mod null {
+    use super::*;
+    define_class! {
+        name: "NSNull",
+        class_sym: "OBJC_CLASS_$_NSNull",
+        meta_sym: "OBJC_METACLASS_$_NSNull",
+        class_ident: CLASS,
+        meta_ident: META,
+        super_class: &raw const sys::OBJC_CLASS_NSOBJECT,
+        super_meta: &raw const sys::OBJC_METACLASS_NSOBJECT,
+        instance_size: 32,
+        instance_methods: [
+            m!("retain", "@16@0:8", cf_retain),
+            m!("release", "Vv16@0:8", cf_release),
+            m!("retainCount", "Q16@0:8", cf_retain_count),
+            m!("hash", "Q16@0:8", cf_hash),
+            m!("isEqual:", "c24@0:8@16", cf_is_equal),
+            m!("copyWithZone:", "@24@0:8^{_NSZone=}16", cf_copy_self),
+            m!("description", "@16@0:8", inull_desc),
+        ],
+        class_methods: [
+            m!("null", "@16@0:8", cnull_null),
+        ]
+    }
+}
+
+// ---- NSDate ----------------------------------------------------------------
+
+extern "C" fn cdate_now(_cls: u64, _cmd: u64) -> u64 {
+    // SAFETY: plain CF call.
+    let now = unsafe { sys::CFAbsoluteTimeGetCurrent() };
+    cdate_since_ref(_cls, _cmd, now)
+}
+
+extern "C" fn cdate_since_now(_cls: u64, _cmd: u64, secs: f64) -> u64 {
+    // SAFETY: plain CF call.
+    let now = unsafe { sys::CFAbsoluteTimeGetCurrent() };
+    cdate_since_ref(_cls, _cmd, now + secs)
+}
+
+extern "C" fn cdate_since_ref(_cls: u64, _cmd: u64, ti: f64) -> u64 {
+    // SAFETY: plain CF call.
+    let cf = unsafe { sys::CFDateCreate(core::ptr::null(), ti) };
+    objc_class::autorelease(cf as u64)
+}
+
+extern "C" fn idate_since_ref(this: u64, _cmd: u64) -> f64 {
+    // SAFETY: `this` is a valid CFDate.
+    unsafe { sys::CFDateGetAbsoluteTime(this as Ref) }
+}
+
+extern "C" fn idate_since_date(this: u64, _cmd: u64, other: u64) -> f64 {
+    idate_since_ref(this, _cmd) - idate_since_ref(other, _cmd)
+}
+
+pub mod date {
+    use super::*;
+    define_class! {
+        name: "NSDate",
+        class_sym: "OBJC_CLASS_$_NSDate",
+        meta_sym: "OBJC_METACLASS_$_NSDate",
+        class_ident: CLASS,
+        meta_ident: META,
+        super_class: &raw const sys::OBJC_CLASS_NSOBJECT,
+        super_meta: &raw const sys::OBJC_METACLASS_NSOBJECT,
+        instance_size: 40,
+        instance_methods: [
+            m!("retain", "@16@0:8", cf_retain),
+            m!("release", "Vv16@0:8", cf_release),
+            m!("retainCount", "Q16@0:8", cf_retain_count),
+            m!("hash", "Q16@0:8", cf_hash),
+            m!("isEqual:", "c24@0:8@16", cf_is_equal),
+            m!("copyWithZone:", "@24@0:8^{_NSZone=}16", cf_copy_self),
+            m!("timeIntervalSinceReferenceDate", "d16@0:8", idate_since_ref),
+            m!("timeIntervalSinceDate:", "d24@0:8@16", idate_since_date),
+        ],
+        class_methods: [
+            m!("date", "@16@0:8", cdate_now),
+            m!("dateWithTimeIntervalSinceNow:", "@24@0:8d16", cdate_since_now),
+            m!("dateWithTimeIntervalSinceReferenceDate:", "@24@0:8d16", cdate_since_ref),
+        ]
+    }
+}
+
+// ---- NSURL -----------------------------------------------------------------
+
+pub fn file_url_owned(path: &str, is_dir: bool) -> u64 {
+    let ps = string::from_rust_str_owned(path);
+    // SAFETY: valid CFString path.
+    let url = unsafe {
+        sys::CFURLCreateWithFileSystemPath(
+            core::ptr::null(),
+            ps as Ref,
+            sys::K_CF_URL_POSIX_PATH_STYLE,
+            u8::from(is_dir),
+        )
+    };
+    objc_class::release(ps);
+    url as u64
+}
+
+extern "C" fn curl_file_url(_cls: u64, _cmd: u64, path: u64) -> u64 {
+    if path == 0 {
+        return 0;
+    }
+    // SAFETY: valid CFString.
+    let cf = unsafe {
+        sys::CFURLCreateWithFileSystemPath(core::ptr::null(), path as Ref, sys::K_CF_URL_POSIX_PATH_STYLE, 0)
+    };
+    objc_class::autorelease(cf as u64)
+}
+
+extern "C" fn curl_with_string(_cls: u64, _cmd: u64, s: u64) -> u64 {
+    if s == 0 {
+        return 0;
+    }
+    // SAFETY: valid CFString.
+    let cf = unsafe { sys::CFURLCreateWithString(core::ptr::null(), s as Ref, core::ptr::null()) };
+    objc_class::autorelease(cf as u64)
+}
+
+extern "C" fn iurl_path(this: u64, _cmd: u64) -> u64 {
+    // SAFETY: valid CFURL.
+    let cf = unsafe { sys::CFURLCopyFileSystemPath(this as Ref, sys::K_CF_URL_POSIX_PATH_STYLE) };
+    objc_class::autorelease(cf as u64)
+}
+
+extern "C" fn iurl_abs_string(this: u64, _cmd: u64) -> u64 {
+    // SAFETY: valid CFURL.
+    unsafe { sys::CFURLGetString(this as Ref) as u64 }
+}
+
+extern "C" fn iurl_is_file_url(this: u64, _cmd: u64) -> i8 {
+    // SAFETY: valid CFURL.
+    let scheme = unsafe { sys::CFURLCopyScheme(this as Ref) };
+    if scheme.is_null() {
+        return 0;
+    }
+    let s = string::to_rust_string(scheme as u64);
+    // SAFETY: release owned CFString.
+    unsafe { sys::CFRelease(scheme) };
+    i8::from(s.eq_ignore_ascii_case("file"))
+}
+
+pub mod url {
+    use super::*;
+    define_class! {
+        name: "NSURL",
+        class_sym: "OBJC_CLASS_$_NSURL",
+        meta_sym: "OBJC_METACLASS_$_NSURL",
+        class_ident: CLASS,
+        meta_ident: META,
+        super_class: &raw const sys::OBJC_CLASS_NSOBJECT,
+        super_meta: &raw const sys::OBJC_METACLASS_NSOBJECT,
+        instance_size: 48,
+        instance_methods: [
+            m!("retain", "@16@0:8", cf_retain),
+            m!("release", "Vv16@0:8", cf_release),
+            m!("retainCount", "Q16@0:8", cf_retain_count),
+            m!("hash", "Q16@0:8", cf_hash),
+            m!("isEqual:", "c24@0:8@16", cf_is_equal),
+            m!("copyWithZone:", "@24@0:8^{_NSZone=}16", cf_copy_self),
+            m!("path", "@16@0:8", iurl_path),
+            m!("absoluteString", "@16@0:8", iurl_abs_string),
+            m!("isFileURL", "c16@0:8", iurl_is_file_url),
+        ],
+        class_methods: [
+            m!("fileURLWithPath:", "@24@0:8@16", curl_file_url),
+            m!("URLWithString:", "@24@0:8@16", curl_with_string),
+        ]
+    }
+}
+
+// ---- NSUUID ----------------------------------------------------------------
+
+#[repr(C)]
+struct UuidObj {
+    isa: *const ClassObj,
+    bytes: [u8; 16],
+}
+
+static UUID_FALLBACK_CTR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+extern "C" fn cuuid_new(cls: u64, _cmd: u64) -> u64 {
+    let mut bytes = [0u8; 16];
+    // SAFETY: `bytes` is a 16-byte writable buffer.
+    if unsafe { sys::getentropy(bytes.as_mut_ptr().cast(), 16) } != 0 {
+        let n = UUID_FALLBACK_CTR.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        bytes[..8].copy_from_slice(&n.to_le_bytes());
+        bytes[8..].copy_from_slice(&n.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes());
+    }
+    // SAFETY: allocate `NSUUID` instance (size 24).
+    let obj = unsafe { sys::class_createInstance(cls, 0) };
+    // SAFETY: valid `UuidObj`.
+    unsafe { (*(obj as *mut UuidObj)).bytes = poly_foundation::format::stamp_uuid_v4(bytes) };
+    objc_class::autorelease(obj)
+}
+
+extern "C" fn iuuid_string(this: u64, _cmd: u64) -> u64 {
+    // SAFETY: valid `UuidObj`.
+    let bytes = unsafe { (*(this as *const UuidObj)).bytes };
+    string::from_rust_str(&poly_foundation::format::format_uuid(bytes))
+}
+
+pub mod uuid {
+    use super::*;
+    define_class! {
+        name: "NSUUID",
+        class_sym: "OBJC_CLASS_$_NSUUID",
+        meta_sym: "OBJC_METACLASS_$_NSUUID",
+        class_ident: CLASS,
+        meta_ident: META,
+        super_class: &raw const sys::OBJC_CLASS_NSOBJECT,
+        super_meta: &raw const sys::OBJC_METACLASS_NSOBJECT,
+        instance_size: 24,
+        instance_methods: [
+            m!("UUIDString", "@16@0:8", iuuid_string),
+            m!("description", "@16@0:8", iuuid_string),
+        ],
+        class_methods: [
+            m!("UUID", "@16@0:8", cuuid_new),
+        ]
+    }
+}
+
+pub fn number_class_ptr() -> *const ClassObj {
+    &raw const NUMBER_CLASS.0
+}
+pub fn null_class_ptr() -> *const ClassObj {
+    &raw const null::CLASS.0
+}
+pub fn date_class_ptr() -> *const ClassObj {
+    &raw const date::CLASS.0
+}
+pub fn url_class_ptr() -> *const ClassObj {
+    &raw const url::CLASS.0
+}

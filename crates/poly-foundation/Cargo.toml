@@ -1,0 +1,15 @@
+[package]
+name = "poly-foundation"
+description = "Host-testable Foundation logic for Poly's macOS personality: NSString paths, search paths, string comparison, notifications, descriptions, file errors, and OS versions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+poly-cf = { path = "../poly-cf" }
+poly-libsystem = { path = "../poly-libsystem" }
+
+[lints]
+workspace = true

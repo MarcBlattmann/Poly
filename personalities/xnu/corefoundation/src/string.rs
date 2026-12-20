@@ -30,7 +30,7 @@ const CONST_UTF16_BIT: u32 = 0x10;
 macro_rules! cfstr {
     ($text:expr) => {
         $crate::string::ConstStr {
-            isa: &$crate::base::__CFConstantStringClassReference,
+            isa: $crate::base::constant_string_class(),
             flags: $crate::string::CONST_8BIT,
             pad: 0,
             ptr: concat!($text, "\0").as_ptr(),

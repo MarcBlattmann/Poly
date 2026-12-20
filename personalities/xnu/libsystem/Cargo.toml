@@ -25,6 +25,7 @@ c = []
 malloc = []
 pthread = []
 dyld = []
+blocks = []
 
 [dependencies]
 poly-libsystem = { path = "../../../crates/poly-libsystem" }

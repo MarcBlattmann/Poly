@@ -247,6 +247,10 @@ name = "poly-dbus"
 version = "0.0.1"
 
 [[package]]
+name = "poly-dispatch"
+version = "0.0.1"
+
+[[package]]
 name = "poly-drm"
 version = "0.0.1"
 
@@ -309,6 +313,14 @@ dependencies = [
 [[package]]
 name = "poly-font"
 version = "0.0.1"
+
+[[package]]
+name = "poly-foundation"
+version = "0.0.1"
+dependencies = [
+ "poly-cf",
+ "poly-libsystem",
+]
 
 [[package]]
 name = "poly-fuse"

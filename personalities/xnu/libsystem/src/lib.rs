@@ -20,6 +20,8 @@
 
 mod mem;
 
+#[cfg(feature = "blocks")]
+mod blocks;
 #[cfg(feature = "c")]
 mod c;
 #[cfg(feature = "dyld")]

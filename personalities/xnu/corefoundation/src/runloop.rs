@@ -37,6 +37,10 @@ static COMMON_MODES: ConstStr = cfstr!("kCFRunLoopCommonModes");
 pub static kCFRunLoopDefaultMode: Shared<ConstStr> = Shared(&DEFAULT_MODE);
 #[unsafe(no_mangle)]
 pub static kCFRunLoopCommonModes: Shared<ConstStr> = Shared(&COMMON_MODES);
+#[unsafe(no_mangle)]
+pub static NSDefaultRunLoopMode: Shared<ConstStr> = Shared(&DEFAULT_MODE);
+#[unsafe(no_mangle)]
+pub static NSRunLoopCommonModes: Shared<ConstStr> = Shared(&COMMON_MODES);
 
 fn default_mode() -> Ref {
     string::constant(&DEFAULT_MODE)
