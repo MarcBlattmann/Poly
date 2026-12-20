@@ -91,6 +91,7 @@ mod fbdev;
 pub mod io;
 mod kms;
 mod launch_timer;
+pub mod macos;
 mod mixer;
 pub mod os;
 mod session;
@@ -756,6 +757,8 @@ fn run(args: &[String]) -> Result<u8, String> {
     };
     // Windows apps' top-level windows through win32k's desktop link (ADR 0131).
     let mut winlink = if o.desktop { win32::Link::open(server.scene(), o.windows_hidpi) } else { None };
+    // macOS apps' windows over the Window Server bridge socket (ADR 0265).
+    let mut maclink = if o.desktop { macos::MacOsLink::bind(&dir) } else { None };
     let mut clip_bridge = clipboard::ClipboardBridge::new();
     let mut env = client_env(&o.socket, &dir, &dump_path, bus_address.as_deref(), xw.as_ref().map(|x| x.display_env()));
     // Poly's own apps follow the desktop's theme and keyboard layout from
@@ -813,9 +816,10 @@ fn run(args: &[String]) -> Result<u8, String> {
             fds.push(os::PollFd::readable(fd));
         }
         let flip_pending = screen.kms().is_some_and(|k| k.is_pending());
-        // Xwayland's, then the link to Windows apps, then async clipboard pipes.
+        // Xwayland's, then the link to Windows apps, then macOS apps, then async clipboard pipes.
         let x_fds = add_fds(&mut fds, xw.iter().flat_map(|x| x.poll_fds()));
         let win_fds = add_fds(&mut fds, winlink.iter().map(|l| os::PollFd::readable(l.fd())));
+        let mac_fds = add_fds(&mut fds, maclink.iter().flat_map(|m| m.poll_fds()));
         let clip_fds = add_fds(&mut fds, clip_bridge.poll_fds());
         let now = os::monotonic_ns();
         let mut timeout = if server.wants_frame() && !flip_pending {
@@ -975,6 +979,9 @@ fn run(args: &[String]) -> Result<u8, String> {
                 if let Some(link) = &mut winlink {
                     link.sync_geometry(server.scene());
                 }
+                if let Some(mlink) = &mut maclink {
+                    mlink.sync_geometry(server.scene());
+                }
             }
             // What Files' Applications folder asked for: the same apps,
             // started the same way.
@@ -1035,6 +1042,14 @@ fn run(args: &[String]) -> Result<u8, String> {
                 stats.take_ns = stats.take_ns.saturating_add(os::monotonic_ns().saturating_sub(start));
             }
         }
+        // macOS apps' windows over the Window Server bridge socket (ADR 0265).
+        if let Some(m) = &mut maclink {
+            let start = if o.stats { os::monotonic_ns() } else { 0 };
+            m.pump_server(&fds[mac_fds], &mut server);
+            if o.stats {
+                stats.take_ns = stats.take_ns.saturating_add(os::monotonic_ns().saturating_sub(start));
+            }
+        }
         // Advance async clipboard pipe transfers, then bridge any new Wayland
         // or Windows clipboard updates (before flushing Wayland client sockets).
         clip_bridge.polled(&fds[clip_fds], winlink.as_mut());
@@ -1050,11 +1065,13 @@ fn run(args: &[String]) -> Result<u8, String> {
                 start_app(d, &mut server, &env, &poly_shell::apps::files_entry(&path, show));
             }
         }
-        // Input to Windows windows goes to win32k (ADR 0136).
-        if let (Some(l), Some(d)) = (&mut winlink, &mut desk) {
-            // Windows apps type with the desktop's keyboard layout (ADR 0209).
-            l.set_layout(d.layout.name);
-            // Where the pointer went when it left a Windows surface: win32k's cursor follows it.
+        // Input to foreign windows goes to macOS Window Server bridge or win32k (ADR 0136, ADR 0265).
+        if let Some(d) = &mut desk {
+            if let Some(l) = &mut winlink {
+                // Windows apps type with the desktop's keyboard layout (ADR 0209).
+                l.set_layout(d.layout.name);
+            }
+            // Where the pointer went when it left a foreign surface.
             let (px, py) = server.pointer();
             for ev in core::mem::take(&mut d.foreign) {
                 let at = match ev {
@@ -1064,7 +1081,14 @@ fn run(args: &[String]) -> Result<u8, String> {
                     }),
                     _ => (0, 0),
                 };
-                l.input(&ev, at);
+                if let Some(m) = &mut maclink
+                    && m.input(&ev, at)
+                {
+                    continue;
+                }
+                if let Some(l) = &mut winlink {
+                    l.input(&ev, at);
+                }
             }
         }
         // Consent prompts Windows programs asked for (ADR 0222): the desktop shows them; without

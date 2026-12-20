@@ -176,6 +176,7 @@ version = "0.0.1"
 name = "poly-compositor"
 version = "0.0.1"
 dependencies = [
+ "poly-appkit",
  "poly-dbus",
  "poly-drm",
  "poly-fbdev",
