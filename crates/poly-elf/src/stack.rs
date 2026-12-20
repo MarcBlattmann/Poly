@@ -253,10 +253,16 @@ impl Down<'_> {
         Ok(at)
     }
 
-    /// Writes a NUL-terminated copy of `s`.
+    /// Writes a NUL-terminated copy of `s` with a single bounds check.
+    #[inline]
     fn push_str(&mut self, s: &[u8]) -> Result<u64, StackError> {
-        self.push(&[0], 1)?;
-        self.push(s, 1)
+        let need = s.len().checked_add(1).ok_or(StackError::TooSmall)?;
+        let from = self.pos.checked_sub(need).ok_or(StackError::TooSmall)?;
+        let dst = self.buf.get_mut(from..self.pos).ok_or(StackError::TooSmall)?;
+        dst[..s.len()].copy_from_slice(s);
+        dst[s.len()] = 0;
+        self.pos = from;
+        Ok(self.base + from as u64)
     }
 }
 
@@ -336,8 +342,7 @@ pub fn build_initial_stack(buf: &mut [u8], stack_top: u64, p: &StackParams<'_>) 
 
     // The auxiliary vector.
     let a = &p.aux;
-    let optional = |ty, v: Option<u64>| v.map(|v| (ty, v));
-    let fixed = [
+    let fixed: [(u64, u64); 15] = [
         (AT_HWCAP, a.hwcap),
         (AT_PAGESZ, a.pagesz),
         (AT_CLKTCK, a.clktck),
@@ -354,19 +359,15 @@ pub fn build_initial_stack(buf: &mut [u8], stack_top: u64, p: &StackParams<'_>) 
         (AT_SECURE, a.secure.into()),
         (AT_RANDOM, random),
     ];
-    let auxv = optional(AT_SYSINFO_EHDR, a.sysinfo_ehdr)
-        .into_iter()
-        .chain(fixed)
-        .chain(optional(AT_HWCAP2, a.hwcap2))
-        .chain([(AT_EXECFN, execfn)])
-        .chain(optional(AT_PLATFORM, platform))
-        .chain(p.extra_aux.iter().copied())
-        .chain([(AT_NULL, 0)]);
 
     // The vectors: argc, argv + NULL, envp + NULL, auxv pairs.
     let argc = p.argv.len() as u64;
     let envc = p.envp.len() as u64;
-    let auxc = auxv.clone().count() as u64;
+    let auxc = (FIXED_AUX_ENTRIES
+        + usize::from(a.sysinfo_ehdr.is_some())
+        + usize::from(a.hwcap2.is_some())
+        + usize::from(platform.is_some())
+        + p.extra_aux.len()) as u64;
     let words = (argc + 1)
         .checked_add(envc + 1)
         .and_then(|w| w.checked_add(1))
@@ -379,12 +380,14 @@ pub fn build_initial_stack(buf: &mut [u8], stack_top: u64, p: &StackParams<'_>) 
     }
     let from = (rsp - base) as usize;
     let block = down.buf.get_mut(from..down.pos).ok_or(StackError::TooSmall)?;
-    block.fill(0);
-    let mut words = block.chunks_exact_mut(8);
+    let written_bytes = bytes as usize;
+    if written_bytes < block.len() {
+        block[written_bytes..].fill(0);
+    }
+    let mut cursor = 0usize;
     let mut put = |v: u64| {
-        if let Some(w) = words.next() {
-            w.copy_from_slice(&v.to_le_bytes());
-        }
+        block[cursor..cursor + 8].copy_from_slice(&v.to_le_bytes());
+        cursor += 8;
     };
     put(argc);
     let mut s = arg_strings;
@@ -399,10 +402,30 @@ pub fn build_initial_stack(buf: &mut [u8], stack_top: u64, p: &StackParams<'_>) 
         s += env.len() as u64 + 1;
     }
     put(0);
-    for (ty, v) in auxv {
+    if let Some(ehdr) = a.sysinfo_ehdr {
+        put(AT_SYSINFO_EHDR);
+        put(ehdr);
+    }
+    for (ty, v) in fixed {
         put(ty);
         put(v);
     }
+    if let Some(hw2) = a.hwcap2 {
+        put(AT_HWCAP2);
+        put(hw2);
+    }
+    put(AT_EXECFN);
+    put(execfn);
+    if let Some(plat) = platform {
+        put(AT_PLATFORM);
+        put(plat);
+    }
+    for &(ty, v) in p.extra_aux {
+        put(ty);
+        put(v);
+    }
+    put(AT_NULL);
+    put(0);
 
     let argv = rsp + 8;
     let envp = argv + 8 * (argc + 1);

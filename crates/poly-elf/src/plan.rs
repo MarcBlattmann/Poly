@@ -274,16 +274,14 @@ impl LoadPlan {
     pub fn plan(&mut self, elf: &Elf<'_>, opts: &LoadOptions) -> Result<(), Error> {
         self.count = 0;
         // Link-time page the image starts at and the address it is moved to.
-        let mut loads = elf.load_segments().filter(|ph| ph.memsz != 0);
-        let first = loads.next().ok_or(Error::NoLoadableSegments)?;
         let (link_base, load_base) = match elf.elf_type() {
             ElfType::Exec => (0, 0),
             ElfType::Dyn => {
                 // The bias must keep every segment's p_vaddr ≡ p_offset
                 // (mod p_align), so it is a multiple of the largest one.
-                let align = elf.load_segments().map(|ph| ph.align).fold(PAGE_SIZE, u64::max);
+                let align = elf.max_load_align();
                 let base = align_up(opts.dyn_base, align).ok_or(Error::AddressOverflow)?;
-                (align_down(first.vaddr, align), base)
+                (align_down(elf.first_load_vaddr(), align), base)
             }
         };
         let reloc = |vaddr: u64| {
