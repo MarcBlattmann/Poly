@@ -50,25 +50,47 @@ impl Kind {
     }
 }
 
+/// Fast ASCII digit decode for radixes 2..=36 (returns `None` if not a valid digit `< base`).
+#[inline(always)]
+fn fast_digit(c: u32, base: u32) -> Option<u32> {
+    let d = if c.wrapping_sub(b'0' as u32) < 10 {
+        c - b'0' as u32
+    } else if c.wrapping_sub(b'A' as u32) < 26 {
+        c - b'A' as u32 + 10
+    } else if c.wrapping_sub(b'a' as u32) < 26 {
+        c - b'a' as u32 + 10
+    } else {
+        return None;
+    };
+    (d < base).then_some(d)
+}
+
 /// `strtol`'s grammar; `base` must be 0 or 2–36 (the caller reports any
 /// other as an invalid parameter). `s` need not hold the NUL.
 pub fn parse<C: Unit>(s: &[C], base: u32, kind: Kind) -> Integer {
-    let at = |i: usize| s.get(i).map_or(0, |c| c.to_u32());
+    let len = s.len();
+    let at = |i: usize| if i < len { s[i].to_u32() } else { 0 };
     let none = Integer { value: 0, len: 0, overflow: false };
     let mut i = 0;
-    while ctype::is_space_unit(at(i), C::WIDE) {
-        i += 1;
+    while i < len {
+        let c = s[i].to_u32();
+        if c == 0x20 || (0x09..=0x0D).contains(&c) || (C::WIDE && c >= 0x80 && ctype::is_space_unit(c, true)) {
+            i += 1;
+        } else {
+            break;
+        }
     }
     let mut negative = false;
-    if at(i) == u32::from(b'+') || at(i) == u32::from(b'-') {
-        negative = at(i) == u32::from(b'-');
-        i += 1;
+    if i < len {
+        let c = s[i].to_u32();
+        if c == u32::from(b'+') || c == u32::from(b'-') {
+            negative = c == u32::from(b'-');
+            i += 1;
+        }
     }
-    let digit = |c: u32| char::from_u32(c).and_then(|ch| ch.to_digit(36));
     let mut base = base;
     let x = |c: u32| c == u32::from(b'x') || c == u32::from(b'X');
-    if (base == 0 || base == 16) && at(i) == u32::from(b'0') && x(at(i + 1)) && digit(at(i + 2)).is_some_and(|d| d < 16)
-    {
+    if (base == 0 || base == 16) && at(i) == u32::from(b'0') && x(at(i + 1)) && fast_digit(at(i + 2), 16).is_some() {
         i += 2;
         base = 16;
     } else if base == 0 {
@@ -78,12 +100,39 @@ pub fn parse<C: Unit>(s: &[C], base: u32, kind: Kind) -> Integer {
     let limit = kind.max_magnitude(negative);
     let mut magnitude: u64 = 0;
     let mut overflow = false;
-    while let Some(d) = digit(at(i)).filter(|&d| d < base) {
-        match magnitude.checked_mul(u64::from(base)).and_then(|m| m.checked_add(u64::from(d))) {
-            Some(m) if m <= limit => magnitude = m,
-            _ => overflow = true,
+    if base == 10 {
+        // Fast base-10 path with compile-time division-free overflow cutoff.
+        let cutoff = limit / 10;
+        let cutlim = limit % 10;
+        while i < len {
+            let d = s[i].to_u32().wrapping_sub(b'0' as u32);
+            if d >= 10 {
+                break;
+            }
+            let d64 = u64::from(d);
+            if !overflow {
+                if magnitude < cutoff || (magnitude == cutoff && d64 <= cutlim) {
+                    magnitude = magnitude * 10 + d64;
+                } else {
+                    overflow = true;
+                }
+            }
+            i += 1;
         }
-        i += 1;
+    } else {
+        let base64 = u64::from(base);
+        while i < len {
+            let Some(d) = fast_digit(s[i].to_u32(), base) else {
+                break;
+            };
+            if !overflow {
+                match magnitude.checked_mul(base64).and_then(|m| m.checked_add(u64::from(d))) {
+                    Some(m) if m <= limit => magnitude = m,
+                    _ => overflow = true,
+                }
+            }
+            i += 1;
+        }
     }
     if i == start {
         return none;
@@ -132,20 +181,23 @@ pub fn itoa(value: u64, bits: u32, signed: bool, radix: u32) -> Vec<u8> {
     let v = value & mask;
     let negative = signed && radix == 10 && bits > 0 && (v >> (bits - 1)) & 1 == 1;
     let mut magnitude = if negative { (v.wrapping_neg()) & mask } else { v };
-    let mut out = Vec::new();
+    let mut buf = [0u8; 68];
+    let mut pos = buf.len();
+    let r = u64::from(radix);
     loop {
-        let d = (magnitude % u64::from(radix)) as u8;
-        out.push(if d < 10 { b'0' + d } else { b'a' + d - 10 });
-        magnitude /= u64::from(radix);
+        let d = (magnitude % r) as u8;
+        pos -= 1;
+        buf[pos] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+        magnitude /= r;
         if magnitude == 0 {
             break;
         }
     }
     if negative {
-        out.push(b'-');
+        pos -= 1;
+        buf[pos] = b'-';
     }
-    out.reverse();
-    out
+    buf[pos..].to_vec()
 }
 
 #[cfg(test)]

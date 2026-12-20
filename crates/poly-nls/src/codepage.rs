@@ -556,29 +556,110 @@ pub fn decode_utf8(bytes: &[u8]) -> Decoded {
     if good == bytes.len() { Decoded::Incomplete } else { Decoded::Invalid { len: good.max(1) } }
 }
 
+const ASCII_U8_MASK: u64 = 0x8080_8080_8080_8080;
+const ASCII_U16_MASK: u64 = 0xFF80_FF80_FF80_FF80;
+
+/// Count leading ASCII bytes using 32-byte SWAR scanning.
+#[inline]
+fn ascii_prefix_u8(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    let mut i = 0;
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len`.
+        let or = unsafe {
+            let p = bytes.as_ptr().add(i);
+            (p as *const u64).read_unaligned()
+                | (p.add(8) as *const u64).read_unaligned()
+                | (p.add(16) as *const u64).read_unaligned()
+                | (p.add(24) as *const u64).read_unaligned()
+        };
+        if (or & ASCII_U8_MASK) != 0 {
+            break;
+        }
+        i += 32;
+    }
+    while i + 8 <= len {
+        // SAFETY: `i + 8 <= len`.
+        let w = unsafe { (bytes.as_ptr().add(i) as *const u64).read_unaligned() };
+        if (w & ASCII_U8_MASK) != 0 {
+            break;
+        }
+        i += 8;
+    }
+    while i < len && bytes[i] < 0x80 {
+        i += 1;
+    }
+    i
+}
+
+/// Count leading ASCII UTF-16 code units (`< 0x80`) using 16-unit (32-byte) SWAR scanning.
+#[inline]
+fn ascii_prefix_u16(units: &[u16]) -> usize {
+    let len = units.len();
+    let mut i = 0;
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len` (32 bytes).
+        let or = unsafe {
+            let p = units.as_ptr().add(i);
+            (p as *const u64).read_unaligned()
+                | (p.add(4) as *const u64).read_unaligned()
+                | (p.add(8) as *const u64).read_unaligned()
+                | (p.add(12) as *const u64).read_unaligned()
+        };
+        if (or & ASCII_U16_MASK) != 0 {
+            break;
+        }
+        i += 16;
+    }
+    while i + 4 <= len {
+        // SAFETY: `i + 4 <= len` (8 bytes).
+        let w = unsafe { (units.as_ptr().add(i) as *const u64).read_unaligned() };
+        if (w & ASCII_U16_MASK) != 0 {
+            break;
+        }
+        i += 4;
+    }
+    while i < len && units[i] < 0x80 {
+        i += 1;
+    }
+    i
+}
+
 /// Zero-allocation UTF-8 to UTF-16 conversion directly into `dst`, or counting the required
 /// UTF-16 code units when `dst` is `None`.
 pub fn utf8_to_utf16_into(bytes: &[u8], strict: bool, dst: Option<&mut [u16]>) -> Result<usize, IntoError> {
-    if bytes.is_ascii() {
-        if let Some(buf) = dst {
-            if buf.len() < bytes.len() {
-                return Err(IntoError::InsufficientBuffer);
-            }
-            for (d, &b) in buf.iter_mut().zip(bytes) {
-                *d = u16::from(b);
-            }
-        }
-        return Ok(bytes.len());
-    }
     let mut i = 0;
     let mut out = 0;
+    let len_bytes = bytes.len();
     if let Some(buf) = dst {
         let mut overflow = false;
-        while i < bytes.len() {
+        let buf_len = buf.len();
+        while i < len_bytes {
+            // Bulk SWAR ASCII prefix scan + auto-vectorized branch-free widening.
+            if !overflow && bytes[i] < 0x80 {
+                let ascii = ascii_prefix_u8(&bytes[i..]);
+                let room = buf_len - out;
+                let copy = ascii.min(room);
+                for (d, &b) in buf[out..out + copy].iter_mut().zip(&bytes[i..i + copy]) {
+                    *d = u16::from(b);
+                }
+                i += copy;
+                out += copy;
+                if copy < ascii {
+                    overflow = true;
+                    if !strict {
+                        return Err(IntoError::InsufficientBuffer);
+                    }
+                    i += ascii - copy;
+                }
+                if i >= len_bytes {
+                    break;
+                }
+            }
             let b = bytes[i];
             if b < 0x80 {
                 if !overflow {
-                    if out < buf.len() {
+                    if out < buf_len {
                         buf[out] = u16::from(b);
                         out += 1;
                     } else {
@@ -591,12 +672,52 @@ pub fn utf8_to_utf16_into(bytes: &[u8], strict: bool, dst: Option<&mut [u16]>) -
                 i += 1;
                 continue;
             }
+            // Fast inline well-formed 2-byte / 3-byte UTF-8 paths.
+            if (0xC2..=0xDF).contains(&b) && i + 1 < len_bytes && (bytes[i + 1] & 0xC0) == 0x80 {
+                if !overflow {
+                    if out < buf_len {
+                        buf[out] = ((u16::from(b & 0x1F)) << 6) | u16::from(bytes[i + 1] & 0x3F);
+                        out += 1;
+                    } else {
+                        overflow = true;
+                        if !strict {
+                            return Err(IntoError::InsufficientBuffer);
+                        }
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if (0xE0..=0xEF).contains(&b) && i + 2 < len_bytes {
+                let b1 = bytes[i + 1];
+                let b2 = bytes[i + 2];
+                let b1_ok = match b {
+                    0xE0 => (0xA0..=0xBF).contains(&b1),
+                    0xED => (0x80..=0x9F).contains(&b1),
+                    _ => (b1 & 0xC0) == 0x80,
+                };
+                if b1_ok && (b2 & 0xC0) == 0x80 {
+                    if !overflow {
+                        if out < buf_len {
+                            buf[out] = (u16::from(b & 0x0F) << 12) | (u16::from(b1 & 0x3F) << 6) | u16::from(b2 & 0x3F);
+                            out += 1;
+                        } else {
+                            overflow = true;
+                            if !strict {
+                                return Err(IntoError::InsufficientBuffer);
+                            }
+                        }
+                    }
+                    i += 3;
+                    continue;
+                }
+            }
             let (good, len) = utf8_prefix(&bytes[i..]);
             if len == 0 || good < len {
                 if strict {
                     return Err(IntoError::InvalidChars);
                 }
-                if out >= buf.len() {
+                if out >= buf_len {
                     return Err(IntoError::InsufficientBuffer);
                 }
                 buf[out] = 0xFFFD;
@@ -607,7 +728,7 @@ pub fn utf8_to_utf16_into(bytes: &[u8], strict: bool, dst: Option<&mut [u16]>) -
             if !overflow {
                 let u = units_of(utf8_value(&bytes[i..i + len]));
                 let need = if u[1] != 0 { 2 } else { 1 };
-                if out + need <= buf.len() {
+                if out + need <= buf_len {
                     buf[out] = u[0];
                     if u[1] != 0 {
                         buf[out + 1] = u[1];
@@ -624,7 +745,19 @@ pub fn utf8_to_utf16_into(bytes: &[u8], strict: bool, dst: Option<&mut [u16]>) -
         }
         if overflow { Err(IntoError::InsufficientBuffer) } else { Ok(out) }
     } else {
-        while i < bytes.len() {
+        while i < len_bytes {
+            while i + 8 <= len_bytes {
+                // SAFETY: `i + 8 <= len_bytes`.
+                let w = unsafe { (bytes.as_ptr().add(i) as *const u64).read_unaligned() };
+                if (w & ASCII_U8_MASK) != 0 {
+                    break;
+                }
+                i += 8;
+                out += 8;
+            }
+            if i >= len_bytes {
+                break;
+            }
             let b = bytes[i];
             if b < 0x80 {
                 out += 1;
@@ -651,32 +784,15 @@ pub fn utf8_to_utf16_into(bytes: &[u8], strict: bool, dst: Option<&mut [u16]>) -
 /// when `strict`.
 #[allow(clippy::result_unit_err)]
 pub fn utf8_to_utf16(bytes: &[u8], strict: bool) -> Result<Vec<u16>, ()> {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b < 0x80 {
-            out.push(u16::from(b));
-            i += 1;
-            continue;
+    let mut out = alloc::vec![0u16; bytes.len()];
+    match utf8_to_utf16_into(bytes, strict, Some(&mut out)) {
+        Ok(n) => {
+            out.truncate(n);
+            Ok(out)
         }
-        let (good, len) = utf8_prefix(&bytes[i..]);
-        if len == 0 || good < len {
-            if strict {
-                return Err(());
-            }
-            out.push(0xFFFD);
-            i += good.max(1);
-            continue;
-        }
-        let u = units_of(utf8_value(&bytes[i..i + len]));
-        out.push(u[0]);
-        if u[1] != 0 {
-            out.push(u[1]);
-        }
-        i += len;
+        Err(IntoError::InvalidChars) => Err(()),
+        Err(IntoError::InsufficientBuffer) => unreachable!("UTF-16 length never exceeds UTF-8 byte length"),
     }
-    Ok(out)
 }
 
 /// The characters (code points, `None` for a lone surrogate) of UTF-16
@@ -702,13 +818,36 @@ pub fn chars(units: &[u16]) -> impl Iterator<Item = (Option<u32>, usize)> + '_ {
 pub fn utf16_to_utf8_into(units: &[u16], strict: bool, dst: Option<&mut [u8]>) -> Result<usize, IntoError> {
     let mut i = 0;
     let mut out = 0;
+    let len_units = units.len();
     if let Some(buf) = dst {
         let mut overflow = false;
-        while i < units.len() {
+        let buf_len = buf.len();
+        while i < len_units {
+            // Bulk SWAR ASCII prefix scan + auto-vectorized branch-free narrowing.
+            if !overflow && units[i] < 0x80 {
+                let ascii = ascii_prefix_u16(&units[i..]);
+                let room = buf_len - out;
+                let copy = ascii.min(room);
+                for (d, &c) in buf[out..out + copy].iter_mut().zip(&units[i..i + copy]) {
+                    *d = c as u8;
+                }
+                i += copy;
+                out += copy;
+                if copy < ascii {
+                    overflow = true;
+                    if !strict {
+                        return Err(IntoError::InsufficientBuffer);
+                    }
+                    i += ascii - copy;
+                }
+                if i >= len_units {
+                    break;
+                }
+            }
             let c = units[i];
             if c < 0x80 {
                 if !overflow {
-                    if out < buf.len() {
+                    if out < buf_len {
                         buf[out] = c as u8;
                         out += 1;
                     } else {
@@ -723,7 +862,7 @@ pub fn utf16_to_utf8_into(units: &[u16], strict: bool, dst: Option<&mut [u8]>) -
             }
             if c < 0x800 {
                 if !overflow {
-                    if out + 2 <= buf.len() {
+                    if out + 2 <= buf_len {
                         buf[out] = 0xC0 | (c >> 6) as u8;
                         buf[out + 1] = 0x80 | (c & 0x3F) as u8;
                         out += 2;
@@ -742,7 +881,7 @@ pub fn utf16_to_utf8_into(units: &[u16], strict: bool, dst: Option<&mut [u8]>) -
                 && (0xDC00..0xE000).contains(&n)
             {
                 if !overflow {
-                    if out + 4 <= buf.len() {
+                    if out + 4 <= buf_len {
                         let cp = 0x1_0000 + ((u32::from(c) - 0xD800) << 10) + (u32::from(n) - 0xDC00);
                         buf[out] = 0xF0 | (cp >> 18) as u8;
                         buf[out + 1] = 0x80 | ((cp >> 12) & 0x3F) as u8;
@@ -763,7 +902,7 @@ pub fn utf16_to_utf8_into(units: &[u16], strict: bool, dst: Option<&mut [u8]>) -
                 if strict {
                     return Err(IntoError::InvalidChars);
                 }
-                if out + 3 > buf.len() {
+                if out + 3 > buf_len {
                     return Err(IntoError::InsufficientBuffer);
                 }
                 buf[out] = 0xEF;
@@ -774,7 +913,7 @@ pub fn utf16_to_utf8_into(units: &[u16], strict: bool, dst: Option<&mut [u8]>) -
                 continue;
             }
             if !overflow {
-                if out + 3 <= buf.len() {
+                if out + 3 <= buf_len {
                     buf[out] = 0xE0 | (c >> 12) as u8;
                     buf[out + 1] = 0x80 | ((c >> 6) & 0x3F) as u8;
                     buf[out + 2] = 0x80 | (c & 0x3F) as u8;
@@ -790,7 +929,24 @@ pub fn utf16_to_utf8_into(units: &[u16], strict: bool, dst: Option<&mut [u8]>) -
         }
         if overflow { Err(IntoError::InsufficientBuffer) } else { Ok(out) }
     } else {
-        while i < units.len() {
+        while i < len_units {
+            while i + 8 <= len_units {
+                // SAFETY: `i + 8 <= len_units`, reading 8 `u16`s = 16 bytes.
+                let (w0, w1) = unsafe {
+                    (
+                        (units.as_ptr().add(i) as *const u64).read_unaligned(),
+                        (units.as_ptr().add(i + 4) as *const u64).read_unaligned(),
+                    )
+                };
+                if ((w0 | w1) & ASCII_U16_MASK) != 0 {
+                    break;
+                }
+                i += 8;
+                out += 8;
+            }
+            if i >= len_units {
+                break;
+            }
             let c = units[i];
             if c < 0x80 {
                 out += 1;
@@ -820,17 +976,9 @@ pub fn utf16_to_utf8_into(units: &[u16], strict: bool, dst: Option<&mut [u8]>) -
 /// UTF-16 to UTF-8: a lone surrogate is U+FFFD, or `Err(())` when `strict`.
 #[allow(clippy::result_unit_err)]
 pub fn utf16_to_utf8(units: &[u16], strict: bool) -> Result<Vec<u8>, ()> {
-    let mut out = Vec::with_capacity(units.len());
-    for (c, _) in chars(units) {
-        let cp = match c {
-            Some(c) => c,
-            None if strict => return Err(()),
-            None => 0xFFFD,
-        };
-        let mut buf = [0u8; 4];
-        let s = char::from_u32(cp).unwrap_or('\u{FFFD}').encode_utf8(&mut buf);
-        out.extend_from_slice(s.as_bytes());
-    }
+    let needed = utf16_to_utf8_into(units, strict, None).map_err(|_| ())?;
+    let mut out = alloc::vec![0u8; needed];
+    utf16_to_utf8_into(units, strict, Some(&mut out)).map_err(|_| ())?;
     Ok(out)
 }
 

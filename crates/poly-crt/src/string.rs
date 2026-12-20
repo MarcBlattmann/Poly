@@ -16,29 +16,21 @@ use crate::unit::{self, Unit};
 
 /// `strcmp`, `wcscmp` (and `strcoll` in the "C" locale): the sign of the
 /// first differing unit, compared unsigned.
+#[inline]
 pub fn compare<C: Unit>(a: &[C], b: &[C]) -> i32 {
-    for (x, y) in a.iter().zip(b) {
-        if x != y {
-            return if x.to_u32() < y.to_u32() { -1 } else { 1 };
-        }
-    }
-    (a.len() as i64 - b.len() as i64).signum() as i32
+    C::compare_slices(a, b)
 }
 
 /// The "C" locale's lower case of a unit.
+#[inline]
 pub fn fold<C: Unit>(c: C) -> u32 {
     if C::WIDE { u32::from(ctype::to_lower_wide(c.to_u32() as u16)) } else { ctype::to_lower(c.to_u32() as i32) as u32 }
 }
 
 /// `_stricmp`, `_wcsicmp`: [`compare`] after [`fold`].
+#[inline]
 pub fn icompare<C: Unit>(a: &[C], b: &[C]) -> i32 {
-    for (x, y) in a.iter().zip(b) {
-        let (x, y) = (fold(*x), fold(*y));
-        if x != y {
-            return if x < y { -1 } else { 1 };
-        }
-    }
-    (a.len() as i64 - b.len() as i64).signum() as i32
+    C::icompare_slices(a, b)
 }
 
 /// At most `n` units of a NUL-terminated string (`strncmp`'s view).
@@ -52,16 +44,15 @@ pub unsafe fn prefix<'a, C: Unit>(s: *const C, n: usize) -> &'a [C] {
 
 /// `strstr` / `wcsstr`: the index of the first occurrence (an empty needle
 /// is found at 0).
+#[inline]
 pub fn find<C: Unit>(hay: &[C], needle: &[C]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    hay.windows(needle.len()).position(|w| w == needle)
+    C::find_subslice(hay, needle)
 }
 
 /// `strspn` (`accept` true) and `strcspn` (false).
+#[inline]
 pub fn span<C: Unit>(s: &[C], set: &[C], accept: bool) -> usize {
-    s.iter().position(|c| set.contains(c) != accept).unwrap_or(s.len())
+    C::span_slice(s, set, accept)
 }
 
 /// `strtok` / `strtok_s` / `wcstok_s`: one step. `s` is the string to scan
