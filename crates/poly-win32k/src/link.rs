@@ -452,6 +452,9 @@ pub enum FromCompositor {
     ClipData { seq: u32, format: ClipFormat, offset: u32, total: u32, data: Vec<u8> },
     /// All formats for Wayland/desktop selection generation `seq` have been sent.
     ClipCommit { seq: u32 },
+    /// Files dropped onto `surface` at surface-relative Windows pixels `(x, y)`
+    /// (`WM_DROPFILES` / `CF_HDROP`).
+    DropFiles { surface: SurfaceId, x: i32, y: i32, files: Vec<String> },
 }
 
 /// Why bytes are not a record.
@@ -529,6 +532,14 @@ impl Body<'_> {
             _ => Err(Error::BadValue),
         }
     }
+    fn strings_u16(&mut self) -> Result<Vec<String>, Error> {
+        let count = usize::from(self.u16()?);
+        let mut out = Vec::with_capacity(count.min(64));
+        for _ in 0..count {
+            out.push(self.string()?);
+        }
+        Ok(out)
+    }
 }
 
 /// Builds one record: the header is patched when it is finished.
@@ -570,6 +581,24 @@ impl<'a> Out<'a> {
     fn bytes_u16(self, b: &[u8]) -> Self {
         let b = &b[..b.len().min(CLIPBOARD_CHUNK)];
         self.u16(b.len() as u16).bytes(b)
+    }
+    fn strings_u16(self, list: &[String]) -> Self {
+        // Reserve 2 bytes for count; include as many paths as fit within MAX_RECORD.
+        let count_at = self.out.len();
+        self.out.extend_from_slice(&[0, 0]);
+        let mut written = 0u16;
+        for s in list {
+            let s = cut(s, MAX_TEXT);
+            let need = 2 + s.len();
+            if self.out.len() - self.start + need > MAX_RECORD || written == u16::MAX {
+                break;
+            }
+            self.out.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            self.out.extend_from_slice(s.as_bytes());
+            written += 1;
+        }
+        self.out[count_at..count_at + 2].copy_from_slice(&written.to_le_bytes());
+        self
     }
     fn bytes(self, b: &[u8]) -> Self {
         self.out.extend_from_slice(b);
@@ -639,6 +668,7 @@ mod kind {
     pub const CLIP_CLEAR_FROM: u16 = 0x800F;
     pub const CLIP_DATA_FROM: u16 = 0x8010;
     pub const CLIP_COMMIT_FROM: u16 = 0x8011;
+    pub const DROP_FILES: u16 = 0x8012;
 }
 
 fn clip_format_of(f: ClipFormat) -> u8 {
@@ -911,6 +941,9 @@ impl Record for FromCompositor {
                 .bytes_u16(data)
                 .done(),
             ClipCommit { seq } => Out::new(out, kind::CLIP_COMMIT_FROM).u32(*seq).done(),
+            DropFiles { surface, x, y, files } => {
+                Out::new(out, kind::DROP_FILES).u32(*surface).i32(*x).i32(*y).strings_u16(files).done()
+            }
         }
     }
 
@@ -957,6 +990,7 @@ impl Record for FromCompositor {
                 data: b.bytes_u16()?,
             },
             kind::CLIP_COMMIT_FROM => ClipCommit { seq: b.u32()? },
+            kind::DROP_FILES => DropFiles { surface: b.u32()?, x: b.i32()?, y: b.i32()?, files: b.strings_u16()? },
             other => return Err(Error::UnknownKind(other)),
         })
     }
@@ -1107,6 +1141,12 @@ mod tests {
             ClipData { seq: 22, format: ClipFormat::Utf8Text, offset: 0, total: 3, data: b"abc".to_vec() },
             ClipData { seq: 22, format: ClipFormat::Dib, offset: 0, total: 2, data: vec![9, 8] },
             ClipCommit { seq: 22 },
+            DropFiles {
+                surface: 1,
+                x: 40,
+                y: 80,
+                files: alloc::vec![String::from(r"C:\Users\poly\Desktop\notes.txt"), String::from(r"Z:\tmp\photo.png"),],
+            },
         ]
     }
 

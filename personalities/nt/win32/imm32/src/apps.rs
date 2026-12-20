@@ -8,18 +8,12 @@ poly_win32_rt::fail_exports!(
     "imm32",
     win32,
     [
-        ImmDisableIME,
         ImmEscapeW,
         ImmGetCompositionFontW,
-        ImmGetCompositionStringA,
-        ImmGetConversionStatus,
         ImmGetDescriptionW,
         ImmGetProperty,
-        ImmGetVirtualKey,
         ImmSetCompositionFontA,
         ImmSetCompositionFontW,
         ImmSetCompositionStringW,
-        ImmSetConversionStatus,
-        ImmSetOpenStatus,
     ]
 );

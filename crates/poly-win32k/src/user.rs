@@ -363,6 +363,11 @@ pub trait Env {
     fn input_idle(&self, blocking: bool) {
         self.call(Request::InputIdle { blocking });
     }
+    /// Allocate a movable global-memory handle (`HDROP`) initialized with `bytes` (`DROPFILES` /
+    /// `CF_HDROP`). The receiving window owns the handle and frees it with `DragFinish`.
+    fn make_hdrop(&self, _bytes: &[u8]) -> u64 {
+        0
+    }
 }
 
 /// `MAKELPARAM(lo, hi)`.
@@ -491,6 +496,20 @@ pub fn run_incoming<E: Env + ?Sized>(env: &E, inc: &Incoming) {
     if inc.wndproc == 0 && inc.msg == crate::wm::dpi::DPI_CHANGED {
         dpi_changed(env, u64::from(inc.hwnd), inc.w as u32, (inc.w >> 32) as u32, inc.l);
         env.call(Request::SendDone { id: inc.id, result: 0 });
+        return;
+    }
+    if inc.wndproc == 0 && inc.msg == crate::wm::DESKTOP_DROPFILES {
+        let mut r = 0;
+        if let Some(bytes) = inc.data.as_deref()
+            && let Some(i) = info(env, u64::from(inc.hwnd))
+        {
+            let hdrop = env.make_hdrop(bytes);
+            if hdrop != 0 {
+                env.sent_hook(inc.hwnd, crate::wm::WM_DROPFILES, hdrop, 0, false);
+                r = env.call_proc(i.wndproc, inc.hwnd, crate::wm::WM_DROPFILES, hdrop, 0);
+            }
+        }
+        env.call(Request::SendDone { id: inc.id, result: r });
         return;
     }
     // WM_COPYDATA from another thread: its own COPYDATASTRUCT of the copied bytes, valid while

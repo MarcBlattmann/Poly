@@ -73,6 +73,41 @@ const POINTER_MESSAGES: &[u32] = &[
     0x0083, // WM_NCCALCSIZE
 ];
 
+/// `WM_DROPFILES` (`shellapi.h`).
+pub const WM_DROPFILES: u32 = 0x0233;
+/// The `msg` of an [`Incoming`] that delivers a desktop-link file drop
+/// ([`Wm::link_drop_files`]): `data` holds the encoded `DROPFILES` (`CF_HDROP`)
+/// bytes; `user32` allocates an `HGLOBAL` from them and invokes the window's
+/// procedure with `WM_DROPFILES`, `wParam = hdrop`, `lParam = 0`.
+/// Distinct from `DESKTOP_SET_POS` (`0x5059_0001`), `dpi::DPI_CHANGED` (`0x5059_0002`),
+/// and `dpi::DPI_MOVE` (`0x5059_0003`).
+pub const DESKTOP_DROPFILES: u32 = 0x5059_0004;
+/// Size of the `DROPFILES` header (`shlobj_core.h`): `pFiles` (u32), `pt` (2 * i32),
+/// `fNC` (u32), `fWide` (u32).
+pub const DROPFILES_HEADER_SIZE: usize = 20;
+
+/// Encode a Unicode `DROPFILES` (`CF_HDROP`) block: 20-byte header with client/non-client
+/// drop point `(x, y)`, `fWide = 1`, followed by UTF-16LE NUL-terminated paths and an extra
+/// trailing UTF-16LE NUL terminator.
+pub fn encode_dropfiles(x: i32, y: i32, non_client: bool, files: &[alloc::string::String]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(DROPFILES_HEADER_SIZE + 2);
+    out.extend_from_slice(&(DROPFILES_HEADER_SIZE as u32).to_le_bytes());
+    out.extend_from_slice(&x.to_le_bytes());
+    out.extend_from_slice(&y.to_le_bytes());
+    out.extend_from_slice(&(u32::from(non_client)).to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    for f in files {
+        for u in f.encode_utf16() {
+            if u != 0 {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&0u16.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
 /// The `msg` of an [`Incoming`] with no window procedure (`wndproc` 0) that
 /// the compositor's resize of a window hands its thread
 /// ([`Wm::configure_from_desktop`]): `user32` calls `SetWindowPos` for the
@@ -211,6 +246,8 @@ struct Window {
     frame_pin: u32,
     /// What `WM_DPICHANGED` suggested last (`dpiscale::suggest`).
     suggest: Option<crate::dpiscale::SuggestBase>,
+    /// Whether `DragAcceptFiles(hwnd, TRUE)` was called on this window.
+    accept_files: bool,
 }
 
 #[derive(Debug, Default)]
@@ -1853,6 +1890,46 @@ impl Wm {
         fx.wake.push(to);
     }
 
+    /// Record whether `hwnd` accepts dropped files (`DragAcceptFiles`).
+    pub fn set_accept_files(&mut self, hwnd: u32, accept: bool) -> bool {
+        let Some(w) = self.get_mut(u64::from(hwnd)) else { return false };
+        w.accept_files = accept;
+        true
+    }
+
+    /// Whether `hwnd` accepts `WM_DROPFILES` drops (either via `DragAcceptFiles` or `WS_EX_ACCEPTFILES`).
+    pub fn accepts_files(&self, hwnd: u32) -> bool {
+        self.get(u64::from(hwnd)).is_some_and(|w| w.accept_files || (w.ex_style & WS_EX_ACCEPTFILES != 0))
+    }
+
+    /// Deliver a desktop-link file drop onto `hwnd` at client coordinates `(x, y)`.
+    /// Windows that neither called `DragAcceptFiles(hwnd, TRUE)` nor have `WS_EX_ACCEPTFILES`
+    /// ignore the drop cleanly and return `false`.
+    pub fn link_drop_files(
+        &mut self,
+        hwnd: u32,
+        x: i32,
+        y: i32,
+        files: &[alloc::string::String],
+        fx: &mut Effects,
+    ) -> bool {
+        let Some(w) = self.get(u64::from(hwnd)) else { return false };
+        if !(w.accept_files || (w.ex_style & WS_EX_ACCEPTFILES != 0)) || w.thread.0 == SYSTEM_DESKTOP_PID {
+            return false;
+        }
+        let to = w.thread;
+        let data = encode_dropfiles(x, y, false, files);
+        let id = self.next_send;
+        self.next_send += 1;
+        let incoming = Incoming { id, hwnd, msg: DESKTOP_DROPFILES, w: 0, l: 0, wndproc: 0, data: Some(data) };
+        self.sends.insert(id, Send { from: DESKTOP_SENDER, to, incoming, result: None, collected: false });
+        let q = self.queue(to);
+        q.sent.push_back(id);
+        q.changed |= QS_SENDMESSAGE;
+        fx.wake.push(to);
+        true
+    }
+
     /// The desktop's keyboard layout (its settings' name, ADR 0209): keys
     /// become virtual keys, and `user32` characters, by it.
     pub fn set_layout(&mut self, layout: crate::kbd::Layout) {
@@ -2398,6 +2475,13 @@ impl Wm {
                 Some(w) => Reply::Value { value: u64::from(core::mem::replace(&mut w.ime, code)) },
                 None => err(ERROR_INVALID_WINDOW_HANDLE),
             },
+            Request::AcceptFiles { hwnd, accept } => {
+                if self.set_accept_files(hwnd, accept) {
+                    Reply::Ok {}
+                } else {
+                    err(ERROR_INVALID_WINDOW_HANDLE)
+                }
+            }
             Request::CursorShape { .. }
             | Request::ScreenPixel { .. }
             | Request::LayeredContent { .. }
@@ -2672,6 +2756,7 @@ impl Window {
             own: None,
             frame_pin: 0,
             suggest: None,
+            accept_files: false,
         }
     }
 }
@@ -3295,5 +3380,143 @@ mod pointer_tests {
         let b = popup(&mut wm, A, Rect::new(150, 120, 300, 250));
         show(&mut wm, A, b, true);
         assert_eq!(drain(&mut wm, A), []);
+    }
+
+    #[test]
+    fn drop_files_delivers_cf_hdrop_only_to_accepting_windows() {
+        let mut wm = Wm::new();
+        reg(&mut wm, "C");
+        let files = alloc::vec![
+            alloc::string::String::from(r"C:\Users\poly\Desktop\readme.txt"),
+            alloc::string::String::from(r"Z:\tmp\café.png"),
+        ];
+
+        // Plain window ignores drops cleanly.
+        let plain = create(&mut wm, A, "C", WS_POPUP, 0, 0);
+        let mut fx = Effects::default();
+        assert!(!wm.accepts_files(plain));
+        assert!(!wm.link_drop_files(plain, 10, 20, &files, &mut fx));
+        assert!(fx.wake.is_empty());
+        assert!(matches!(
+            wm.handle(A, Request::Peek { filter: 0, min: 0, max: 0, flags: PM_REMOVE }, &mut fx),
+            Reply::Empty { .. }
+        ));
+
+        // DragAcceptFiles(hwnd, TRUE) enables delivery of DESKTOP_DROPFILES with exact UTF-16
+        // double-NUL file list and client coordinates.
+        assert_eq!(wm.handle(A, Request::AcceptFiles { hwnd: plain, accept: true }, &mut fx), Reply::Ok {});
+        assert!(wm.accepts_files(plain));
+        assert!(wm.link_drop_files(plain, 42, 84, &files, &mut fx));
+        assert_eq!(fx.wake, [(A.pid, A.tid)]);
+        let Reply::Incoming { incoming } = wm.handle(A, Request::Peek { filter: 0, min: 0, max: 0, flags: 0 }, &mut fx)
+        else {
+            panic!("expected DESKTOP_DROPFILES incoming");
+        };
+        assert_eq!((incoming.hwnd, incoming.msg, incoming.wndproc), (plain, DESKTOP_DROPFILES, 0));
+        let bytes = incoming.data.as_deref().expect("DROPFILES payload");
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), DROPFILES_HEADER_SIZE as u32);
+        assert_eq!(i32::from_le_bytes(bytes[4..8].try_into().unwrap()), 42);
+        assert_eq!(i32::from_le_bytes(bytes[8..12].try_into().unwrap()), 84);
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 0, "fNC = FALSE (client coords)");
+        assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 1, "fWide = TRUE (UTF-16LE)");
+        let units: Vec<u16> =
+            bytes[DROPFILES_HEADER_SIZE..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let mut expected = Vec::new();
+        for f in &files {
+            expected.extend(f.encode_utf16());
+            expected.push(0);
+        }
+        expected.push(0);
+        assert_eq!(units, expected);
+
+        // Revoking DragAcceptFiles stops future drops.
+        assert_eq!(wm.handle(A, Request::AcceptFiles { hwnd: plain, accept: false }, &mut fx), Reply::Ok {});
+        assert!(!wm.accepts_files(plain));
+        assert!(!wm.link_drop_files(plain, 1, 2, &files, &mut fx));
+
+        // Window created with WS_EX_ACCEPTFILES accepts drops without AcceptFiles request.
+        let Reply::Created { created } = wm.handle(
+            A,
+            Request::CreateWindow {
+                spec: CreateSpec {
+                    ex_style: WS_EX_ACCEPTFILES,
+                    class: ClassRef::Name { name: "C".encode_utf16().collect() },
+                    style: WS_POPUP,
+                    x: 0,
+                    y: 0,
+                    cx: 200,
+                    cy: 150,
+                    parent: 0,
+                    menu: 0,
+                    instance: 0,
+                    ansi: false,
+                },
+            },
+            &mut fx,
+        ) else {
+            panic!("CreateWindow failed");
+        };
+        assert!(wm.accepts_files(created.hwnd));
+        assert!(wm.link_drop_files(created.hwnd, -5, 17, &files, &mut fx));
+
+        // Dispatching DESKTOP_DROPFILES via user::run_incoming delivers WM_DROPFILES(hdrop, 0).
+        struct DropEnv {
+            hdrop: core::cell::Cell<Option<Vec<u8>>>,
+            got: core::cell::Cell<Option<(u32, u32, u64, u64)>>,
+            done: core::cell::Cell<Option<u64>>,
+        }
+        impl crate::user::Env for DropEnv {
+            fn call(&self, req: Request) -> Reply {
+                match req {
+                    Request::Window { hwnd } => {
+                        Reply::Window { info: WinInfo { hwnd: hwnd as u32, wndproc: 0xDEAD, ..WinInfo::default() } }
+                    }
+                    Request::SendDone { result, .. } => {
+                        self.done.set(Some(result));
+                        Reply::Ok {}
+                    }
+                    _ => Reply::Ok {},
+                }
+            }
+            fn call_proc(&self, proc_: u64, hwnd: u32, msg: u32, w: u64, l: u64) -> u64 {
+                assert_eq!(proc_, 0xDEAD);
+                self.got.set(Some((hwnd, msg, w, l)));
+                1
+            }
+            fn tid(&self) -> u32 {
+                1
+            }
+            fn set_last_error(&self, _: u32) {}
+            fn tick(&self) -> u32 {
+                0
+            }
+            fn wait_queue(&self, _: Option<u64>) {}
+            fn wait_handles(&self, _: &[u64], _: bool, _: Option<u64>, _: bool, _: bool) -> u32 {
+                0
+            }
+            fn fill_rect(&self, _: u64, _: crate::user::CRect, _: u64) {}
+            fn delete_dc(&self, _: u64) {}
+            fn paint_dc(&self, _: u32, _: Option<&[Rect]>) -> u64 {
+                0
+            }
+            fn release_dc(&self, _: u32, _: u64) {}
+            fn make_region(&self, _: &[Rect]) -> u64 {
+                0
+            }
+            fn delete_object(&self, _: u64) {}
+            fn make_hdrop(&self, bytes: &[u8]) -> u64 {
+                self.hdrop.set(Some(bytes.to_vec()));
+                0xBEEF
+            }
+        }
+        let drop_env = DropEnv {
+            hdrop: core::cell::Cell::new(None),
+            got: core::cell::Cell::new(None),
+            done: core::cell::Cell::new(None),
+        };
+        crate::user::run_incoming(&drop_env, &incoming);
+        assert_eq!(drop_env.got.get(), Some((plain, WM_DROPFILES, 0xBEEF, 0)));
+        assert_eq!(drop_env.done.get(), Some(1));
+        assert_eq!(drop_env.hdrop.take().as_deref(), Some(bytes));
     }
 }

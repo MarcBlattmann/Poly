@@ -6,14 +6,6 @@
 
 poly_win32_rt::fail_exports!("powrprof", value(0), [IsPwrHibernateAllowed, IsPwrSuspendAllowed, SetSuspendState,]);
 
-poly_win32_rt::fail_exports!(
-    "powrprof",
-    value(120),
-    [PowerRegisterForEffectivePowerModeNotifications, PowerRegisterSuspendResumeNotification,]
-);
+poly_win32_rt::fail_exports!("powrprof", value(120), [PowerRegisterForEffectivePowerModeNotifications,]);
 
-poly_win32_rt::fail_exports!(
-    "powrprof",
-    win32,
-    [PowerUnregisterFromEffectivePowerModeNotifications, PowerUnregisterSuspendResumeNotification,]
-);
+poly_win32_rt::fail_exports!("powrprof", win32, [PowerUnregisterFromEffectivePowerModeNotifications,]);
