@@ -49,6 +49,49 @@ pub struct Allocator {
 // SAFETY: the static allocators are never written.
 unsafe impl Sync for Allocator {}
 
+unsafe extern "C" fn sys_allocate(size: CFIndex, _hint: u64, _info: *mut c_void) -> *mut c_void {
+    if size <= 0 {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: plain C malloc call.
+    unsafe { crate::sys::malloc(size as usize) }
+}
+
+unsafe extern "C" fn sys_reallocate(ptr: *mut c_void, newsize: CFIndex, _hint: u64, _info: *mut c_void) -> *mut c_void {
+    if newsize <= 0 {
+        if !ptr.is_null() {
+            // SAFETY: `ptr` came from malloc.
+            unsafe { crate::sys::free(ptr) };
+        }
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `ptr` is null or came from malloc.
+    unsafe { crate::sys::realloc(ptr, newsize as usize) }
+}
+
+unsafe extern "C" fn sys_deallocate(ptr: *mut c_void, _info: *mut c_void) {
+    if !ptr.is_null() {
+        // SAFETY: `ptr` came from malloc.
+        unsafe { crate::sys::free(ptr) };
+    }
+}
+
+unsafe extern "C" fn sys_preferred_size(size: CFIndex, _hint: u64, _info: *mut c_void) -> CFIndex {
+    size
+}
+
+const SYS_CONTEXT: Context = Context {
+    version: 0,
+    info: core::ptr::null_mut(),
+    retain: None,
+    release: None,
+    copy_description: None,
+    allocate: Some(sys_allocate),
+    reallocate: Some(sys_reallocate),
+    deallocate: Some(sys_deallocate),
+    preferred_size: Some(sys_preferred_size),
+};
+
 const NO_CONTEXT: Context = Context {
     version: 0,
     info: core::ptr::null_mut(),
@@ -61,15 +104,15 @@ const NO_CONTEXT: Context = Context {
     preferred_size: None,
 };
 
-const fn standard(kind: Kind) -> Allocator {
-    Allocator { h: Header::immortal(&base::ALLOCATOR_CLASS, id::ALLOCATOR), kind, ctx: NO_CONTEXT }
+const fn standard(kind: Kind, ctx: Context) -> Allocator {
+    Allocator { h: Header::immortal(&base::ALLOCATOR_CLASS, id::ALLOCATOR), kind, ctx }
 }
 
-static SYSTEM_DEFAULT: Allocator = standard(Kind::Malloc);
-static MALLOC: Allocator = standard(Kind::Malloc);
-static MALLOC_ZONE: Allocator = standard(Kind::Malloc);
-static NULL: Allocator = standard(Kind::Null);
-static USE_CONTEXT: Allocator = standard(Kind::UseContext);
+static SYSTEM_DEFAULT: Allocator = standard(Kind::Malloc, SYS_CONTEXT);
+static MALLOC: Allocator = standard(Kind::Malloc, SYS_CONTEXT);
+static MALLOC_ZONE: Allocator = standard(Kind::Malloc, SYS_CONTEXT);
+static NULL: Allocator = standard(Kind::Null, NO_CONTEXT);
+static USE_CONTEXT: Allocator = standard(Kind::UseContext, NO_CONTEXT);
 
 #[unsafe(no_mangle)]
 pub static kCFAllocatorDefault: Shared<c_void> = Shared(core::ptr::null());

@@ -378,6 +378,18 @@ pub enum Entry {
     Thread { pc: u64, sp: u64 },
 }
 
+/// Result of dynamically loading a library (and its transitive dependencies)
+/// into an already-linked [`Program`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DlopenResult {
+    /// Index of the requested image in `Program::images`.
+    pub root: usize,
+    /// Range of newly added images in `Program::images` (empty if already loaded).
+    pub new_images: Range<usize>,
+    /// Initializer addresses for the newly loaded images, in dependency order.
+    pub initializers: Vec<u64>,
+}
+
 /// A linked program: every image placed, every dependency found.
 #[derive(Clone, Debug)]
 pub struct Program<F = Vec<u8>> {
@@ -391,6 +403,8 @@ pub struct Program<F = Vec<u8>> {
     /// The order to run initializers in: every image after the images it
     /// depends on, the program last.
     pub init_order: Vec<usize>,
+    /// Next page-aligned address available for dynamically loaded libraries.
+    pub next_lib: u64,
 }
 
 /// A symbol found in an image.
@@ -487,7 +501,7 @@ pub fn link<FS: FileSystem + ?Sized>(fs: &mut FS, path: &str, opts: &Options) ->
         (entry, m.dylinker().is_some())
     };
     let init_order = init_order(&images);
-    let mut program = Program { images, entry, dynamic, init_order };
+    let mut program = Program { images, entry, dynamic, init_order, next_lib };
     for i in 0..program.images.len() {
         program.images[i].tlv = tlv_of(&program.images[i])?;
     }
@@ -715,11 +729,25 @@ fn find_library<FS: FileSystem + ?Sized>(
     opts: &Options,
     next: &mut u64,
 ) -> Result<Option<usize>> {
+    find_library_inner(fs, images, index, from, name, opts, next, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_library_inner<FS: FileSystem + ?Sized>(
+    fs: &mut FS,
+    images: &mut Vec<Image<FS::File>>,
+    index: &mut ImageIndex,
+    from: usize,
+    name: &str,
+    opts: &Options,
+    next: &mut u64,
+    allow_bundle: bool,
+) -> Result<Option<usize>> {
     if let Some(&i) = index.by_install.get(name) {
         return Ok(Some(i));
     }
     let executable = images[0].path.clone();
-    let candidates = {
+    let mut candidates = {
         let mut chain_ix = Vec::new();
         let mut at = Some(from);
         while let Some(i) = at {
@@ -733,6 +761,12 @@ fn find_library<FS: FileSystem + ?Sized>(
             chain_ix.iter().map(|&i| Loader { path: &images[i].path, rpaths: &images[i].rpaths }).collect();
         path::candidates(name, &executable, &chain)
     };
+    if allow_bundle && !name.starts_with('/') && !name.starts_with('@') {
+        let usr_lib = alloc::format!("/usr/lib/{name}");
+        if !candidates.contains(&usr_lib) {
+            candidates.push(usr_lib);
+        }
+    }
     for cand in candidates {
         if let Some(&i) = index.by_path.get(&cand) {
             return Ok(Some(i));
@@ -759,7 +793,9 @@ fn find_library<FS: FileSystem + ?Sized>(
         }
         {
             let m = image.macho()?;
-            if m.header().file_type() != FileType::Dylib {
+            let ft = m.header().file_type();
+            let ok = ft == FileType::Dylib || (allow_bundle && ft == FileType::Bundle);
+            if !ok {
                 return Err(Error::WrongFileType { path: resolved });
             }
         }
@@ -794,11 +830,23 @@ fn check_overlaps<F>(images: &[Image<F>]) -> Result<()> {
 
 /// Dependencies before dependents (upward ones aside), the program last.
 fn init_order<F>(images: &[Image<F>]) -> Vec<usize> {
-    let mut order = Vec::with_capacity(images.len());
+    init_order_range(images, 0)
+}
+
+/// Dependencies before dependents for images `start..images.len()`, starting
+/// from `start` (marking images `< start` as already initialized).
+fn init_order_range<F>(images: &[Image<F>], start: usize) -> Vec<usize> {
+    if start >= images.len() {
+        return Vec::new();
+    }
+    let mut order = Vec::with_capacity(images.len() - start);
     let mut seen = alloc::vec![false; images.len()];
+    for s in seen.iter_mut().take(start) {
+        *s = true;
+    }
     // Iterative post-order walk: (image, next dependency to visit).
-    let mut stack: Vec<(usize, usize)> = alloc::vec![(0, 0)];
-    seen[0] = true;
+    let mut stack: Vec<(usize, usize)> = alloc::vec![(start, 0)];
+    seen[start] = true;
     while let Some(&mut (i, ref mut k)) = stack.last_mut() {
         if let Some(dep) = images[i].deps.get(*k).copied() {
             let up = images[i].upward_deps.get(*k).copied().unwrap_or(false);
@@ -816,7 +864,7 @@ fn init_order<F>(images: &[Image<F>]) -> Vec<usize> {
         }
     }
     // Images reached only through upward links still get initialized.
-    for (i, s) in seen.iter().enumerate() {
+    for (i, s) in seen.iter().enumerate().skip(start) {
         if !s {
             order.insert(order.len().saturating_sub(1), i);
         }
@@ -1070,6 +1118,88 @@ impl<F: File> Program<F> {
         }
     }
 
+    /// Dynamically load `path` (a dylib or bundle) and any not-yet-loaded
+    /// transitive dependencies into this program.
+    ///
+    /// If the image is already loaded (by install name, path, or canonical
+    /// symlink target), returns its existing index with an empty `new_images`
+    /// range and no initializers. On error, rolls back all newly added images
+    /// and restores `next_lib`.
+    pub fn dlopen<FS: FileSystem<File = F> + ?Sized>(
+        &mut self,
+        fs: &mut FS,
+        path: &str,
+        opts: &Options,
+    ) -> Result<DlopenResult> {
+        let start = self.images.len();
+        let old_next = self.next_lib;
+        let res = self.dlopen_inner(fs, path, opts, start);
+        if res.is_err() {
+            self.images.truncate(start);
+            self.next_lib = old_next;
+        }
+        res
+    }
+
+    fn dlopen_inner<FS: FileSystem<File = F> + ?Sized>(
+        &mut self,
+        fs: &mut FS,
+        path: &str,
+        opts: &Options,
+        start: usize,
+    ) -> Result<DlopenResult> {
+        let mut index = ImageIndex::default();
+        for (idx, im) in self.images.iter().enumerate() {
+            index.record(idx, &im.path, im);
+        }
+        let root = find_library_inner(fs, &mut self.images, &mut index, 0, path, opts, &mut self.next_lib, true)?
+            .ok_or_else(|| Error::LibraryNotFound { name: path.to_string(), from: "dlopen".into() })?;
+        if root < start {
+            return Ok(DlopenResult { root, new_images: start..start, initializers: Vec::new() });
+        }
+
+        let mut i = start;
+        while i < self.images.len() {
+            let names: Vec<(String, DylibKind)> = {
+                let m = self.images[i].macho()?;
+                m.dylibs().map(|d| (d.name.to_string(), d.kind)).collect()
+            };
+            let mut deps = Vec::with_capacity(names.len());
+            let mut reexports = Vec::new();
+            for (name, kind) in names {
+                let found = find_library(fs, &mut self.images, &mut index, i, &name, opts, &mut self.next_lib)?;
+                match found {
+                    Some(t) => {
+                        if kind == DylibKind::Reexport {
+                            reexports.push(t);
+                        }
+                    }
+                    None if kind == DylibKind::Weak => {}
+                    None => {
+                        return Err(Error::LibraryNotFound { name, from: self.images[i].path.clone() });
+                    }
+                }
+                deps.push(found);
+            }
+            self.images[i].deps = deps;
+            self.images[i].reexports = reexports;
+            i += 1;
+        }
+        check_overlaps(&self.images)?;
+
+        let end = self.images.len();
+        for idx in start..end {
+            self.images[idx].tlv = tlv_of(&self.images[idx])?;
+        }
+        for idx in start..end {
+            self.images[idx].initializers = self.initializers_of(idx)?;
+        }
+        let order = init_order_range(&self.images, start);
+        let initializers = order.iter().flat_map(|&idx| self.images[idx].initializers.iter().copied()).collect();
+        self.init_order.extend_from_slice(&order);
+        Ok(DlopenResult { root, new_images: start..end, initializers })
+    }
+
     /// Apply every fixup across all images using batched byte writes
     /// `write_bytes(address, bytes)`.
     ///
@@ -1079,7 +1209,12 @@ impl<F: File> Program<F> {
     /// kernel memory lock acquisition per pointer across hundreds of thousands
     /// of fixups). Untouched pages are never read or written.
     pub fn apply_fixups(&self, write_bytes: &mut dyn FnMut(u64, &[u8])) -> Result<()> {
-        for i in 0..self.images.len() {
+        self.apply_fixups_range(0..self.images.len(), write_bytes)
+    }
+
+    /// Apply every fixup for images in `range`.
+    pub fn apply_fixups_range(&self, range: Range<usize>, write_bytes: &mut dyn FnMut(u64, &[u8])) -> Result<()> {
+        for i in range {
             self.apply_fixups_of(i, write_bytes)?;
         }
         Ok(())

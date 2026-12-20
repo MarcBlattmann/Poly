@@ -145,7 +145,7 @@ pub fn init(boot: &BootInfo, held: Option<Region>) {
         if arg.split(',').any(|s| s.split(':').nth(1) == Some("/")) {
             let v = self::vfs();
             if let Ok(ctx) = v.root_context() {
-                devices::install(v, &ctx);
+                devices::install_nodes(v, &ctx);
                 mounts::make_block_nodes(v, &ctx);
                 proc::mount_all(v, &ctx);
             }

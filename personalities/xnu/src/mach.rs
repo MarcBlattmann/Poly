@@ -15,8 +15,10 @@ pub fn trap(k: &mut dyn XnuKernel, number: u64, a: &[u64; 8]) -> Option<u64> {
     let n32 = |i: usize| a[i] as u32;
     let r = match number {
         MACH_VM_ALLOCATE => u64::from(vm_allocate(k, n32(0), a[1], a[2], n32(3))),
+        11 => u64::from(vm_purgable_control(k, n32(0), a[1], n32(2), a[3])),
         MACH_VM_DEALLOCATE => u64::from(vm_deallocate(k, n32(0), a[1], a[2])),
         MACH_VM_PROTECT => u64::from(vm_protect(k, n32(0), a[1], a[2], a[3] != 0, n32(4))),
+        15 => u64::from(vm_map_trap(k, n32(0), a[1], a[2], a[3], n32(4), n32(5))),
         MACH_PORT_ALLOCATE => u64::from(port_allocate(k, n32(0), n32(1), a[2])),
         MACH_PORT_DEALLOCATE => u64::from(on_task(k, n32(0), |m, t, _| m.ipc.port_deallocate(t, n32(1)))),
         MACH_PORT_MOD_REFS => u64::from(port_mod_refs(k, n32(0), n32(1), n32(2), a[3] as i32)),
@@ -136,6 +138,86 @@ fn vm_allocate(k: &mut dyn XnuKernel, task: u32, addr_ptr: u64, size: u64, flags
     if k.copy_out(addr_ptr, &addr.to_le_bytes()).is_err() {
         if addr != 0 {
             let ps = k.page_size();
+            k.unmap(addr, addr + mem::page_up(size, ps).unwrap_or(0));
+        }
+        return KERN_MEMORY_ERROR;
+    }
+    KERN_SUCCESS
+}
+
+fn vm_purgable_control(k: &mut dyn XnuKernel, task: u32, _addr: u64, _control: u32, state_ptr: u64) -> u32 {
+    if let Err(kr) = own_task(k, task) {
+        return kr;
+    }
+    if state_ptr != 0 {
+        let _ = k.copy_out(state_ptr, &0i32.to_le_bytes());
+    }
+    KERN_SUCCESS
+}
+
+/// `_kernelrpc_mach_vm_map_trap(task, addr_ptr, size, mask, flags, cur_prot)`.
+fn vm_map_trap(
+    k: &mut dyn XnuKernel,
+    task: u32,
+    addr_ptr: u64,
+    size: u64,
+    mask: u64,
+    flags: u32,
+    cur_prot: u32,
+) -> u32 {
+    if let Err(kr) = own_task(k, task) {
+        return kr;
+    }
+    let mut buf = [0u8; 8];
+    if k.copy_in(addr_ptr, &mut buf).is_err() {
+        return KERN_MEMORY_ERROR;
+    }
+    let hint = u64::from_le_bytes(buf);
+    let ps = k.page_size();
+    let addr = if size == 0 {
+        0
+    } else {
+        let Some(len) = mem::page_up(size, ps) else { return KERN_NO_SPACE };
+        let fixed = flags & VM_FLAGS_ANYWHERE == 0;
+        let mapped = if fixed {
+            if !hint.is_multiple_of(ps) {
+                return KERN_INVALID_ADDRESS;
+            }
+            match k.map_anon(len, Some(hint), flags & VM_FLAGS_OVERWRITE != 0) {
+                Ok(a) => a,
+                Err(Fault) => return KERN_NO_SPACE,
+            }
+        } else if mask > ps - 1 {
+            let align = mask.saturating_add(1).next_power_of_two().max(ps);
+            let Some(over) = len.checked_add(align) else { return KERN_NO_SPACE };
+            let raw = match k.map_anon(over, None, false) {
+                Ok(a) => a,
+                Err(Fault) => return KERN_NO_SPACE,
+            };
+            let aligned = (raw.wrapping_add(align - 1)) & !(align - 1);
+            if aligned > raw {
+                k.unmap(raw, aligned);
+            }
+            let end = aligned + len;
+            let raw_end = raw + over;
+            if raw_end > end {
+                k.unmap(end, raw_end);
+            }
+            aligned
+        } else {
+            match k.map_anon(len, None, false) {
+                Ok(a) => a,
+                Err(Fault) => return KERN_NO_SPACE,
+            }
+        };
+        let prot = cur_prot & VM_PROT_ALL;
+        if prot != (VM_PROT_READ | VM_PROT_WRITE) && !mem::wx_refused(k, prot) {
+            k.protect(mapped, mapped + len, prot);
+        }
+        mapped
+    };
+    if k.copy_out(addr_ptr, &addr.to_le_bytes()).is_err() {
+        if addr != 0 {
             k.unmap(addr, addr + mem::page_up(size, ps).unwrap_or(0));
         }
         return KERN_MEMORY_ERROR;

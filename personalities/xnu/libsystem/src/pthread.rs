@@ -20,10 +20,11 @@ const EAGAIN: i32 = 35;
 const ETIMEDOUT: i32 = 60;
 const ENAMETOOLONG: i32 = 63;
 
-/// `_PTHREAD_MUTEX_SIG_init` and the errorcheck and recursive forms.
+/// `_PTHREAD_MUTEX_SIG_init` and the errorcheck, recursive, and firstfit forms.
 const SIG_NORMAL: i64 = 0x32AA_ABA7;
 const SIG_ERRORCHECK: i64 = 0x32AA_ABA1;
 const SIG_RECURSIVE: i64 = 0x32AA_ABA2;
+const SIG_FIRSTFIT: i64 = 0x32AA_ABA3;
 /// `_PTHREAD_COND_SIG_init`.
 const SIG_COND: i64 = 0x3CB0_B1BB;
 /// `_PTHREAD_RWLOCK_SIG_init`.
@@ -537,7 +538,7 @@ unsafe extern "C" fn pthread_stack_frame_decode_np(frame_addr: usize, return_add
 /// destroyed (`EINVAL`).
 fn kind(sig: i64) -> Option<i32> {
     match sig {
-        SIG_NORMAL => Some(NORMAL),
+        SIG_NORMAL | SIG_FIRSTFIT => Some(NORMAL),
         SIG_ERRORCHECK => Some(ERRORCHECK),
         SIG_RECURSIVE => Some(RECURSIVE),
         _ => None,

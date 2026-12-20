@@ -25,6 +25,62 @@ pub type ZonePressureReliefFn = unsafe extern "C" fn(zone: *mut MallocZone, goal
 pub type ZoneClaimedAddressFn = unsafe extern "C" fn(zone: *mut MallocZone, ptr: *mut c_void) -> u32;
 pub type ZoneTryFreeDefaultFn = unsafe extern "C" fn(zone: *mut MallocZone, ptr: *mut c_void);
 
+pub type IntrospectEnumeratorFn = unsafe extern "C" fn(
+    task: u32,
+    context: *mut c_void,
+    type_mask: u32,
+    zone_address: usize,
+    reader: *const c_void,
+    recorder: *const c_void,
+) -> i32;
+pub type IntrospectGoodSizeFn = unsafe extern "C" fn(zone: *mut MallocZone, size: usize) -> usize;
+pub type IntrospectCheckFn = unsafe extern "C" fn(zone: *mut MallocZone) -> i32;
+pub type IntrospectPrintFn = unsafe extern "C" fn(zone: *mut MallocZone, verbose: i32);
+pub type IntrospectLogFn = unsafe extern "C" fn(zone: *mut MallocZone, address: *mut c_void);
+pub type IntrospectZoneVoidFn = unsafe extern "C" fn(zone: *mut MallocZone);
+pub type IntrospectStatisticsFn = unsafe extern "C" fn(zone: *mut MallocZone, stats: *mut MallocStatistics);
+pub type IntrospectZoneBoolFn = unsafe extern "C" fn(zone: *mut MallocZone) -> i32;
+pub type IntrospectDischargeFn = unsafe extern "C" fn(zone: *mut MallocZone, memory: *mut c_void);
+pub type IntrospectPrintTaskFn =
+    unsafe extern "C" fn(task: u32, level: u32, zone_address: usize, reader: *const c_void, printer: *const c_void);
+pub type IntrospectTaskStatisticsFn =
+    unsafe extern "C" fn(task: u32, zone_address: usize, reader: *const c_void, stats: *mut MallocStatistics);
+
+/// Darwin's `malloc_statistics_t` (`<malloc/malloc.h>`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MallocStatistics {
+    pub blocks_in_use: u32,
+    pub size_in_use: usize,
+    pub max_size_in_use: usize,
+    pub size_allocated: usize,
+}
+
+/// Darwin's `struct malloc_introspection_t` (`<malloc/malloc.h>`): 128 bytes on x86-64.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct MallocIntrospection {
+    pub enumerator: Option<IntrospectEnumeratorFn>,                   // 0
+    pub good_size: Option<IntrospectGoodSizeFn>,                      // 8
+    pub check: Option<IntrospectCheckFn>,                             // 16
+    pub print: Option<IntrospectPrintFn>,                             // 24
+    pub log: Option<IntrospectLogFn>,                                 // 32
+    pub force_lock: Option<IntrospectZoneVoidFn>,                     // 40
+    pub force_unlock: Option<IntrospectZoneVoidFn>,                   // 48
+    pub statistics: Option<IntrospectStatisticsFn>,                   // 56
+    pub zone_locked: Option<IntrospectZoneBoolFn>,                    // 64
+    pub enable_discharge_checking: Option<IntrospectZoneBoolFn>,      // 72
+    pub disable_discharge_checking: Option<IntrospectZoneVoidFn>,     // 80
+    pub discharge: Option<IntrospectDischargeFn>,                     // 88
+    pub enumerate_discharged_pointers: Option<IntrospectDischargeFn>, // 96
+    pub reinit_lock: Option<IntrospectZoneVoidFn>,                    // 104
+    pub print_task: Option<IntrospectPrintTaskFn>,                    // 112
+    pub task_statistics: Option<IntrospectTaskStatisticsFn>,          // 120
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<MallocIntrospection>() == 128);
+
 /// Darwin's `struct malloc_zone_t` (`<malloc/malloc.h>`): 200 bytes on x86-64.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -188,7 +244,9 @@ impl ZoneRegistry {
         true
     }
 
-    /// Remove `zone` from the registry while preserving the order of the rest.
+    /// Remove `zone` from the registry by moving the last registered zone into
+    /// its slot (matching Darwin `malloc_zone_unregister`, which swaps the last
+    /// zone into index 0 so an app can replace the default zone).
     ///
     /// Returns `true` if `zone` was registered and removed.
     pub fn unregister(&mut self, zone: *mut MallocZone) -> bool {
@@ -197,16 +255,21 @@ impl ZoneRegistry {
         };
         let slot_idx = self.order[pos];
         self.slots[slot_idx] = ZoneSlot::empty();
-        for i in pos..self.len - 1 {
-            self.order[i] = self.order[i + 1];
-        }
         self.len -= 1;
+        if pos < self.len {
+            self.order[pos] = self.order[self.len];
+        }
         true
     }
 
     /// Whether `zone` is currently registered.
     pub fn contains(&self, zone: *const MallocZone) -> bool {
         !zone.is_null() && self.find_pos(zone).is_some()
+    }
+
+    /// Return the first registered zone (index 0, the process's default zone).
+    pub fn first(&self) -> Option<*mut MallocZone> {
+        (self.len > 0).then(|| self.slots[self.order[0]].zone)
     }
 
     /// Copy registered zone pointers in creation order into `out`.

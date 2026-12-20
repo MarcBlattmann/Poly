@@ -210,7 +210,8 @@ pub extern "C" fn CFBundleCreate(_alloc: Ref, url: Ref) -> Ref {
     if url.is_null() {
         return core::ptr::null();
     }
-    let Some(p) = crate::url::path(url) else { return core::ptr::null() };
+    let Some(raw) = crate::url::path(url) else { return core::ptr::null() };
+    let p = if raw.len() > 1 { String::from(raw.trim_end_matches('/')) } else { raw };
     if crate::sys::is_dir(&p) != Some(true) {
         return core::ptr::null();
     }
@@ -218,8 +219,13 @@ pub extern "C" fn CFBundleCreate(_alloc: Ref, url: Ref) -> Ref {
     if let Some(&b) = registry().all.iter().find(|&&b| get(b).dir == p) {
         return base::retain(b);
     }
-    let layout =
-        if crate::sys::is_dir(&paths::join(&p, "Contents")) == Some(true) { Layout::Contents } else { Layout::Flat };
+    let layout = if crate::sys::is_dir(&paths::join(&p, "Contents")) == Some(true) {
+        Layout::Contents
+    } else if crate::sys::is_dir(&paths::join(&p, "Resources")) == Some(true) {
+        Layout::Framework
+    } else {
+        Layout::Flat
+    };
     base::retain(create_at(&p, layout))
 }
 

@@ -493,40 +493,205 @@ extern "C" fn mach_make_memory_entry_64(
     KERN_NOT_SUPPORTED
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn mach_vm_read(
-    _target_task: u32,
-    _address: u64,
-    _size: u64,
-    _data: *mut usize,
-    _data_cnt: *mut u32,
-) -> i32 {
+/// Raw result of `SYS_POLY_VM_REGION` (`0x5000_0002`).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PolyVmRegion {
+    start: u64,
+    len: u64,
+    prot: u32,
+    max_prot: u32,
+    shared: u32,
+    _pad: u32,
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn poly_vm_region_raw(addr: u64, out: &mut PolyVmRegion) -> i32 {
+    const SYS_POLY_VM_REGION: u64 = 0x5000_0002;
+    let ret: u64;
+    // SAFETY: Poly-private XNU syscall writing 32 bytes into `out`.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") SYS_POLY_VM_REGION => ret,
+            in("rdi") addr,
+            in("rsi") out as *mut PolyVmRegion,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    ret as i32
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn poly_vm_region_raw(_addr: u64, _out: &mut PolyVmRegion) -> i32 {
     KERN_NOT_SUPPORTED
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn mach_vm_region(
-    _target_task: u32,
-    _address: *mut u64,
-    _size: *mut u64,
-    _flavor: i32,
-    _info: *mut i32,
-    _info_cnt: *mut u32,
-    _object_name: *mut u32,
-) -> i32 {
-    KERN_NOT_SUPPORTED
+/// Fill Darwin `vm_region_basic_info_64` / `vm_region_extended_info` / submap info.
+/// `<mach/vm_region.h>`:
+/// - `VM_REGION_BASIC_INFO_64 = 9` (9 words = 36 bytes)
+/// - `VM_REGION_BASIC_INFO = 10` (8 words = 32 bytes)
+/// - `VM_REGION_EXTENDED_INFO = 13` (8 words = 32 bytes)
+unsafe fn write_vm_region_info(flavor: i32, reg: &PolyVmRegion, info: *mut i32, info_cnt: *mut u32) -> i32 {
+    if info.is_null() || info_cnt.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    // SAFETY: caller provides writable `info_cnt` and `info` of `*info_cnt` words.
+    unsafe {
+        let cap = *info_cnt as usize;
+        let inheritance: u32 = if reg.shared != 0 { 0 } else { 1 }; // VM_INHERIT_SHARE : VM_INHERIT_COPY
+        match flavor {
+            9 | 10 => {
+                // VM_REGION_BASIC_INFO_64 (9 words) / VM_REGION_BASIC_INFO (8 words).
+                let need = if flavor == 9 { 9 } else { 8 };
+                if cap < need {
+                    return KERN_INVALID_ARGUMENT;
+                }
+                core::ptr::write_bytes(info, 0, need);
+                let max_prot = if reg.prot & 4 == 0 { reg.max_prot & 3 } else { reg.max_prot };
+                *info.add(0) = reg.prot as i32;
+                *info.add(1) = max_prot as i32;
+                *info.add(2) = inheritance as i32;
+                *info.add(3) = reg.shared as i32;
+                *info_cnt = need as u32;
+                KERN_SUCCESS
+            }
+            13 => {
+                // VM_REGION_EXTENDED_INFO (8 words).
+                let need = 8usize;
+                if cap < need {
+                    return KERN_INVALID_ARGUMENT;
+                }
+                core::ptr::write_bytes(info, 0, need);
+                *info.add(0) = reg.prot as i32;
+                *info_cnt = need as u32;
+                KERN_SUCCESS
+            }
+            _ => {
+                let n = cap.min(12);
+                core::ptr::write_bytes(info, 0, n);
+                if n >= 1 {
+                    *info.add(0) = reg.prot as i32;
+                }
+                if n >= 2 {
+                    *info.add(1) = reg.max_prot as i32;
+                }
+                if n >= 3 {
+                    *info.add(2) = inheritance as i32;
+                }
+                *info_cnt = n as u32;
+                KERN_SUCCESS
+            }
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn mach_vm_region_recurse(
+unsafe extern "C" fn mach_vm_read(
     _target_task: u32,
-    _address: *mut u64,
-    _size: *mut u64,
-    _nesting_depth: *mut u32,
-    _info: *mut i32,
-    _info_cnt: *mut u32,
+    address: u64,
+    size: u64,
+    data: *mut usize,
+    data_cnt: *mut u32,
 ) -> i32 {
-    KERN_NOT_SUPPORTED
+    if data.is_null() || data_cnt.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    let mut dst: u64 = 0;
+    unsafe extern "C" {
+        fn mach_vm_allocate(task: u32, addr: *mut u64, size: u64, flags: i32) -> i32;
+    }
+    // SAFETY: allocate anonymous pages in self task via mach_vm_allocate (trap 10, VM_FLAGS_ANYWHERE=1).
+    let kr = unsafe {
+        let task = mach_task_self_;
+        mach_vm_allocate(task, &raw mut dst, size, 1)
+    };
+    if kr != KERN_SUCCESS {
+        return kr;
+    }
+    // SAFETY: caller requests reading `size` bytes from `address` in self task.
+    unsafe {
+        if size > 0 {
+            core::ptr::copy_nonoverlapping(address as *const u8, dst as *mut u8, size as usize);
+        }
+        *data = dst as usize;
+        *data_cnt = size as u32;
+    }
+    KERN_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn mach_vm_region(
+    _target_task: u32,
+    address: *mut u64,
+    size: *mut u64,
+    flavor: i32,
+    info: *mut i32,
+    info_cnt: *mut u32,
+    object_name: *mut u32,
+) -> i32 {
+    if address.is_null() || size.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    let mut reg = PolyVmRegion::default();
+    // SAFETY: `address` is non-null; `reg` is a valid stack struct.
+    let kr = unsafe { poly_vm_region_raw(*address, &mut reg) };
+    if kr != KERN_SUCCESS {
+        return kr;
+    }
+    // SAFETY: caller provides writable output pointers.
+    unsafe {
+        *address = reg.start;
+        *size = reg.len;
+        if !object_name.is_null() {
+            *object_name = 0;
+        }
+        write_vm_region_info(flavor, &reg, info, info_cnt)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn mach_vm_region_recurse(
+    _target_task: u32,
+    address: *mut u64,
+    size: *mut u64,
+    nesting_depth: *mut u32,
+    info: *mut i32,
+    info_cnt: *mut u32,
+) -> i32 {
+    if address.is_null() || size.is_null() || info.is_null() || info_cnt.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    let mut reg = PolyVmRegion::default();
+    // SAFETY: `address` is non-null; `reg` is a valid stack struct.
+    let kr = unsafe { poly_vm_region_raw(*address, &mut reg) };
+    if kr != KERN_SUCCESS {
+        return kr;
+    }
+    // SAFETY: caller provides writable output pointers.
+    unsafe {
+        *address = reg.start;
+        *size = reg.len;
+        if !nesting_depth.is_null() {
+            *nesting_depth = 0;
+        }
+        let n = (*info_cnt as usize).min(12);
+        core::ptr::write_bytes(info, 0, n);
+        let inheritance: i32 = if reg.shared != 0 { 0 } else { 1 };
+        if n >= 1 {
+            *info.add(0) = reg.prot as i32;
+        }
+        if n >= 2 {
+            *info.add(1) = reg.max_prot as i32;
+        }
+        if n >= 3 {
+            *info.add(2) = inheritance;
+        }
+        *info_cnt = n as u32;
+    }
+    KERN_SUCCESS
 }
 
 #[unsafe(no_mangle)]
@@ -547,16 +712,29 @@ extern "C" fn mach_vm_remap(
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn vm_region_64(
-    _target_task: u32,
-    _address: *mut usize,
-    _size: *mut usize,
-    _flavor: i32,
-    _info: *mut i32,
-    _info_cnt: *mut u32,
-    _object_name: *mut u32,
+unsafe extern "C" fn vm_region_64(
+    target_task: u32,
+    address: *mut usize,
+    size: *mut usize,
+    flavor: i32,
+    info: *mut i32,
+    info_cnt: *mut u32,
+    object_name: *mut u32,
 ) -> i32 {
-    KERN_NOT_SUPPORTED
+    if address.is_null() || size.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    // SAFETY: caller provides writable `address` and `size` pointers.
+    unsafe {
+        let mut a = *address as u64;
+        let mut s = *size as u64;
+        let kr = mach_vm_region(target_task, &raw mut a, &raw mut s, flavor, info, info_cnt, object_name);
+        if kr == KERN_SUCCESS {
+            *address = a as usize;
+            *size = s as usize;
+        }
+        kr
+    }
 }
 
 #[unsafe(no_mangle)]
