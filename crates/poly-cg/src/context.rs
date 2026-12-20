@@ -49,6 +49,56 @@ pub struct Image {
 }
 
 impl Image {
+    /// Wrap a premultiplied BGRA8 little-endian byte buffer as an `Image`.
+    /// Returns `None` if dimensions are zero, `bytes_per_row < width * 4`, or
+    /// `data` is shorter than `bytes_per_row * height`.
+    pub fn from_bgra8(width: usize, height: usize, bytes_per_row: usize, data: Vec<u8>) -> Option<Self> {
+        let format = PixelFormat::validate_bitmap_context(
+            width,
+            height,
+            8,
+            bytes_per_row,
+            Some(ColorSpaceKind::SRgb),
+            crate::bitmap::BGRA8_PREMUL_INFO,
+        )?;
+        let required = bytes_per_row.checked_mul(height)?;
+        if data.len() < required {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            bytes_per_row,
+            format,
+            is_mask: false,
+            should_interpolate: false,
+            decode: None,
+            data,
+        })
+    }
+
+    /// Snapshot this image into tightly packed little-endian BGRA8 `u32`
+    /// pixels (`[b, g, r, a]`, premultiplied, in sRGB space).
+    pub fn to_bgra8_u32(&self) -> Vec<u32> {
+        let Some(total) = self.width.checked_mul(self.height) else {
+            return Vec::new();
+        };
+        let mut out = vec![0u32; total];
+        for y in 0..self.height {
+            let dst_row = &mut out[y * self.width..(y + 1) * self.width];
+            for (x, slot) in dst_row.iter_mut().enumerate() {
+                let c = self.read_pixel(x, y, ColorSpaceKind::SRgb);
+                *slot = u32::from_le_bytes([
+                    crate::color::to_u8(c.b),
+                    crate::color::to_u8(c.g),
+                    crate::color::to_u8(c.r),
+                    crate::color::to_u8(c.a),
+                ]);
+            }
+        }
+        out
+    }
+
     /// Sample a pixel at integer coordinates `(x, y)` in `dst_space`.
     pub fn read_pixel(&self, x: usize, y: usize, dst_space: ColorSpaceKind) -> Rgba {
         let row_start = y * self.bytes_per_row;
@@ -193,6 +243,35 @@ impl ContextState {
             state: GState::default_for(width, height),
             stack: Vec::new(),
             path: Path::new(),
+        }
+    }
+
+    /// Convenience constructor for a premultiplied BGRA8 little-endian sRGB
+    /// bitmap context (matching `IOSurface` / Window Server framebuffers).
+    pub fn new_bgra8(width: usize, height: usize, bytes_per_row: usize) -> Option<Self> {
+        let format = PixelFormat::validate_bitmap_context(
+            width,
+            height,
+            8,
+            bytes_per_row,
+            Some(ColorSpaceKind::SRgb),
+            crate::bitmap::BGRA8_PREMUL_INFO,
+        )?;
+        Some(Self::new(width, height, bytes_per_row, format))
+    }
+
+    /// Snapshot a backing pixel buffer into an owned [`Image`].
+    pub fn create_image(&self, buf: &[u8]) -> Image {
+        let len = self.bytes_per_row.saturating_mul(self.height).min(buf.len());
+        Image {
+            width: self.width,
+            height: self.height,
+            bytes_per_row: self.bytes_per_row,
+            format: self.format,
+            is_mask: false,
+            should_interpolate: false,
+            decode: None,
+            data: buf[..len].to_vec(),
         }
     }
 

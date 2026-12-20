@@ -179,6 +179,7 @@ version = "0.0.1"
 name = "poly-cg"
 version = "0.0.1"
 dependencies = [
+ "poly-iosurface",
  "poly-libm",
 ]
 

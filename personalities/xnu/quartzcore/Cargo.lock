@@ -5,10 +5,42 @@ version = 4
 [[package]]
 name = "poly-appkit"
 version = "0.0.1"
+dependencies = [
+ "poly-bridge",
+]
+
+[[package]]
+name = "poly-bridge"
+version = "0.0.1"
+dependencies = [
+ "poly-png",
+]
+
+[[package]]
+name = "poly-cg"
+version = "0.0.1"
+dependencies = [
+ "poly-iosurface",
+ "poly-libm",
+]
+
+[[package]]
+name = "poly-iosurface"
+version = "0.0.1"
+
+[[package]]
+name = "poly-libm"
+version = "0.0.1"
+
+[[package]]
+name = "poly-png"
+version = "0.0.1"
 
 [[package]]
 name = "quartzcore"
 version = "0.0.1"
 dependencies = [
  "poly-appkit",
+ "poly-cg",
+ "poly-iosurface",
 ]

@@ -32,7 +32,17 @@ use alloc::vec::Vec;
 pub const PAGE_SIZE: usize = 16_384;
 
 /// Default row alignment for `kIOSurfaceBytesPerRow` and plane rows.
+/// Always a multiple of [`MIN_BYTES_PER_ROW_ALIGNMENT`] (16 bytes).
 pub const BYTES_PER_ROW_ALIGNMENT: usize = 128;
+
+/// Minimum required row alignment for pixel buffers (BGRA8/RGBA8).
+pub const MIN_BYTES_PER_ROW_ALIGNMENT: usize = 16;
+
+/// FourCC pixel format for 32-bit BGRA (`'BGRA'`, `kCVPixelFormatType_32BGRA`).
+pub const PIXEL_FORMAT_BGRA8: u32 = u32::from_be_bytes(*b"BGRA");
+
+/// FourCC pixel format for 32-bit RGBA (`'RGBA'`, `kCVPixelFormatType_32RGBA`).
+pub const PIXEL_FORMAT_RGBA8: u32 = u32::from_be_bytes(*b"RGBA");
 
 /// Reported maximum width (`IOSurfaceGetPropertyMaximum(kIOSurfaceWidth)`).
 pub const MAX_WIDTH: usize = 16_384;
@@ -468,6 +478,10 @@ impl<T> IdRegistry<T> {
         if id == 0 { None } else { self.entries.get(&id) }
     }
 
+    pub fn get_mut(&mut self, id: u32) -> Option<&mut T> {
+        if id == 0 { None } else { self.entries.get_mut(&id) }
+    }
+
     pub fn remove(&mut self, id: u32) -> Option<T> {
         self.entries.remove(&id)
     }
@@ -478,6 +492,369 @@ impl<T> IdRegistry<T> {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+}
+
+/// Axis-aligned pixel rectangle used to track dirty regions on an IOSurface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirtyRect {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
+impl DirtyRect {
+    pub const fn new(x: usize, y: usize, width: usize, height: usize) -> Self {
+        Self { x, y, width, height }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    /// Bounding rectangle containing both `self` and `other`.
+    pub fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = self.x.saturating_add(self.width).max(other.x.saturating_add(other.width));
+        let y1 = self.y.saturating_add(self.height).max(other.y.saturating_add(other.height));
+        Self { x: x0, y: y0, width: x1.saturating_sub(x0), height: y1.saturating_sub(y0) }
+    }
+
+    /// Clamp `self` to `[0, max_w) x [0, max_h)`.
+    pub fn clamp(self, max_w: usize, max_h: usize) -> Option<Self> {
+        if self.is_empty() || self.x >= max_w || self.y >= max_h {
+            return None;
+        }
+        let w = self.width.min(max_w - self.x);
+        let h = self.height.min(max_h - self.y);
+        (w > 0 && h > 0).then_some(Self { x: self.x, y: self.y, width: w, height: h })
+    }
+}
+
+/// Host-testable pixel-backed IOSurface buffer with lock/seed/use-count state,
+/// dirty-rect tracking, and BGRA8 snapshot readback for compositing.
+#[derive(Clone, Debug)]
+pub struct SurfaceBuffer {
+    pub id: u32,
+    pub layout: SurfaceLayout,
+    pub state: SurfaceState,
+    data: Vec<u8>,
+    dirty: Option<DirtyRect>,
+}
+
+impl SurfaceBuffer {
+    /// Allocate a zero-filled surface buffer matching `spec`.
+    pub fn new(id: u32, spec: &SurfaceSpec) -> Option<Self> {
+        let layout = SurfaceLayout::from_spec(spec)?;
+        let data = zero_buffer(layout.alloc_size);
+        Some(Self { id, layout, state: SurfaceState::new(), data, dirty: None })
+    }
+
+    /// Allocate a zero-filled 32-bit BGRA8 surface buffer (`bytes_per_row`
+    /// is 128-byte aligned, which is also 16-byte aligned).
+    pub fn new_bgra8(id: u32, width: usize, height: usize) -> Option<Self> {
+        Self::new(
+            id,
+            &SurfaceSpec {
+                width: Some(width),
+                height: Some(height),
+                bytes_per_element: Some(4),
+                pixel_format: PIXEL_FORMAT_BGRA8,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Allocate a zero-filled 32-bit RGBA8 surface buffer (`bytes_per_row`
+    /// is 128-byte aligned, which is also 16-byte aligned).
+    pub fn new_rgba8(id: u32, width: usize, height: usize) -> Option<Self> {
+        Self::new(
+            id,
+            &SurfaceSpec {
+                width: Some(width),
+                height: Some(height),
+                bytes_per_element: Some(4),
+                pixel_format: PIXEL_FORMAT_RGBA8,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn width(&self) -> usize {
+        self.layout.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.layout.height
+    }
+
+    pub fn bytes_per_row(&self) -> usize {
+        self.layout.bytes_per_row
+    }
+
+    pub fn bytes_per_element(&self) -> usize {
+        self.layout.bytes_per_element
+    }
+
+    pub fn pixel_format(&self) -> u32 {
+        self.layout.pixel_format
+    }
+
+    pub fn seed(&self) -> u32 {
+        self.state.seed
+    }
+
+    pub fn use_count(&self) -> u32 {
+        self.state.use_count
+    }
+
+    pub fn is_in_use(&self) -> bool {
+        self.state.is_in_use()
+    }
+
+    pub fn increment_use_count(&mut self) {
+        self.state.increment_use_count();
+    }
+
+    pub fn decrement_use_count(&mut self) {
+        self.state.decrement_use_count();
+    }
+
+    pub fn lock(&mut self, options: u32) -> (i32, u32) {
+        self.state.lock(options)
+    }
+
+    /// Unlock the surface. A successful read-write unlock marks the full
+    /// surface dirty so downstream compositors know the backing pixels changed.
+    pub fn unlock(&mut self, options: u32) -> (i32, u32) {
+        let (rc, seed) = self.state.unlock(options);
+        if rc == IO_RETURN_SUCCESS && options & LOCK_READ_ONLY == 0 {
+            self.mark_all_dirty();
+        }
+        (rc, seed)
+    }
+
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub fn data_mut(&mut self) -> &mut [u8] {
+        &mut self.data
+    }
+
+    /// Mark a sub-rectangle dirty (clamped to surface bounds).
+    pub fn mark_dirty(&mut self, rect: DirtyRect) {
+        if let Some(clamped) = rect.clamp(self.layout.width, self.layout.height) {
+            self.dirty = Some(match self.dirty {
+                Some(prev) => prev.union(clamped),
+                None => clamped,
+            });
+        }
+    }
+
+    pub fn mark_all_dirty(&mut self) {
+        if self.layout.width > 0 && self.layout.height > 0 {
+            self.dirty = Some(DirtyRect::new(0, 0, self.layout.width, self.layout.height));
+        }
+    }
+
+    pub fn dirty_rect(&self) -> Option<DirtyRect> {
+        self.dirty
+    }
+
+    pub fn take_dirty_rect(&mut self) -> Option<DirtyRect> {
+        self.dirty.take()
+    }
+
+    pub fn clear_dirty(&mut self) {
+        self.dirty = None;
+    }
+
+    /// Write a single pixel in little-endian BGRA8 (`[b, g, r, a]`) format,
+    /// swizzling automatically when the surface uses `PIXEL_FORMAT_RGBA8`.
+    pub fn write_pixel_bgra(&mut self, x: usize, y: usize, bgra: u32) -> bool {
+        if x >= self.layout.width || y >= self.layout.height || self.layout.bytes_per_element != 4 {
+            return false;
+        }
+        let off = y.saturating_mul(self.layout.bytes_per_row).saturating_add(x.saturating_mul(4));
+        if off.saturating_add(4) > self.data.len() {
+            return false;
+        }
+        let [b, g, r, a] = bgra.to_le_bytes();
+        if self.layout.pixel_format == PIXEL_FORMAT_RGBA8 {
+            self.data[off..off + 4].copy_from_slice(&[r, g, b, a]);
+        } else {
+            self.data[off..off + 4].copy_from_slice(&[b, g, r, a]);
+        }
+        self.mark_dirty(DirtyRect::new(x, y, 1, 1));
+        true
+    }
+
+    /// Read a single pixel as little-endian BGRA8 (`0xAARRGGBB` / `[b, g, r, a]`).
+    pub fn read_pixel_bgra(&self, x: usize, y: usize) -> Option<u32> {
+        if x >= self.layout.width || y >= self.layout.height {
+            return None;
+        }
+        let bpe = self.layout.bytes_per_element;
+        let off = y.saturating_mul(self.layout.bytes_per_row).saturating_add(x.saturating_mul(bpe));
+        match bpe {
+            4 if off.saturating_add(4) <= self.data.len() => {
+                let p = &self.data[off..off + 4];
+                if self.layout.pixel_format == PIXEL_FORMAT_RGBA8 {
+                    Some(u32::from_le_bytes([p[2], p[1], p[0], p[3]]))
+                } else {
+                    Some(u32::from_le_bytes([p[0], p[1], p[2], p[3]]))
+                }
+            }
+            1 if off < self.data.len() => {
+                let g = self.data[off];
+                Some(u32::from_le_bytes([g, g, g, 0xff]))
+            }
+            _ => None,
+        }
+    }
+
+    /// Copy and convert the surface contents into a tightly packed
+    /// `width * height` slice of little-endian BGRA8 `u32` pixels (`[b, g, r, a]`).
+    pub fn snapshot_bgra(&self) -> Vec<u32> {
+        let w = self.layout.width;
+        let h = self.layout.height;
+        let bpr = self.layout.bytes_per_row;
+        let bpe = self.layout.bytes_per_element;
+        let Some(total) = w.checked_mul(h) else {
+            return Vec::new();
+        };
+        let mut out = vec![0u32; total];
+        match bpe {
+            4 => {
+                let is_rgba = self.layout.pixel_format == PIXEL_FORMAT_RGBA8;
+                for y in 0..h {
+                    let row_off = y * bpr;
+                    let dst_row = &mut out[y * w..(y + 1) * w];
+                    for (x, slot) in dst_row.iter_mut().enumerate() {
+                        let off = row_off + x * 4;
+                        if off + 4 <= self.data.len() {
+                            let p = &self.data[off..off + 4];
+                            *slot = if is_rgba {
+                                u32::from_le_bytes([p[2], p[1], p[0], p[3]])
+                            } else {
+                                u32::from_le_bytes([p[0], p[1], p[2], p[3]])
+                            };
+                        }
+                    }
+                }
+            }
+            1 => {
+                for y in 0..h {
+                    let row_off = y * bpr;
+                    let dst_row = &mut out[y * w..(y + 1) * w];
+                    for (x, slot) in dst_row.iter_mut().enumerate() {
+                        if let Some(&g) = self.data.get(row_off + x) {
+                            *slot = u32::from_le_bytes([g, g, g, 0xff]);
+                        }
+                    }
+                }
+            }
+            _ => return Vec::new(),
+        }
+        out
+    }
+
+    /// Fill the entire visible surface with a single little-endian BGRA8 color
+    /// and mark the full surface dirty.
+    pub fn fill_bgra(&mut self, bgra: u32) {
+        if self.layout.bytes_per_element != 4 {
+            return;
+        }
+        let [b, g, r, a] = bgra.to_le_bytes();
+        let px = if self.layout.pixel_format == PIXEL_FORMAT_RGBA8 { [r, g, b, a] } else { [b, g, r, a] };
+        let w = self.layout.width;
+        let h = self.layout.height;
+        let bpr = self.layout.bytes_per_row;
+        for y in 0..h {
+            let row_off = y * bpr;
+            for x in 0..w {
+                let off = row_off + x * 4;
+                if off + 4 <= self.data.len() {
+                    self.data[off..off + 4].copy_from_slice(&px);
+                }
+            }
+        }
+        self.mark_all_dirty();
+    }
+}
+
+/// Process-local store of live [`SurfaceBuffer`] objects keyed by surface ID.
+#[derive(Debug, Default)]
+pub struct SurfaceStore {
+    registry: IdRegistry<SurfaceBuffer>,
+}
+
+impl SurfaceStore {
+    pub const fn new() -> Self {
+        Self { registry: IdRegistry::new() }
+    }
+
+    pub fn create(&mut self, spec: &SurfaceSpec) -> Option<u32> {
+        let layout = SurfaceLayout::from_spec(spec)?;
+        let data = zero_buffer(layout.alloc_size);
+        let id = self.registry.insert(SurfaceBuffer { id: 0, layout, state: SurfaceState::new(), data, dirty: None });
+        if let Some(buf) = self.registry.get_mut(id) {
+            buf.id = id;
+        }
+        Some(id)
+    }
+
+    pub fn create_bgra8(&mut self, width: usize, height: usize) -> Option<u32> {
+        self.create(&SurfaceSpec {
+            width: Some(width),
+            height: Some(height),
+            bytes_per_element: Some(4),
+            pixel_format: PIXEL_FORMAT_BGRA8,
+            ..Default::default()
+        })
+    }
+
+    pub fn create_rgba8(&mut self, width: usize, height: usize) -> Option<u32> {
+        self.create(&SurfaceSpec {
+            width: Some(width),
+            height: Some(height),
+            bytes_per_element: Some(4),
+            pixel_format: PIXEL_FORMAT_RGBA8,
+            ..Default::default()
+        })
+    }
+
+    pub fn get(&self, id: u32) -> Option<&SurfaceBuffer> {
+        self.registry.get(id)
+    }
+
+    pub fn get_mut(&mut self, id: u32) -> Option<&mut SurfaceBuffer> {
+        self.registry.get_mut(id)
+    }
+
+    pub fn remove(&mut self, id: u32) -> Option<SurfaceBuffer> {
+        self.registry.remove(id)
+    }
+
+    pub fn snapshot_bgra(&self, id: u32) -> Option<Vec<u32>> {
+        Some(self.registry.get(id)?.snapshot_bgra())
+    }
+
+    pub fn len(&self) -> usize {
+        self.registry.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.registry.is_empty()
     }
 }
 
@@ -772,7 +1149,92 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(reg.get(0), None);
         assert_eq!(reg.get(a), Some(&"a"));
-        assert_eq!(reg.remove(a), Some("a"));
+        assert_eq!(reg.get_mut(a).map(|s| *s = "updated"), Some(()));
+        assert_eq!(reg.get(a), Some(&"updated"));
+        assert_eq!(reg.remove(a), Some("updated"));
         assert_eq!(reg.get(a), None);
+    }
+
+    #[test]
+    fn surface_buffer_bgra8_alignment_lock_seed_and_readback() {
+        let mut buf = SurfaceBuffer::new_bgra8(7, 5, 4).unwrap();
+        assert_eq!(buf.width(), 5);
+        assert_eq!(buf.height(), 4);
+        assert_eq!(buf.bytes_per_element(), 4);
+        assert_eq!(buf.pixel_format(), PIXEL_FORMAT_BGRA8);
+        assert_eq!(buf.bytes_per_row() % MIN_BYTES_PER_ROW_ALIGNMENT, 0);
+        assert_eq!(buf.bytes_per_row(), BYTES_PER_ROW_ALIGNMENT);
+        assert!(buf.data().len() >= buf.height() * buf.bytes_per_row());
+        assert_eq!(buf.seed(), 0);
+
+        // Read-only lock does not bump seed or mark dirty.
+        assert_eq!(buf.lock(LOCK_READ_ONLY), (IO_RETURN_SUCCESS, 0));
+        assert_eq!(buf.unlock(LOCK_READ_ONLY), (IO_RETURN_SUCCESS, 0));
+        assert_eq!(buf.seed(), 0);
+        assert_eq!(buf.dirty_rect(), None);
+
+        // Read-write lock bumps seed and unlock marks surface dirty.
+        assert_eq!(buf.lock(0), (IO_RETURN_SUCCESS, 1));
+        let red_bgra = u32::from_le_bytes([0x00, 0x00, 0xff, 0xff]);
+        let blue_semi = u32::from_le_bytes([0x80, 0x00, 0x00, 0x80]);
+        assert!(buf.write_pixel_bgra(0, 0, red_bgra));
+        assert!(buf.write_pixel_bgra(4, 3, blue_semi));
+        assert!(!buf.write_pixel_bgra(5, 0, red_bgra));
+        assert_eq!(buf.read_pixel_bgra(0, 0), Some(red_bgra));
+        assert_eq!(buf.read_pixel_bgra(4, 3), Some(blue_semi));
+        assert_eq!(buf.read_pixel_bgra(5, 3), None);
+        assert_eq!(buf.unlock(0), (IO_RETURN_SUCCESS, 1));
+        assert_eq!(buf.dirty_rect(), Some(DirtyRect::new(0, 0, 5, 4)));
+
+        let snap = buf.snapshot_bgra();
+        assert_eq!(snap.len(), 20);
+        assert_eq!(snap[0], red_bgra);
+        assert_eq!(snap[3 * 5 + 4], blue_semi);
+        assert_eq!(snap[1], 0);
+        assert_eq!(buf.take_dirty_rect(), Some(DirtyRect::new(0, 0, 5, 4)));
+        assert_eq!(buf.dirty_rect(), None);
+    }
+
+    #[test]
+    fn surface_buffer_rgba8_swizzles_to_bgra_snapshot() {
+        let mut buf = SurfaceBuffer::new_rgba8(1, 3, 2).unwrap();
+        assert_eq!(buf.pixel_format(), PIXEL_FORMAT_RGBA8);
+        assert_eq!(buf.bytes_per_row() % MIN_BYTES_PER_ROW_ALIGNMENT, 0);
+        // Write BGRA (B=0x11, G=0x22, R=0x33, A=0xff); stored as RGBA in memory.
+        let bgra = u32::from_le_bytes([0x11, 0x22, 0x33, 0xff]);
+        assert!(buf.write_pixel_bgra(1, 1, bgra));
+        let off = buf.bytes_per_row() + 4;
+        assert_eq!(&buf.data()[off..off + 4], &[0x33, 0x22, 0x11, 0xff]);
+        assert_eq!(buf.read_pixel_bgra(1, 1), Some(bgra));
+        let snap = buf.snapshot_bgra();
+        assert_eq!(snap[3 + 1], bgra);
+    }
+
+    #[test]
+    fn surface_buffer_dirty_rect_union_and_store() {
+        let mut store = SurfaceStore::new();
+        let id = store.create_bgra8(8, 8).unwrap();
+        let id2 = store.create_rgba8(4, 4).unwrap();
+        assert_ne!(id, id2);
+        assert_eq!(store.len(), 2);
+
+        let s = store.get_mut(id).unwrap();
+        s.mark_dirty(DirtyRect::new(1, 2, 2, 2));
+        s.mark_dirty(DirtyRect::new(4, 1, 10, 4));
+        assert_eq!(s.dirty_rect(), Some(DirtyRect::new(1, 1, 7, 4)));
+        s.increment_use_count();
+        assert!(s.is_in_use());
+        s.decrement_use_count();
+        assert!(!s.is_in_use());
+
+        let cyan = u32::from_le_bytes([0xff, 0xff, 0x00, 0xff]);
+        s.fill_bgra(cyan);
+        let snap = store.snapshot_bgra(id).unwrap();
+        assert_eq!(snap.len(), 64);
+        assert!(snap.iter().all(|&p| p == cyan));
+
+        assert!(store.remove(id2).is_some());
+        assert_eq!(store.len(), 1);
+        assert!(store.snapshot_bgra(id2).is_none());
     }
 }
