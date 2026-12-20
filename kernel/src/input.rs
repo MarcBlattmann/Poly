@@ -440,6 +440,50 @@ pub fn install_nodes(vfs: &Vfs, ctx: &FsContext) {
     );
 }
 
+/// Populate `/sys/class/input/{inputN,eventN}`, `/sys/dev/char/13:*`, and
+/// the backing `/sys/devices/.../input/inputN` attributes for `systemd-udevd`,
+/// `libudev`, and `libinput`.
+pub fn sysfs(b: &mut poly_procfs::StaticFsBuilder) {
+    let n = count().min(MAX_EVDEV);
+    let mut next_serio = 0usize;
+    for dev in 0..n {
+        let Some(info) = info(dev) else { continue };
+        let parent = if let Some(bdf) = crate::virtio_input::bdf_for_dev(dev)
+            && let Some(pci_dev) = crate::pci::devices().iter().find(|d| d.bdf() == bdf)
+        {
+            let h = &pci_dev.header;
+            let class = (h.class.class as u32) << 16 | (h.class.subclass as u32) << 8 | h.class.prog_if as u32;
+            poly_udev::InputParent::Pci(poly_udev::PciInfo {
+                slot: format!("0000:{bdf}"),
+                vendor: h.vendor_id,
+                device: h.device_id,
+                subsystem_vendor: h.subsystem_vendor_id,
+                subsystem_device: h.subsystem_id,
+                revision: h.revision,
+                class,
+            })
+        } else {
+            let serio = info
+                .phys
+                .strip_prefix("i8042/serio")
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&s| s >= next_serio)
+                .unwrap_or(next_serio);
+            next_serio = serio + 1;
+            poly_udev::InputParent::PlatformSerio { serio }
+        };
+        poly_udev::populate_input_device(
+            b,
+            dev,
+            &info,
+            &parent,
+            INPUT_MAJOR,
+            EVDEV_MINOR_BASE + dev as u32,
+            crate::linux::net::trigger_uevent,
+        );
+    }
+}
+
 // --- Tests ------------------------------------------------------------------
 
 use crate::kernel_test;
@@ -576,6 +620,58 @@ kernel_test! {
         if repeats == 0 || events.first() != Some(&(ev::KEY, key::C, 1)) || events.iter().rev().nth(1) != Some(&(ev::KEY, key::C, 0)) {
             kprintln!("input test: read {events:?}");
             return Err("holding a key did not repeat it");
+        }
+        Ok(())
+    }
+}
+
+kernel_test! {
+    fn sysfs_input_and_uevent_trigger_deliver_netlink_kobject_uevent() -> TestResult {
+        if count() == 0 {
+            return Ok(());
+        }
+        let files = crate::fs::Files::new();
+        // Verify /sys/class/input/input0/capabilities/ev and /sys/class/input/event0/dev exist.
+        let fd_dev = files.open(b"/sys/class/input/event0/dev", OpenFlags::RDONLY, 0).map_err(|_| "no /sys/class/input/event0/dev")?;
+        let mut buf = [0u8; 64];
+        let n = files.read(fd_dev, &mut buf).map_err(|_| "read event0/dev failed")?;
+        let _ = files.close(fd_dev);
+        if &buf[..n] != b"13:64\n" {
+            return Err("event0/dev is not 13:64");
+        }
+        let fd_ev = files.open(b"/sys/class/input/input0/capabilities/ev", OpenFlags::RDONLY, 0).map_err(|_| "no input0/capabilities/ev")?;
+        let _ = files.read(fd_ev, &mut buf).map_err(|_| "read capabilities/ev failed")?;
+        let _ = files.close(fd_ev);
+
+        // Subscribe a NETLINK_KOBJECT_UEVENT socket to kernel multicast group 1,
+        // write "add\n" to /sys/class/input/event0/uevent, and verify delivery.
+        let sock = crate::linux::net::NetlinkFile::new(
+            poly_personality_linux::net::SockType::Raw,
+            poly_personality_linux::net::abi::NETLINK_KOBJECT_UEVENT,
+            1,
+            None,
+        );
+        sock.bind(0, poly_udev::KERNEL_GROUP_MASK).map_err(|_| "netlink bind failed")?;
+        sock.setsockopt(poly_personality_linux::net::SockOpt::PassCred(true)).map_err(|_| "SO_PASSCRED failed")?;
+
+        let fd_uev = files.open(b"/sys/class/input/event0/uevent", OpenFlags::WRONLY, 0).map_err(|_| "open event0/uevent for write failed")?;
+        let w = files.write(fd_uev, b"add\n").map_err(|_| "write event0/uevent failed")?;
+        let _ = files.close(fd_uev);
+        if w != 4 {
+            return Err("short write to event0/uevent");
+        }
+
+        let mut pkt = [0u8; 512];
+        let (len, _, from, creds) = sock.recv_packet(&mut pkt, false).map_err(|_| "no uevent packet received")?;
+        let want_from = poly_personality_linux::net::SockAddr::Netlink { pid: 0, groups: poly_udev::KERNEL_GROUP_MASK };
+        if from != want_from {
+            return Err("unexpected netlink uevent sender");
+        }
+        if creds != Some(poly_personality_linux::net::Ucred { pid: 0, uid: 0, gid: 0 }) {
+            return Err("unexpected kernel uevent creds");
+        }
+        if !pkt[..len].windows(18).any(|w| w == b"DEVNAME=input/even") {
+            return Err("uevent payload missing DEVNAME=input/event0");
         }
         Ok(())
     }

@@ -53,7 +53,9 @@ poly-registry = { path = "../crates/poly-registry" }
 poly-com = { path = "../crates/poly-com" }
 poly-rtc = { path = "../crates/poly-rtc" }
 poly-term = { path = "../crates/poly-term" }
+poly-bpf = { path = "../crates/poly-bpf" }
 poly-tty = { path = "../crates/poly-tty" }
+poly-udev = { path = "../crates/poly-udev" }
 poly-unix = { path = "../crates/poly-unix" }
 poly-vfs = { path = "../crates/poly-vfs" }
 poly-personality-linux = { path = "../personalities/linux" }

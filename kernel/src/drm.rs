@@ -1211,6 +1211,14 @@ pub fn init(boot: &crate::boot_info::BootInfo) {
     );
 }
 
+/// Called by the VT manager after switching virtual consoles. When switching
+/// to a text VT after the compositor dropped master, restore the kernel
+/// console scanout immediately.
+pub fn on_vt_switch(_old_vt: u16, _new_vt: u16, new_kd_mode: u32) {
+    let to_text = new_kd_mode == poly_tty::ioctl::KD_TEXT;
+    let _ = with_device(|dev| dev.on_vt_switch(to_text, time::now_ns()));
+}
+
 /// The sysfs entries of the DRM device (`fs::sysfs`): the PCI function's
 /// identity files and the `drm/card0`, `drm/renderD128` minors under it,
 /// as the sysfs ABI documents them (`Documentation/ABI/testing/sysfs-bus-pci`,
@@ -1220,36 +1228,23 @@ pub fn sysfs(b: &mut poly_procfs::StaticFsBuilder) {
     let Some(bdf) = display::gpu_bdf() else { return };
     let Some(dev) = crate::pci::devices().iter().find(|d| d.bdf() == bdf) else { return };
     let h = &dev.header;
-    let slot = format!("0000:{bdf}");
-    let pci = format!("devices/pci0000:00/{slot}");
     let class = (h.class.class as u32) << 16 | (h.class.subclass as u32) << 8 | h.class.prog_if as u32;
-    b.text(&format!("{pci}/vendor"), &format!("{:#06x}\n", h.vendor_id));
-    b.text(&format!("{pci}/device"), &format!("{:#06x}\n", h.device_id));
-    b.text(&format!("{pci}/subsystem_vendor"), &format!("{:#06x}\n", h.subsystem_vendor_id));
-    b.text(&format!("{pci}/subsystem_device"), &format!("{:#06x}\n", h.subsystem_id));
-    b.text(&format!("{pci}/revision"), &format!("{:#04x}\n", h.revision));
-    b.text(&format!("{pci}/class"), &format!("{class:#08x}\n"));
-    b.text(
-        &format!("{pci}/uevent"),
-        &format!(
-            "DRIVER=virtio-pci\nPCI_CLASS={class:X}\nPCI_ID={:04X}:{:04X}\nPCI_SUBSYS_ID={:04X}:{:04X}\nPCI_SLOT_NAME={slot}\n",
-            h.vendor_id, h.device_id, h.subsystem_vendor_id, h.subsystem_id
-        ),
+    let pci = poly_udev::PciInfo {
+        slot: format!("0000:{bdf}"),
+        vendor: h.vendor_id,
+        device: h.device_id,
+        subsystem_vendor: h.subsystem_vendor_id,
+        subsystem_device: h.subsystem_id,
+        revision: h.revision,
+        class,
+    };
+    poly_udev::populate_drm_pci(
+        b,
+        &pci,
+        "virtio-pci",
+        &[("card0", CARD.major, CARD.minor), ("renderD128", RENDER.major, RENDER.minor)],
+        crate::linux::net::trigger_uevent,
     );
-    b.link(&format!("{pci}/subsystem"), "../../../bus/pci");
-    b.link(&format!("bus/pci/devices/{slot}"), &format!("../../../{pci}"));
-    for (name, id) in [("card0", CARD), ("renderD128", RENDER)] {
-        let dir = format!("{pci}/drm/{name}");
-        b.text(&format!("{dir}/dev"), &format!("{}:{}\n", id.major, id.minor));
-        b.text(
-            &format!("{dir}/uevent"),
-            &format!("MAJOR={}\nMINOR={}\nDEVNAME=dri/{name}\nDEVTYPE=drm_minor\n", id.major, id.minor),
-        );
-        b.link(&format!("{dir}/device"), "../..");
-        b.link(&format!("{dir}/subsystem"), "../../../../../class/drm");
-        b.link(&format!("dev/char/{}:{}", id.major, id.minor), &format!("../../{dir}"));
-        b.link(&format!("class/drm/{name}"), &format!("../../{dir}"));
-    }
 }
 
 // --- Tests --------------------------------------------------------------------

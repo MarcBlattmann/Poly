@@ -51,12 +51,13 @@ use crate::{keyboard, kprintln, terminal, thread, time};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use poly_tty::device::{Console, ControllingTty, TtyDevice};
+use poly_tty::device::{Console, ControllingTty, CurrentVt, TtyDevice};
 use poly_tty::devpts::DevPts;
 use poly_tty::hw;
+use poly_tty::ioctl::{K_OFF, KD_TEXT};
 use poly_tty::pty::{PTMX, Ptys};
 use poly_tty::termios::{Termios, Winsize, cflag};
-use poly_tty::{Driver, Tty, Ttys};
+use poly_tty::{Driver, Host, NUM_VTS, Tty, Ttys, VtManager};
 use poly_vfs::{At, Cred, DeviceId, MountFlags};
 
 /// Kernel argument naming the console terminal: `ttyS0` (the default) or
@@ -71,8 +72,10 @@ const INPUT_POLL_NS: u64 = 50 * time::NANOS_PER_MILLI;
 /// Everything this module set up.
 struct Terminals {
     ttys: Arc<Ttys>,
+    host: Arc<dyn Host>,
     serial: Arc<Tty>,
-    screen: Arc<Tty>,
+    vts: Vec<Arc<Tty>>,
+    vt_manager: Arc<VtManager>,
     console: Arc<Console>,
     ptys: Arc<Ptys>,
 }
@@ -146,21 +149,26 @@ impl Driver for SerialDriver {
     }
 }
 
-/// The screen terminal as a terminal's device.
-struct ScreenDriver;
+/// One virtual console (`/dev/tty1`..`/dev/tty6`) sharing the screen.
+struct ScreenDriver {
+    vt: u16,
+    manager: Arc<VtManager>,
+}
 
 impl Driver for ScreenDriver {
     fn write(&self, bytes: &[u8]) {
-        terminal::tty_output(bytes);
+        if self.manager.active() == self.vt && self.manager.kd_mode(self.vt) == KD_TEXT {
+            terminal::tty_output(bytes);
+        }
     }
 
-    fn device_ioctl(&self, request: u32) -> Option<alloc::vec::Vec<u8>> {
-        // tty1, the one virtual console.
-        hw::vt_ioctl(1, request)
+    fn ioctl(&self, request: u32, arg: u64, host: &dyn Host) -> Option<poly_vfs::Result<u64>> {
+        self.manager.ioctl(Some(self.vt), request, arg, host)
     }
 
     fn opened(&self, open: bool) {
-        SCREEN_OPEN.store(open, Ordering::SeqCst);
+        self.manager.set_opened(self.vt, open);
+        SCREEN_OPEN.store(self.manager.any_open(), Ordering::SeqCst);
         OPENED.wake_all();
     }
 }
@@ -168,11 +176,23 @@ impl Driver for ScreenDriver {
 /// Set up the terminals and their devices (after `fs::init`, before the
 /// first program).
 pub fn init(boot: &BootInfo) {
-    let ttys = Ttys::new(Arc::new(host::KernelHost));
+    let host: Arc<dyn Host> = Arc::new(host::KernelHost);
+    let ttys = Ttys::new(Arc::clone(&host));
     let mut serial_termios = Termios::sane(SERIAL_SPEED);
     serial_termios.cflag |= cflag::CLOCAL;
     let serial = Tty::new(&ttys, "ttyS0", Arc::new(SerialDriver), serial_termios, Winsize::default());
-    let screen = Tty::new(&ttys, "tty1", Arc::new(ScreenDriver), Termios::sane(38400), Winsize::default());
+    let vt_manager = VtManager::new(NUM_VTS);
+    vt_manager.set_on_switch(Arc::new(|old_vt, new_vt, new_kd_mode| {
+        crate::drm::on_vt_switch(old_vt, new_vt, new_kd_mode);
+    }));
+    const VT_NAMES: [&str; 6] = ["tty1", "tty2", "tty3", "tty4", "tty5", "tty6"];
+    let mut vts = Vec::with_capacity(usize::from(NUM_VTS));
+    for (idx, &vt_name) in VT_NAMES.iter().enumerate() {
+        let vt_num = idx as u16 + 1;
+        let drv = Arc::new(ScreenDriver { vt: vt_num, manager: Arc::clone(&vt_manager) });
+        vts.push(Tty::new(&ttys, vt_name, drv, Termios::sane(38400), Winsize::default()));
+    }
+    let screen = vts[0].clone();
     let name = console_name(boot);
     let console_tty = match name {
         "tty1" => screen.clone(),
@@ -189,20 +209,26 @@ pub fn init(boot: &BootInfo) {
     for id in [poly_tty::device::CONSOLE, poly_tty::device::TTY] {
         let _ = vfs.unregister_char_device(id);
     }
-    let devices: [(DeviceId, Arc<dyn poly_vfs::CharDevice>); 5] = [
+    let mut devices: Vec<(DeviceId, Arc<dyn poly_vfs::CharDevice>)> = alloc::vec![
         (poly_tty::device::CONSOLE, console.clone()),
         (poly_tty::device::TTY, Arc::new(ControllingTty::new(ttys.clone()))),
         (PTMX, ptys.ptmx()),
         (poly_tty::device::serial(0), Arc::new(TtyDevice::new(serial.clone()))),
-        (poly_tty::device::virtual_console(1), Arc::new(TtyDevice::new(screen.clone()))),
+        (
+            poly_tty::device::virtual_console(0),
+            Arc::new(CurrentVt::new(vts.clone(), Arc::clone(&vt_manager), Arc::clone(&host)))
+        ),
     ];
+    for (idx, vt_tty) in vts.iter().enumerate() {
+        devices.push((poly_tty::device::virtual_console(idx as u32 + 1), Arc::new(TtyDevice::new(vt_tty.clone()))));
+    }
     for (id, dev) in devices {
         if let Err(e) = vfs.register_char_device(id, dev) {
             kprintln!("tty: device {}:{} not registered: {}", id.major, id.minor, e.name());
         }
     }
     make_nodes(&ptys);
-    let _ = TERMINALS.set(Terminals { ttys, serial, screen, console, ptys });
+    let _ = TERMINALS.set(Terminals { ttys, host, serial, vts, vt_manager, console, ptys });
     crate::shell::serial::start_receiving();
     for (name, f) in [("tty-serial", serial_input as thread::ThreadFn), ("tty-keys", key_input)] {
         if let Err(e) = thread::spawn_named(name, f, 0) {
@@ -210,7 +236,7 @@ pub fn init(boot: &BootInfo) {
         }
     }
     kprintln!(
-        "tty: ttyS0 (4,64) on COM1, tty1 (4,1) on the screen, /dev/console is {}, ptys on /dev/pts",
+        "tty: ttyS0 (4,64) on COM1, tty0..tty{NUM_VTS} (4,0..{NUM_VTS}) on the screen, /dev/console is {}, ptys on /dev/pts",
         console_tty.name()
     );
 }
@@ -227,9 +253,15 @@ fn make_nodes(ptys: &Arc<Ptys>) {
     let Ok(mut ctx) = vfs.root_context() else { return };
     ctx.set_umask(0);
     let root = Cred::root();
-    let nodes: [(&[u8], DeviceId, u16); 3] = [
+    let nodes: [(&[u8], DeviceId, u16); 9] = [
         (b"/dev/ttyS0", poly_tty::device::serial(0), 0o660),
+        (b"/dev/tty0", poly_tty::device::virtual_console(0), 0o620),
         (b"/dev/tty1", poly_tty::device::virtual_console(1), 0o620),
+        (b"/dev/tty2", poly_tty::device::virtual_console(2), 0o620),
+        (b"/dev/tty3", poly_tty::device::virtual_console(3), 0o620),
+        (b"/dev/tty4", poly_tty::device::virtual_console(4), 0o620),
+        (b"/dev/tty5", poly_tty::device::virtual_console(5), 0o620),
+        (b"/dev/tty6", poly_tty::device::virtual_console(6), 0o620),
         (b"/dev/ptmx", PTMX, 0o666),
     ];
     for (path, id, perm) in nodes {
@@ -258,9 +290,16 @@ pub fn serial() -> Option<&'static Arc<Tty>> {
     terminals().map(|t| &t.serial)
 }
 
-/// The screen's terminal (tty1).
+/// The currently active virtual console (defaults to `tty1`).
 pub fn screen() -> Option<&'static Arc<Tty>> {
-    terminals().map(|t| &t.screen)
+    let t = terminals()?;
+    let idx = usize::from(t.vt_manager.active().saturating_sub(1));
+    t.vts.get(idx).or_else(|| t.vts.first())
+}
+
+/// The virtual console manager.
+pub fn vt_manager() -> Option<&'static Arc<VtManager>> {
+    terminals().map(|t| &t.vt_manager)
 }
 
 /// The pseudo-terminals.
@@ -268,12 +307,15 @@ pub fn ptys() -> Option<&'static Arc<Ptys>> {
     terminals().map(|t| &t.ptys)
 }
 
-/// The screen terminal came up with `cols` x `rows` cells: tty1's window
-/// size.
+/// The screen terminal came up with `cols` x `rows` cells: update all VTs'
+/// window sizes.
 pub fn screen_size(cols: usize, rows: usize) {
-    if let Some(t) = screen() {
+    if let Some(t) = terminals() {
         let clamp = |v: usize| u16::try_from(v).unwrap_or(u16::MAX);
-        t.set_winsize(Winsize::new(clamp(rows), clamp(cols)));
+        let ws = Winsize::new(clamp(rows), clamp(cols));
+        for vt in &t.vts {
+            vt.set_winsize(ws);
+        }
     }
 }
 
@@ -313,6 +355,12 @@ fn key_input(_: usize) -> usize {
             KeyAction::None => {}
             KeyAction::ScrollPages(pages) => terminal::scroll_pages(pages),
             KeyAction::Send(bytes) => {
+                if let Some(mgr) = vt_manager() {
+                    let active = mgr.active();
+                    if mgr.kb_mode(active) == K_OFF || mgr.kd_mode(active) != KD_TEXT {
+                        continue;
+                    }
+                }
                 terminal::scroll_to_bottom();
                 if let Some(t) = screen() {
                     t.receive(bytes.as_bytes());
@@ -348,6 +396,7 @@ pub fn after_exit(k: &mut Thread<'_>, pid: u32, before: BeforeExit) {
     if let Some(sid) = before.sid {
         t.ttys.process_exited(pid as i32, sid);
     }
+    t.vt_manager.process_exited(pid as i32, &*t.host);
     use poly_personality_linux::task::jobs;
     let orphaned = crate::linux::task::with_tree(|tree| jobs::newly_orphaned(tree, &before.groups));
     for pgid in orphaned {
