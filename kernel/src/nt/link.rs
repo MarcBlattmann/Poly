@@ -227,6 +227,14 @@ pub fn install(vfs: &Vfs, ctx: &FsContext) {
         return;
     }
     *LINK.lock() = Some(l);
+    install_node(vfs, ctx);
+}
+
+/// Make `/dev/win32k` on the current root file system if the device is registered.
+pub fn install_node(vfs: &Vfs, ctx: &FsContext) {
+    if link().is_none() {
+        return;
+    }
     match vfs.mknod(ctx, &Cred::root(), At::Cwd, b"/dev/win32k", FileType::CharDevice, 0o600, WIN32K) {
         Ok(()) | Err(Errno::EEXIST) => {}
         Err(e) => crate::kprintln!("win32k: /dev/win32k: {}", e.name()),
