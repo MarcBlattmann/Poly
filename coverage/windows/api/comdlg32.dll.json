@@ -4,7 +4,7 @@
 {"symbol":"ChooseFontA","status":"stub","src":["wine-spec"],"seeds":["wine:comdlg32/tests/fontdlg.c:test_ChooseFontA"]},
 {"symbol":"ChooseFontW","status":"green","tests_visible":1,"tests_held_out":1,"src":["wine-spec"]},
 {"symbol":"CommDlgExtendedError","status":"green","tests_visible":1,"tests_held_out":1,"src":["wine-spec"],"seeds":["wine:comdlg32/tests/filedlg.c:test_create_view_window2","wine:comdlg32/tests/filedlg.c:test_create_view_template","wine:comdlg32/tests/filedlg.c:test_resize","wine:comdlg32/tests/filedlg.c:test_extension_helper","wine:comdlg32/tests/printdlg.c:test_PageSetupDlgA","wine:comdlg32/tests/filedlg.c:test_CDM_SETCONTROLTEXT","wine:comdlg32/tests/filedlg.c:test_getfolderpath","wine:comdlg32/tests/filedlg.c:test_null_filename"]},
-{"symbol":"DllGetClassObject","src":["wine-spec"]},
+{"symbol":"DllGetClassObject","status":"stub","src":["wine-spec"]},
 {"symbol":"DllRegisterServer","src":["wine-spec"]},
 {"symbol":"DllUnregisterServer","src":["wine-spec"]},
 {"symbol":"FindTextA","status":"stub","src":["wine-spec"]},

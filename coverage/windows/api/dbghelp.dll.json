@@ -93,7 +93,7 @@
 {"symbol":"SymGetLineFromAddr","arch":["win32","win64"],"src":["wine-spec"]},
 {"symbol":"SymGetLineFromAddr64","status":"claimed","claimed_by":"impl-chrome-b35","src":["wine-spec"]},
 {"symbol":"SymGetLineFromAddrW","src":["wine-spec"]},
-{"symbol":"SymGetLineFromAddrW64","src":["wine-spec"]},
+{"symbol":"SymGetLineFromAddrW64","status":"stub","src":["wine-spec"]},
 {"symbol":"SymGetLineFromInlineContext","src":["wine-spec"]},
 {"symbol":"SymGetLineFromInlineContextW","src":["wine-spec"]},
 {"symbol":"SymGetLineFromName","arch":["win32","win64"],"src":["wine-spec"]},
@@ -197,7 +197,7 @@
 {"symbol":"SymUnloadModule","arch":["win32","win64"],"src":["wine-spec"]},
 {"symbol":"SymUnloadModule64","status":"stub","src":["wine-spec"],"seeds":["wine:dbghelp/tests/dbghelp.c:test_modules"]},
 {"symbol":"UnDecorateSymbolName","status":"stub","src":["wine-spec"]},
-{"symbol":"UnDecorateSymbolNameW","src":["wine-spec"]},
+{"symbol":"UnDecorateSymbolNameW","status":"stub","src":["wine-spec"]},
 {"symbol":"UnmapDebugInformation","arch":["win32"],"src":["wine-spec"]},
 {"symbol":"WinDbgExtensionDllInit","src":["wine-spec"]}
 ]

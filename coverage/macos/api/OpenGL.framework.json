@@ -1,7 +1,7 @@
 [
 {"symbol":"CGLAreContextsShared","src":["macos-sdk"]},
 {"symbol":"CGLBackDispatch","src":["macos-sdk"]},
-{"symbol":"CGLChoosePixelFormat","src":["macos-sdk"]},
+{"symbol":"CGLChoosePixelFormat","status":"stub","src":["macos-sdk"]},
 {"symbol":"CGLClearDrawable","src":["macos-sdk"]},
 {"symbol":"CGLCopyContext","src":["macos-sdk"]},
 {"symbol":"CGLCreateContext","src":["macos-sdk"]},
@@ -41,7 +41,7 @@
 {"symbol":"CGLRegisterDestroyPBufferCallback","src":["macos-sdk"]},
 {"symbol":"CGLReleaseContext","src":["macos-sdk"]},
 {"symbol":"CGLReleasePBuffer","src":["macos-sdk"]},
-{"symbol":"CGLReleasePixelFormat","src":["macos-sdk"]},
+{"symbol":"CGLReleasePixelFormat","status":"stub","src":["macos-sdk"]},
 {"symbol":"CGLRestoreDispatch","src":["macos-sdk"]},
 {"symbol":"CGLRestoreDispatchFunction","src":["macos-sdk"]},
 {"symbol":"CGLRetainContext","src":["macos-sdk"]},
