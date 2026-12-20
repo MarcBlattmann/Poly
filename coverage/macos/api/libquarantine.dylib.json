@@ -49,7 +49,7 @@
 {"symbol":"qtn_spawnattrs_get_tracking_data","src":["macos-sdk"]},
 {"symbol":"qtn_spawnattrs_set_tracking_data","src":["macos-sdk"]},
 {"symbol":"responsibility_get_attribution_for_audittoken","src":["macos-sdk"]},
-{"symbol":"responsibility_get_pid_responsible_for_pid","src":["macos-sdk"]},
+{"symbol":"responsibility_get_pid_responsible_for_pid","status":"stub","src":["macos-sdk"]},
 {"symbol":"responsibility_get_responsible_audit_token_for_audit_token","src":["macos-sdk"]},
 {"symbol":"responsibility_get_responsible_for_pid","src":["macos-sdk"]},
 {"symbol":"responsibility_get_uniqueid_responsible_for_pid","src":["macos-sdk"]},
@@ -76,5 +76,5 @@
 {"symbol":"responsibility_set_hosted_team_id","src":["macos-sdk"]},
 {"symbol":"responsibility_set_pid_responsible_for_pid","src":["macos-sdk"]},
 {"symbol":"responsibility_spawnattrs_getdisclaim","src":["macos-sdk"]},
-{"symbol":"responsibility_spawnattrs_setdisclaim","src":["macos-sdk"]}
+{"symbol":"responsibility_spawnattrs_setdisclaim","status":"stub","src":["macos-sdk"]}
 ]

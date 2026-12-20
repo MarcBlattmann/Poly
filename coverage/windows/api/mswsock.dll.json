@@ -20,7 +20,7 @@
 {"symbol":"StartWsdpService","src":["wine-spec"]},
 {"symbol":"StopWsdpService","src":["wine-spec"]},
 {"symbol":"SvchostPushServiceGlobals","src":["wine-spec"]},
-{"symbol":"TransmitFile","src":["wine-spec"]},
+{"symbol":"TransmitFile","status":"stub","src":["wine-spec"]},
 {"symbol":"WSARecvEx","src":["wine-spec"]},
 {"symbol":"WSPStartup","src":["wine-spec"]},
 {"symbol":"dn_expand","src":["wine-spec"]},

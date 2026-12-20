@@ -1,6 +1,6 @@
 [
 {"symbol":"_notify_fork_child","src":["macos-sdk"]},
-{"symbol":"notify_cancel","src":["macos-sdk"]},
+{"symbol":"notify_cancel","status":"stub","src":["macos-sdk"]},
 {"symbol":"notify_check","src":["macos-sdk"]},
 {"symbol":"notify_dump_status","src":["macos-sdk"]},
 {"symbol":"notify_get_event","src":["macos-sdk"]},
@@ -10,8 +10,8 @@
 {"symbol":"notify_peek","src":["macos-sdk"]},
 {"symbol":"notify_post","src":["macos-sdk"]},
 {"symbol":"notify_register_check","src":["macos-sdk"]},
-{"symbol":"notify_register_dispatch","src":["macos-sdk"]},
-{"symbol":"notify_register_file_descriptor","src":["macos-sdk"]},
+{"symbol":"notify_register_dispatch","status":"stub","src":["macos-sdk"]},
+{"symbol":"notify_register_file_descriptor","status":"stub","src":["macos-sdk"]},
 {"symbol":"notify_register_mach_port","src":["macos-sdk"]},
 {"symbol":"notify_register_plain","src":["macos-sdk"]},
 {"symbol":"notify_register_signal","src":["macos-sdk"]},
