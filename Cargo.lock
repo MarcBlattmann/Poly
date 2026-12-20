@@ -151,6 +151,13 @@ name = "poly-bpf"
 version = "0.0.1"
 
 [[package]]
+name = "poly-bridge"
+version = "0.0.1"
+dependencies = [
+ "poly-png",
+]
+
+[[package]]
 name = "poly-carbon"
 version = "0.0.1"
 
