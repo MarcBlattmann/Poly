@@ -70,5 +70,7 @@ pub fn build() -> Arc<StaticFs> {
     for dir in ["block", "bus", "firmware", "fs", "kernel", "module", "power"] {
         b.dir(dir);
     }
+    // Mount point for the unified cgroup v2 hierarchy (`/sys/fs/cgroup`).
+    b.dir("fs/cgroup");
     b.build()
 }

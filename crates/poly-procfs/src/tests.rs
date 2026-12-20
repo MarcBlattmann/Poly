@@ -566,7 +566,8 @@ fn process_directories_list_their_files() {
             "oom_score_adj",
             "oom_score",
             "clear_refs",
-            "net"
+            "net",
+            "cgroup"
         ]
     );
     assert_eq!(names(&e.list("/proc/42/fd")), [".", "..", "0", "1", "2", "5"]);
@@ -1243,4 +1244,14 @@ fn a_process_sleeps_only_while_every_thread_waits() {
     assert_eq!(of(true, true, vec![true]), ProcState::Zombie);
     assert_eq!(of(true, false, vec![false]), ProcState::Zombie);
     assert_eq!((ProcState::Running.letter(), ProcState::Sleeping.letter()), ('R', 'S'));
+}
+
+#[test]
+fn proc_pid_cgroup_reports_unified_v2_path() {
+    let e = env();
+    assert_eq!(e.text("/proc/42/cgroup"), "0::/\n");
+    let st = e.vfs.stat(&e.ctx, &e.cred, At::Cwd, b"/proc/42/cgroup", true).unwrap();
+    assert_eq!(st.mode & 0o777, 0o444);
+    assert_eq!(format::cgroup("/user.slice/session-1.scope"), b"0::/user.slice/session-1.scope\n");
+    assert_eq!(format::cgroup(""), b"0::/\n");
 }

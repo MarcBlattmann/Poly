@@ -524,6 +524,7 @@ pub const EXT2_SUPER_MAGIC: u64 = 0xef53;
 pub const PROC_SUPER_MAGIC: u64 = 0x9fa0;
 pub const SYSFS_MAGIC: u64 = 0x6265_6572;
 pub const MQUEUE_MAGIC: u64 = 0x1980_0202;
+pub const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
 
 /// The `f_type` of a file system by its name ([`FsInfo::name`]); 0 for
 /// names without one here.
@@ -534,6 +535,7 @@ pub fn magic_for(name: &str) -> u64 {
         "proc" => PROC_SUPER_MAGIC,
         "sysfs" => SYSFS_MAGIC,
         "mqueue" => MQUEUE_MAGIC,
+        "cgroup2" => CGROUP2_SUPER_MAGIC,
         _ => 0,
     }
 }

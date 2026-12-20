@@ -149,3 +149,22 @@ kernel_test! {
         Ok(())
     }
 }
+
+kernel_test! {
+    fn cgroup2_is_mounted_and_supports_scopes() -> TestResult {
+        let files = Files::new();
+        let st = files.statfs(b"/sys/fs/cgroup").map_err(|e| e.name())?;
+        if st.magic != poly_vfs::CGROUP2_SUPER_MAGIC {
+            return Err("/sys/fs/cgroup does not have CGROUP2_SUPER_MAGIC");
+        }
+        let scope = b"/sys/fs/cgroup/test-scope.scope";
+        files.mkdirat(super::AT_FDCWD, scope, 0o755).map_err(|e| e.name())?;
+        let ev = text(&files, "/sys/fs/cgroup/test-scope.scope/cgroup.events")?;
+        let ty = text(&files, "/sys/fs/cgroup/test-scope.scope/cgroup.type")?;
+        files.unlinkat(super::AT_FDCWD, scope, super::AT_REMOVEDIR).map_err(|e| e.name())?;
+        if ev != "populated 0\nfrozen 0\n" || ty != "domain\n" {
+            return Err("unexpected cgroup.events or cgroup.type in new scope");
+        }
+        Ok(())
+    }
+}
