@@ -318,12 +318,19 @@ fn setup(sh: &Arc<Shared>, spec: WaveFormatSpec, flags: u32, duration: i64) -> H
         return E_OUTOFMEMORY;
     }
     ring.resize(len, 0);
+    let send_len = (2 * stream.period as usize).saturating_mul(spec.block_align as usize);
+    let mut send_buf = Vec::new();
+    if send_buf.try_reserve_exact(send_len).is_err() {
+        return E_OUTOFMEMORY;
+    }
+    send_buf.resize(send_len, 0);
     let Some(kernel) = polyaudio::open_stream(spec.format, frames) else { return E_OUTOFMEMORY };
     let gains = stream.volume.encode_gains();
     polyaudio::ioctl(kernel, wire::SET_GAIN, &gains, &mut []);
     sh.state.with(|st| {
         st.scratch = scratch;
         st.ring = ring;
+        st.send_buf = send_buf;
         st.stream = Some(stream);
         st.spec = Some(spec);
         st.kernel = kernel;
@@ -501,11 +508,13 @@ fn send_ahead(s: &mut WasapiEngine, st: &mut State, mut queued: u32) {
     }
 }
 
-/// One engine tick: a period leaves the client's buffer and the client's event is set.
+/// One engine tick: released frames are sent ahead before consuming the period so audio is never
+/// skipped when `sent < period`, and the client's event is set.
 fn tick(s: &mut WasapiEngine, st: &mut State) -> Option<usize> {
     let queued = polyaudio::query(st.kernel).queued;
     let mut event = None;
     if queued <= MAX_QUEUED_PERIODS * s.period {
+        send_ahead(s, st, queued);
         s.consume(u64::from(s.period));
         st.periods_fed += 1;
         if s.should_signal_event() {
@@ -524,6 +533,9 @@ unsafe extern "system" fn start(p: *mut c_void) -> Hresult {
         if let Err(e) = s.start() {
             return hr(e);
         }
+        // Send ahead BEFORE consuming the initial period so the first period's audio is written
+        // to `\Device\PolyAudio` rather than skipped.
+        send_ahead(s, st, polyaudio::query(st.kernel).queued);
         s.consume(u64::from(s.period));
         st.periods_fed += 1;
         if s.should_signal_event() {
@@ -531,7 +543,6 @@ unsafe extern "system" fn start(p: *mut c_void) -> Hresult {
         }
         st.last_tick = qpc_hns();
         st.next_tick = st.last_tick + PERIOD_HNS;
-        send_ahead(s, st, polyaudio::query(st.kernel).queued);
         polyaudio::ioctl(st.kernel, wire::START, &[], &mut []);
         st.notes.push(SessionNote::State(pwa::SESSION_ACTIVE));
         S_OK

@@ -807,4 +807,64 @@ mod waveout {
         assert_eq!(s.close(), MMSYSERR_NOERROR);
         assert!(!s.is_open());
     }
+
+    #[test]
+    fn wasapi_start_send_ahead_before_consume_preserves_first_period() {
+        use super::std::vec;
+        use crate::wasapi::*;
+        use crate::{Converter, FULL_SCALE, Format, Sample};
+
+        // 48 kHz stereo float32 (8 bytes/frame, 480 frames/period).
+        let spec = parse_wave_format(&mix_format()).unwrap().unwrap();
+        let mut eng = WasapiEngine::new(spec, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0);
+        let mut ring = vec![0u8; eng.ring_bytes()];
+        let period = eng.period as usize;
+        assert_eq!(period, 480);
+
+        // Fill initial buffer: period 0 with marker 0.5, period 1 with marker -0.25.
+        assert_eq!(eng.get_buffer(1056), Ok(true));
+        let mut src = vec![0u8; 1056 * 8];
+        for f in 0..period {
+            src[f * 8..f * 8 + 4].copy_from_slice(&0.5f32.to_le_bytes());
+            src[f * 8 + 4..f * 8 + 8].copy_from_slice(&0.5f32.to_le_bytes());
+        }
+        for f in period..1056 {
+            src[f * 8..f * 8 + 4].copy_from_slice(&(-0.25f32).to_le_bytes());
+            src[f * 8 + 4..f * 8 + 8].copy_from_slice(&(-0.25f32).to_le_bytes());
+        }
+        eng.release_buffer(1056, 0, &src, &mut ring).unwrap();
+        eng.set_event_handle(0x100).unwrap();
+        eng.start().unwrap();
+
+        // Send ahead 2 periods BEFORE consuming the first period (matching mmdevapi::client::start).
+        let mut sent = vec![0u8; 2 * period * 8];
+        assert_eq!(eng.send_into(2 * eng.period, &ring, &mut sent), 2 * period);
+        assert_eq!(eng.consume(u64::from(eng.period)), eng.period);
+        assert_eq!(eng.padding(), 576);
+        assert_eq!(eng.unsent_frames(), 96);
+        assert_eq!(eng.clock_position_bytes(), (period * 8) as u64);
+        assert_eq!(eng.device_position_frames(), period as u64);
+
+        // Verify the very first sample sent is from period 0 (+0.5), NOT period 1 (-0.25).
+        assert_eq!(f32::from_le_bytes(sent[0..4].try_into().unwrap()), 0.5);
+        assert_eq!(f32::from_le_bytes(sent[period * 8..period * 8 + 4].try_into().unwrap()), -0.25);
+
+        // Scale the sent period through StreamVolume and verify clock + gain interaction.
+        eng.volume.set_master_volume(0.5).unwrap();
+        eng.volume.set_channel_volume(1, 0.5).unwrap();
+        let fmt = Format::new(Sample::Float, 2, 48_000);
+        let mut conv = Converter::new(fmt, fmt).unwrap();
+        let mut acc = [0i32; 2];
+        assert_eq!(convert_and_scale(&mut conv, &sent[0..8], &mut acc, &eng.volume), (1, 1));
+        assert_eq!(acc[0], FULL_SCALE / 4);
+        assert_eq!(acc[1], FULL_SCALE / 8);
+
+        // Muting zeroes output while preserving stored levels and clock progression.
+        eng.volume.set_mute(true);
+        let mut muted_acc = [0i32; 2];
+        conv.mix(&sent[0..8], &mut muted_acc, &eng.volume.effective_gains());
+        assert_eq!(muted_acc, [0, 0]);
+        assert_eq!(eng.volume.master_volume(), 0.5);
+        assert_eq!(eng.clock_frequency(), 48_000 * 8);
+    }
 }

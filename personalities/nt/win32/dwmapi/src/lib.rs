@@ -35,6 +35,10 @@ unsafe extern "system" {
 #[cfg_attr(not(target_arch = "x86"), link(name = "kernel32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn Sleep(ms: u32);
+    fn GetModuleHandleW(name: *const u16) -> usize;
+    fn GetProcAddress(module: usize, name: *const u8) -> usize;
+    fn QueryPerformanceCounter(v: *mut i64) -> i32;
+    fn QueryPerformanceFrequency(v: *mut i64) -> i32;
 }
 
 const S_OK: i32 = 0;
@@ -71,10 +75,161 @@ pub extern "system" fn DwmFlush() -> i32 {
     S_OK
 }
 
-/// Always fails: only a process presenting through DXGI gets timing.
+/// `UNSIGNED_RATIO` (`dwmapi.h`).
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+struct UnsignedRatio {
+    numerator: u32,
+    denominator: u32,
+}
+
+/// `DWM_TIMING_INFO` (`dwmapi.h`, packed 1-byte alignment via `pshpack1.h`: 292 bytes).
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+struct DwmTimingInfo {
+    cb_size: u32,
+    rate_refresh: UnsignedRatio,
+    qpc_refresh_period: u64,
+    rate_compose: UnsignedRatio,
+    qpc_vblank: u64,
+    c_refresh: u64,
+    c_dx_refresh: u32,
+    qpc_compose: u64,
+    c_frame: u64,
+    c_dx_present: u32,
+    c_refresh_frame: u64,
+    c_frame_submitted: u64,
+    c_dx_present_submitted: u32,
+    c_frame_confirmed: u64,
+    c_dx_present_confirmed: u32,
+    c_refresh_confirmed: u64,
+    c_dx_refresh_confirmed: u32,
+    c_frames_late: u64,
+    c_frames_outstanding: u32,
+    c_frame_displayed: u64,
+    qpc_frame_displayed: u64,
+    c_refresh_frame_displayed: u64,
+    c_frame_complete: u64,
+    qpc_frame_complete: u64,
+    c_frame_pending: u64,
+    qpc_frame_pending: u64,
+    c_frames_displayed: u64,
+    c_frames_complete: u64,
+    c_frames_pending: u64,
+    c_frames_available: u64,
+    c_frames_dropped: u64,
+    c_frames_missed: u64,
+    c_refresh_next_displayed: u64,
+    c_refresh_next_presented: u64,
+    c_refreshes_displayed: u64,
+    c_refreshes_presented: u64,
+    c_refresh_started: u64,
+    c_pixels_received: u64,
+    c_pixels_drawn: u64,
+    c_buffers_empty: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<DwmTimingInfo>() == 292);
+
+/// Query `dcomp.dll` (only if already loaded in this process) for active composition targets and
+/// committed frame count.
+fn dcomp_presenting(hwnd: usize) -> Option<u64> {
+    const DCOMP_DLL: [u16; 10] = [100, 99, 111, 109, 112, 46, 100, 108, 108, 0];
+    // SAFETY: NUL-terminated static strings; `GetModuleHandleW` never loads a DLL.
+    let module = unsafe { GetModuleHandleW(DCOMP_DLL.as_ptr()) };
+    if module == 0 {
+        return None;
+    }
+    // SAFETY: module is loaded; NUL-terminated export names.
+    let (has_active_fn, commit_count_fn) = unsafe {
+        (
+            GetProcAddress(module, c"PolyDCompHasActiveTarget".as_ptr() as *const u8),
+            GetProcAddress(module, c"PolyDCompGetCommitCount".as_ptr() as *const u8),
+        )
+    };
+    if has_active_fn == 0 {
+        return None;
+    }
+    type HasActive = unsafe extern "system" fn(usize) -> i32;
+    // SAFETY: dcomp.dll's export of that signature.
+    let active = unsafe { core::mem::transmute::<usize, HasActive>(has_active_fn)(hwnd) != 0 };
+    if !active {
+        return None;
+    }
+    let commits = if commit_count_fn != 0 {
+        type CommitCount = unsafe extern "system" fn() -> u64;
+        // SAFETY: dcomp.dll's export of that signature.
+        unsafe { core::mem::transmute::<usize, CommitCount>(commit_count_fn)() }
+    } else {
+        0
+    };
+    Some(commits)
+}
+
+/// Returns `DWM_E_NOT_PRESENTING` (leaving `info` untouched) when this process has not committed a
+/// DirectComposition target (`DwmGetCompositionTimingInfo.yaml`). When presenting through
+/// DirectComposition/DXGI, validates `cbSize` and populates 60 Hz timing fields from QPC/QPF.
 #[unsafe(no_mangle)]
-pub extern "system" fn DwmGetCompositionTimingInfo(_hwnd: usize, _info: *mut u8) -> i32 {
-    DWM_E_NOT_PRESENTING
+pub unsafe extern "system" fn DwmGetCompositionTimingInfo(hwnd: usize, info: *mut u8) -> i32 {
+    let Some(commits) = dcomp_presenting(hwnd) else {
+        return DWM_E_NOT_PRESENTING;
+    };
+    if info.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: caller's pointer begins with `cbSize: u32`.
+    let cb_size = unsafe { core::ptr::read_unaligned(info as *const u32) };
+    let expected = core::mem::size_of::<DwmTimingInfo>() as u32;
+    if cb_size != expected {
+        return E_INVALIDARG;
+    }
+    let (mut now, mut freq) = (0i64, 0i64);
+    // SAFETY: local output variables.
+    unsafe {
+        QueryPerformanceCounter(&mut now);
+        QueryPerformanceFrequency(&mut freq);
+    }
+    let freq = if freq > 0 { freq as u64 } else { 10_000_000 };
+    let now = now.max(0) as u64;
+    let period = (freq / 60).max(1);
+    let refresh_count = now / period;
+    let vblank = refresh_count.saturating_mul(period);
+    let ratio = UnsignedRatio { numerator: 60, denominator: 1 };
+    let ti = DwmTimingInfo {
+        cb_size: expected,
+        rate_refresh: ratio,
+        qpc_refresh_period: period,
+        rate_compose: ratio,
+        qpc_vblank: vblank,
+        c_refresh: refresh_count,
+        c_dx_refresh: refresh_count as u32,
+        qpc_compose: now,
+        c_frame: commits,
+        c_dx_present: commits as u32,
+        c_refresh_frame: refresh_count,
+        c_frame_submitted: commits,
+        c_dx_present_submitted: commits as u32,
+        c_frame_confirmed: commits,
+        c_dx_present_confirmed: commits as u32,
+        c_refresh_confirmed: refresh_count,
+        c_dx_refresh_confirmed: refresh_count as u32,
+        c_frame_displayed: commits,
+        qpc_frame_displayed: vblank,
+        c_refresh_frame_displayed: refresh_count,
+        c_frame_complete: commits,
+        qpc_frame_complete: vblank,
+        c_frames_displayed: commits,
+        c_frames_complete: commits,
+        c_refresh_next_displayed: refresh_count.saturating_add(1),
+        c_refresh_next_presented: refresh_count.saturating_add(1),
+        c_refreshes_displayed: refresh_count,
+        c_refreshes_presented: refresh_count,
+        c_refresh_started: refresh_count,
+        ..DwmTimingInfo::default()
+    };
+    // SAFETY: caller supplied a writable `cb_size == 292` byte `DWM_TIMING_INFO` buffer.
+    unsafe { core::ptr::write_unaligned(info as *mut DwmTimingInfo, ti) };
+    S_OK
 }
 
 fn style(hwnd: usize) -> u32 {

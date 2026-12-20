@@ -132,6 +132,7 @@ pub fn new_handle_surface(device: *mut c_void) -> *mut c_void {
 pub struct Surface {
     obj: Obj,
     device: *mut c_void,
+    surface_id: rules::SurfaceId,
     width: AtomicU32,
     height: AtomicU32,
     format: u32,
@@ -175,6 +176,9 @@ static VIRTUAL_SURFACE_VTBL: Vt<10> = Vt([
 unsafe fn drop_surface(p: *mut c_void) {
     // SAFETY: made by `new_surface`.
     let s = unsafe { alloc::boxed::Box::from_raw(p as *mut Surface) };
+    if !s.device.is_null() {
+        crate::with_device_scene(s.device, |scene| scene.drop_surface(s.surface_id));
+    }
     let tex = s.texture.with(|t| core::mem::replace(t, core::ptr::null_mut()));
     // SAFETY: reference owned by this surface.
     unsafe { com_release(tex) };
@@ -184,7 +188,15 @@ unsafe fn drop_surface(p: *mut c_void) {
     }
 }
 
-pub fn new_surface(device: *mut c_void, width: u32, height: u32, format: u32, virt: bool, huge: bool) -> *mut c_void {
+pub fn new_surface(
+    device: *mut c_void,
+    surface_id: rules::SurfaceId,
+    width: u32,
+    height: u32,
+    format: u32,
+    virt: bool,
+    huge: bool,
+) -> *mut c_void {
     if !device.is_null() {
         // SAFETY: a live device of this DLL.
         unsafe { add_ref(device) };
@@ -197,6 +209,7 @@ pub fn new_surface(device: *mut c_void, width: u32, height: u32, format: u32, vi
     into_raw(Surface {
         obj: Obj::new(vtbl, iids, drop_surface, name),
         device,
+        surface_id,
         width: AtomicU32::new(width),
         height: AtomicU32::new(height),
         format,
@@ -206,6 +219,21 @@ pub fn new_surface(device: *mut c_void, width: u32, height: u32, format: u32, vi
         drawn_full: AtomicBool::new(false),
         texture: Lock::new(core::ptr::null_mut()),
     })
+}
+
+/// Return the `SurfaceId` of one of our `IDCompositionSurface` objects, if it has one.
+pub unsafe fn surface_id(p: *mut c_void) -> Option<rules::SurfaceId> {
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: a COM object's first word is its vtable.
+    let vt = unsafe { *(p as *const *const c_void) };
+    if vt == SURFACE_VTBL.ptr() || vt == VIRTUAL_SURFACE_VTBL.ptr() {
+        // SAFETY: verified `Surface` vtable.
+        Some(unsafe { (*(p as *const Surface)).surface_id })
+    } else {
+        None
+    }
 }
 
 /// Ensure the surface has a backing D3D11 2D texture for `BeginDraw`.
@@ -315,6 +343,11 @@ unsafe extern "system" fn surface_begin_draw(
         s.drawn_full.store(true, Ordering::Release);
     }
     s.drawing.store(true, Ordering::Release);
+    if !s.device.is_null() {
+        crate::with_device_scene(s.device, |scene| {
+            let _ = scene.begin_draw_surface(s.surface_id, update);
+        });
+    }
     S_OK
 }
 
@@ -323,6 +356,11 @@ unsafe extern "system" fn surface_end_draw(this: *mut c_void) -> HRESULT {
     let s = unsafe { &*(this as *const Surface) };
     if !s.drawing.swap(false, Ordering::AcqRel) {
         return rules::DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED;
+    }
+    if !s.device.is_null() {
+        crate::with_device_scene(s.device, |scene| {
+            let _ = scene.end_draw_surface(s.surface_id);
+        });
     }
     S_OK
 }
@@ -359,6 +397,11 @@ unsafe extern "system" fn virtual_resize(this: *mut c_void, w: u32, h: u32) -> H
     s.height.store(h, Ordering::Relaxed);
     if huge {
         crate::mark_device_poisoned(s.device);
+    }
+    if !s.device.is_null() {
+        crate::with_device_scene(s.device, |scene| {
+            let _ = scene.resize_virtual_surface(s.surface_id, w, h);
+        });
     }
     S_OK
 }
@@ -435,8 +478,13 @@ unsafe extern "system" fn factory_create_surface(
     };
     // SAFETY: live surface factory.
     let dev = unsafe { (*(this as *const SurfaceFactory)).device };
+    let surface_id = crate::with_device_scene(dev, |scene| scene.create_surface(w, h, format, alpha, true, false))
+        .unwrap_or(Ok(rules::SurfaceId(0)));
+    let Ok(surface_id) = surface_id else {
+        return E_INVALIDARG;
+    };
     // SAFETY: caller's output.
-    unsafe { *out = new_surface(dev, w, h, format, false, huge) };
+    unsafe { *out = new_surface(dev, surface_id, w, h, format, false, huge) };
     S_OK
 }
 
@@ -459,8 +507,13 @@ unsafe extern "system" fn factory_create_virtual_surface(
     };
     // SAFETY: live surface factory.
     let dev = unsafe { (*(this as *const SurfaceFactory)).device };
+    let surface_id = crate::with_device_scene(dev, |scene| scene.create_surface(w, h, format, alpha, true, true))
+        .unwrap_or(Ok(rules::SurfaceId(0)));
+    let Ok(surface_id) = surface_id else {
+        return E_INVALIDARG;
+    };
     // SAFETY: caller's output.
-    unsafe { *out = new_surface(dev, w, h, format, true, huge) };
+    unsafe { *out = new_surface(dev, surface_id, w, h, format, true, huge) };
     S_OK
 }
 
@@ -480,6 +533,62 @@ unsafe extern "system" fn accept_hr(_: *mut c_void) -> HRESULT {
 
 // ----- IDCompositionRectangleClip (27 slots: 12 anim/float pairs after IUnknown)
 
+#[repr(C)]
+struct RectClip {
+    obj: Obj,
+    device: *mut c_void,
+    rect: Lock<[f32; 4]>,
+}
+
+// SAFETY: `rect` is protected by `Lock`.
+unsafe impl Send for RectClip {}
+
+unsafe fn drop_rect_clip(p: *mut c_void) {
+    // SAFETY: made by `new_rectangle_clip`.
+    let rc = unsafe { alloc::boxed::Box::from_raw(p as *mut RectClip) };
+    if !rc.device.is_null() {
+        // SAFETY: reference taken by `new_rectangle_clip`.
+        unsafe { release(rc.device) };
+    }
+}
+
+unsafe fn set_clip_edge(this: *mut c_void, idx: usize, val: f32) -> HRESULT {
+    if let Err(hr) = rules::check_finite(val) {
+        return hr;
+    }
+    // SAFETY: live `RectClip`.
+    let rc = unsafe { &*(this as *const RectClip) };
+    rc.rect.with(|r| r[idx] = val);
+    S_OK
+}
+
+unsafe extern "system" fn clip_set_left(this: *mut c_void, val: f32) -> HRESULT {
+    // SAFETY: live `RectClip`.
+    unsafe { set_clip_edge(this, 0, val) }
+}
+unsafe extern "system" fn clip_set_top(this: *mut c_void, val: f32) -> HRESULT {
+    // SAFETY: live `RectClip`.
+    unsafe { set_clip_edge(this, 1, val) }
+}
+unsafe extern "system" fn clip_set_right(this: *mut c_void, val: f32) -> HRESULT {
+    // SAFETY: live `RectClip`.
+    unsafe { set_clip_edge(this, 2, val) }
+}
+unsafe extern "system" fn clip_set_bottom(this: *mut c_void, val: f32) -> HRESULT {
+    // SAFETY: live `RectClip`.
+    unsafe { set_clip_edge(this, 3, val) }
+}
+
+/// Read the stored clip rectangle from an `IDCompositionRectangleClip` (if it is one).
+pub unsafe fn clip_rect(p: *mut c_void) -> Option<rules::RectF> {
+    if unsafe { is_clip(p) } {
+        // SAFETY: verified `RectClip` vtable.
+        Some(rules::RectF::from_array(unsafe { &*(p as *const RectClip) }.rect.with(|r| *r)))
+    } else {
+        None
+    }
+}
+
 static RECT_CLIP_IIDS: [Guid; 2] = [IID_CLIP, IID_RECTANGLE_CLIP];
 static RECT_CLIP_VTBL: Vt<27> = Vt([
     query_interface as *const c_void,
@@ -487,13 +596,13 @@ static RECT_CLIP_VTBL: Vt<27> = Vt([
     release as *const c_void,
     // Left, Top, Right, Bottom
     anim_setter as *const c_void,
-    float_setter as *const c_void,
+    clip_set_left as *const c_void,
     anim_setter as *const c_void,
-    float_setter as *const c_void,
+    clip_set_top as *const c_void,
     anim_setter as *const c_void,
-    float_setter as *const c_void,
+    clip_set_right as *const c_void,
     anim_setter as *const c_void,
-    float_setter as *const c_void,
+    clip_set_bottom as *const c_void,
     // TopLeftRadiusX/Y, TopRightRadiusX/Y, BottomLeftRadiusX/Y, BottomRightRadiusX/Y
     anim_setter as *const c_void,
     float_setter as *const c_void,
@@ -514,7 +623,15 @@ static RECT_CLIP_VTBL: Vt<27> = Vt([
 ]);
 
 pub fn new_rectangle_clip(device: *mut c_void) -> *mut c_void {
-    new_owned(RECT_CLIP_VTBL.ptr(), &RECT_CLIP_IIDS, device, "IDCompositionRectangleClip")
+    if !device.is_null() {
+        // SAFETY: live device of this DLL.
+        unsafe { add_ref(device) };
+    }
+    into_raw(RectClip {
+        obj: Obj::new(RECT_CLIP_VTBL.ptr(), &RECT_CLIP_IIDS, drop_rect_clip, "IDCompositionRectangleClip"),
+        device,
+        rect: Lock::new([0.0; 4]),
+    })
 }
 
 // ----- transforms & matrix transform
@@ -565,6 +682,39 @@ static TRANSFORM_3D_VTBL: Vt<17> = Vt([
 ]);
 
 /// `IDCompositionMatrixTransform` (6 slots: SetMatrix, SetMatrixElement(anim), SetMatrixElement(float)).
+#[repr(C)]
+struct MatrixTransform {
+    obj: Obj,
+    device: *mut c_void,
+    matrix: Lock<rules::Matrix3x2>,
+}
+
+// SAFETY: `matrix` is protected by `Lock`.
+unsafe impl Send for MatrixTransform {}
+
+unsafe fn drop_matrix_transform(p: *mut c_void) {
+    // SAFETY: made by `new_matrix_transform`.
+    let mt = unsafe { alloc::boxed::Box::from_raw(p as *mut MatrixTransform) };
+    if !mt.device.is_null() {
+        // SAFETY: reference taken by `new_matrix_transform`.
+        unsafe { release(mt.device) };
+    }
+}
+
+/// Read the stored 2D matrix from a transform object (identity for non-matrix transforms).
+pub unsafe fn transform_matrix(p: *mut c_void) -> rules::Matrix3x2 {
+    if p.is_null() {
+        return rules::Matrix3x2::IDENTITY;
+    }
+    // SAFETY: a COM object's first word is its vtable.
+    if unsafe { *(p as *const *const c_void) } == MATRIX_TRANSFORM_VTBL.ptr() {
+        // SAFETY: verified `MatrixTransform` vtable.
+        unsafe { &*(p as *const MatrixTransform) }.matrix.with(|m| *m)
+    } else {
+        rules::Matrix3x2::IDENTITY
+    }
+}
+
 static MATRIX_TRANSFORM_VTBL: Vt<6> = Vt([
     query_interface as *const c_void,
     add_ref as *const c_void,
@@ -574,16 +724,32 @@ static MATRIX_TRANSFORM_VTBL: Vt<6> = Vt([
     set_matrix_element_float as *const c_void,
 ]);
 
-unsafe extern "system" fn set_matrix(_: *mut c_void, matrix: *const [f32; 6]) -> HRESULT {
-    if matrix.is_null() { E_INVALIDARG } else { S_OK }
+unsafe extern "system" fn set_matrix(this: *mut c_void, matrix: *const [f32; 6]) -> HRESULT {
+    if matrix.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: caller's 6-float matrix; live `MatrixTransform`.
+    let m = rules::Matrix3x2::from_array(unsafe { *matrix });
+    // SAFETY: live `MatrixTransform`.
+    unsafe { &*(this as *const MatrixTransform) }.matrix.with(|slot| *slot = m);
+    S_OK
 }
 
 unsafe extern "system" fn set_matrix_element_anim(_: *mut c_void, row: i32, col: i32, anim: *mut c_void) -> HRESULT {
     if !(0..3).contains(&row) || !(0..2).contains(&col) || anim.is_null() { E_INVALIDARG } else { S_OK }
 }
 
-unsafe extern "system" fn set_matrix_element_float(_: *mut c_void, row: i32, col: i32, value: f32) -> HRESULT {
-    rules::check_matrix_element(row, col, value).map_or_else(|hr| hr, |()| S_OK)
+unsafe extern "system" fn set_matrix_element_float(this: *mut c_void, row: i32, col: i32, value: f32) -> HRESULT {
+    if let Err(hr) = rules::check_matrix_element(row, col, value) {
+        return hr;
+    }
+    // SAFETY: live `MatrixTransform`; row in 0..3 and col in 0..2 validated above.
+    unsafe { &*(this as *const MatrixTransform) }.matrix.with(|m| {
+        let mut arr = m.to_array();
+        arr[(row * 2 + col) as usize] = value;
+        *m = rules::Matrix3x2::from_array(arr);
+    });
+    S_OK
 }
 
 static GROUP_VTBL: Vt<3> = Vt([query_interface as *const c_void, add_ref as *const c_void, release as *const c_void]);
@@ -630,7 +796,20 @@ pub fn new_transform_3d(device: *mut c_void) -> *mut c_void {
 }
 
 pub fn new_matrix_transform(device: *mut c_void) -> *mut c_void {
-    new_owned(MATRIX_TRANSFORM_VTBL.ptr(), &MATRIX_TRANSFORM_IIDS, device, "IDCompositionMatrixTransform")
+    if !device.is_null() {
+        // SAFETY: live device of this DLL.
+        unsafe { add_ref(device) };
+    }
+    into_raw(MatrixTransform {
+        obj: Obj::new(
+            MATRIX_TRANSFORM_VTBL.ptr(),
+            &MATRIX_TRANSFORM_IIDS,
+            drop_matrix_transform,
+            "IDCompositionMatrixTransform",
+        ),
+        device,
+        matrix: Lock::new(rules::Matrix3x2::IDENTITY),
+    })
 }
 
 pub fn new_transform_group(device: *mut c_void, is_3d: bool) -> *mut c_void {

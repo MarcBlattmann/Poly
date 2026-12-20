@@ -8,6 +8,8 @@
 
 use crate::hr::*;
 
+pub use crate::dcomp_tree::*;
+
 /// `DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED` (`winerror.h`).
 pub const DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED: HRESULT = 0x8898_0800u32 as i32;
 /// `DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED` (`winerror.h`).
