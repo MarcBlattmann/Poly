@@ -13,8 +13,13 @@ dependencies = [
 name = "poly-cg"
 version = "0.0.1"
 dependencies = [
+ "poly-iosurface",
  "poly-libm",
 ]
+
+[[package]]
+name = "poly-iosurface"
+version = "0.0.1"
 
 [[package]]
 name = "poly-libm"

@@ -17,6 +17,8 @@ crate-type = ["staticlib"]
 
 [dependencies]
 poly-appkit = { path = "../../../crates/poly-appkit" }
+poly-cg = { path = "../../../crates/poly-cg" }
+poly-iosurface = { path = "../../../crates/poly-iosurface" }
 
 [profile.release]
 panic = "abort"

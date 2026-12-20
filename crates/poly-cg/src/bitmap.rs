@@ -23,6 +23,10 @@ pub const BITMAP_BYTE_ORDER_32_LITTLE: u32 = 2 << 12;
 pub const BITMAP_BYTE_ORDER_16_BIG: u32 = 3 << 12;
 pub const BITMAP_BYTE_ORDER_32_BIG: u32 = 4 << 12;
 
+/// Canonical 32-bit premultiplied BGRA little-endian `CGBitmapInfo`
+/// (`kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little`).
+pub const BGRA8_PREMUL_INFO: u32 = ALPHA_PREMULTIPLIED_FIRST | BITMAP_BYTE_ORDER_32_LITTLE;
+
 /// Validated pixel layout shared by `CGBitmapContext` and `CGImage`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PixelFormat {

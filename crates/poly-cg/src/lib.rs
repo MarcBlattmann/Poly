@@ -12,6 +12,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod bitmap;
+pub mod ca_layer;
 pub mod color;
 pub mod context;
 pub mod display;
@@ -21,9 +22,13 @@ pub mod path;
 
 pub use bitmap::{
     ALPHA_FIRST, ALPHA_LAST, ALPHA_MASK, ALPHA_NONE, ALPHA_NONE_SKIP_FIRST, ALPHA_NONE_SKIP_LAST, ALPHA_ONLY,
-    ALPHA_PREMULTIPLIED_FIRST, ALPHA_PREMULTIPLIED_LAST, BITMAP_BYTE_ORDER_16_BIG, BITMAP_BYTE_ORDER_16_LITTLE,
-    BITMAP_BYTE_ORDER_32_BIG, BITMAP_BYTE_ORDER_32_LITTLE, BITMAP_BYTE_ORDER_DEFAULT, BITMAP_BYTE_ORDER_MASK,
-    BITMAP_FLOAT_COMPONENTS, PixelFormat,
+    ALPHA_PREMULTIPLIED_FIRST, ALPHA_PREMULTIPLIED_LAST, BGRA8_PREMUL_INFO, BITMAP_BYTE_ORDER_16_BIG,
+    BITMAP_BYTE_ORDER_16_LITTLE, BITMAP_BYTE_ORDER_32_BIG, BITMAP_BYTE_ORDER_32_LITTLE, BITMAP_BYTE_ORDER_DEFAULT,
+    BITMAP_BYTE_ORDER_MASK, BITMAP_FLOAT_COMPONENTS, PixelFormat,
+};
+pub use ca_layer::{
+    CaLayer, DEFAULT_METAL_DRAWABLES, LayerContents, LayerId, LayerTree, MetalDrawable, MetalLayerState,
+    TransactionStack,
 };
 pub use color::{BlendMode, ColorSpaceKind, ColorSpaceModel, Rgba};
 pub use context::{ContextState, GState, Image, InterpolationQuality, rasterize_path, rasterize_subpaths};

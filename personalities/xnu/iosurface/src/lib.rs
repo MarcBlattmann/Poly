@@ -23,7 +23,8 @@ use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_void};
 use core::sync::atomic::AtomicU64;
 use poly_iosurface::{
-    IO_RETURN_BAD_ARGUMENT, IdRegistry, PAGE_SIZE, PlaneSpec, SurfaceLayout, SurfaceSpec, SurfaceState,
+    DirtyRect, IO_RETURN_BAD_ARGUMENT, IO_RETURN_SUCCESS, IdRegistry, LOCK_READ_ONLY, PAGE_SIZE, PlaneSpec,
+    SurfaceLayout, SurfaceSpec, SurfaceState,
 };
 
 type Ref = *const c_void;
@@ -202,6 +203,7 @@ struct Backing {
     layout: SurfaceLayout,
     base: *mut u8,
     state: SurfaceState,
+    dirty: Option<DirtyRect>,
     values: Ref,
     name: Ref,
     purgeable: u32,
@@ -535,6 +537,7 @@ pub extern "C" fn IOSurfaceCreate(properties: Ref) -> Ref {
         layout,
         base: raw as *mut u8,
         state: SurfaceState::new(),
+        dirty: None,
         values,
         name,
         purgeable: 0,
@@ -683,7 +686,15 @@ pub extern "C" fn IOSurfaceLock(surface: Ref, options: u32, seed: *mut u32) -> I
 pub extern "C" fn IOSurfaceUnlock(surface: Ref, options: u32, seed: *mut u32) -> IOReturn {
     // SAFETY: valid surface ref; optional `seed` out pointer.
     unsafe {
-        let (rc, s) = backing(surface).state.unlock(options);
+        let b = backing(surface);
+        let (rc, s) = b.state.unlock(options);
+        if rc == IO_RETURN_SUCCESS && options & LOCK_READ_ONLY == 0 {
+            let full = DirtyRect::new(0, 0, b.layout.width, b.layout.height);
+            b.dirty = Some(match b.dirty {
+                Some(prev) => prev.union(full),
+                None => full,
+            });
+        }
         if !seed.is_null() {
             *seed = s;
         }
