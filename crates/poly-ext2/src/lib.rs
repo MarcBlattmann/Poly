@@ -335,22 +335,21 @@ struct MetaCacheSlot {
 }
 
 pub(crate) struct MetaCache {
-    sets: [[MetaCacheSlot; 2]; META_CACHE_SETS],
+    sets: alloc::boxed::Box<[[MetaCacheSlot; 2]]>,
     /// Per-set replacement bit (0 or 1): next way to replace on miss.
     next_way: [u8; META_CACHE_SETS],
 }
 
 impl MetaCache {
     fn new() -> Self {
-        Self {
-            sets: core::array::from_fn(|_| {
-                [
-                    MetaCacheSlot { block: 0, valid: false, data: Vec::new() },
-                    MetaCacheSlot { block: 0, valid: false, data: Vec::new() },
-                ]
-            }),
-            next_way: [0; META_CACHE_SETS],
+        let mut sets = Vec::with_capacity(META_CACHE_SETS);
+        for _ in 0..META_CACHE_SETS {
+            sets.push([
+                MetaCacheSlot { block: 0, valid: false, data: Vec::new() },
+                MetaCacheSlot { block: 0, valid: false, data: Vec::new() },
+            ]);
         }
+        Self { sets: sets.into_boxed_slice(), next_way: [0; META_CACHE_SETS] }
     }
 
     #[inline]
@@ -436,12 +435,14 @@ impl MetaCache {
 const INODE_CACHE_SLOTS: usize = 16;
 
 pub(crate) struct InodeCache {
-    slots: [Option<(u32, Inode)>; INODE_CACHE_SLOTS],
+    slots: alloc::boxed::Box<[Option<(u32, Inode)>]>,
 }
 
 impl InodeCache {
     fn new() -> Self {
-        Self { slots: core::array::from_fn(|_| None) }
+        let mut slots = Vec::with_capacity(INODE_CACHE_SLOTS);
+        slots.resize_with(INODE_CACHE_SLOTS, || None);
+        Self { slots: slots.into_boxed_slice() }
     }
 
     #[inline]
@@ -1213,3 +1214,15 @@ impl<D: BlockIo, L: RawLock> Ext2<D, L> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod stack_size_tests {
+    use super::{InodeCache, MetaCache, State};
+
+    #[test]
+    fn cache_structs_stay_small_on_kernel_stack() {
+        assert!(core::mem::size_of::<MetaCache>() <= 128, "MetaCache too large for 16 KiB kernel stack");
+        assert!(core::mem::size_of::<InodeCache>() <= 64, "InodeCache too large for 16 KiB kernel stack");
+        assert!(core::mem::size_of::<State>() <= 2048, "Ext2 State too large for 16 KiB kernel stack");
+    }
+}

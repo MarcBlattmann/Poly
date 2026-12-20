@@ -115,33 +115,25 @@ impl<D: BlockIo> Ctx<'_, D> {
         if let Some(seed) = self.geo.meta_seed() {
             csum::set_inode(seed, ino, raw);
         }
-        let bs = self.geo.bs;
-        let mut stack_buf = [0u8; 4096];
-        let buf = &mut stack_buf[..bs];
-        buf.copy_from_slice(self.read_meta_cached(block)?);
+        let mut buf = self.read_meta_cached(block)?.to_vec();
         buf[at..at + raw.len()].copy_from_slice(raw);
-        self.write_meta(block, buf)
+        self.write_meta(block, &buf)
     }
 
     /// Writes the inode's fields over its record (other bytes stay).
     pub fn write_inode(&mut self, ino: u32, inode: &Inode) -> Result<()> {
         let (block, at) = self.inode_at(ino)?;
-        let bs = self.geo.bs;
         let size = self.geo.ifmt.size;
-        let mut stack_buf = [0u8; 4096];
-        let buf = &mut stack_buf[..bs];
+        let mut buf = self.read_meta_cached(block)?.to_vec();
         if self.never_used(ino) {
-            buf.copy_from_slice(self.read_meta_cached(block)?);
             buf[at..at + size].fill(0);
-        } else {
-            buf.copy_from_slice(self.read_meta_cached(block)?);
         }
         inode.encode(&mut buf[at..at + size], &self.geo.ifmt);
         if let Some(seed) = self.geo.meta_seed() {
             csum::set_inode(seed, ino, &mut buf[at..at + size]);
         }
         self.st.inode_cache.invalidate(ino);
-        self.write_meta(block, buf)?;
+        self.write_meta(block, &buf)?;
         let mut cached = inode.clone();
         cached.ino = ino;
         self.st.inode_cache.put(ino, cached);

@@ -806,7 +806,7 @@ impl<D: BlockIo> Ctx<'_, D> {
         }
         let bs = self.geo.bs;
         let mut done = 0;
-        let mut partial = [0u8; 4096];
+        let mut partial: Option<Vec<u8>> = None;
         while done < n {
             let pos = offset + done as u64;
             let lblk = pos / bs as u64;
@@ -827,7 +827,7 @@ impl<D: BlockIo> Ctx<'_, D> {
             match self.run(&i, lblk, 1)?.0 {
                 Run::Zeros => buf[done..done + chunk].fill(0),
                 Run::Data(p) => {
-                    let block_buf = &mut partial[..bs];
+                    let block_buf = partial.get_or_insert_with(|| vec![0u8; bs]);
                     self.disk.read(p, block_buf)?;
                     buf[done..done + chunk].copy_from_slice(&block_buf[in_blk..in_blk + chunk]);
                 }
