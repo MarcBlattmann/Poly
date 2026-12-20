@@ -39,31 +39,41 @@ pub const CT_IS_BAD_ALLOC: u32 = 0x10;
 /// Base class descriptor attribute "has a class hierarchy descriptor" (always set).
 pub const BCD_HAS_CHD: u32 = 0x40;
 
-/// One class: its name in `std`, its direct base, its size and its CatchableType properties.
+/// One class: its symbol suffix, its decorated RTTI name, its direct base, its size and its
+/// CatchableType properties.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Class {
     pub name: &'static str,
+    pub decorated: &'static str,
     pub base: Option<&'static str>,
     pub size: u32,
     pub properties: u32,
 }
 
-const fn class(name: &'static str, base: Option<&'static str>, size: u32, properties: u32) -> Class {
-    Class { name, base, size, properties }
+const fn class(
+    name: &'static str,
+    decorated: &'static str,
+    base: Option<&'static str>,
+    size: u32,
+    properties: u32,
+) -> Class {
+    Class { name, decorated, base, size, properties }
 }
 
 /// The classes, bases before the classes derived from them.
 pub const CLASSES: &[Class] = &[
-    class("exception", None, EXCEPTION_SIZE, 0),
-    class("bad_alloc", Some("exception"), EXCEPTION_SIZE, CT_IS_BAD_ALLOC),
-    class("bad_function_call", Some("exception"), EXCEPTION_SIZE, 0),
-    class("logic_error", Some("exception"), EXCEPTION_SIZE, 0),
-    class("length_error", Some("logic_error"), EXCEPTION_SIZE, 0),
-    class("out_of_range", Some("logic_error"), EXCEPTION_SIZE, 0),
-    class("invalid_argument", Some("logic_error"), EXCEPTION_SIZE, 0),
-    class("runtime_error", Some("exception"), EXCEPTION_SIZE, 0),
-    class("overflow_error", Some("runtime_error"), EXCEPTION_SIZE, 0),
-    class("system_error", Some("runtime_error"), SYSTEM_ERROR_SIZE, 0),
+    class("exception", ".?AVexception@std@@", None, EXCEPTION_SIZE, 0),
+    class("bad_alloc", ".?AVbad_alloc@std@@", Some("exception"), EXCEPTION_SIZE, CT_IS_BAD_ALLOC),
+    class("bad_cast", ".?AVbad_cast@std@@", Some("exception"), EXCEPTION_SIZE, 0),
+    class("bad_function_call", ".?AVbad_function_call@std@@", Some("exception"), EXCEPTION_SIZE, 0),
+    class("logic_error", ".?AVlogic_error@std@@", Some("exception"), EXCEPTION_SIZE, 0),
+    class("length_error", ".?AVlength_error@std@@", Some("logic_error"), EXCEPTION_SIZE, 0),
+    class("out_of_range", ".?AVout_of_range@std@@", Some("logic_error"), EXCEPTION_SIZE, 0),
+    class("invalid_argument", ".?AVinvalid_argument@std@@", Some("logic_error"), EXCEPTION_SIZE, 0),
+    class("runtime_error", ".?AVruntime_error@std@@", Some("exception"), EXCEPTION_SIZE, 0),
+    class("overflow_error", ".?AVoverflow_error@std@@", Some("runtime_error"), EXCEPTION_SIZE, 0),
+    class("system_error", ".?AVsystem_error@std@@", Some("runtime_error"), SYSTEM_ERROR_SIZE, 0),
+    class("ios_base_failure", ".?AVfailure@ios_base@std@@", Some("system_error"), SYSTEM_ERROR_SIZE, 0),
 ];
 
 /// The class of that name.
@@ -85,6 +95,9 @@ pub fn chain(name: &str) -> Vec<&'static Class> {
 
 /// The decorated name a TypeDescriptor holds: `.?AV<name>@std@@` (a class in `std`).
 pub fn decorated_name(name: &str) -> String {
+    if let Some(c) = find(name) {
+        return String::from(c.decorated);
+    }
     let mut s = String::new();
     let _ = write!(s, ".?AV{name}@std@@");
     s
@@ -161,7 +174,9 @@ mod tests {
         let names = |n: &str| chain(n).iter().map(|c| c.name).collect::<Vec<_>>();
         assert_eq!(names("length_error"), vec!["length_error", "logic_error", "exception"]);
         assert_eq!(names("system_error"), vec!["system_error", "runtime_error", "exception"]);
+        assert_eq!(names("ios_base_failure"), vec!["ios_base_failure", "system_error", "runtime_error", "exception"]);
         assert_eq!(names("bad_alloc"), vec!["bad_alloc", "exception"]);
+        assert_eq!(names("bad_cast"), vec!["bad_cast", "exception"]);
         assert_eq!(names("exception"), vec!["exception"]);
         assert!(chain("nothing").is_empty());
     }
@@ -172,7 +187,9 @@ mod tests {
             if let Some(b) = c.base {
                 assert!(CLASSES[..i].iter().any(|d| d.name == b), "{} before its base {b}", c.name);
             }
-            assert_eq!(c.size, if c.name == "system_error" { SYSTEM_ERROR_SIZE } else { EXCEPTION_SIZE });
+            let want =
+                if matches!(c.name, "system_error" | "ios_base_failure") { SYSTEM_ERROR_SIZE } else { EXCEPTION_SIZE };
+            assert_eq!(c.size, want);
         }
         assert_eq!(find("bad_alloc").unwrap().properties, CT_IS_BAD_ALLOC);
         assert_eq!(find("length_error").unwrap().properties, 0);
@@ -181,6 +198,8 @@ mod tests {
     #[test]
     fn names() {
         assert_eq!(decorated_name("length_error"), ".?AVlength_error@std@@");
+        assert_eq!(decorated_name("ios_base_failure"), ".?AVfailure@ios_base@std@@");
+        assert_eq!(decorated_name("bad_cast"), ".?AVbad_cast@std@@");
     }
 
     #[test]
