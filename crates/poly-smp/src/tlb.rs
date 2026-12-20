@@ -253,10 +253,22 @@ impl<const C: usize> Mailboxes<C> {
 
     /// Carry out what waits in `me`'s mailbox: `apply` each request, or `apply_all` once instead
     /// when more came than the box holds. True if there was anything.
-    pub fn service(&self, me: usize, mut apply: impl FnMut(&Request), apply_all: impl FnOnce()) -> bool {
+    pub fn service(&self, me: usize, apply: impl FnMut(&Request), apply_all: impl FnOnce()) -> bool {
         let Some(b) = self.boxes.get(me) else { return false };
+        // Fast path: keep the `[Request; MAILBOX]` drain buffer off the stack when nothing is
+        // queued (especially during IRQ-driven context switches near the bottom of a 16 KiB stack).
+        b.interrupted.store(false, Ordering::SeqCst);
+        if b.done.load(Ordering::Acquire) == b.posted.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.service_slow(b, apply, apply_all)
+    }
+
+    #[inline(never)]
+    fn service_slow(&self, b: &Mailbox, mut apply: impl FnMut(&Request), apply_all: impl FnOnce()) -> bool {
         let mut apply_all = Some(apply_all);
         let mut did_any = false;
+        let mut taken = [Request::default(); MAILBOX];
         loop {
             // Serialize servicing per CPU without spinning: a nested IPI or concurrent
             // caller returns immediately instead of advancing `done` before `apply` completes.
@@ -271,16 +283,21 @@ impl<const C: usize> Mailboxes<C> {
                 if b.done.load(Ordering::Acquire) == b.posted.load(Ordering::SeqCst) {
                     break;
                 }
-                let taken = b.with(|(items, n, overflow)| {
+                let meta = b.with(|(items, n, overflow)| {
                     if *overflow && apply_all.is_none() {
                         return None;
                     }
-                    let r = (*items, *n, *overflow, b.posted.load(Ordering::SeqCst));
+                    let count = *n;
+                    let ovf = *overflow;
+                    if !ovf && count > 0 {
+                        taken[..count].copy_from_slice(&items[..count]);
+                    }
+                    let upto = b.posted.load(Ordering::SeqCst);
                     *n = 0;
                     *overflow = false;
-                    Some(r)
+                    Some((count, ovf, upto))
                 });
-                let Some((taken, n, overflow, upto)) = taken else {
+                let Some((n, overflow, upto)) = meta else {
                     can_continue = false;
                     break;
                 };

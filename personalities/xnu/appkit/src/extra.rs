@@ -7,9 +7,9 @@ use poly_appkit::text_attrs::*;
 
 use crate::ax::{cfstring_to_rust, rust_to_cfstring};
 use crate::{
-    CFConstStr, ClassObj, NSBUTTON_CLASS, NSBUTTON_META, NSVIEW_CLASS, NSVIEW_META, NSVIEWCONTROLLER_CLASS,
-    NSVIEWCONTROLLER_META, OBJC_CLASS_NSOBJECT, OBJC_EMPTY_CACHE, OBJC_METACLASS_NSOBJECT, Ro, Shared,
-    __CFConstantStringClassReference, alloc_obj, lock,
+    __CFConstantStringClassReference, CFConstStr, ClassObj, NSBUTTON_CLASS, NSBUTTON_META, NSVIEW_CLASS, NSVIEW_META,
+    NSVIEWCONTROLLER_CLASS, NSVIEWCONTROLLER_META, OBJC_CLASS_NSOBJECT, OBJC_EMPTY_CACHE, OBJC_METACLASS_NSOBJECT, Ro,
+    Shared, alloc_obj, lock,
 };
 
 macro_rules! cfstr {
@@ -39,11 +39,7 @@ cfstr!(NSMarkedClauseSegmentAttributeName, D_TA_CLAUSE, MARKED_CLAUSE_SEGMENT_AT
 cfstr!(NSParagraphStyleAttributeName, D_TA_PSTYLE, PARAGRAPH_STYLE_ATTRIBUTE_NAME);
 cfstr!(NSShadowAttributeName, D_TA_SHADOW, SHADOW_ATTRIBUTE_NAME);
 cfstr!(NSStrikethroughStyleAttributeName, D_TA_STRIKE, STRIKETHROUGH_STYLE_ATTRIBUTE_NAME);
-cfstr!(
-    NSTextInputReplacementRangeAttributeName,
-    D_TA_REPRANGE,
-    TEXT_INPUT_REPLACEMENT_RANGE_ATTRIBUTE_NAME
-);
+cfstr!(NSTextInputReplacementRangeAttributeName, D_TA_REPRANGE, TEXT_INPUT_REPLACEMENT_RANGE_ATTRIBUTE_NAME);
 cfstr!(NSUnderlineColorAttributeName, D_TA_UCOLOR, UNDERLINE_COLOR_ATTRIBUTE_NAME);
 cfstr!(NSUnderlineStyleAttributeName, D_TA_USTYLE, UNDERLINE_STYLE_ATTRIBUTE_NAME);
 cfstr!(NSWritingDirectionAttributeName, D_TA_WRITEDIR, WRITING_DIRECTION_ATTRIBUTE_NAME);
@@ -52,11 +48,7 @@ cfstr!(NSImageHintCTM, D_IMG_CTM, IMAGE_HINT_CTM);
 cfstr!(NSImageNameApplicationIcon, D_IMG_APPICON, IMAGE_NAME_APPLICATION_ICON);
 cfstr!(NSImageNameFolder, D_IMG_FOLDER, IMAGE_NAME_FOLDER);
 
-cfstr!(
-    NSPreferredScrollerStyleDidChangeNotification,
-    D_N_SCROLLER,
-    PREFERRED_SCROLLER_STYLE_DID_CHANGE_NOTIFICATION
-);
+cfstr!(NSPreferredScrollerStyleDidChangeNotification, D_N_SCROLLER, PREFERRED_SCROLLER_STYLE_DID_CHANGE_NOTIFICATION);
 cfstr!(
     NSTextInputContextKeyboardSelectionDidChangeNotification,
     D_N_KBSEL,
@@ -67,16 +59,8 @@ cfstr!(
     D_N_WS_AXDISP,
     WORKSPACE_ACCESSIBILITY_DISPLAY_OPTIONS_DID_CHANGE_NOTIFICATION
 );
-cfstr!(
-    NSWorkspaceActiveSpaceDidChangeNotification,
-    D_N_WS_SPACE,
-    WORKSPACE_ACTIVE_SPACE_DID_CHANGE_NOTIFICATION
-);
-cfstr!(
-    NSWorkspaceDidActivateApplicationNotification,
-    D_N_WS_ACTAPP,
-    WORKSPACE_DID_ACTIVATE_APPLICATION_NOTIFICATION
-);
+cfstr!(NSWorkspaceActiveSpaceDidChangeNotification, D_N_WS_SPACE, WORKSPACE_ACTIVE_SPACE_DID_CHANGE_NOTIFICATION);
+cfstr!(NSWorkspaceDidActivateApplicationNotification, D_N_WS_ACTAPP, WORKSPACE_DID_ACTIVATE_APPLICATION_NOTIFICATION);
 cfstr!(NSWorkspaceScreensDidSleepNotification, D_N_WS_SLEEP, WORKSPACE_SCREENS_DID_SLEEP_NOTIFICATION);
 cfstr!(NSWorkspaceScreensDidWakeNotification, D_N_WS_WAKE, WORKSPACE_SCREENS_DID_WAKE_NOTIFICATION);
 cfstr!(NSWorkspaceWillPowerOffNotification, D_N_WS_PWROFF, WORKSPACE_WILL_POWER_OFF_NOTIFICATION);
@@ -85,28 +69,12 @@ cfstr!(NSPrintAllPages, D_PR_ALL, PRINT_ALL_PAGES);
 cfstr!(NSPrintFirstPage, D_PR_FIRST, PRINT_FIRST_PAGE);
 cfstr!(NSPrintLastPage, D_PR_LAST, PRINT_LAST_PAGE);
 
-cfstr!(
-    NSSharingServiceNameAddToSafariReadingList,
-    D_SS_RLIST,
-    SHARING_SERVICE_NAME_ADD_TO_SAFARI_READING_LIST
-);
+cfstr!(NSSharingServiceNameAddToSafariReadingList, D_SS_RLIST, SHARING_SERVICE_NAME_ADD_TO_SAFARI_READING_LIST);
 cfstr!(NSSharingServiceNameComposeEmail, D_SS_EMAIL, SHARING_SERVICE_NAME_COMPOSE_EMAIL);
 
-cfstr!(
-    NSTouchBarItemIdentifierCandidateList,
-    D_TB_CAND,
-    TOUCH_BAR_ITEM_IDENTIFIER_CANDIDATE_LIST
-);
-cfstr!(
-    NSTouchBarItemIdentifierCharacterPicker,
-    D_TB_CHAR,
-    TOUCH_BAR_ITEM_IDENTIFIER_CHARACTER_PICKER
-);
-cfstr!(
-    NSTouchBarItemIdentifierFlexibleSpace,
-    D_TB_FLEX,
-    TOUCH_BAR_ITEM_IDENTIFIER_FLEXIBLE_SPACE
-);
+cfstr!(NSTouchBarItemIdentifierCandidateList, D_TB_CAND, TOUCH_BAR_ITEM_IDENTIFIER_CANDIDATE_LIST);
+cfstr!(NSTouchBarItemIdentifierCharacterPicker, D_TB_CHAR, TOUCH_BAR_ITEM_IDENTIFIER_CHARACTER_PICKER);
+cfstr!(NSTouchBarItemIdentifierFlexibleSpace, D_TB_FLEX, TOUCH_BAR_ITEM_IDENTIFIER_FLEXIBLE_SPACE);
 
 // Kill ring API (5 private AppKit functions imported by Chrome)
 #[unsafe(no_mangle)]
@@ -279,20 +247,14 @@ static NSSTATUSBAR_INST_M: Shared<List<1>> =
     Shared(List { entsize: 24, count: 1, entries: [m!("thickness", "d16@0:8", status_bar_thickness)] });
 static NSPRINTINFO_CLS_M: Shared<List<1>> =
     Shared(List { entsize: 24, count: 1, entries: [m!("sharedPrintInfo", "@16@0:8", print_info_shared)] });
-static NSPSTYLE_CLS_M: Shared<List<1>> = Shared(List {
-    entsize: 24,
-    count: 1,
-    entries: [m!("defaultParagraphStyle", "@16@0:8", paragraph_style_default)],
-});
+static NSPSTYLE_CLS_M: Shared<List<1>> =
+    Shared(List { entsize: 24, count: 1, entries: [m!("defaultParagraphStyle", "@16@0:8", paragraph_style_default)] });
 static NSSPELL_CLS_M: Shared<List<1>> =
     Shared(List { entsize: 24, count: 1, entries: [m!("sharedSpellChecker", "@16@0:8", spell_checker_shared)] });
 static NSTIC_CLS_M: Shared<List<1>> =
     Shared(List { entsize: 24, count: 1, entries: [m!("currentInputContext", "@16@0:8", text_input_current)] });
-static NSSHARING_CLS_M: Shared<List<1>> = Shared(List {
-    entsize: 24,
-    count: 1,
-    entries: [m!("sharingServiceNamed:", "@24@0:8@16", sharing_service_named)],
-});
+static NSSHARING_CLS_M: Shared<List<1>> =
+    Shared(List { entsize: 24, count: 1, entries: [m!("sharingServiceNamed:", "@24@0:8@16", sharing_service_named)] });
 static NSBEZIER_CLS_M: Shared<List<1>> =
     Shared(List { entsize: 24, count: 1, entries: [m!("bezierPath", "@16@0:8", bezier_path_new)] });
 

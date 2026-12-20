@@ -7,7 +7,7 @@ use core::ffi::{c_char, c_void};
 use core::ptr;
 use poly_appkit::accessibility::*;
 
-use crate::{CFConstStr, Shared, __CFConstantStringClassReference, lock};
+use crate::{__CFConstantStringClassReference, CFConstStr, Shared, lock};
 
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
@@ -45,9 +45,7 @@ pub(crate) fn cfstring_to_rust(s: *const c_void) -> Option<String> {
 
 pub(crate) fn rust_to_cfstring(text: &str) -> *const c_void {
     // SAFETY: `text` bytes are valid UTF-8 for the duration of the copy.
-    unsafe {
-        CFStringCreateWithBytes(ptr::null(), text.as_ptr(), text.len() as isize, K_CF_STRING_ENCODING_UTF8, 0)
-    }
+    unsafe { CFStringCreateWithBytes(ptr::null(), text.as_ptr(), text.len() as isize, K_CF_STRING_ENCODING_UTF8, 0) }
 }
 
 macro_rules! ax_str {

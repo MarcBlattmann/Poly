@@ -477,7 +477,12 @@ impl ClipboardBridge {
     /// Drain Wayland selection changes and external paste requests from
     /// `server`. Must be called before flushing client sockets so queued
     /// `wl_data_source.send` events reach the client on the same loop tick.
-    pub fn sync_from_wayland(&mut self, server: &mut Server, link: Option<&mut win32::Link>) {
+    ///
+    /// When neither `link` (Windows) nor any macOS client (`has_macos`) is
+    /// connected, we avoid issuing an unsolicited `wl_data_source.send` to
+    /// Wayland clients so Wayland-only sessions only request clipboard data
+    /// when a client actually pastes.
+    pub fn sync_from_wayland(&mut self, server: &mut Server, link: Option<&mut win32::Link>, has_macos: bool) {
         // 1. Handle Wayland client paste requests targeting our external selection.
         for req in server.take_external_paste_requests() {
             self.handle_paste_request(req);
@@ -500,7 +505,9 @@ impl ClipboardBridge {
                 }
             }
             SelectionEvent::ClientSelection { client, source, mime_types } => {
-                self.start_wayland_read(server, link, client, source, &mime_types);
+                if link.is_some() || has_macos {
+                    self.start_wayland_read(server, link, client, source, &mime_types);
+                }
             }
         }
     }

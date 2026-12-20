@@ -1062,7 +1062,8 @@ fn run(args: &[String]) -> Result<u8, String> {
         // Advance async clipboard pipe transfers, then bridge any new Wayland,
         // Windows, or macOS clipboard/drag updates (before flushing Wayland client sockets).
         clip_bridge.polled(&fds[clip_fds], winlink.as_mut());
-        clip_bridge.sync_from_wayland(&mut server, winlink.as_mut());
+        let has_macos_clients = maclink.as_ref().is_some_and(macos::MacOsLink::has_clients);
+        clip_bridge.sync_from_wayland(&mut server, winlink.as_mut(), has_macos_clients);
         if let Some(l) = &mut winlink {
             clip_bridge.sync_from_win32(&mut server, l);
         }
@@ -1214,7 +1215,8 @@ fn run(args: &[String]) -> Result<u8, String> {
             conns.remove(&id);
         }
         // If a disconnecting client owned the Wayland selection, clear Windows' and macOS' clipboard too.
-        clip_bridge.sync_from_wayland(&mut server, winlink.as_mut());
+        let has_macos_clients = maclink.as_ref().is_some_and(macos::MacOsLink::has_clients);
+        clip_bridge.sync_from_wayland(&mut server, winlink.as_mut(), has_macos_clients);
         if let Some(m) = &mut maclink {
             sync_macos_bridge(&mut server, m, winlink.as_mut(), &mut clip_bridge);
         }

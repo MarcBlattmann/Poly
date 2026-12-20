@@ -28,13 +28,13 @@ use poly_appkit::event::{
     PASTEBOARD_TYPE_FILE_URL, PASTEBOARD_TYPE_HTML, PASTEBOARD_TYPE_PNG, PASTEBOARD_TYPE_RTF, PASTEBOARD_TYPE_STRING,
     PASTEBOARD_TYPE_TIFF, PASTEBOARD_TYPE_URL, Pasteboard,
 };
-use poly_appkit::kill_ring::KillRing;
 use poly_appkit::font::{
     FONT_WEIGHT_BLACK, FONT_WEIGHT_BOLD, FONT_WEIGHT_HEAVY, FONT_WEIGHT_LIGHT, FONT_WEIGHT_MEDIUM, FONT_WEIGHT_REGULAR,
     FONT_WEIGHT_SEMIBOLD, FONT_WEIGHT_THIN, FONT_WEIGHT_ULTRA_LIGHT, LABEL_FONT_SIZE, SMALL_SYSTEM_FONT_SIZE,
     SYSTEM_FONT_SIZE,
 };
 use poly_appkit::geometry::{Point, Rect, Size};
+use poly_appkit::kill_ring::KillRing;
 use poly_appkit::screen::{CALIBRATED_RGB_COLOR_SPACE, Screen};
 use poly_appkit::view::{ViewId, ViewTree};
 use poly_appkit::window::{
@@ -1121,10 +1121,7 @@ static NSFONT_CLS_METHODS: Shared<List<3>> = Shared(List {
 static NSPB_CLS_METHODS: Shared<List<2>> = Shared(List {
     entsize: 24,
     count: 2,
-    entries: [
-        m!("generalPasteboard", "@16@0:8", pb_general),
-        m!("pasteboardWithName:", "@24@0:8@16", pb_with_name),
-    ],
+    entries: [m!("generalPasteboard", "@16@0:8", pb_general), m!("pasteboardWithName:", "@24@0:8@16", pb_with_name)],
 });
 static NSPB_INST_METHODS: Shared<List<4>> = Shared(List {
     entsize: 24,

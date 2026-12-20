@@ -657,6 +657,11 @@ impl MacOsLink {
         fds
     }
 
+    /// Whether at least one macOS client is currently connected.
+    pub fn has_clients(&self) -> bool {
+        !self.clients.is_empty()
+    }
+
     /// The surfaces managed by this bridge.
     pub fn surfaces(&self) -> &MacOsSurfaces {
         &self.surfaces

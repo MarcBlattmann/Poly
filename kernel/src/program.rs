@@ -303,6 +303,33 @@ fn prepare_native(
 }
 
 #[inline(never)]
+fn prepare_xnu_arm64(
+    path: &[u8],
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    parent: Option<&Process>,
+) -> Result<Box<crate::xnu::Loaded>, ExecPathError> {
+    let runtime = open_exec(crate::xnu::arm64::RUNTIME.as_bytes(), parent).map_err(|e| {
+        ExecPathError::Unsupported(format!(
+            "an arm64 Mach-O program needs the translator's runtime {}: {}",
+            crate::xnu::arm64::RUNTIME,
+            e.name()
+        ))
+    })?;
+    let rt_argv = [crate::xnu::arm64::RUNTIME.as_bytes(), path];
+    let params = ExecParams::new(&rt_argv, &[], crate::xnu::arm64::RUNTIME.as_bytes());
+    let image = exec::load(Arc::new(FileSource::of(&runtime)), &params).map_err(ExecPathError::Exec)?;
+    let loaded =
+        crate::xnu::arm64::prepare(image.memory, image.entry, path, argv, envp).map_err(ExecPathError::Unsupported)?;
+    Ok(Box::new(loaded))
+}
+
+#[inline(never)]
+fn prepare_xnu_x86_64(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<Box<crate::xnu::Loaded>, ExecPathError> {
+    Ok(Box::new(crate::xnu::prepare(path, argv, envp).map_err(ExecPathError::Unsupported)?))
+}
+
+#[inline(never)]
 fn prepare_xnu(
     format: poly_binfmt::Format,
     path: &[u8],
@@ -324,26 +351,13 @@ fn prepare_xnu(
         }
         _ => crate::xnu::arm64::is_arm64_only(path).map_err(ExecPathError::Unsupported)?,
     };
-    let loaded = if arm64 {
-        let runtime = open_exec(crate::xnu::arm64::RUNTIME.as_bytes(), parent).map_err(|e| {
-            ExecPathError::Unsupported(format!(
-                "an arm64 Mach-O program needs the translator's runtime {}: {}",
-                crate::xnu::arm64::RUNTIME,
-                e.name()
-            ))
-        })?;
-        let rt_argv = [crate::xnu::arm64::RUNTIME.as_bytes(), path];
-        let params = ExecParams::new(&rt_argv, &[], crate::xnu::arm64::RUNTIME.as_bytes());
-        let image = exec::load(Arc::new(FileSource::of(&runtime)), &params).map_err(ExecPathError::Exec)?;
-        crate::xnu::arm64::prepare(image.memory, image.entry, path, argv, envp).map_err(ExecPathError::Unsupported)?
-    } else {
-        crate::xnu::prepare(path, argv, envp).map_err(ExecPathError::Unsupported)?
-    };
+    let loaded =
+        if arm64 { prepare_xnu_arm64(path, argv, envp, parent)? } else { prepare_xnu_x86_64(path, argv, envp)? };
     let process = crate::xnu::new_process(ppid, format, traced);
     if let Some(p) = parent {
         process.files.adopt_context(&p.files);
     }
-    Ok(Prepared::Xnu { process, loaded: Box::new(loaded) })
+    Ok(Prepared::Xnu { process, loaded })
 }
 
 #[inline(never)]
