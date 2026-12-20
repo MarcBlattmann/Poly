@@ -109,6 +109,17 @@ pub trait Host {
     /// Remove an `.msi`-installed Windows app by its manifest `slug` (desktop
     /// files, icons, recorded installed files, and empty created directories).
     fn delete_msi(&mut self, slug: &str) -> Result<(), String>;
+    /// Install a macOS `.pkg` or `.dmg` package into `/Applications`, write its
+    /// receipt and XDG launcher `.desktop` entries, and return
+    /// `(desktop_id, app_name, icon_path)` for each entry created.
+    fn install_mac(
+        &mut self,
+        path: &str,
+        mac: &poly_pkg::macos::MacPackageInfo,
+    ) -> Result<Vec<(String, String, Option<String>)>, String>;
+    /// Remove a macOS `.pkg`/`.dmg` app by its receipt `package_id` and remove
+    /// its XDG `.desktop` entries.
+    fn delete_mac(&mut self, package_id: &str, desktop_ids: &[String]) -> Result<(), String>;
     /// Start the Windows program at `path` from where it is, without waiting.
     fn run_program(&mut self, path: &str) -> Result<(), String>;
     /// Tell the desktop that the installed apps changed.
@@ -352,8 +363,26 @@ impl InstallerApp {
         self.run(next, cx);
     }
 
-    /// Install an AppImage or unpack an `.msi` package.
+    /// Install an AppImage, unpack an `.msi` package, or install a macOS `.pkg`/`.dmg`.
     fn place(&mut self, cx: &mut Cx) {
+        if let Some(mac) = self.model.mac.clone() {
+            let path = self.model.path.clone();
+            match self.host.install_mac(&path, &mac) {
+                Ok(entries) => {
+                    self.app_icon = entries.first().and_then(|(_, _, ic)| ic.clone());
+                    let apps: Vec<(String, String)> = entries.into_iter().map(|(id, name, _)| (id, name)).collect();
+                    self.model.finished(true, |_| apps);
+                    self.host.apps_changed();
+                }
+                Err(why) => {
+                    self.model.output(&alloc::format!("E: {why}"));
+                    self.model.finished(false, |_| Vec::new());
+                }
+            }
+            self.report_end();
+            cx.redraw();
+            return;
+        }
         if let Some(msi) = self.model.msi.clone() {
             let path = self.model.path.clone();
             match self.host.install_msi(&path, &msi) {
@@ -421,6 +450,11 @@ impl InstallerApp {
                 let slug = slug.clone();
                 self.host.delete_msi(&slug)
             }
+            (Phase::Working(Step::Delete), Some(Removal::Mac { package_id, .. })) => {
+                let package_id = package_id.clone();
+                let desktop_ids: Vec<String> = self.model.apps.iter().map(|(id, _)| id.clone()).collect();
+                self.host.delete_mac(&package_id, &desktop_ids)
+            }
             _ => Err("nothing to do".into()),
         };
         if let Err(why) = &result {
@@ -440,11 +474,18 @@ impl InstallerApp {
                 self.host.report(&alloc::format!("uninstalled {}: {}", self.model.name(), apps.join(", ")));
             }
             Phase::Done => {
-                let version = match (&self.model.package, &self.model.image, &self.model.program, &self.model.msi) {
-                    (Some(p), _, _, _) => p.version.as_str(),
-                    (None, Some(i), _, _) => i.version.as_str(),
-                    (None, None, Some(w), _) => w.version.as_str(),
-                    (None, None, None, Some(m)) => m.version.as_str(),
+                let version = match (
+                    &self.model.package,
+                    &self.model.image,
+                    &self.model.program,
+                    &self.model.msi,
+                    &self.model.mac,
+                ) {
+                    (Some(p), _, _, _, _) => p.version.as_str(),
+                    (None, Some(i), _, _, _) => i.version.as_str(),
+                    (None, None, Some(w), _, _) => w.version.as_str(),
+                    (None, None, None, Some(m), _) => m.version.as_str(),
+                    (None, None, None, None, Some(mac)) => mac.version.as_str(),
                     _ => "",
                 };
                 let apps: Vec<String> =

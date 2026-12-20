@@ -51,6 +51,7 @@ use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use poly_pkg::installer::Installer;
+use poly_pkg::macos::{self, MacKind};
 use poly_pkg::windows::apps::{self as winapps, Seen, Uninstall};
 use poly_pkg::windows::msi;
 use poly_pkg::windows::program;
@@ -226,6 +227,26 @@ fn read_msi(path: &str) -> Result<msi::MsiInfo, poly_pkg::Error> {
     msi::inspect(path, size, &mut read)
 }
 
+/// The last `len` bytes of the file at `path` (or the whole file if shorter).
+fn read_tail(path: &str, len: usize) -> Option<Vec<u8>> {
+    let size = poly_rt::fs::metadata(path).ok()?.len();
+    if size == 0 {
+        return None;
+    }
+    let want = (size as usize).min(len);
+    let offset = size - want as u64;
+    let mut file = File::open(path).ok()?;
+    file.seek(offset as i64, poly_rt::abi::Whence::Start).ok()?;
+    let data = read_head(&mut file, want).ok()?;
+    (data.len() == want).then_some(data)
+}
+
+/// What the macOS `.pkg` or `.dmg` at `path` says about itself.
+fn read_mac(path: &str, kind: MacKind) -> Result<macos::MacPackageInfo, poly_pkg::Error> {
+    let bytes = poly_rt::fs::read(path).map_err(|_| poly_pkg::Error::Truncated)?;
+    macos::inspect(kind, &bytes)
+}
+
 /// The installer for `path`, with what the base root has.
 fn model_for(path: &str) -> Installer {
     if let Ok((head, _)) = read_package(path) {
@@ -237,6 +258,15 @@ fn model_for(path: &str) -> Installer {
                     return Installer::for_msi(path, read_msi(path));
                 }
                 return Installer::new(path, Ok(b""), None);
+            }
+            Some(format::Format::MacPkg) => return Installer::for_mac(path, read_mac(path, MacKind::Pkg)),
+            Some(format::Format::MacDmg) => return Installer::for_mac(path, read_mac(path, MacKind::Dmg)),
+            None => {
+                if let Some(tail) = read_tail(path, format::TAIL)
+                    && format::detect_with_path(path, &head, Some(&tail)) == Some(format::Format::MacDmg)
+                {
+                    return Installer::for_mac(path, read_mac(path, MacKind::Dmg));
+                }
             }
             _ => {}
         }
@@ -444,6 +474,65 @@ impl msi::TargetFs for RtTargetFs<'_> {
 
     fn report(&mut self, message: &str) {
         self.logs.push(message.to_string());
+    }
+}
+
+/// The runtime filesystem adapted to `poly_pkg::macos::TargetFs`.
+struct RtMacTargetFs {
+    logs: Vec<String>,
+}
+
+impl RtMacTargetFs {
+    fn map_err(err: poly_rt::Error) -> macos::FsError {
+        match err {
+            poly_rt::Error::NotFound => macos::FsError::NotFound,
+            poly_rt::Error::AlreadyExists => macos::FsError::AlreadyExists,
+            poly_rt::Error::InvalidArgument | poly_rt::Error::NotADirectory | poly_rt::Error::IsADirectory => {
+                macos::FsError::InvalidPath
+            }
+            _ => macos::FsError::Io,
+        }
+    }
+}
+
+impl macos::TargetFs for RtMacTargetFs {
+    fn create_dir_all(&mut self, path: &str) -> Result<(), macos::FsError> {
+        poly_rt::fs::create_dir_all(path).map_err(Self::map_err)
+    }
+
+    fn write_file(&mut self, path: &str, data: &[u8], mode: u32) -> Result<(), macos::FsError> {
+        poly_rt::fs::write(path, data).map_err(Self::map_err)?;
+        let perms = (mode & 0o7777) as u16;
+        if perms != 0 && perms != 0o644 {
+            let _ = poly_rt::fs::set_mode(path, perms);
+        }
+        Ok(())
+    }
+
+    fn create_symlink(&mut self, path: &str, target: &str) -> Result<(), macos::FsError> {
+        // poly-rt does not yet expose a symlink syscall; record and continue so
+        // bundles containing framework or /Applications symlinks still install.
+        self.logs.push(alloc::format!("symlink skipped (unsupported by poly-rt): {path} -> {target}"));
+        Ok(())
+    }
+
+    fn read_file(&self, path: &str) -> Result<Vec<u8>, macos::FsError> {
+        poly_rt::fs::read(path).map_err(Self::map_err)
+    }
+
+    fn remove_file(&mut self, path: &str) -> Result<(), macos::FsError> {
+        match poly_rt::fs::remove_file(path) {
+            Ok(()) | Err(poly_rt::Error::NotFound) => Ok(()),
+            Err(e) => Err(Self::map_err(e)),
+        }
+    }
+
+    fn remove_dir(&mut self, path: &str) -> Result<(), macos::FsError> {
+        poly_rt::fs::remove_dir(path).map_err(Self::map_err)
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        poly_rt::fs::exists(path)
     }
 }
 
@@ -942,6 +1031,30 @@ impl view::Host for Native {
         msi::uninstall_package(&mut fs, slug, &data_home())
     }
 
+    fn install_mac(
+        &mut self,
+        path: &str,
+        mac: &macos::MacPackageInfo,
+    ) -> Result<Vec<(String, String, Option<String>)>, String> {
+        let bytes = poly_rt::fs::read(path).map_err(|e| alloc::format!("{path}: {e}"))?;
+        let mut fs = RtMacTargetFs { logs: Vec::new() };
+        let config = macos::default_config();
+        let outcome = macos::install_package(&mut fs, mac.kind, &bytes, &data_home(), &config)?;
+        for msg in fs.logs {
+            self.report(&msg);
+        }
+        Ok(outcome.entries)
+    }
+
+    fn delete_mac(&mut self, package_id: &str, desktop_ids: &[String]) -> Result<(), String> {
+        let mut fs = RtMacTargetFs { logs: Vec::new() };
+        macos::uninstall_package(&mut fs, package_id, desktop_ids, &data_home(), macos::RECEIPTS_DIR)?;
+        for msg in fs.logs {
+            self.report(&msg);
+        }
+        Ok(())
+    }
+
     fn run_program(&mut self, path: &str) -> Result<(), String> {
         let (argv, _) = opened(&[path.to_string()])?;
         // The desktop shows a busy pointer until the program has a window.
@@ -1040,10 +1153,11 @@ pub fn main() -> i32 {
         }
     };
     model.status_fd = host.status_fd();
-    let version = match (&model.package, &model.program, &model.msi) {
-        (Some(p), _, _) => p.version.as_str(),
-        (None, Some(w), _) => w.version.as_str(),
-        (None, None, Some(m)) => m.version.as_str(),
+    let version = match (&model.package, &model.program, &model.msi, &model.mac) {
+        (Some(p), _, _, _) => p.version.as_str(),
+        (None, Some(w), _, _) => w.version.as_str(),
+        (None, None, Some(m), _) => m.version.as_str(),
+        (None, None, None, Some(mac)) => mac.version.as_str(),
         _ => "",
     };
     poly_rt::println!("poly-installer: {path}: {} {version} ({:?})", model.name(), model.phase);
@@ -1052,6 +1166,9 @@ pub fn main() -> i32 {
     }
     if let Some(m) = &model.msi {
         poly_rt::println!("poly-installer: {path}: {}, {}", m.kind(), m.manufacturer);
+    }
+    if let Some(mac) = &model.mac {
+        poly_rt::println!("poly-installer: {path}: {}, {}", mac.kind_label(), mac.bundle_id);
     }
     let mut app = view::InstallerApp::new(model, Box::new(host));
     app.set_icon_files(Box::new(Disk));

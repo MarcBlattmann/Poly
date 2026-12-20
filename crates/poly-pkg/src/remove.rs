@@ -26,6 +26,7 @@ use crate::apt;
 use crate::deb::Info;
 use crate::dpkgdb;
 use crate::installer::{Plan, Removal};
+use crate::macos;
 use crate::windows::apps as winapps;
 use crate::windows::msi;
 use alloc::collections::BTreeSet;
@@ -102,7 +103,13 @@ pub fn removable(disk: &dyn Disk, data_home: &str) -> Vec<String> {
                         || winapps::desktop_value(&t, msi::MSI_ID_KEY).is_some_and(appimage::is_slug)
                 })
         };
-        if appimage::slug_of_id(&name).is_some() || windows() {
+        let mac = || {
+            macos::is_mac_id(&name)
+                && disk
+                    .read(&alloc::format!("{dir}/{name}"))
+                    .is_some_and(|t| macos::desktop_value(&t, macos::PACKAGE_ID_KEY).is_some_and(|v| !v.is_empty()))
+        };
+        if appimage::slug_of_id(&name).is_some() || windows() || mac() {
             out.push(name);
         }
     }
@@ -143,6 +150,9 @@ pub fn plan(id: &str, data_home: &str, disk: &dyn Disk) -> Result<Plan, String> 
     }
     if winapps::is_windows_id(id) {
         return windows_plan(id, data_home, disk);
+    }
+    if macos::is_mac_id(id) {
+        return mac_plan(id, data_home, disk);
     }
     if !id.ends_with(".desktop") || id.contains('/') {
         return Err("This is not an app Poly knows how to uninstall.".to_string());
@@ -265,6 +275,52 @@ fn windows_plan(id: &str, data_home: &str, disk: &dyn Disk) -> Result<Plan, Stri
             publisher: value(winapps::PUBLISHER_KEY),
             version: value(winapps::VERSION_KEY),
         },
+        package: None,
+        apps,
+    })
+}
+
+/// What uninstalling a macOS `.pkg` or `.dmg` app removes: every file,
+/// symlink, directory, and launcher recorded in its `poly-mac-pkg` receipt,
+/// plus all XDG desktop entries referencing the same package ID.
+fn mac_plan(id: &str, data_home: &str, disk: &dyn Disk) -> Result<Plan, String> {
+    let dir = appimage::applications_dir(data_home);
+    let text = disk.read(&alloc::format!("{dir}/{id}")).ok_or("This app is not installed.")?;
+    let app = app_name(&text).unwrap_or_else(|| id.to_string());
+    let package_id = macos::desktop_value(&text, macos::PACKAGE_ID_KEY)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "This app was not installed by Poly's installer, so Poly does not remove it.".to_string())?
+        .to_string();
+    let kind =
+        macos::desktop_value(&text, macos::KIND_KEY).and_then(macos::MacKind::parse).unwrap_or(macos::MacKind::Pkg);
+    let receipt_path = macos::desktop_value(&text, macos::RECEIPT_KEY)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| macos::receipt_path(macos::RECEIPTS_DIR, &package_id));
+    let receipt_text = disk
+        .read(&receipt_path)
+        .ok_or_else(|| alloc::format!("{app}'s install record is missing, so Poly cannot remove it."))?;
+    let receipt = poly_mac_pkg::Receipt::from_text(&receipt_text)
+        .map_err(|_| alloc::format!("{app}'s install record is damaged, so Poly cannot remove it."))?;
+    let size = receipt.installed_files.iter().fold(0u64, |acc, p| acc.saturating_add(disk.size(p).unwrap_or(0)));
+    let version = if !receipt.version.is_empty() {
+        receipt.version
+    } else {
+        macos::desktop_value(&text, macos::VERSION_KEY).unwrap_or("").to_string()
+    };
+    let mut apps = alloc::vec![(id.to_string(), app.clone())];
+    for other in disk.list(&dir) {
+        if other == id || !macos::is_mac_id(&other) {
+            continue;
+        }
+        let Some(t) = disk.read(&alloc::format!("{dir}/{other}")) else { continue };
+        if macos::desktop_value(&t, macos::PACKAGE_ID_KEY) == Some(package_id.as_str()) {
+            apps.push((other.clone(), app_name(&t).unwrap_or(other)));
+        }
+    }
+    Ok(Plan {
+        app: if !receipt.title.is_empty() { receipt.title } else { app },
+        removal: Removal::Mac { package_id, kind, version, size },
         package: None,
         apps,
     })

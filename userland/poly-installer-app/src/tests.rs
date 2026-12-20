@@ -53,6 +53,11 @@ struct Fake {
     msi_deleted: Vec<String>,
     refuse_msi_install: bool,
     refuse_msi_delete: bool,
+    /// macOS packages installed (path, name) and uninstalled (package_id, desktop_ids).
+    mac_installed: Vec<(String, String)>,
+    mac_deleted: Vec<(String, Vec<String>)>,
+    refuse_mac_install: bool,
+    refuse_mac_delete: bool,
 }
 
 struct FakeHost(Rc<RefCell<Fake>>);
@@ -146,6 +151,30 @@ impl Host for FakeHost {
         let mut f = self.0.borrow_mut();
         f.msi_deleted.push(slug.into());
         if f.refuse_msi_delete { Err("cannot remove file".into()) } else { Ok(()) }
+    }
+
+    fn install_mac(
+        &mut self,
+        path: &str,
+        mac: &poly_pkg::macos::MacPackageInfo,
+    ) -> Result<Vec<(String, String, Option<String>)>, String> {
+        let mut f = self.0.borrow_mut();
+        f.mac_installed.push((path.into(), mac.name.clone()));
+        if f.refuse_mac_install {
+            Err("invalid payload".into())
+        } else {
+            Ok(alloc::vec![(
+                poly_pkg::macos::desktop_id(&mac.package_id),
+                mac.name.clone(),
+                Some("/Applications/HelloMac.app/Contents/Resources/hello.icns".into()),
+            )])
+        }
+    }
+
+    fn delete_mac(&mut self, package_id: &str, desktop_ids: &[String]) -> Result<(), String> {
+        let mut f = self.0.borrow_mut();
+        f.mac_deleted.push((package_id.into(), desktop_ids.to_vec()));
+        if f.refuse_mac_delete { Err("receipt missing".into()) } else { Ok(()) }
     }
 
     fn run_program(&mut self, path: &str) -> Result<(), String> {
@@ -772,5 +801,97 @@ fn an_msi_app_is_uninstalled_by_deleting_its_manifest_files() {
     click(&mut app, Action::Uninstall);
     app.tick(&mut cx);
     assert_eq!(app.model.phase, Phase::Failed("The app's files could not be removed: cannot remove file.".into()));
+    assert_eq!(fake.borrow().changed, 0);
+}
+
+fn mac_app(kind: poly_pkg::macos::MacKind) -> (InstallerApp, Rc<RefCell<Fake>>) {
+    let info = poly_pkg::macos::MacPackageInfo {
+        kind,
+        name: "Hello Mac".into(),
+        version: "2.1.0".into(),
+        bundle_id: "com.example.hello".into(),
+        package_id: "com.example.hello".into(),
+        bundle_name: "HelloMac.app".into(),
+        summary: "Installs HelloMac.app into /Applications".into(),
+        size: 120_000,
+        installed_size: 450_000,
+        app_count: 1,
+        executable: Some("HelloMac".into()),
+        icon_file: Some("hello.icns".into()),
+    };
+    let path = match kind {
+        poly_pkg::macos::MacKind::Pkg => "/home/poly/Downloads/HelloMac.pkg",
+        poly_pkg::macos::MacKind::Dmg => "/home/poly/Downloads/HelloMac.dmg",
+    };
+    let model = Installer::for_mac(path, Ok(info));
+    let fake = Rc::new(RefCell::new(Fake::default()));
+    (InstallerApp::new(model, Box::new(FakeHost(Rc::clone(&fake)))), fake)
+}
+
+#[test]
+fn a_macos_pkg_or_dmg_installs_on_click_and_notifies_the_desktop() {
+    for (kind, path) in [
+        (poly_pkg::macos::MacKind::Pkg, "/home/poly/Downloads/HelloMac.pkg"),
+        (poly_pkg::macos::MacKind::Dmg, "/home/poly/Downloads/HelloMac.dmg"),
+    ] {
+        let (mut app, fake) = mac_app(kind);
+        assert_eq!(app.title(), "Install Hello Mac");
+        assert_eq!(app.model.buttons(), [("Cancel", Action::Close), ("Install", Action::Install)]);
+        click(&mut app, Action::Install);
+        assert_eq!(app.model.phase, Phase::Working(Step::Place));
+        assert!(fake.borrow().mac_installed.is_empty());
+        let mut cx = Cx::default();
+        app.tick(&mut cx);
+        assert_eq!(fake.borrow().mac_installed, [(path.to_string(), "Hello Mac".to_string())]);
+        assert_eq!(app.model.phase, Phase::Done);
+        assert_eq!(fake.borrow().changed, 1);
+        assert_eq!(
+            fake.borrow().reports,
+            ["installed Hello Mac 2.1.0: Hello Mac (poly-macos-com-example-hello.desktop)"]
+        );
+        assert_eq!(app.model.buttons(), [("Close", Action::Close), ("Open", Action::Open)]);
+        click(&mut app, Action::Open);
+        assert_eq!(fake.borrow().opened, ["poly-macos-com-example-hello.desktop"]);
+    }
+
+    // Install failure is reported cleanly.
+    let (mut app, fake) = mac_app(poly_pkg::macos::MacKind::Pkg);
+    fake.borrow_mut().refuse_mac_install = true;
+    click(&mut app, Action::Install);
+    app.tick(&mut Cx::default());
+    assert_eq!(app.model.phase, Phase::Failed("The app could not be installed: invalid payload.".into()));
+    assert_eq!(fake.borrow().changed, 0);
+}
+
+#[test]
+fn a_macos_app_is_uninstalled_via_receipt_and_desktop_entry() {
+    let id = "poly-macos-com-example-hello.desktop".to_string();
+    let plan = Plan {
+        app: "Hello Mac".into(),
+        removal: Removal::Mac {
+            package_id: "com.example.hello".into(),
+            kind: poly_pkg::macos::MacKind::Pkg,
+            version: "2.1.0".into(),
+            size: 450_000,
+        },
+        package: None,
+        apps: alloc::vec![(id.clone(), "Hello Mac".into())],
+    };
+    let (mut app, fake) = uninstall_app(Ok(plan.clone()));
+    assert_eq!(app.title(), "Uninstall Hello Mac");
+    click(&mut app, Action::Uninstall);
+    assert_eq!(app.model.phase, Phase::Working(Step::Delete));
+    let mut cx = Cx::default();
+    app.tick(&mut cx);
+    assert_eq!(fake.borrow().mac_deleted, [("com.example.hello".to_string(), alloc::vec![id.clone()])]);
+    assert_eq!(app.model.phase, Phase::Done);
+    assert_eq!(fake.borrow().changed, 1);
+
+    // Uninstall failure.
+    let (mut app, fake) = uninstall_app(Ok(plan));
+    fake.borrow_mut().refuse_mac_delete = true;
+    click(&mut app, Action::Uninstall);
+    app.tick(&mut cx);
+    assert_eq!(app.model.phase, Phase::Failed("The app's files could not be removed: receipt missing.".into()));
     assert_eq!(fake.borrow().changed, 0);
 }

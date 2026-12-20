@@ -238,3 +238,46 @@ fn an_msi_app_is_planned_from_its_manifest() {
     let why = super::plan("poly-windows-widget-studio.desktop", home, &d).unwrap_err();
     assert!(why.contains("install record is missing"), "{why}");
 }
+
+#[test]
+fn a_macos_app_is_planned_from_its_receipt() {
+    let mut d = disk();
+    let home = "/home/poly/.local/share";
+    let apps = alloc::format!("{home}/applications");
+    let receipt_path = macos::receipt_path(macos::RECEIPTS_DIR, "com.example.hello");
+    d.put(
+        &alloc::format!("{apps}/poly-macos-com-example-hello.desktop"),
+        &alloc::format!(
+            "[Desktop Entry]\nType=Application\nName=Hello Mac\nExec=/Applications/HelloMac.app/Contents/MacOS/HelloMac\n\
+             X-Poly-Mac-Package-Id=com.example.hello\nX-Poly-Mac-Kind=pkg\nX-Poly-Mac-Version=2.1.0\n\
+             X-Poly-Mac-Receipt={receipt_path}\n"
+        ),
+    );
+    d.put(
+        &receipt_path,
+        "id=com.example.hello\nversion=2.1.0\ntitle=Hello Mac\nroot=/Applications\n\
+         receipt=/Library/Receipts/poly/com.example.hello.receipt\n\
+         file=/Applications/HelloMac.app/Contents/MacOS/HelloMac\n",
+    );
+    d.sizes.insert("/Applications/HelloMac.app/Contents/MacOS/HelloMac".into(), 65_536);
+
+    let rem = removable(&d, home);
+    assert!(rem.contains(&"poly-macos-com-example-hello.desktop".to_string()));
+    let p = plan("poly-macos-com-example-hello.desktop", home, &d).unwrap();
+    assert_eq!(p.app, "Hello Mac");
+    assert_eq!(
+        p.removal,
+        Removal::Mac {
+            package_id: "com.example.hello".into(),
+            kind: macos::MacKind::Pkg,
+            version: "2.1.0".into(),
+            size: 65_536,
+        }
+    );
+    assert_eq!(p.apps, [("poly-macos-com-example-hello.desktop".to_string(), "Hello Mac".to_string())]);
+
+    // Missing receipt is refused cleanly.
+    d.files.remove(&receipt_path);
+    let why = super::plan("poly-macos-com-example-hello.desktop", home, &d).unwrap_err();
+    assert!(why.contains("install record is missing"), "{why}");
+}
