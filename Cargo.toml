@@ -81,6 +81,7 @@ members = [
     "crates/poly-sysconfig",
     "crates/poly-appkit",
     "crates/poly-mac-metal",
+    "crates/poly-mac-extra",
     "crates/poly-cfnetwork",
     "crates/poly-mac-network",
     "crates/poly-mem",
@@ -150,7 +151,7 @@ members = [
     "userland/poly-terminal",
     "userland/poly-wl-demo",
 ]
-exclude = ["kernel", "userland/native", "personalities/nt/ntdll", "personalities/xnu/libsystem", "personalities/xnu/libdispatch", "personalities/xnu/corefoundation", "personalities/xnu/foundation", "personalities/xnu/iosurface", "personalities/xnu/coregraphics", "personalities/xnu/coretext", "personalities/xnu/corevideo", "personalities/xnu/appservices", "personalities/xnu/carbon", "personalities/xnu/iokit", "personalities/xnu/security", "personalities/xnu/systemconfiguration", "personalities/xnu/coreservices", "personalities/xnu/appkit", "personalities/xnu/quartzcore", "personalities/xnu/frameworks/metal", "personalities/xnu/frameworks/opengl", "personalities/xnu/frameworks/cfnetwork", "personalities/xnu/frameworks/network", "personalities/xnu/frameworks/accelerate", "personalities/xnu/frameworks/coreaudio", "personalities/xnu/frameworks/audiotoolbox", "personalities/xnu/frameworks/audiounit", "personalities/xnu/frameworks/coremedia", "personalities/xnu/frameworks/videotoolbox", "personalities/nt/msvc32", "personalities/nt/win32", "tests/windows/support", "tests/macos/libdispatch", "tests/macos/foundation", "tools/wintrace"]
+exclude = ["kernel", "userland/native", "personalities/nt/ntdll", "personalities/xnu/libsystem", "personalities/xnu/libdispatch", "personalities/xnu/corefoundation", "personalities/xnu/foundation", "personalities/xnu/iosurface", "personalities/xnu/coregraphics", "personalities/xnu/coretext", "personalities/xnu/corevideo", "personalities/xnu/appservices", "personalities/xnu/carbon", "personalities/xnu/iokit", "personalities/xnu/security", "personalities/xnu/systemconfiguration", "personalities/xnu/coreservices", "personalities/xnu/appkit", "personalities/xnu/quartzcore", "personalities/xnu/frameworks/metal", "personalities/xnu/frameworks/opengl", "personalities/xnu/frameworks/cfnetwork", "personalities/xnu/frameworks/network", "personalities/xnu/frameworks/accelerate", "personalities/xnu/frameworks/coreaudio", "personalities/xnu/frameworks/audiotoolbox", "personalities/xnu/frameworks/audiounit", "personalities/xnu/frameworks/coremedia", "personalities/xnu/frameworks/videotoolbox", "personalities/xnu/frameworks/extra", "personalities/nt/msvc32", "personalities/nt/win32", "tests/windows/support", "tests/macos/libdispatch", "tests/macos/foundation", "tools/wintrace"]
 
 [workspace.package]
 version = "0.0.1"
@@ -233,6 +234,7 @@ poly-mac-security = { path = "crates/poly-mac-security" }
 poly-sysconfig = { path = "crates/poly-sysconfig" }
 poly-appkit = { path = "crates/poly-appkit" }
 poly-mac-metal = { path = "crates/poly-mac-metal" }
+poly-mac-extra = { path = "crates/poly-mac-extra" }
 poly-cfnetwork = { path = "crates/poly-cfnetwork" }
 poly-mac-network = { path = "crates/poly-mac-network" }
 poly-mem = { path = "crates/poly-mem" }

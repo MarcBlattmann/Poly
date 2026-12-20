@@ -1,0 +1,85 @@
+//! Thin shim for `CoreML.framework` (9 Chrome x86_64 imports).
+
+use crate::define_objc_class;
+
+define_objc_class!(
+    "MLCPUComputeDevice",
+    OBJC_CLASS_MLCPUCOMPUTEDEVICE,
+    META_MLCPUCOMPUTEDEVICE,
+    RO_MLCPUCOMPUTEDEVICE,
+    MRO_MLCPUCOMPUTEDEVICE,
+    core::ptr::null(),
+    core::ptr::null()
+);
+define_objc_class!(
+    "MLComputePlan",
+    OBJC_CLASS_MLCOMPUTEPLAN,
+    META_MLCOMPUTEPLAN,
+    RO_MLCOMPUTEPLAN,
+    MRO_MLCOMPUTEPLAN,
+    core::ptr::null(),
+    core::ptr::null()
+);
+define_objc_class!(
+    "MLFeatureValue",
+    OBJC_CLASS_MLFEATUREVALUE,
+    META_MLFEATUREVALUE,
+    RO_MLFEATUREVALUE,
+    MRO_MLFEATUREVALUE,
+    core::ptr::null(),
+    core::ptr::null()
+);
+define_objc_class!(
+    "MLGPUComputeDevice",
+    OBJC_CLASS_MLGPUCOMPUTEDEVICE,
+    META_MLGPUCOMPUTEDEVICE,
+    RO_MLGPUCOMPUTEDEVICE,
+    MRO_MLGPUCOMPUTEDEVICE,
+    core::ptr::null(),
+    core::ptr::null()
+);
+define_objc_class!(
+    "MLModel",
+    OBJC_CLASS_MLMODEL,
+    META_MLMODEL,
+    RO_MLMODEL,
+    MRO_MLMODEL,
+    core::ptr::null(),
+    core::ptr::null()
+);
+define_objc_class!(
+    "MLModelConfiguration",
+    OBJC_CLASS_MLMODELCONFIGURATION,
+    META_MLMODELCONFIGURATION,
+    RO_MLMODELCONFIGURATION,
+    MRO_MLMODELCONFIGURATION,
+    core::ptr::null(),
+    core::ptr::null()
+);
+define_objc_class!(
+    "MLMultiArray",
+    OBJC_CLASS_MLMULTIARRAY,
+    META_MLMULTIARRAY,
+    RO_MLMULTIARRAY,
+    MRO_MLMULTIARRAY,
+    core::ptr::null(),
+    core::ptr::null()
+);
+define_objc_class!(
+    "MLNeuralEngineComputeDevice",
+    OBJC_CLASS_MLNEURALENGINECOMPUTEDEVICE,
+    META_MLNEURALENGINECOMPUTEDEVICE,
+    RO_MLNEURALENGINECOMPUTEDEVICE,
+    MRO_MLNEURALENGINECOMPUTEDEVICE,
+    core::ptr::null(),
+    core::ptr::null()
+);
+define_objc_class!(
+    "MLPredictionOptions",
+    OBJC_CLASS_MLPREDICTIONOPTIONS,
+    META_MLPREDICTIONOPTIONS,
+    RO_MLPREDICTIONOPTIONS,
+    MRO_MLPREDICTIONOPTIONS,
+    core::ptr::null(),
+    core::ptr::null()
+);

@@ -1,0 +1,9 @@
+_FFCreateDevice
+_FFDeviceCreateEffect
+_FFDeviceGetForceFeedbackCapabilities
+_FFDeviceReleaseEffect
+_FFEffectSetParameters
+_FFEffectStart
+_FFEffectStop
+_FFIsForceFeedback
+_FFReleaseDevice
