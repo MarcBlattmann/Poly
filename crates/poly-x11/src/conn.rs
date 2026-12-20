@@ -50,6 +50,7 @@ pub struct Connection {
     state: State,
     out: Vec<u8>,
     input: Vec<u8>,
+    input_pos: usize,
     /// The number of the last request queued.
     sequence: u64,
     id_base: u32,
@@ -69,7 +70,16 @@ impl Connection {
     pub fn new() -> Connection {
         let mut out = Vec::new();
         setup::request(&mut out);
-        Connection { state: State::Setup, out, input: Vec::new(), sequence: 0, id_base: 0, id_mask: 0, next_id: 1 }
+        Connection {
+            state: State::Setup,
+            out,
+            input: Vec::new(),
+            input_pos: 0,
+            sequence: 0,
+            id_base: 0,
+            id_mask: 0,
+            next_id: 1,
+        }
     }
 
     /// Whether the setup succeeded.
@@ -101,7 +111,23 @@ impl Connection {
 
     /// Bytes read from the server.
     pub fn feed(&mut self, bytes: &[u8]) {
+        if self.input_pos == self.input.len() {
+            self.input.clear();
+            self.input_pos = 0;
+        }
         self.input.extend_from_slice(bytes);
+    }
+
+    #[inline]
+    fn consume_input(&mut self, used: usize) {
+        self.input_pos += used;
+        if self.input_pos >= self.input.len() {
+            self.input.clear();
+            self.input_pos = 0;
+        } else if self.input_pos >= 4096 && self.input_pos * 2 >= self.input.len() {
+            self.input.drain(..self.input_pos);
+            self.input_pos = 0;
+        }
     }
 
     /// A new resource ID, or `None` when the range is used up.
@@ -128,10 +154,10 @@ impl Connection {
         match self.state {
             State::Closed => Err(Broken("the connection was refused")),
             State::Setup => {
-                let Some((reply, used)) = setup::parse(&self.input).map_err(|e| Broken(e.0))? else {
+                let Some((reply, used)) = setup::parse(&self.input[self.input_pos..]).map_err(|e| Broken(e.0))? else {
                     return Ok(None);
                 };
-                self.input.drain(..used);
+                self.consume_input(used);
                 Ok(Some(match reply {
                     setup::Reply::Success(s) => {
                         self.state = State::Ready;
@@ -144,16 +170,16 @@ impl Connection {
                     }
                 }))
             }
-            State::Ready => {
-                let Some((msg, used)) = next_message(&self.input) else { return Ok(None) };
-                self.input.drain(..used);
-                Ok(Some(match msg {
+            State::Ready => loop {
+                let Some((msg, used)) = next_message(&self.input[self.input_pos..]) else { return Ok(None) };
+                self.consume_input(used);
+                return Ok(Some(match msg {
                     Message::Reply { sequence, bytes } => Incoming::Reply { sequence: self.widen(sequence), bytes },
                     Message::Error(error) => Incoming::Error { sequence: self.widen(error.sequence), error },
                     Message::Event { event, send_event, .. } => Incoming::Event { event, send_event },
-                    Message::Generic { .. } => return self.poll(),
-                }))
-            }
+                    Message::Generic { .. } => continue,
+                }));
+            },
         }
     }
 }

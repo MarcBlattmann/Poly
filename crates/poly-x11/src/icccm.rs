@@ -73,9 +73,8 @@ pub fn class(p: &PropertyReply) -> (String, String) {
 /// to give it the keyboard (true when not set, as the ICCCM recommends
 /// window managers assume).
 pub fn input_hint(p: &PropertyReply) -> bool {
-    let v = p.u32s();
-    match v.first() {
-        Some(flags) if flags & INPUT_HINT != 0 => v.get(1).is_none_or(|&i| i != 0),
+    match p.u32_at(0) {
+        Some(flags) if flags & INPUT_HINT != 0 => p.u32_at(1).is_none_or(|i| i != 0),
         _ => true,
     }
 }
@@ -89,13 +88,13 @@ pub struct SizeHints {
 
 impl SizeHints {
     pub fn parse(p: &PropertyReply) -> SizeHints {
-        let v = p.u32s();
-        let at = |i: usize| v.get(i).copied().unwrap_or(0);
+        let len = p.u32_len();
+        let at = |i: usize| p.u32_at(i).unwrap_or(0);
         let flags = at(0);
         let pair = |i: usize| (at(i), at(i + 1));
         SizeHints {
-            min: (flags & P_MIN_SIZE != 0 && v.len() >= 7).then(|| pair(5)),
-            max: (flags & P_MAX_SIZE != 0 && v.len() >= 9).then(|| pair(7)),
+            min: (flags & P_MIN_SIZE != 0 && len >= 7).then(|| pair(5)),
+            max: (flags & P_MAX_SIZE != 0 && len >= 9).then(|| pair(7)),
         }
     }
 
@@ -115,14 +114,17 @@ impl SizeHints {
 /// `_MOTIF_WM_HINTS`: `Some(false)` if the client asks for no
 /// decorations, `Some(true)` for some, `None` if it does not say.
 pub fn motif_decorations(p: &PropertyReply) -> Option<bool> {
-    let v = p.u32s();
-    let flags = *v.first()?;
-    (flags & MWM_HINTS_DECORATIONS != 0).then(|| v.get(2).is_some_and(|&d| d != 0))
+    let flags = p.u32_at(0)?;
+    (flags & MWM_HINTS_DECORATIONS != 0).then(|| p.u32_at(2).is_some_and(|d| d != 0))
 }
 
 /// A list of 32-bit values as property data.
 pub fn u32_data(values: &[u32]) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    let mut out = Vec::with_capacity(values.len() * 4);
+    for &v in values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
 }
 
 #[cfg(test)]
