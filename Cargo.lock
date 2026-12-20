@@ -545,6 +545,18 @@ name = "poly-mac-network"
 version = "0.0.1"
 
 [[package]]
+name = "poly-mac-pkg"
+version = "0.0.1"
+dependencies = [
+ "poly-cf",
+ "poly-compress",
+ "poly-cpio",
+ "poly-crypto",
+ "poly-png",
+ "poly-vfs",
+]
+
+[[package]]
 name = "poly-mac-security"
 version = "0.0.1"
 dependencies = [

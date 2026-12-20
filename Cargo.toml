@@ -83,6 +83,7 @@ members = [
     "crates/poly-sysconfig",
     "crates/poly-appkit",
     "crates/poly-mac-metal",
+    "crates/poly-mac-pkg",
     "crates/poly-cfnetwork",
     "crates/poly-mac-network",
     "crates/poly-mem",
@@ -239,6 +240,7 @@ poly-mac-security = { path = "crates/poly-mac-security" }
 poly-sysconfig = { path = "crates/poly-sysconfig" }
 poly-appkit = { path = "crates/poly-appkit" }
 poly-mac-metal = { path = "crates/poly-mac-metal" }
+poly-mac-pkg = { path = "crates/poly-mac-pkg" }
 poly-cfnetwork = { path = "crates/poly-cfnetwork" }
 poly-mac-network = { path = "crates/poly-mac-network" }
 poly-mem = { path = "crates/poly-mem" }
