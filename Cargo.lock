@@ -146,6 +146,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "poly-cg"
+version = "0.0.1"
+dependencies = [
+ "poly-libm",
+]
+
+[[package]]
 name = "poly-cmd"
 version = "0.0.1"
 
@@ -215,6 +222,14 @@ dependencies = [
 [[package]]
 name = "poly-crypto"
 version = "0.0.1"
+
+[[package]]
+name = "poly-ct"
+version = "0.0.1"
+dependencies = [
+ "poly-cg",
+ "poly-font",
+]
 
 [[package]]
 name = "poly-cxxeh"
@@ -348,6 +363,10 @@ dependencies = [
  "poly-shell",
  "poly-wayland",
 ]
+
+[[package]]
+name = "poly-iosurface"
+version = "0.0.1"
 
 [[package]]
 name = "poly-iphlp"

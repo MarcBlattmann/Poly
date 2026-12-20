@@ -171,6 +171,7 @@ mod libobjc;
 mod libsearch;
 mod libsystem;
 mod linuxchrome;
+mod macfw;
 mod macho;
 mod macho_a64;
 mod macho_specs;
@@ -300,6 +301,9 @@ const COMMANDS: &[&str] = &[
     "libsystem",
     "libobjc",
     "corefoundation",
+    "iosurface",
+    "coregraphics",
+    "coretext",
     "ntdll",
     "win32",
     "wow64",
@@ -343,6 +347,9 @@ fn dispatch(args: &[String]) -> Result {
         Some("libsystem") => libsystem::command(rest),
         Some("libobjc") => libobjc::command(rest),
         Some("corefoundation") => corefoundation::command(rest),
+        Some("iosurface") => macfw::command(&macfw::IOSURFACE, rest),
+        Some("coregraphics") => macfw::command(&macfw::COREGRAPHICS, rest),
+        Some("coretext") => macfw::command(&macfw::CORETEXT, rest),
         Some("ntdll") => ntdll::command(rest),
         Some("win32") => win32::command(rest),
         Some("wow64") => wow64::command(rest),
@@ -2272,6 +2279,18 @@ fn fmt_checks(plan: &quicklint::Plan) -> Result {
                 .arg(root().join("personalities/xnu/corefoundation/Cargo.toml")),
         )?;
     }
+    for (on, fw) in [
+        (plan.iosurface, &macfw::IOSURFACE),
+        (plan.coregraphics, &macfw::COREGRAPHICS),
+        (plan.coretext, &macfw::CORETEXT),
+    ] {
+        if on {
+            step(
+                &format!("fmt ({})", fw.name),
+                cargo().args(["fmt", "--check", "--manifest-path"]).arg(root().join(fw.crate_dir).join("Cargo.toml")),
+            )?;
+        }
+    }
     if plan.win32 {
         step(
             "fmt (win32)",
@@ -2402,6 +2421,15 @@ fn lint_units(plan: &quicklint::Plan) -> Result {
     // Poly's CoreFoundation, for its Darwin target (ADR 0260).
     if plan.corefoundation {
         corefoundation::lint()?;
+    }
+    for (on, fw) in [
+        (plan.iosurface, &macfw::IOSURFACE),
+        (plan.coregraphics, &macfw::COREGRAPHICS),
+        (plan.coretext, &macfw::CORETEXT),
+    ] {
+        if on {
+            macfw::lint(fw)?;
+        }
     }
     Ok(())
 }

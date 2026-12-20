@@ -37,6 +37,12 @@ pub struct Plan {
     pub libobjc: bool,
     /// Poly's CoreFoundation crate (fmt and clippy for its Darwin target).
     pub corefoundation: bool,
+    /// Poly's IOSurface crate (fmt and clippy for its Darwin target).
+    pub iosurface: bool,
+    /// Poly's CoreGraphics crate (fmt and clippy for its Darwin target).
+    pub coregraphics: bool,
+    /// Poly's CoreText crate (fmt and clippy for its Darwin target).
+    pub coretext: bool,
 }
 
 impl Plan {
@@ -56,6 +62,9 @@ impl Plan {
             libsystem: true,
             libobjc: true,
             corefoundation: true,
+            iosurface: true,
+            coregraphics: true,
+            coretext: true,
         }
     }
 
@@ -78,6 +87,9 @@ impl Plan {
             (self.libsystem, "libsystem"),
             (self.libobjc, "libobjc"),
             (self.corefoundation, "corefoundation"),
+            (self.iosurface, "iosurface"),
+            (self.coregraphics, "coregraphics"),
+            (self.coretext, "coretext"),
         ] {
             if on {
                 units.push(name.into());
@@ -120,6 +132,12 @@ pub fn plan(changed: &[String], members: &[(String, String)]) -> std::result::Re
             plan.libobjc = true;
         } else if under(file, "personalities/xnu/corefoundation") {
             plan.corefoundation = true;
+        } else if under(file, "personalities/xnu/iosurface") {
+            plan.iosurface = true;
+        } else if under(file, "personalities/xnu/coregraphics") {
+            plan.coregraphics = true;
+        } else if under(file, "personalities/xnu/coretext") {
+            plan.coretext = true;
         } else if let Some((_, package)) =
             members.iter().filter(|(dir, _)| under(file, dir)).max_by_key(|(dir, _)| dir.len())
         {
@@ -308,6 +326,9 @@ mod tests {
                 libsystem: true,
                 libobjc: false,
                 corefoundation: true,
+                iosurface: false,
+                coregraphics: false,
+                coretext: false,
             }
         );
         assert!(p.describe().starts_with("poly-nt, xtask, xtask for Windows, the kernel"));
