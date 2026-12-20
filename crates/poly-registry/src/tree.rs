@@ -53,7 +53,7 @@
 use crate::consts::*;
 use crate::hive::{HiveFile, KeyImage};
 use crate::slab::Slab;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use poly_ntobj::NtStatus;
@@ -114,15 +114,22 @@ pub struct Value {
     pub data: Vec<u8>,
 }
 
+/// Value count threshold above which a sorted hash index accelerates [`Registry::value`].
+const VALUE_INDEX_THRESHOLD: usize = 16;
+
 /// A key.
 #[derive(Clone, Debug)]
 pub struct Key {
     pub(crate) name: Vec<u16>,
     pub(crate) class: Vec<u16>,
     pub(crate) parent: Option<KeyId>,
-    /// Upcased name to subkey.
-    pub(crate) subkeys: BTreeMap<Vec<u16>, KeyId>,
+    /// Subkeys sorted by upcased name for O(log N) lookup and O(1) indexed enumeration.
+    pub(crate) subkeys: Vec<(Vec<u16>, KeyId)>,
     pub(crate) values: Vec<Value>,
+    /// Case-folded FNV-1a hash of each value name (parallel to `values`).
+    pub(crate) value_hashes: Vec<u64>,
+    /// Sorted `(hash, index)` lookup table maintained when `values.len() >= VALUE_INDEX_THRESHOLD`.
+    pub(crate) value_index: Vec<(u64, usize)>,
     pub(crate) last_write: u64,
     pub(crate) volatile: bool,
     pub(crate) link: bool,
@@ -131,6 +138,66 @@ pub struct Key {
     /// Open instances ([`OpenId`]) of this key.
     pub(crate) opens: u32,
     pub(crate) depth: usize,
+}
+
+impl Key {
+    fn set_values(&mut self, values: Vec<Value>) {
+        self.value_hashes.clear();
+        self.value_hashes.reserve(values.len());
+        for v in &values {
+            self.value_hashes.push(hash_fold(&v.name));
+        }
+        self.values = values;
+        self.rebuild_value_index();
+    }
+
+    fn rebuild_value_index(&mut self) {
+        self.value_index.clear();
+        if self.values.len() >= VALUE_INDEX_THRESHOLD {
+            self.value_index.reserve(self.values.len());
+            for (i, &h) in self.value_hashes.iter().enumerate() {
+                self.value_index.push((h, i));
+            }
+            self.value_index.sort_unstable();
+        }
+    }
+
+    fn find_value_index(&self, name: &[u16], hash: u64) -> Option<usize> {
+        if !self.value_index.is_empty() {
+            let mut i = self.value_index.partition_point(|&(vh, _)| vh < hash);
+            while i < self.value_index.len() && self.value_index[i].0 == hash {
+                let idx = self.value_index[i].1;
+                if eq_fold(&self.values[idx].name, name) {
+                    return Some(idx);
+                }
+                i += 1;
+            }
+            return None;
+        }
+        for (i, &vh) in self.value_hashes.iter().enumerate() {
+            if vh == hash && eq_fold(&self.values[i].name, name) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn find_subkey(&self, folded: &[u16]) -> Option<KeyId> {
+        self.subkeys.binary_search_by(|(k, _)| k.as_slice().cmp(folded)).ok().map(|i| self.subkeys[i].1)
+    }
+
+    fn insert_subkey(&mut self, folded: Vec<u16>, id: KeyId) {
+        match self.subkeys.binary_search_by(|(k, _)| k.as_slice().cmp(&folded)) {
+            Ok(i) => self.subkeys[i].1 = id,
+            Err(i) => self.subkeys.insert(i, (folded, id)),
+        }
+    }
+
+    fn remove_subkey(&mut self, folded: &[u16]) {
+        if let Ok(i) = self.subkeys.binary_search_by(|(k, _)| k.as_slice().cmp(folded)) {
+            self.subkeys.remove(i);
+        }
+    }
 }
 
 impl Key {
@@ -253,6 +320,30 @@ pub(crate) struct Open {
     pub(crate) watch: Option<crate::notify::Watch>,
 }
 
+/// Size of the direct-mapped lookup cache (power of two).
+const RESOLVE_CACHE_SLOTS: usize = 64;
+/// Longest path cached in [`ResolveSlot`].
+const RESOLVE_CACHE_MAX_LEN: usize = 256;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CacheOutcome {
+    #[default]
+    Empty,
+    Found(u64),
+    Missing(u64),
+    NotFound,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ResolveSlot {
+    generation: u64,
+    start: u64,
+    open_link: bool,
+    hash: u64,
+    path: Vec<u16>,
+    outcome: CacheOutcome,
+}
+
 /// The registry: the key tree below `\REGISTRY`, its hives, open
 /// instances and pending notifications. The kernel keeps one.
 #[derive(Clone, Debug)]
@@ -264,6 +355,10 @@ pub struct Registry {
     user: KeyId,
     pub(crate) hives: Vec<Hive>,
     pub(crate) fired: VecDeque<crate::notify::Fired>,
+    /// Monotonic structural generation bumped on any key create/delete, hive mount/unmount,
+    /// or symbolic-link value change to invalidate [`resolve_cache`].
+    tree_gen: u64,
+    resolve_cache: Vec<ResolveSlot>,
 }
 
 impl Default for Registry {
@@ -272,13 +367,29 @@ impl Default for Registry {
     }
 }
 
-/// Upcase a name, as subkeys are indexed.
-pub fn fold(name: &[u16]) -> Vec<u16> {
-    name.iter().map(|&c| upcase(c)).collect()
+#[inline(always)]
+fn upcase_fast(c: u16) -> u16 {
+    if c < 0x80 { if (b'a' as u16..=b'z' as u16).contains(&c) { c - 32 } else { c } } else { upcase(c) }
 }
 
+/// Upcase a name, as subkeys are indexed.
+pub fn fold(name: &[u16]) -> Vec<u16> {
+    name.iter().map(|&c| upcase_fast(c)).collect()
+}
+
+#[inline]
+fn hash_fold(name: &[u16]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &c in name {
+        h ^= u64::from(upcase_fast(c));
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[inline]
 fn eq_fold(a: &[u16], b: &[u16]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| x == y || upcase(x) == upcase(y))
+    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| x == y || upcase_fast(x) == upcase_fast(y))
 }
 
 fn valid_component(name: &[u16]) -> Result<()> {
@@ -307,11 +418,17 @@ impl Registry {
             user: KeyId::new((0, 0)),
             hives: Vec::new(),
             fired: VecDeque::new(),
+            tree_gen: 1,
+            resolve_cache: Vec::new(),
         };
         r.root = r.insert_key(wide(ROOT_NAME), None, true, None, 0);
         r.machine = r.insert_key(wide(MACHINE_NAME), Some(r.root), true, None, 0);
         r.user = r.insert_key(wide(USER_NAME), Some(r.root), true, None, 0);
         r
+    }
+
+    fn bump_gen(&mut self) {
+        self.tree_gen = self.tree_gen.wrapping_add(1).max(1);
     }
 
     fn insert_key(
@@ -328,8 +445,10 @@ impl Registry {
             name,
             class: Vec::new(),
             parent,
-            subkeys: BTreeMap::new(),
+            subkeys: Vec::new(),
             values: Vec::new(),
+            value_hashes: Vec::new(),
+            value_index: Vec::new(),
             last_write: now,
             volatile,
             link: false,
@@ -340,8 +459,9 @@ impl Registry {
         };
         let id = KeyId::new(self.keys.insert(key));
         if let Some(p) = parent {
-            self.raw_mut(p).subkeys.insert(folded, id);
+            self.raw_mut(p).insert_subkey(folded, id);
         }
+        self.bump_gen();
         id
     }
 
@@ -396,7 +516,25 @@ impl Registry {
 
     /// The subkey of `key` called `name` (any case).
     pub fn child(&self, key: KeyId, name: &[u16]) -> Option<KeyId> {
-        self.keys.get(key.index, key.generation)?.subkeys.get(&fold(name)).copied()
+        let k = self.keys.get(key.index, key.generation)?;
+        if k.subkeys.is_empty() {
+            return None;
+        }
+        if name.len() <= 64 {
+            let mut buf = [0u16; 64];
+            for (dst, &c) in buf.iter_mut().zip(name) {
+                *dst = upcase_fast(c);
+            }
+            return k.find_subkey(&buf[..name.len()]);
+        }
+        if name.len() <= MAX_KEY_NAME_CHARS {
+            let mut buf = [0u16; MAX_KEY_NAME_CHARS];
+            for (dst, &c) in buf.iter_mut().zip(name) {
+                *dst = upcase_fast(c);
+            }
+            return k.find_subkey(&buf[..name.len()]);
+        }
+        k.find_subkey(&fold(name))
     }
 
     /// The key at `path` below `start` (components separated by `\`, a
@@ -404,8 +542,16 @@ impl Registry {
     /// and tests; services go through [`resolve`](Self::resolve).
     pub fn find(&self, start: KeyId, path: &str) -> Option<KeyId> {
         let mut cur = start;
+        let mut buf = [0u16; MAX_KEY_NAME_CHARS];
         for c in path.split('\\').filter(|c| !c.is_empty()) {
-            cur = self.child(cur, &wide(c))?;
+            if c.is_ascii() && c.len() <= MAX_KEY_NAME_CHARS {
+                for (dst, &b) in buf.iter_mut().zip(c.as_bytes()) {
+                    *dst = u16::from(b);
+                }
+                cur = self.child(cur, &buf[..c.len()])?;
+            } else {
+                cur = self.child(cur, &wide(c))?;
+            }
         }
         Some(cur)
     }
@@ -413,17 +559,30 @@ impl Registry {
     /// The full NT path of a key: `\REGISTRY\MACHINE\SOFTWARE\...`.
     pub fn full_path(&self, id: KeyId) -> Result<Vec<u16>> {
         self.key(id)?;
-        let mut parts = Vec::new();
+        let mut stack = [KeyId::new((0, 0)); 32];
+        let mut n = 0usize;
+        let mut overflow = Vec::new();
         let mut cur = Some(id);
+        let mut total_len = 0usize;
         while let Some(c) = cur {
             let k = self.raw(c);
-            parts.push(c);
+            total_len += 1 + k.name.len();
+            if n < stack.len() && overflow.is_empty() {
+                stack[n] = c;
+                n += 1;
+            } else {
+                if overflow.is_empty() {
+                    overflow.extend_from_slice(&stack[..n]);
+                }
+                overflow.push(c);
+            }
             cur = k.parent;
         }
-        let mut out = Vec::new();
-        for c in parts.iter().rev() {
+        let parts: &[KeyId] = if overflow.is_empty() { &stack[..n] } else { &overflow };
+        let mut out = Vec::with_capacity(total_len);
+        for &c in parts.iter().rev() {
             out.push(SEPARATOR);
-            out.extend_from_slice(&self.raw(*c).name);
+            out.extend_from_slice(&self.raw(c).name);
         }
         Ok(out)
     }
@@ -461,11 +620,11 @@ impl Registry {
         Ok(target)
     }
 
-    fn reparse(&self, link: KeyId, rest: &[&[u16]]) -> Result<Resolved> {
+    fn reparse_slice(&self, link: KeyId, rest: &[u16]) -> Result<Resolved> {
         let mut path = self.link_target(link)?;
-        for c in rest {
+        if !rest.is_empty() {
             path.push(SEPARATOR);
-            path.extend_from_slice(c);
+            path.extend_from_slice(rest);
         }
         Ok(Resolved::Reparse(path))
     }
@@ -487,28 +646,96 @@ impl Registry {
         if path.is_empty() {
             return Ok(Resolved::Found(start));
         }
-        let parts: Vec<&[u16]> = path.split(|&c| c == SEPARATOR).collect();
-        if parts.iter().any(|p| p.is_empty()) {
+        if path.first() == Some(&SEPARATOR)
+            || path.last() == Some(&SEPARATOR)
+            || path.windows(2).any(|w| w[0] == SEPARATOR && w[1] == SEPARATOR)
+        {
             return Err(STATUS_OBJECT_NAME_INVALID);
         }
         if self.raw(start).link {
             // A path below a link opened as itself: below its target.
-            return self.reparse(start, &parts);
+            return self.reparse_slice(start, path);
         }
         let mut cur = start;
-        for (i, part) in parts.iter().enumerate() {
-            let last = i + 1 == parts.len();
+        let mut pos = 0usize;
+        while pos < path.len() {
+            let end = path[pos..].iter().position(|&c| c == SEPARATOR).map_or(path.len(), |d| pos + d);
+            let part = &path[pos..end];
+            let last = end == path.len();
             if part.len() > MAX_KEY_NAME_CHARS {
                 return Err(STATUS_OBJECT_NAME_INVALID);
             }
             match self.child(cur, part) {
                 None if last => return Ok(Resolved::Missing { parent: cur, name: part.to_vec() }),
                 None => return Err(STATUS_OBJECT_NAME_NOT_FOUND),
-                Some(c) if self.raw(c).link && !(last && open_link) => return self.reparse(c, &parts[i + 1..]),
+                Some(c) if self.raw(c).link && !(last && open_link) => {
+                    let rest = if last { &[][..] } else { &path[end + 1..] };
+                    return self.reparse_slice(c, rest);
+                }
                 Some(c) => cur = c,
             }
+            pos = end + 1;
         }
         Ok(Resolved::Found(cur))
+    }
+
+    /// Like [`resolve`](Self::resolve), backed by a small direct-mapped lookup cache invalidated
+    /// on any structural key/hive/symlink mutation.
+    pub fn resolve_cached(&mut self, start: KeyId, path: &[u16], open_link: bool) -> Result<Resolved> {
+        if path.len() <= RESOLVE_CACHE_MAX_LEN {
+            let hash = hash_fold(path);
+            let start_bits = start.to_bits();
+            let slot_idx = (hash ^ start_bits.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(open_link)) as usize
+                & (RESOLVE_CACHE_SLOTS - 1);
+            if let Some(slot) = self.resolve_cache.get(slot_idx)
+                && slot.generation == self.tree_gen
+                && slot.start == start_bits
+                && slot.open_link == open_link
+                && slot.hash == hash
+                && eq_fold(&slot.path, path)
+            {
+                return match slot.outcome {
+                    CacheOutcome::Found(target) => Ok(Resolved::Found(KeyId::from_bits(target))),
+                    CacheOutcome::NotFound => Err(STATUS_OBJECT_NAME_NOT_FOUND),
+                    CacheOutcome::Missing(parent) => {
+                        let trimmed = path.strip_prefix(&[SEPARATOR]).unwrap_or(path);
+                        let trimmed = if trimmed.len() > 1 {
+                            trimmed.strip_suffix(&[SEPARATOR]).unwrap_or(trimmed)
+                        } else {
+                            trimmed
+                        };
+                        let tail = match trimmed.iter().rposition(|&c| c == SEPARATOR) {
+                            Some(pos) => &trimmed[pos + 1..],
+                            None => trimmed,
+                        };
+                        Ok(Resolved::Missing { parent: KeyId::from_bits(parent), name: tail.to_vec() })
+                    }
+                    CacheOutcome::Empty => self.resolve(start, path, open_link),
+                };
+            }
+            let res = self.resolve(start, path, open_link);
+            let cached = match &res {
+                Ok(Resolved::Found(target)) => Some(CacheOutcome::Found(target.to_bits())),
+                Ok(Resolved::Missing { parent, .. }) => Some(CacheOutcome::Missing(parent.to_bits())),
+                Err(e) if *e == STATUS_OBJECT_NAME_NOT_FOUND => Some(CacheOutcome::NotFound),
+                _ => None,
+            };
+            if let Some(outcome) = cached {
+                if self.resolve_cache.is_empty() {
+                    self.resolve_cache.resize(RESOLVE_CACHE_SLOTS, ResolveSlot::default());
+                }
+                let slot = &mut self.resolve_cache[slot_idx];
+                slot.generation = self.tree_gen;
+                slot.start = start_bits;
+                slot.open_link = open_link;
+                slot.hash = hash;
+                slot.path.clear();
+                slot.path.extend_from_slice(path);
+                slot.outcome = outcome;
+            }
+            return res;
+        }
+        self.resolve(start, path, open_link)
     }
 
     // ----- open instances
@@ -598,7 +825,7 @@ impl Registry {
     /// The full NT paths of every direct subkey of `id`.
     pub fn subkey_paths(&self, id: KeyId) -> Vec<Vec<u16>> {
         let Ok(k) = self.key(id) else { return Vec::new() };
-        k.subkeys.values().filter_map(|&sub| self.full_path(sub).ok()).collect()
+        k.subkeys.iter().filter_map(|(_, sub)| self.full_path(*sub).ok()).collect()
     }
 
     /// `NtDeleteKey`.
@@ -615,14 +842,17 @@ impl Registry {
         self.mark_dirty(id);
         self.complete_watches_of(id, STATUS_KEY_DELETED);
         let p = self.raw_mut(parent);
-        p.subkeys.remove(&folded);
+        p.remove_subkey(&folded);
         p.last_write = now;
         let k = self.raw_mut(id);
         k.deleted = true;
         k.values.clear();
+        k.value_hashes.clear();
+        k.value_index.clear();
         if k.opens == 0 {
             self.keys.remove(id.index, id.generation);
         }
+        self.bump_gen();
         self.changed(parent, REG_NOTIFY_CHANGE_NAME);
         Ok(())
     }
@@ -632,16 +862,31 @@ impl Registry {
         if name.len() > MAX_VALUE_NAME_CHARS {
             return Err(STATUS_INVALID_PARAMETER);
         }
+        let hash = hash_fold(name);
         let k = self.key_mut(id)?;
-        match k.values.iter_mut().find(|v| eq_fold(&v.name, name)) {
-            Some(v) if v.kind == kind && v.data == data => return Ok(()),
-            Some(v) => {
-                v.kind = kind;
-                v.data = data.to_vec();
+        let is_link = k.link;
+        match k.find_value_index(name, hash) {
+            Some(idx) if k.values[idx].kind == kind && k.values[idx].data == data => return Ok(()),
+            Some(idx) => {
+                k.values[idx].kind = kind;
+                k.values[idx].data = data.to_vec();
             }
-            None => k.values.push(Value { name: name.to_vec(), kind, data: data.to_vec() }),
+            None => {
+                let idx = k.values.len();
+                k.values.push(Value { name: name.to_vec(), kind, data: data.to_vec() });
+                k.value_hashes.push(hash);
+                if !k.value_index.is_empty() {
+                    let pos = k.value_index.partition_point(|&(vh, _)| vh < hash);
+                    k.value_index.insert(pos, (hash, idx));
+                } else if k.values.len() >= VALUE_INDEX_THRESHOLD {
+                    k.rebuild_value_index();
+                }
+            }
         }
         k.last_write = now;
+        if is_link {
+            self.bump_gen();
+        }
         self.mark_dirty(id);
         self.changed(id, REG_NOTIFY_CHANGE_LAST_SET);
         Ok(())
@@ -650,10 +895,30 @@ impl Registry {
     /// `NtDeleteValueKey`: `STATUS_OBJECT_NAME_NOT_FOUND` if there is no
     /// such value (Learn).
     pub fn delete_value(&mut self, id: KeyId, name: &[u16], now: u64) -> Result<()> {
+        let hash = hash_fold(name);
         let k = self.key_mut(id)?;
-        let i = k.values.iter().position(|v| eq_fold(&v.name, name)).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+        let is_link = k.link;
+        let i = k.find_value_index(name, hash).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
         k.values.remove(i);
+        k.value_hashes.remove(i);
+        if k.values.len() < VALUE_INDEX_THRESHOLD {
+            k.value_index.clear();
+        } else {
+            k.value_index.retain_mut(|(_, idx)| {
+                if *idx == i {
+                    false
+                } else {
+                    if *idx > i {
+                        *idx -= 1;
+                    }
+                    true
+                }
+            });
+        }
         k.last_write = now;
+        if is_link {
+            self.bump_gen();
+        }
         self.mark_dirty(id);
         self.changed(id, REG_NOTIFY_CHANGE_LAST_SET);
         Ok(())
@@ -674,7 +939,10 @@ impl Registry {
     /// The value called `name` (any case): `STATUS_OBJECT_NAME_NOT_FOUND`
     /// if there is none (Learn: "ZwQueryValueKey").
     pub fn value(&self, id: KeyId, name: &[u16]) -> Result<&Value> {
-        self.key(id)?.values.iter().find(|v| eq_fold(&v.name, name)).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)
+        let k = self.key(id)?;
+        let hash = hash_fold(name);
+        let idx = k.find_value_index(name, hash).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+        Ok(&k.values[idx])
     }
 
     /// Value number `index`: `STATUS_NO_MORE_ENTRIES` past the last
@@ -686,16 +954,16 @@ impl Registry {
     /// Subkey number `index`: `STATUS_NO_MORE_ENTRIES` past the last
     /// (Learn: "ZwEnumerateKey").
     pub fn subkey_at(&self, id: KeyId, index: usize) -> Result<KeyId> {
-        self.key(id)?.subkeys.values().nth(index).copied().ok_or(STATUS_NO_MORE_ENTRIES)
+        self.key(id)?.subkeys.get(index).map(|(_, sub)| *sub).ok_or(STATUS_NO_MORE_ENTRIES)
     }
 
     /// Counts and maximum lengths (`KEY_FULL_INFORMATION`,
     /// `KEY_CACHED_INFORMATION`).
     pub fn info(&self, id: KeyId) -> Result<KeyInfo> {
         let k = self.key(id)?;
-        let subs = k.subkeys.values().map(|s| self.raw(*s));
         let (mut max_name, mut max_class) = (0, 0);
-        for s in subs {
+        for (_, sub) in &k.subkeys {
+            let s = self.raw(*sub);
             max_name = max_name.max(s.name.len() * 2);
             max_class = max_class.max(s.class.len() * 2);
         }
@@ -745,7 +1013,7 @@ impl Registry {
             let k = self.raw_mut(root);
             k.class = img.class.clone();
             k.last_write = img.last_write;
-            k.values = img.values.clone();
+            k.set_values(img.values.clone());
             for sub in &img.subkeys {
                 self.insert_image(root, sub, hive);
             }
@@ -758,7 +1026,7 @@ impl Registry {
         let k = self.raw_mut(id);
         k.class = img.class.clone();
         k.link = img.link;
-        k.values = img.values.clone();
+        k.set_values(img.values.clone());
         for sub in &img.subkeys {
             self.insert_image(id, sub, hive);
         }
@@ -826,11 +1094,12 @@ impl Registry {
             self.keys.remove(index, generation);
         }
         let p = self.raw_mut(parent);
-        p.subkeys.retain(|_, k| *k != root);
+        p.subkeys.retain(|(_, k)| *k != root);
         p.last_write = now;
         let h = &mut self.hives[hive.0 as usize];
         h.unloaded = true;
         h.dirty = false;
+        self.bump_gen();
         self.changed(parent, REG_NOTIFY_CHANGE_NAME);
         Ok(image)
     }
@@ -856,7 +1125,7 @@ impl Registry {
             last_write: k.last_write,
             link: k.link,
             values: k.values.clone(),
-            subkeys: k.subkeys.values().filter(|s| !self.raw(**s).volatile).map(|s| self.image_of(*s)).collect(),
+            subkeys: k.subkeys.iter().filter(|(_, s)| !self.raw(*s).volatile).map(|(_, s)| self.image_of(*s)).collect(),
         }
     }
 

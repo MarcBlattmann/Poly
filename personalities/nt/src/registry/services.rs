@@ -65,12 +65,9 @@ pub fn create_key<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtStatus
     let caller = k.caller();
     let (handle, d) = k.with_state(|sys, p, b| {
         // The 32-bit or 64-bit view of the name (ADR 0186, stage 2).
-        let named = (attrs.root, attrs.name.clone());
-        let view = super::apply_view(sys, &caller, p.wow64, access, &mut attrs);
-        if (attrs.root, &attrs.name) != (named.0, &named.1)
-            && let Some(name) = attrs.name.clone()
-        {
-            super::make_view_node(sys, &name, now);
+        let (view, redirected) = super::apply_view(sys, &caller, p.wow64, access, &mut attrs);
+        if redirected && let Some(name) = attrs.name.as_deref() {
+            super::make_view_node(sys, name, now);
         }
         let r = (|| {
             let root = match attrs.root {
@@ -133,7 +130,7 @@ fn open<K: NtKernel>(k: &mut K, out: u64, access: u64, attrs: Attributes, open_o
     let now = k.system_time();
     let caller = k.caller();
     let h = k.with_state(|sys, p, b| {
-        let view = super::apply_view(sys, &caller, p.wow64, access, &mut attrs);
+        let (view, _) = super::apply_view(sys, &caller, p.wow64, access, &mut attrs);
         let mut hook = KeyParse {
             reg: &mut sys.registry.reg,
             open_link: attrs.attributes & OBJ_OPENLINK != 0,
