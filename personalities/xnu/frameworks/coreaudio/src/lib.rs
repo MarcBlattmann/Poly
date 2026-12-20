@@ -10,8 +10,7 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use poly_coreaudio::{
-    AudioHardwareState, AudioObjectID, AudioObjectPropertyAddress,
-    K_AUDIO_HARDWARE_BAD_DEVICE_ERROR, K_AUDIO_HARDWARE_UNSUPPORTED_OPERATION_ERROR,
+    AudioHardwareState, AudioObjectID, AudioObjectPropertyAddress, K_AUDIO_HARDWARE_UNSUPPORTED_OPERATION_ERROR,
     K_AUDIO_OBJECT_UNKNOWN, ListenerEntry, NO_ERR, OSStatus, PARAM_ERR,
 };
 
@@ -166,10 +165,7 @@ fn read_addr(p: *const AudioObjectPropertyAddress) -> Option<AudioObjectProperty
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn AudioObjectHasProperty(
-    object_id: AudioObjectID,
-    address: *const AudioObjectPropertyAddress,
-) -> u8 {
+pub extern "C" fn AudioObjectHasProperty(object_id: AudioObjectID, address: *const AudioObjectPropertyAddress) -> u8 {
     let Some(addr) = read_addr(address) else {
         return 0;
     };
@@ -350,34 +346,42 @@ pub extern "C" fn AudioObjectRemovePropertyListenerBlock(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn AudioDeviceCreateIOProcID(
-    _device: AudioObjectID,
+    device: AudioObjectID,
     _proc: *const c_void,
     _client_data: *mut c_void,
     out_io_proc_id: *mut *const c_void,
 ) -> OSStatus {
-    if !out_io_proc_id.is_null() {
-        // SAFETY: checked non-null out pointer.
-        unsafe { *out_io_proc_id = core::ptr::null() };
+    match HAL.get().create_io_proc(device) {
+        Ok(id) => {
+            if !out_io_proc_id.is_null() {
+                // SAFETY: checked non-null out pointer.
+                unsafe { *out_io_proc_id = core::ptr::without_provenance(id) };
+            }
+            NO_ERR
+        }
+        Err(e) => {
+            if !out_io_proc_id.is_null() {
+                // SAFETY: checked non-null out pointer.
+                unsafe { *out_io_proc_id = core::ptr::null() };
+            }
+            e
+        }
     }
-    K_AUDIO_HARDWARE_BAD_DEVICE_ERROR
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn AudioDeviceDestroyIOProcID(
-    _device: AudioObjectID,
-    _io_proc_id: *const c_void,
-) -> OSStatus {
-    NO_ERR
+pub extern "C" fn AudioDeviceDestroyIOProcID(device: AudioObjectID, _io_proc_id: *const c_void) -> OSStatus {
+    HAL.get().destroy_io_proc(device)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn AudioDeviceStart(_device: AudioObjectID, _proc_id: *const c_void) -> OSStatus {
-    K_AUDIO_HARDWARE_BAD_DEVICE_ERROR
+pub extern "C" fn AudioDeviceStart(device: AudioObjectID, _proc_id: *const c_void) -> OSStatus {
+    HAL.get().start_device(device)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn AudioDeviceStop(_device: AudioObjectID, _proc_id: *const c_void) -> OSStatus {
-    NO_ERR
+pub extern "C" fn AudioDeviceStop(device: AudioObjectID, _proc_id: *const c_void) -> OSStatus {
+    HAL.get().stop_device(device)
 }
 
 #[unsafe(no_mangle)]
