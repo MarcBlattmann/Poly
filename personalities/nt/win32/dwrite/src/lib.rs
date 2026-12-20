@@ -28,6 +28,7 @@ mod numsub;
 mod render;
 mod strings;
 mod system;
+mod text;
 
 /// `DWriteCreateFactory(factoryType, iid, factory)`.
 #[unsafe(no_mangle)]
