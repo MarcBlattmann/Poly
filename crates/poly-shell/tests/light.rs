@@ -86,6 +86,7 @@ fn the_shell_in_the_light_theme() {
         sound: Some("virtio-sound".into()),
         network: "connected (eth0)".into(),
         session_bus: "unix:path=/run/user/0/bus".into(),
+        ..Default::default()
     };
     for page in Page::ALL {
         s.settings_window.open_at(page);

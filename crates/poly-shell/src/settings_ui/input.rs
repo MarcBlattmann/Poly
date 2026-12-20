@@ -173,6 +173,9 @@ impl SettingsWindow {
                 self.refusal = None;
                 Some(Change::ResetShortcuts)
             }
+            Target::SwitchDesktop(i) => cx.info.desktop.desktops.get(i).map(|d| Change::SwitchDesktop(d.id.clone())),
+            Target::InstallDesktop(i) => cx.info.desktop.desktops.get(i).map(|d| Change::InstallDesktop(d.id.clone())),
+            Target::RemoveDesktop(i) => cx.info.desktop.desktops.get(i).map(|d| Change::RemoveDesktop(d.id.clone())),
         };
         (true, change)
     }

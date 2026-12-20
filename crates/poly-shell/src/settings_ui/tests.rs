@@ -16,6 +16,7 @@ fn info() -> SystemInfo {
         sound: Some("virtio-sound".into()),
         network: "eth0 up".into(),
         session_bus: "unix:path=/run/user/0/bus".into(),
+        desktop: DesktopSettingsState::default(),
     }
 }
 
@@ -221,8 +222,11 @@ fn appearance_tiling_and_shortcuts() {
     assert_eq!(win.button(x, y, true, W, H, &c).1, Some(Change::SnapKeys(false)));
     let (x, y) = at(&win, &c, Target::SnapDrag);
     assert_eq!(win.button(x, y, true, W, H, &c).1, Some(Change::SnapDrag(false)));
-    // The Desktop tab lists Alpine's Desktop pages.
-    assert_eq!(win.nav().iter().map(|n| n.1).collect::<Vec<_>>(), [Page::Search, Page::Tiling, Page::Shortcuts]);
+    // The Desktop tab lists Alpine's Desktop pages plus Poly's Desktop switcher.
+    assert_eq!(
+        win.nav().iter().map(|n| n.1).collect::<Vec<_>>(),
+        [Page::Search, Page::Tiling, Page::Shortcuts, Page::Desktop]
+    );
     win.page = Page::Shortcuts;
     let (items, _) = win.layout(W, H, &c);
     assert!(items.iter().any(|i| matches!(i, Item::Caps(c) if c.iter().any(|k| k.1 == "Tab"))));
@@ -342,4 +346,46 @@ fn the_display_page_offers_every_scale_and_they_fit() {
     assert_eq!(win.page, Page::Display);
     let (x, y) = at(&win, &c, Target::Scale(Scale::from_percent(150)));
     assert_eq!((x, y), (721, 236));
+}
+
+#[test]
+fn desktop_page_lists_sessions_installs_removes_and_switches() {
+    let text = Text::new(None);
+    let st = Settings::default();
+    let mut i = info();
+    i.desktop = DesktopSettingsState::with_probed_sessions(
+        "poly",
+        &[("gnome.desktop", "[Desktop Entry]\nName=GNOME\nExec=/usr/bin/gnome-session\nDesktopNames=GNOME\n")],
+    );
+    let c = cx(&st, &i, &text);
+    let mut win = SettingsWindow { page: Page::Desktop, ..SettingsWindow::default() };
+
+    // Search finds Desktop by "gnome", "plasma", and "switch".
+    assert_eq!(search("gnome").first().map(|r| r.0), Some(Page::Desktop));
+    assert_eq!(search("plasma").first().map(|r| r.0), Some(Page::Desktop));
+    assert_eq!(search("switch").first().map(|r| r.0), Some(Page::Desktop));
+
+    // GNOME is installed side-by-side: offers Switch now and Remove.
+    let (sx, sy) = at(&win, &c, Target::SwitchDesktop(1));
+    assert_eq!(win.button(sx, sy, true, W, H, &c).1, Some(Change::SwitchDesktop("gnome".into())));
+    let (rx, ry) = at(&win, &c, Target::RemoveDesktop(1));
+    assert_eq!(win.button(rx, ry, true, W, H, &c).1, Some(Change::RemoveDesktop("gnome".into())));
+
+    // KDE Plasma is not installed: offers Install.
+    let (ix, iy) = at(&win, &c, Target::InstallDesktop(2));
+    assert_eq!(win.button(ix, iy, true, W, H, &c).1, Some(Change::InstallDesktop("plasma".into())));
+
+    // Poly is built-in and active: no Remove or Switch button.
+    let (_, targets) = win.layout(W, H, &c);
+    assert!(!targets.iter().any(|(_, t)| matches!(t, Target::RemoveDesktop(0) | Target::SwitchDesktop(0))));
+
+    // State helper integrates with poly-session::switch and poly-session::catalog.
+    let req = i.desktop.request_switch_now(1000, 1000, "poly", "/home/poly", "gnome", 5_000, "tok-xyz").unwrap();
+    assert_eq!(req.from_desktop, "poly");
+    assert_eq!(req.target_desktop, "gnome");
+    assert!(req.preserve_windows_apps);
+    assert!(i.desktop.pending_switch.is_some());
+    assert!(i.desktop.plan_package_action("plasma", true).is_ok());
+    assert!(i.desktop.plan_package_action("gnome", false).is_ok());
+    assert!(i.desktop.plan_package_action("poly", false).is_err());
 }
