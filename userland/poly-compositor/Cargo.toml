@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 poly-appkit.workspace = true
+poly-bridge.workspace = true
 poly-drm.workspace = true
 poly-fbdev.workspace = true
 poly-font.workspace = true

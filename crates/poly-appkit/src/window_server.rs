@@ -46,6 +46,13 @@ pub const MAX_TEXT: usize = 4096;
 /// Maximum number of top-level menu titles carried by one `SetMenuBar` record.
 pub const MAX_MENU_TITLES: usize = 64;
 
+/// Maximum inline byte payload carried by a single pasteboard or drag record
+/// (stays under the 16-bit [`MAX_RECORD`] framing ceiling).
+pub const MAX_INLINE_DATA: usize = 60_000;
+
+/// Maximum number of format UTI names carried by one `DragEnter` record.
+pub const MAX_DRAG_FORMATS: usize = 32;
+
 /// Maximum pixel dimension accepted by a surface buffer.
 pub const MAX_BUFFER_DIM: u32 = 16_384;
 
@@ -440,6 +447,17 @@ pub enum ToCompositor {
     DestroySurface {
         surface: SurfaceId,
     },
+    SetPasteboard {
+        format: String,
+        data: Vec<u8>,
+    },
+    ClearPasteboard,
+    StartDrag {
+        surface: SurfaceId,
+        actions: u64,
+        format: String,
+        data: Vec<u8>,
+    },
 }
 
 /// Poly compositor → AppKit client.
@@ -455,6 +473,12 @@ pub enum FromCompositor {
     CloseRequested { surface: SurfaceId },
     Resize { surface: SurfaceId, width: u32, height: u32 },
     BufferReleased { buffer: BufferId },
+    PasteboardUpdated { format: String, data: Vec<u8> },
+    PasteboardCleared,
+    DragEnter { surface: SurfaceId, x: i32, y: i32, actions: u64, formats: Vec<String> },
+    DragMotion { surface: SurfaceId, x: i32, y: i32, actions: u64 },
+    DragLeave { surface: SurfaceId },
+    DragDrop { surface: SurfaceId, x: i32, y: i32, action: u64, format: String, data: Vec<u8> },
 }
 
 /// Why wire bytes failed to decode.
@@ -524,6 +548,16 @@ impl<'a> Body<'a> {
         self.bytes = rest;
         core::str::from_utf8(s).map(String::from).map_err(|_| WireError::BadValue)
     }
+
+    fn blob(&mut self) -> Result<Vec<u8>, WireError> {
+        let n = usize::from(self.u16()?);
+        if n > MAX_INLINE_DATA || self.bytes.len() < n {
+            return Err(WireError::BadLength);
+        }
+        let (b, rest) = self.bytes.split_at(n);
+        self.bytes = rest;
+        Ok(b.to_vec())
+    }
 }
 
 struct Out<'a> {
@@ -573,6 +607,11 @@ impl<'a> Out<'a> {
         self.u16(s.len() as u16).bytes(s.as_bytes())
     }
 
+    fn blob(self, b: &[u8]) -> Self {
+        let len = b.len().min(MAX_INLINE_DATA);
+        self.u16(len as u16).bytes(&b[..len])
+    }
+
     fn bytes(self, b: &[u8]) -> Self {
         self.out.extend_from_slice(b);
         self
@@ -607,6 +646,9 @@ mod kind {
     pub const SET_CURSOR: u16 = 0x0008;
     pub const SET_MENU_BAR: u16 = 0x0009;
     pub const DESTROY_SURFACE: u16 = 0x000A;
+    pub const SET_PASTEBOARD: u16 = 0x000B;
+    pub const CLEAR_PASTEBOARD: u16 = 0x000C;
+    pub const START_DRAG: u16 = 0x000D;
 
     // Compositor → client
     pub const WELCOME: u16 = 0x8001;
@@ -619,6 +661,12 @@ mod kind {
     pub const CLOSE_REQUESTED: u16 = 0x8008;
     pub const RESIZE: u16 = 0x8009;
     pub const BUFFER_RELEASED: u16 = 0x800A;
+    pub const PASTEBOARD_UPDATED: u16 = 0x800B;
+    pub const PASTEBOARD_CLEARED: u16 = 0x800C;
+    pub const DRAG_ENTER: u16 = 0x800D;
+    pub const DRAG_MOTION: u16 = 0x800E;
+    pub const DRAG_LEAVE: u16 = 0x800F;
+    pub const DRAG_DROP: u16 = 0x8010;
 }
 
 impl Record for ToCompositor {
@@ -672,6 +720,13 @@ impl Record for ToCompositor {
                 o.done();
             }
             Self::DestroySurface { surface } => Out::new(out, kind::DESTROY_SURFACE).u32(*surface).done(),
+            Self::SetPasteboard { format, data } => {
+                Out::new(out, kind::SET_PASTEBOARD).string(format).blob(data).done()
+            }
+            Self::ClearPasteboard => Out::new(out, kind::CLEAR_PASTEBOARD).done(),
+            Self::StartDrag { surface, actions, format, data } => {
+                Out::new(out, kind::START_DRAG).u32(*surface).u64(*actions).string(format).blob(data).done()
+            }
         }
     }
 
@@ -717,6 +772,11 @@ impl Record for ToCompositor {
                 Self::SetMenuBar { surface, titles }
             }
             kind::DESTROY_SURFACE => Self::DestroySurface { surface: b.u32()? },
+            kind::SET_PASTEBOARD => Self::SetPasteboard { format: b.string()?, data: b.blob()? },
+            kind::CLEAR_PASTEBOARD => Self::ClearPasteboard,
+            kind::START_DRAG => {
+                Self::StartDrag { surface: b.u32()?, actions: b.u64()?, format: b.string()?, data: b.blob()? }
+            }
             other => return Err(WireError::UnknownKind(other)),
         })
     }
@@ -754,6 +814,37 @@ impl Record for FromCompositor {
                 Out::new(out, kind::RESIZE).u32(*surface).u32(*width).u32(*height).done()
             }
             Self::BufferReleased { buffer } => Out::new(out, kind::BUFFER_RELEASED).u32(*buffer).done(),
+            Self::PasteboardUpdated { format, data } => {
+                Out::new(out, kind::PASTEBOARD_UPDATED).string(format).blob(data).done()
+            }
+            Self::PasteboardCleared => Out::new(out, kind::PASTEBOARD_CLEARED).done(),
+            Self::DragEnter { surface, x, y, actions, formats } => {
+                let count = formats.len().min(MAX_DRAG_FORMATS);
+                let mut o =
+                    Out::new(out, kind::DRAG_ENTER).u32(*surface).i32(*x).i32(*y).u64(*actions).u16(count as u16);
+                let mut used = 4 + 4 + 4 + 4 + 8 + 2;
+                for fmt in formats.iter().take(count) {
+                    let s = cut_utf8(fmt, MAX_TEXT);
+                    if used + 2 + s.len() > MAX_RECORD {
+                        break;
+                    }
+                    o = o.u16(s.len() as u16).bytes(s.as_bytes());
+                    used += 2 + s.len();
+                }
+                o.done();
+            }
+            Self::DragMotion { surface, x, y, actions } => {
+                Out::new(out, kind::DRAG_MOTION).u32(*surface).i32(*x).i32(*y).u64(*actions).done()
+            }
+            Self::DragLeave { surface } => Out::new(out, kind::DRAG_LEAVE).u32(*surface).done(),
+            Self::DragDrop { surface, x, y, action, format, data } => Out::new(out, kind::DRAG_DROP)
+                .u32(*surface)
+                .i32(*x)
+                .i32(*y)
+                .u64(*action)
+                .string(format)
+                .blob(data)
+                .done(),
         }
     }
 
@@ -782,6 +873,33 @@ impl Record for FromCompositor {
             kind::CLOSE_REQUESTED => Self::CloseRequested { surface: b.u32()? },
             kind::RESIZE => Self::Resize { surface: b.u32()?, width: b.u32()?, height: b.u32()? },
             kind::BUFFER_RELEASED => Self::BufferReleased { buffer: b.u32()? },
+            kind::PASTEBOARD_UPDATED => Self::PasteboardUpdated { format: b.string()?, data: b.blob()? },
+            kind::PASTEBOARD_CLEARED => Self::PasteboardCleared,
+            kind::DRAG_ENTER => {
+                let surface = b.u32()?;
+                let x = b.i32()?;
+                let y = b.i32()?;
+                let actions = b.u64()?;
+                let count = usize::from(b.u16()?);
+                if count > MAX_DRAG_FORMATS {
+                    return Err(WireError::BadValue);
+                }
+                let mut formats = Vec::with_capacity(count);
+                for _ in 0..count {
+                    formats.push(b.string()?);
+                }
+                Self::DragEnter { surface, x, y, actions, formats }
+            }
+            kind::DRAG_MOTION => Self::DragMotion { surface: b.u32()?, x: b.i32()?, y: b.i32()?, actions: b.u64()? },
+            kind::DRAG_LEAVE => Self::DragLeave { surface: b.u32()? },
+            kind::DRAG_DROP => Self::DragDrop {
+                surface: b.u32()?,
+                x: b.i32()?,
+                y: b.i32()?,
+                action: b.u64()?,
+                format: b.string()?,
+                data: b.blob()?,
+            },
             other => return Err(WireError::UnknownKind(other)),
         })
     }
@@ -1220,6 +1338,12 @@ pub enum BridgeNotification {
     Closed { window: WindowId },
     CloseVetoed { window: WindowId },
     BufferReleased { buffer: BufferId },
+    PasteboardUpdated { format: String, data: Vec<u8> },
+    PasteboardCleared,
+    DragEnter { window: WindowId, x: i32, y: i32, actions: u64, formats: Vec<String> },
+    DragMotion { window: WindowId, x: i32, y: i32, actions: u64 },
+    DragLeave { window: WindowId },
+    DragDrop { window: WindowId, x: i32, y: i32, action: u64, format: String, data: Vec<u8> },
 }
 
 #[derive(Clone, Debug)]
@@ -1370,6 +1494,52 @@ impl WindowServerBridge {
             return;
         };
         send_record(transport, &ToCompositor::SetCursor { surface: entry.surface, cursor }, None);
+    }
+
+    /// Publish an `NSPasteboard` update in UTI `format` to the compositor's
+    /// shared cross-world clipboard hub.
+    pub fn set_pasteboard(&self, format: &str, data: &[u8], transport: &mut impl Transport) {
+        if data.len() > MAX_INLINE_DATA {
+            return;
+        }
+        send_record(
+            transport,
+            &ToCompositor::SetPasteboard { format: String::from(format), data: data.to_vec() },
+            None,
+        );
+    }
+
+    /// Notify the compositor that the general `NSPasteboard` was cleared.
+    pub fn clear_pasteboard(&self, transport: &mut impl Transport) {
+        send_record(transport, &ToCompositor::ClearPasteboard, None);
+    }
+
+    /// Initiate a cross-world drag session from `window_id` with native
+    /// `NSDragOperation` mask `actions` and payload bytes in UTI `format`.
+    pub fn start_drag(
+        &self,
+        window_id: WindowId,
+        actions: u64,
+        format: &str,
+        data: &[u8],
+        transport: &mut impl Transport,
+    ) {
+        let Some(entry) = self.win_to_surface.get(&window_id) else {
+            return;
+        };
+        if data.len() > MAX_INLINE_DATA {
+            return;
+        }
+        send_record(
+            transport,
+            &ToCompositor::StartDrag {
+                surface: entry.surface,
+                actions,
+                format: String::from(format),
+                data: data.to_vec(),
+            },
+            None,
+        );
     }
 
     /// Commit `backing` pixels (or just `damage`) to the compositor.
@@ -1597,6 +1767,32 @@ impl WindowServerBridge {
                 FromCompositor::BufferReleased { buffer } => {
                     notes.push(BridgeNotification::BufferReleased { buffer });
                 }
+                FromCompositor::PasteboardUpdated { format, data } => {
+                    notes.push(BridgeNotification::PasteboardUpdated { format, data });
+                }
+                FromCompositor::PasteboardCleared => {
+                    notes.push(BridgeNotification::PasteboardCleared);
+                }
+                FromCompositor::DragEnter { surface, x, y, actions, formats } => {
+                    if let Some(window) = self.window_for(surface) {
+                        notes.push(BridgeNotification::DragEnter { window, x, y, actions, formats });
+                    }
+                }
+                FromCompositor::DragMotion { surface, x, y, actions } => {
+                    if let Some(window) = self.window_for(surface) {
+                        notes.push(BridgeNotification::DragMotion { window, x, y, actions });
+                    }
+                }
+                FromCompositor::DragLeave { surface } => {
+                    if let Some(window) = self.window_for(surface) {
+                        notes.push(BridgeNotification::DragLeave { window });
+                    }
+                }
+                FromCompositor::DragDrop { surface, x, y, action, format, data } => {
+                    if let Some(window) = self.window_for(surface) {
+                        notes.push(BridgeNotification::DragDrop { window, x, y, action, format, data });
+                    }
+                }
             }
         }
         notes
@@ -1617,4 +1813,135 @@ fn send_record(transport: &mut impl Transport, rec: &ToCompositor, shm: Option<S
     let mut bytes = Vec::new();
     rec.encode(&mut bytes);
     transport.send(&bytes, shm);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::PASTEBOARD_TYPE_FILE_URL;
+    use crate::geometry::Rect as AppRect;
+    use crate::screen::Screen;
+    use crate::window::{BackingStoreType, Window, WindowId, WindowStyleMask};
+
+    struct Loopback {
+        to_comp: Vec<u8>,
+        to_app: Vec<u8>,
+    }
+
+    impl Transport for Loopback {
+        fn send(&mut self, bytes: &[u8], _shm: Option<ShmOffer<'_>>) -> bool {
+            self.to_comp.extend_from_slice(bytes);
+            true
+        }
+
+        fn recv(&mut self, out: &mut Vec<u8>) -> usize {
+            let n = self.to_app.len();
+            out.append(&mut self.to_app);
+            n
+        }
+    }
+
+    #[test]
+    fn pasteboard_and_drag_wire_records_round_trip() {
+        let mut bridge = WindowServerBridge::new();
+        let mut app = Application::new();
+        let mut windows = BTreeMap::new();
+        let mut transport = Loopback { to_comp: Vec::new(), to_app: Vec::new() };
+
+        let screen = Screen {
+            frame: AppRect::new(0.0, 0.0, 800.0, 600.0),
+            visible_frame: AppRect::new(0.0, 0.0, 800.0, 576.0),
+            backing_scale_factor: 1.0,
+            ..Screen::main_default()
+        };
+        let win = Window::new(
+            WindowId(1),
+            AppRect::new(0.0, 0.0, 200.0, 100.0),
+            WindowStyleMask::new(WindowStyleMask::TITLED),
+            BackingStoreType::Buffered,
+            false,
+            screen,
+        );
+        let sid = bridge.create_window(&win, &mut transport);
+        windows.insert(win.id, win);
+        transport.to_comp.clear();
+
+        bridge.set_pasteboard(PASTEBOARD_TYPE_FILE_URL, b"file:///Users/alice/a.txt", &mut transport);
+        bridge.clear_pasteboard(&mut transport);
+        bridge.start_drag(WindowId(1), 1, PASTEBOARD_TYPE_FILE_URL, b"file:///Users/alice/b.txt", &mut transport);
+
+        let mut to_stream = Stream::<ToCompositor>::new();
+        to_stream.push(&transport.to_comp);
+        assert_eq!(
+            to_stream.next_record(),
+            Some(Ok(ToCompositor::SetPasteboard {
+                format: String::from(PASTEBOARD_TYPE_FILE_URL),
+                data: b"file:///Users/alice/a.txt".to_vec(),
+            }))
+        );
+        assert_eq!(to_stream.next_record(), Some(Ok(ToCompositor::ClearPasteboard)));
+        assert_eq!(
+            to_stream.next_record(),
+            Some(Ok(ToCompositor::StartDrag {
+                surface: sid,
+                actions: 1,
+                format: String::from(PASTEBOARD_TYPE_FILE_URL),
+                data: b"file:///Users/alice/b.txt".to_vec(),
+            }))
+        );
+
+        transport.to_app = encode_all(&[
+            FromCompositor::PasteboardUpdated {
+                format: String::from(PASTEBOARD_TYPE_FILE_URL),
+                data: b"file:///Users/alice/c.txt".to_vec(),
+            },
+            FromCompositor::PasteboardCleared,
+            FromCompositor::DragEnter {
+                surface: sid,
+                x: 5,
+                y: 6,
+                actions: 1,
+                formats: vec![String::from(PASTEBOARD_TYPE_FILE_URL)],
+            },
+            FromCompositor::DragMotion { surface: sid, x: 7, y: 8, actions: 16 },
+            FromCompositor::DragDrop {
+                surface: sid,
+                x: 7,
+                y: 8,
+                action: 16,
+                format: String::from(PASTEBOARD_TYPE_FILE_URL),
+                data: b"file:///Users/alice/d.txt".to_vec(),
+            },
+            FromCompositor::DragLeave { surface: sid },
+        ]);
+
+        let notes = bridge.poll_events(&mut app, &mut windows, &mut transport);
+        assert_eq!(
+            notes,
+            vec![
+                BridgeNotification::PasteboardUpdated {
+                    format: String::from(PASTEBOARD_TYPE_FILE_URL),
+                    data: b"file:///Users/alice/c.txt".to_vec(),
+                },
+                BridgeNotification::PasteboardCleared,
+                BridgeNotification::DragEnter {
+                    window: WindowId(1),
+                    x: 5,
+                    y: 6,
+                    actions: 1,
+                    formats: vec![String::from(PASTEBOARD_TYPE_FILE_URL)],
+                },
+                BridgeNotification::DragMotion { window: WindowId(1), x: 7, y: 8, actions: 16 },
+                BridgeNotification::DragDrop {
+                    window: WindowId(1),
+                    x: 7,
+                    y: 8,
+                    action: 16,
+                    format: String::from(PASTEBOARD_TYPE_FILE_URL),
+                    data: b"file:///Users/alice/d.txt".to_vec(),
+                },
+                BridgeNotification::DragLeave { window: WindowId(1) },
+            ]
+        );
+    }
 }
