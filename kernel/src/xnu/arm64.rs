@@ -11,12 +11,13 @@
 
 use super::{Loaded, VfsFiles};
 use crate::user::Entry;
-use crate::user::memory::{Memory, Placement, Prot};
+use crate::user::memory::{FileRef, Memory, Placement, Prot};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use poly_a64_xnu::layout::{self, Layout};
 use poly_a64_xnu::load::{Args, Target};
+use poly_dyld::{File, FileSystem};
 
 /// Where the runtime is installed.
 pub const RUNTIME: &str = "/usr/libexec/poly-a64";
@@ -42,8 +43,18 @@ impl Target for KernelTarget<'_> {
 /// it has an arm64 slice and no x86-64 one.
 pub fn is_arm64_only(path: &[u8]) -> Result<bool, String> {
     let path = core::str::from_utf8(path).map_err(|_| "the path is not UTF-8".to_string())?;
-    let data = poly_dyld::FileSystem::read(&mut VfsFiles, path).ok_or("the file cannot be read")?;
-    match poly_a64_xnu::runnable_cpu(&data) {
+    let file = VfsFiles.open(path).ok_or("the file cannot be read")?;
+    let file_len = file.len();
+    let want = usize::try_from(file_len).unwrap_or(4096).min(4096);
+    let mut prefix = alloc::vec![0u8; want];
+    let mut got = 0;
+    while got < want {
+        match file.read_at(got as u64, &mut prefix[got..]) {
+            Some(0) | None => break,
+            Some(n) => got += n,
+        }
+    }
+    match poly_a64_xnu::runnable_cpu_prefix(&prefix[..got], file_len) {
         Some(poly_a64_xnu::CpuKind::X86_64) => Ok(false),
         Some(_) => Ok(true),
         None => Err("a universal Mach-O file without an x86-64 or arm64 slice".into()),
@@ -61,10 +72,32 @@ pub fn prepare(
 ) -> Result<Loaded, String> {
     let path = core::str::from_utf8(path).map_err(|_| "the path is not UTF-8".to_string())?;
     let program = poly_dyld::link(&mut VfsFiles, path, &poly_dyld::Options::ARM64).map_err(|e| e.to_string())?;
-    let mut handoff = poly_a64_xnu::load::load(
+    let mut handoff = poly_a64_xnu::load::load_with(
         &mut KernelTarget(&memory),
         &program,
         &Args { path, argv, envp, layout: &Layout::POLY },
+        |_t, im, s, len| {
+            // Plan against Poly's 4 KiB hardware pages so any 4 KiB page past
+            // `file_size` up to the 16 KiB guest page boundary becomes
+            // demand-zero anonymous memory rather than a past-EOF SIGBUS.
+            let plan = s.plan(poly_vm::PAGE_SIZE);
+            let source = im.file.page_source();
+            let mut mapped_end = s.addr;
+            if let Some(f) = plan.file {
+                let window = FileRef::window(source, f.limit);
+                memory
+                    .map_file(Placement::FixedNoReplace(f.addr), f.len, Prot::RW, window, f.offset)
+                    .map_err(|e| format!("{}: segment {}: {e:?}", im.path, s.name))?;
+                mapped_end = f.addr + f.len;
+            }
+            let seg_end = s.addr + len;
+            if mapped_end < seg_end {
+                memory
+                    .map_anonymous(Placement::FixedNoReplace(mapped_end), seg_end - mapped_end, Prot::RW)
+                    .map_err(|e| format!("{}: segment {} tail: {e:?}", im.path, s.name))?;
+            }
+            Ok(())
+        },
     )?;
 
     // The runtime's heap and the translator's code area.

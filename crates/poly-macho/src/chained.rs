@@ -87,10 +87,134 @@ impl StartsInSegment<'_> {
         u16_le(self.page_starts, usize::from(page) * 2)
     }
 
+    /// Validated byte offset of the first fixup on `page`, or `Ok(None)` when
+    /// the page has no fixups (`DYLD_CHAINED_PTR_START_NONE`).
+    ///
+    /// Rejects out-of-range page indices, 32-bit `DYLD_CHAINED_PTR_START_MULTI`
+    /// starts, and starts that cannot fit an 8-byte pointer inside `page_size`.
+    pub fn page_first_offset(&self, page: u16) -> Result<Option<u64>> {
+        let start = self.page_start(page).ok_or(Error::BadPageStart)?;
+        if start == DYLD_CHAINED_PTR_START_NONE {
+            return Ok(None);
+        }
+        // The multiple-starts flag exists for 32-bit formats only.
+        if start & DYLD_CHAINED_PTR_START_MULTI != 0 {
+            return Err(Error::BadPageStart);
+        }
+        let start = u64::from(start);
+        if start + 8 > u64::from(self.page_size) {
+            return Err(Error::BadPageStart);
+        }
+        Ok(Some(start))
+    }
+
     /// The distance between two possible fixups in bytes, for the
     /// formats this crate walks.
     pub fn stride(&self) -> Result<u64> {
         stride(self.pointer_format)
+    }
+
+    /// Walks the fixup chain on `page` of segment `segment_index`, reading raw
+    /// slots from `page_bytes` (the bytes starting at
+    /// `seg.fileoff + page * self.page_size`).
+    ///
+    /// Returns `Ok(None)` if the page has no fixups.
+    pub fn page_fixups<'a>(
+        &self,
+        segment_index: u8,
+        seg: SegmentInfo,
+        page: u16,
+        page_bytes: &'a [u8],
+    ) -> Result<Option<PageFixups<'a>>> {
+        let stride = self.stride()?;
+        let Some(start) = self.page_first_offset(page)? else {
+            return Ok(None);
+        };
+        Ok(Some(PageFixups {
+            segment: segment_index,
+            seg,
+            page,
+            page_size: u64::from(self.page_size),
+            pointer_format: self.pointer_format,
+            segment_offset: self.segment_offset,
+            stride,
+            page_bytes,
+            pos: Some(start),
+            done: false,
+        }))
+    }
+}
+
+/// Iterator over the chained fixups on a single page of a segment, reading raw
+/// pointer slots from a borrowed page buffer.
+#[derive(Clone, Debug)]
+pub struct PageFixups<'a> {
+    segment: u8,
+    seg: SegmentInfo,
+    page: u16,
+    page_size: u64,
+    pointer_format: u16,
+    segment_offset: u64,
+    stride: u64,
+    page_bytes: &'a [u8],
+    pos: Option<u64>,
+    done: bool,
+}
+
+impl PageFixups<'_> {
+    fn step(&mut self) -> Result<Option<Fixup>> {
+        let Some(pos) = self.pos else {
+            return Ok(None);
+        };
+        let in_segment = u64::from(self.page) * self.page_size + pos;
+        let file_offset = self.seg.fileoff.checked_add(in_segment).ok_or(Error::ChainEscapesPage)?;
+        let raw = file_offset
+            .checked_add(8)
+            .filter(|&end| end <= self.seg.fileoff + self.seg.filesize)
+            .and_then(|_| usize::try_from(pos).ok())
+            .and_then(|o| u64_le(self.page_bytes, o))
+            .ok_or(Error::ChainEscapesPage)?;
+        let (next, kind) = decode(self.pointer_format, raw)?;
+        self.pos = if next == 0 {
+            None
+        } else {
+            // `next` is at most 12 bits: no overflow.
+            let np = pos + next * self.stride;
+            if np + 8 > self.page_size {
+                return Err(Error::ChainEscapesPage);
+            }
+            Some(np)
+        };
+        Ok(Some(Fixup {
+            segment: self.segment,
+            page: self.page,
+            file_offset,
+            vm_offset: self.segment_offset.checked_add(in_segment).ok_or(Error::ChainEscapesPage)?,
+            raw,
+            pointer_format: self.pointer_format,
+            kind,
+        }))
+    }
+}
+
+impl Iterator for PageFixups<'_> {
+    type Item = Result<Fixup>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        match self.step() {
+            Ok(Some(f)) => Some(Ok(f)),
+            Ok(None) => {
+                self.done = true;
+                None
+            }
+            Err(e) => {
+                self.done = true;
+                Some(Err(e))
+            }
+        }
     }
 }
 
@@ -169,18 +293,18 @@ pub struct Fixup {
     pub kind: FixupKind,
 }
 
-/// The chained fixups of an image, borrowed from the file.
+/// The chained fixups metadata (`LC_DYLD_CHAINED_FIXUPS`), borrowed from its
+/// `__LINKEDIT` payload alone without needing the full Mach-O file in memory.
 #[derive(Clone, Copy, Debug)]
-pub struct ChainedFixups<'s> {
-    file: &'s [u8],
+pub struct ChainedMetadata<'s> {
     payload: &'s [u8],
-    segments: &'s [SegmentInfo],
     header: ChainedHeader,
     seg_count: u32,
 }
 
-impl<'s> ChainedFixups<'s> {
-    pub(crate) fn new(file: &'s [u8], payload: &'s [u8], segments: &'s [SegmentInfo]) -> Result<Self> {
+impl<'s> ChainedMetadata<'s> {
+    /// Parses and validates a `LC_DYLD_CHAINED_FIXUPS` payload blob.
+    pub fn parse(payload: &'s [u8]) -> Result<Self> {
         let w = |i: usize| u32_le(payload, i * 4).ok_or(Error::Truncated);
         let header = ChainedHeader {
             fixups_version: w(0)?,
@@ -206,7 +330,7 @@ impl<'s> ChainedFixups<'s> {
         if header.symbols_offset as usize > payload.len() {
             return Err(Error::Truncated);
         }
-        Ok(ChainedFixups { file, payload, segments, header, seg_count })
+        Ok(ChainedMetadata { payload, header, seg_count })
     }
 
     /// The header of the payload.
@@ -295,7 +419,58 @@ impl<'s> ChainedFixups<'s> {
 
     /// All imports, in table order.
     pub fn imports(&self) -> Imports<'s> {
-        Imports { fixups: *self, next: 0 }
+        Imports { meta: *self, next: 0 }
+    }
+}
+
+/// The chained fixups of an image, borrowed from the file.
+#[derive(Clone, Copy, Debug)]
+pub struct ChainedFixups<'s> {
+    file: &'s [u8],
+    meta: ChainedMetadata<'s>,
+    segments: &'s [SegmentInfo],
+}
+
+impl<'s> ChainedFixups<'s> {
+    pub(crate) fn new(file: &'s [u8], payload: &'s [u8], segments: &'s [SegmentInfo]) -> Result<Self> {
+        let meta = ChainedMetadata::parse(payload)?;
+        Ok(ChainedFixups { file, meta, segments })
+    }
+
+    /// The underlying payload metadata.
+    pub const fn metadata(&self) -> &ChainedMetadata<'s> {
+        &self.meta
+    }
+
+    /// The header of the payload.
+    pub const fn header(&self) -> &ChainedHeader {
+        self.meta.header()
+    }
+
+    /// The number of entries of the segment table (normally the number of
+    /// segments of the image).
+    pub const fn segment_count(&self) -> u32 {
+        self.meta.segment_count()
+    }
+
+    /// The number of imports.
+    pub const fn import_count(&self) -> u32 {
+        self.meta.import_count()
+    }
+
+    /// How the fixups of segment `index` start, or `None` if it has none.
+    pub fn starts_in_segment(&self, index: u32) -> Result<Option<StartsInSegment<'s>>> {
+        self.meta.starts_in_segment(index)
+    }
+
+    /// The import at `index`.
+    pub fn import(&self, index: u32) -> Result<Import<'s>> {
+        self.meta.import(index)
+    }
+
+    /// All imports, in table order.
+    pub fn imports(&self) -> Imports<'s> {
+        self.meta.imports()
     }
 
     /// Walks every chain of every segment and yields the fixups in segment,
@@ -314,10 +489,10 @@ fn import_size(format: u32) -> Result<usize> {
     }
 }
 
-/// Iterator over the imports of a [`ChainedFixups`].
+/// Iterator over the imports of a [`ChainedMetadata`] or [`ChainedFixups`].
 #[derive(Clone, Debug)]
 pub struct Imports<'s> {
-    fixups: ChainedFixups<'s>,
+    meta: ChainedMetadata<'s>,
     next: u32,
 }
 
@@ -325,12 +500,12 @@ impl<'s> Iterator for Imports<'s> {
     type Item = Result<Import<'s>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.next >= self.fixups.header.imports_count {
+        if self.next >= self.meta.header.imports_count {
             return None;
         }
-        let r = self.fixups.import(self.next);
+        let r = self.meta.import(self.next);
         // After an error the rest of the table is not trusted.
-        self.next = if r.is_err() { self.fixups.header.imports_count } else { self.next + 1 };
+        self.next = if r.is_err() { self.meta.header.imports_count } else { self.next + 1 };
         Some(r)
     }
 }
@@ -429,7 +604,7 @@ fn decode(format: u16, raw: u64) -> Result<(u64, FixupKind)> {
 impl<'s> Fixups<'s> {
     /// Opens the walk of the next segment that has fixups.
     fn open_next_segment(&mut self) -> Result<bool> {
-        while self.next_segment < self.fixups.seg_count {
+        while self.next_segment < self.fixups.meta.seg_count {
             let index = self.next_segment;
             self.next_segment += 1;
             let Some(starts) = self.fixups.starts_in_segment(index)? else {
