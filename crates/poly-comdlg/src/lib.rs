@@ -20,12 +20,13 @@ extern crate alloc;
 pub mod check;
 pub mod color;
 pub mod filter;
+pub mod find;
 pub mod font;
 pub mod itemdlg;
 pub mod path;
 pub mod template;
 
-/// `CDERR_*`, `CFERR_*`, `FNERR_*` (`cderr.h`).
+/// `CDERR_*`, `CFERR_*`, `FNERR_*`, `FRERR_*` (`cderr.h`).
 pub mod cderr {
     pub const STRUCTSIZE: u32 = 0x0001;
     pub const INITIALIZATION: u32 = 0x0002;
@@ -45,4 +46,5 @@ pub mod cderr {
     pub const FNERR_SUBCLASSFAILURE: u32 = 0x3001;
     pub const FNERR_INVALIDFILENAME: u32 = 0x3002;
     pub const FNERR_BUFFERTOOSMALL: u32 = 0x3003;
+    pub const FRERR_BUFFERLENGTHZERO: u32 = 0x4001;
 }

@@ -64,6 +64,9 @@ unsafe extern "system" {
     pub fn SetFocus(hwnd: H) -> H;
     pub fn DrawTextW(hdc: H, text: *const u16, n: i32, rect: *mut i32, format: u32) -> i32;
     pub fn GetSystemMetrics(index: i32) -> i32;
+    pub fn RegisterWindowMessageW(name: *const u16) -> u32;
+    pub fn DestroyWindow(hwnd: H) -> i32;
+    pub fn ShowWindow(hwnd: H, cmd: i32) -> i32;
 }
 
 #[cfg_attr(target_arch = "x86", link(name = "gdi32", kind = "raw-dylib", import_name_type = "undecorated"))]
