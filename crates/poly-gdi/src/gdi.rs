@@ -745,6 +745,33 @@ fn copy32(b: &mut Bitmap, clip: &Region, reach: Rect, d: Rect, sb: &Bitmap, s: R
     true
 }
 
+/// [`copy32`] when source and destination are the same 32-bpp bitmap (e.g. `ScrollWindowEx` /
+/// same-DC `BitBlt`). Handles a single clip rectangle directly in place without allocating a
+/// full-surface `Cells` buffer.
+fn copy_self32(b: &mut Bitmap, clip: &Region, reach: Rect, d: Rect, s: Rect) -> bool {
+    if b.bpp != 32 {
+        return false;
+    }
+    let rects = clip.rects();
+    if rects.len() != 1 {
+        return false;
+    }
+    let (ox, oy) = (s.left - d.left, s.top - d.top);
+    let from = Rect::new(-ox, -oy, b.width - ox, b.height - oy);
+    let r = rects[0].intersect(&reach).intersect(&from);
+    if r.is_empty() {
+        return true;
+    }
+    let down = b.row_address(r.top) > b.row_address(r.top + oy);
+    let mut copy = |y: i32| b.copy_self_row32(r.left, y, r.left + ox, y + oy, r.right - r.left);
+    if down {
+        (r.top..r.bottom).rev().for_each(&mut copy);
+    } else {
+        (r.top..r.bottom).for_each(&mut copy);
+    }
+    true
+}
+
 /// The source pixels of a blit, one per destination pixel: (colour, raw
 /// value, whether it is the source's background colour); `None` outside
 /// the source. With the source's format.
@@ -2685,9 +2712,23 @@ impl Gdi {
     fn fill(b: &mut Bitmap, clip: &Region, r: Rect, code: u8, pattern: Option<Rgb>) {
         let p = pattern.map_or(0, |c| b.from_rgb(c));
         let mask = b.raw_mask();
+        let solid32 = if b.bpp == 32 {
+            match code {
+                0x00 => Some(0u32),
+                0xF0 => Some(p & mask),
+                0xFF => Some(mask),
+                _ => None,
+            }
+        } else {
+            None
+        };
         for piece in clip.rects() {
             let r = r.intersect(piece);
             if r.is_empty() {
+                continue;
+            }
+            if let Some(v) = solid32 {
+                b.fill_rect32(r.left, r.top, r.right - r.left, r.bottom - r.top, v);
                 continue;
             }
             for y in r.top..r.bottom {
@@ -2983,11 +3024,20 @@ impl Gdi {
         // A plain copy between 32-bit pixels of the same size (a swap chain's
         // frame into its window, ADR 0219): row by row, no per-pixel work.
         if code == 0xCC && dw == sw && dh == sh && !flip.0 && !flip.1 {
+            let target_h = |d: &Dc| match d.kind {
+                DcKind::Memory => Some(d.bitmap),
+                DcKind::Display { .. } => d.surface,
+            };
+            let same_target = matches!(src, BlitSrc::Dc(h) if {
+                self.dc(dst).and_then(target_h).zip(self.dc(h).and_then(target_h)).is_some_and(|(a, b)| a == b)
+            });
             let done = match src {
                 BlitSrc::Bitmap(sb) => self.with_target(dst, |b, _, clip, _| copy32(b, clip, reach, d, sb, s)),
+                BlitSrc::Dc(_) if same_target => {
+                    self.with_target(dst, |b, _, clip, _| copy_self32(b, clip, reach, d, s))
+                }
                 BlitSrc::Dc(h) => self
                     .with_target(dst, |b, _, clip, g| {
-                        // The same bitmap as the destination is taken out: the general path.
                         let sb = g.dc(h).and_then(|sdc| g.target(sdc))?;
                         Some(copy32(b, clip, reach, d, sb, s))
                     })

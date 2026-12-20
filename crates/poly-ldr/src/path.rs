@@ -49,6 +49,18 @@ pub const KNOWN_DLLS: &[&str] = &[
 const BACKSLASH: u16 = b'\\' as u16;
 const SLASH: u16 = b'/' as u16;
 const DOT: u16 = b'.' as u16;
+const DOT_DLL: [u16; 4] = [b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16];
+const NT_PREFIX: [u16; 4] = [BACKSLASH, b'?' as u16, b'?' as u16, BACKSLASH];
+
+#[inline]
+fn eq_ascii_lower(wide: &[u16], ascii_lower: &str) -> bool {
+    let bytes = ascii_lower.as_bytes();
+    wide.len() == bytes.len()
+        && wide.iter().zip(bytes).all(|(&c, &a)| {
+            let lc = if (b'A' as u16..=b'Z' as u16).contains(&c) { c + 32 } else { c };
+            lc == u16::from(a)
+        })
+}
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
@@ -79,20 +91,25 @@ pub fn dir_name(path: &[u16]) -> &[u16] {
 /// an extension gets `.dll`; a trailing `.` means "no extension" and is
 /// dropped.
 pub fn with_extension(name: &[u16]) -> Vec<u16> {
-    let mut n = name.to_vec();
     let base = base_name(name);
     if base.last() == Some(&DOT) {
-        n.pop();
+        name[..name.len() - 1].to_vec()
     } else if !base.contains(&DOT) {
-        n.extend(wide(".dll"));
+        let mut n = Vec::with_capacity(name.len() + DOT_DLL.len());
+        n.extend_from_slice(name);
+        n.extend_from_slice(&DOT_DLL);
+        n
+    } else {
+        name.to_vec()
     }
-    n
 }
 
 /// `dir\name`.
 pub fn join(dir: &[u16], name: &[u16]) -> Vec<u16> {
-    let mut p = dir.to_vec();
-    if !p.is_empty() && p.last() != Some(&BACKSLASH) {
+    let need_sep = !dir.is_empty() && dir.last() != Some(&BACKSLASH);
+    let mut p = Vec::with_capacity(dir.len() + usize::from(need_sep) + name.len());
+    p.extend_from_slice(dir);
+    if need_sep {
         p.push(BACKSLASH);
     }
     p.extend_from_slice(name);
@@ -102,12 +119,17 @@ pub fn join(dir: &[u16], name: &[u16]) -> Vec<u16> {
 /// The NT path of a DOS path: `\??\` in front (an NT path stays as it is),
 /// `/` turned into `\`.
 pub fn nt_path(dos: &[u16]) -> Vec<u16> {
-    let prefix = wide("\\??\\");
-    let mut p: Vec<u16> = dos.iter().map(|&c| if c == SLASH { BACKSLASH } else { c }).collect();
-    if !p.starts_with(&prefix) {
-        let mut q = prefix;
-        q.append(&mut p);
-        p = q;
+    let has_prefix = dos.len() >= 4
+        && (dos[0] == BACKSLASH || dos[0] == SLASH)
+        && dos[1] == b'?' as u16
+        && dos[2] == b'?' as u16
+        && (dos[3] == BACKSLASH || dos[3] == SLASH);
+    let mut p = Vec::with_capacity(dos.len() + if has_prefix { 0 } else { NT_PREFIX.len() });
+    if !has_prefix {
+        p.extend_from_slice(&NT_PREFIX);
+    }
+    for &c in dos {
+        p.push(if c == SLASH { BACKSLASH } else { c });
     }
     p
 }
@@ -142,12 +164,12 @@ const WINDOWS_KNOWN_DLLS: &[&str] = &[
 
 /// Whether a base name is a known DLL of the system, [`KNOWN_DLLS`] or Windows' own list.
 pub fn is_windows_known(base: &[u16]) -> bool {
-    is_known(base) || WINDOWS_KNOWN_DLLS.iter().any(|k| same_name(&wide(k), base))
+    is_known(base) || WINDOWS_KNOWN_DLLS.iter().any(|k| eq_ascii_lower(base, k))
 }
 
 /// Whether a base name is one of the [`KNOWN_DLLS`].
 pub fn is_known(base: &[u16]) -> bool {
-    KNOWN_DLLS.iter().any(|k| same_name(&wide(k), base))
+    KNOWN_DLLS.iter().any(|k| eq_ascii_lower(base, k))
 }
 
 /// Split a `;`-separated search path.

@@ -52,6 +52,9 @@ fn on_process<K: NtKernel, R>(
     access: u32,
     f: impl FnOnce(&mut NtSystem, &mut NtProcess, &mut dyn crate::backend::Backend) -> Result<R>,
 ) -> Result<R> {
+    if is_current(h) {
+        return k.with_state(f);
+    }
     let caller = k.caller();
     let target = k.with_state(|sys, proc, _| target_of(sys, proc, &caller, Handle(h), access))?;
     match target {
@@ -580,7 +583,11 @@ pub fn map_view<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtStatus> 
         protect: protect as u32,
     };
     let caller = k.caller();
-    let target = k.with_state(|sys, proc, _| target_of(sys, proc, &caller, Handle(process), PROCESS_VM_OPERATION))?;
+    let target = if is_current(process) {
+        Target::Own
+    } else {
+        k.with_state(|sys, proc, _| target_of(sys, proc, &caller, Handle(process), PROCESS_VM_OPERATION))?
+    };
     let mapped = match target {
         Target::Own => k.with_state(|sys, proc, b| section::map_view(sys, proc, b, &caller, &req, false))?,
         Target::Other(pid) => k
@@ -617,7 +624,11 @@ pub fn unmap_view_ex<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtSta
     }
     let preserve = flags & MEM_PRESERVE_PLACEHOLDER != 0;
     let caller = k.caller();
-    let target = k.with_state(|sys, proc, _| target_of(sys, proc, &caller, Handle(process), PROCESS_VM_OPERATION))?;
+    let target = if is_current(process) {
+        Target::Own
+    } else {
+        k.with_state(|sys, proc, _| target_of(sys, proc, &caller, Handle(process), PROCESS_VM_OPERATION))?
+    };
     match target {
         Target::Own => k.with_state(|sys, proc, b| section::unmap_view_ex(sys, proc, b, addr, preserve))?,
         Target::Other(pid) => k
@@ -634,7 +645,11 @@ const MEM_UNMAP_WITH_TRANSIENT_BOOST: u32 = 1;
 pub fn unmap_view<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtStatus> {
     let [process, addr] = abi::args::<K, 2>(k, regs)?;
     let caller = k.caller();
-    let target = k.with_state(|sys, proc, _| target_of(sys, proc, &caller, Handle(process), PROCESS_VM_OPERATION))?;
+    let target = if is_current(process) {
+        Target::Own
+    } else {
+        k.with_state(|sys, proc, _| target_of(sys, proc, &caller, Handle(process), PROCESS_VM_OPERATION))?
+    };
     match target {
         Target::Own => k.with_state(|sys, proc, b| section::unmap_view(sys, proc, b, addr))?,
         Target::Other(pid) => k

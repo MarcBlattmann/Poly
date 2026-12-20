@@ -103,9 +103,29 @@ impl Vfs {
         self.names_changed.load(core::sync::atomic::Ordering::Acquire)
     }
 
-    /// Count a change of a name if `r` says it happened.
-    fn name_changed<T>(&self, r: Result<T>) -> Result<T> {
+    /// A number that grows whenever a name directly inside directory `dir`
+    /// is created, removed, or renamed, and stays unchanged when unrelated
+    /// directories change.
+    pub fn dir_generation(&self, dir: &NodeRef) -> u64 {
+        dir.loc().mount.sb.dir_generation(dir.loc().ino)
+    }
+
+    /// Count a change of a name in `dir` if `r` says it happened.
+    fn name_changed_in<T>(&self, dir: &Location, r: Result<T>) -> Result<T> {
         if r.is_ok() {
+            dir.mount.sb.bump_dir_generation(dir.ino);
+            self.names_changed.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        }
+        r
+    }
+
+    /// Count a change of names in `dir_a` and `dir_b` (rename) if `r` says it happened.
+    fn name_changed_in2<T>(&self, dir_a: &Location, dir_b: &Location, r: Result<T>) -> Result<T> {
+        if r.is_ok() {
+            dir_a.mount.sb.bump_dir_generation(dir_a.ino);
+            if dir_b.ino != dir_a.ino || !Arc::ptr_eq(&dir_b.mount.sb, &dir_a.mount.sb) {
+                dir_b.mount.sb.bump_dir_generation(dir_b.ino);
+            }
             self.names_changed.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         }
         r
@@ -189,5 +209,49 @@ impl Vfs {
         let first = self.mounts.lock().mounts[0].clone();
         let root = Location { ino: first.root, mount: first }.pin()?;
         Ok(FsContext { cwd: root.clone(), root, umask: FsContext::DEFAULT_UMASK })
+    }
+}
+
+#[cfg(test)]
+mod dir_gen_tests {
+    use super::*;
+    use crate::{Clock, Timespec, Tmpfs};
+
+    struct ZeroClock;
+    impl Clock for ZeroClock {
+        fn now(&self) -> Timespec {
+            Timespec::default()
+        }
+    }
+
+    #[test]
+    fn dir_generation_only_bumps_mutated_directories() {
+        let vfs = Vfs::new(Arc::new(Tmpfs::new(Arc::new(ZeroClock))));
+        let ctx = vfs.root_context().unwrap();
+        let cred = Cred::root();
+        vfs.mkdir(&ctx, &cred, At::Cwd, b"/a", 0o755).unwrap();
+        vfs.mkdir(&ctx, &cred, At::Cwd, b"/b", 0o755).unwrap();
+        let dir_a = vfs.lookup(&ctx, &cred, At::Cwd, b"/a", true).unwrap();
+        let dir_b = vfs.lookup(&ctx, &cred, At::Cwd, b"/b", true).unwrap();
+
+        let ga0 = vfs.dir_generation(&dir_a);
+        let gb0 = vfs.dir_generation(&dir_b);
+        // Mutating /b leaves /a's generation untouched.
+        let _ = vfs.open(&ctx, &cred, At::Cwd, b"/b/one", OpenFlags::CREAT | OpenFlags::RDWR, 0o644).unwrap();
+        assert_eq!(vfs.dir_generation(&dir_a), ga0);
+        assert!(vfs.dir_generation(&dir_b) > gb0);
+
+        // Creating, renaming, and unlinking in /a each bump /a's generation.
+        let _ = vfs.open(&ctx, &cred, At::Cwd, b"/a/f1", OpenFlags::CREAT | OpenFlags::RDWR, 0o644).unwrap();
+        let ga1 = vfs.dir_generation(&dir_a);
+        assert!(ga1 > ga0);
+        vfs.rename(&ctx, &cred, At::Cwd, b"/a/f1", At::Cwd, b"/b/f2", crate::RenameFlags::default()).unwrap();
+        let ga2 = vfs.dir_generation(&dir_a);
+        let gb2 = vfs.dir_generation(&dir_b);
+        assert!(ga2 > ga1);
+        assert!(gb2 > gb0);
+        vfs.unlink(&ctx, &cred, At::Cwd, b"/b/f2").unwrap();
+        assert_eq!(vfs.dir_generation(&dir_a), ga2);
+        assert!(vfs.dir_generation(&dir_b) > gb2);
     }
 }

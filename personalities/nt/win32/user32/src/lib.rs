@@ -145,16 +145,48 @@ fn call(req: Request) -> Reply {
     SYS.call(req)
 }
 
+/// Per-thread cached queue event handles so `GetMessage`/`MsgWaitForMultipleObjects`
+/// do not issue a redundant `PolyUserCall(RegisterEvent { handle: 0 })` on every wait.
+const QUEUE_EVENT_SLOTS: usize = 64;
+struct QueueEventSlot {
+    busy: core::sync::atomic::AtomicBool,
+    pair: core::cell::UnsafeCell<(u32, usize)>,
+}
+// SAFETY: `pair` is only accessed while `busy` is held via an acquire/release pair.
+unsafe impl Sync for QueueEventSlot {}
+static QUEUE_EVENTS: [QueueEventSlot; QUEUE_EVENT_SLOTS] = [const {
+    QueueEventSlot { busy: core::sync::atomic::AtomicBool::new(false), pair: core::cell::UnsafeCell::new((0, 0)) }
+}; QUEUE_EVENT_SLOTS];
+
 impl Sys {
     fn queue_event(&self) -> usize {
-        if let Reply::Value { value } = call(Request::RegisterEvent { handle: 0 })
+        use core::sync::atomic::Ordering;
+        // SAFETY: no preconditions.
+        let tid = unsafe { GetCurrentThreadId() };
+        let slot = &QUEUE_EVENTS[(tid as usize).wrapping_mul(0x9E37) % QUEUE_EVENT_SLOTS];
+        if tid != 0 && slot.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            // SAFETY: `busy` is held exclusively by this thread.
+            let (cached_tid, cached_h) = unsafe { *slot.pair.get() };
+            slot.busy.store(false, Ordering::Release);
+            if cached_tid == tid && cached_h != 0 {
+                return cached_h;
+            }
+        }
+        let h = if let Reply::Value { value } = call(Request::RegisterEvent { handle: 0 })
             && value != 0
         {
-            return value as usize;
+            value as usize
+        } else {
+            // SAFETY: an unnamed auto-reset event.
+            let h = unsafe { CreateEventW(core::ptr::null_mut(), 0, 0, core::ptr::null()) };
+            call(Request::RegisterEvent { handle: h as u64 });
+            h
+        };
+        if tid != 0 && h != 0 && slot.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            // SAFETY: `busy` is held exclusively by this thread.
+            unsafe { *slot.pair.get() = (tid, h) };
+            slot.busy.store(false, Ordering::Release);
         }
-        // SAFETY: an unnamed auto-reset event.
-        let h = unsafe { CreateEventW(core::ptr::null_mut(), 0, 0, core::ptr::null()) };
-        call(Request::RegisterEvent { handle: h as u64 });
         h
     }
 }
@@ -175,19 +207,30 @@ fn ask_kernel(req: &Request) -> Reply {
             | Request::Window { .. }
             | Request::Clip { .. }
     );
-    let mut out = vec![0u8; 4096];
+    // Stack buffer avoids a 4 KiB heap allocation + zero-fill on >95% of `PolyUserCall`s.
+    let mut stack = [0u8; 1024];
+    let mut len = 0usize;
+    // SAFETY: the buffers are ours and sized as passed.
+    let s = unsafe { PolyUserCall(bytes.as_ptr(), bytes.len(), stack.as_mut_ptr(), stack.len(), &mut len) };
+    if s == 0 {
+        return wire::decode(&stack[..len]).unwrap_or(Reply::Error { code: ERROR_INVALID_PARAMETER });
+    }
+    if s != STATUS_BUFFER_TOO_SMALL || (!retry && len > 4096) {
+        return Reply::Error { code: ERROR_INVALID_PARAMETER };
+    }
+    let mut out = vec![0u8; len.max(4096)];
     loop {
         let mut len = 0usize;
         // SAFETY: the buffers are ours and sized as passed.
         let s = unsafe { PolyUserCall(bytes.as_ptr(), bytes.len(), out.as_mut_ptr(), out.len(), &mut len) };
-        if s == STATUS_BUFFER_TOO_SMALL && retry && len as usize > out.len() {
-            out = vec![0u8; len as usize];
+        if s == STATUS_BUFFER_TOO_SMALL && retry && len > out.len() {
+            out = vec![0u8; len];
             continue;
         }
         if s != 0 {
             return Reply::Error { code: ERROR_INVALID_PARAMETER };
         }
-        return wire::decode(&out[..len as usize]).unwrap_or(Reply::Error { code: ERROR_INVALID_PARAMETER });
+        return wire::decode(&out[..len]).unwrap_or(Reply::Error { code: ERROR_INVALID_PARAMETER });
     }
 }
 
@@ -2410,7 +2453,7 @@ pub extern "system" fn GetKeyState(vk: i32) -> i16 {
     if vk == 0 || vk == 0xFF {
         return 0;
     }
-    let b = u::input::key_state(&SYS)[vk as usize];
+    let b = wincache::key_byte(vk as usize, || ask_kernel(&Request::KeyboardState {}));
     let down: u16 = if b & 0x80 != 0 { 0xFF80 } else { 0 };
     (down | u16::from(b & 0x01)) as i16
 }

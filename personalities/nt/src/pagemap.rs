@@ -52,6 +52,25 @@ impl PageMap {
         map
     }
 
+    /// Build a [`PageMap`] directly from non-empty, contiguous runs `(page_count, state)`
+    /// without materializing a per-page slice.
+    pub fn from_runs(runs: impl IntoIterator<Item = (usize, PageState)>) -> PageMap {
+        let mut map = PageMap { len: 0, runs: Vec::new(), committed: 0 };
+        for (count, state) in runs {
+            if count == 0 {
+                continue;
+            }
+            if map.runs.last().is_none_or(|&(_, last)| last != state) {
+                map.runs.push((map.len, state));
+            }
+            if is_committed(&state) {
+                map.committed += count;
+            }
+            map.len += count;
+        }
+        map
+    }
+
     /// How many pages are committed.
     pub fn committed(&self) -> usize {
         self.committed

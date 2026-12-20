@@ -269,13 +269,23 @@ fn map_image(
     sys: &mut NtSystem,
     proc: &mut NtProcess,
     b: &mut dyn Backend,
-    image: ImageSection,
+    mut image: ImageSection,
     file_object: Option<ObjectId>,
     thread: ThreadRef,
     name: Option<(Vec<u16>, Vec<u16>)>,
 ) -> Result<(u64, u64), NtStatus> {
-    let mut image = image;
     image.name = name;
+    map_image_arc(sys, proc, b, alloc::sync::Arc::new(image), file_object, thread)
+}
+
+fn map_image_arc(
+    sys: &mut NtSystem,
+    proc: &mut NtProcess,
+    b: &mut dyn Backend,
+    image: alloc::sync::Arc<ImageSection>,
+    file_object: Option<ObjectId>,
+    thread: ThreadRef,
+) -> Result<(u64, u64), NtStatus> {
     let source = SectionSource::Image(image.image.clone());
     let backing = b.create_section(&source)?;
     if let Some(f) = file_object {
@@ -288,7 +298,7 @@ fn map_image(
         protect,
         attributes: SEC_IMAGE,
         backing,
-        kind: SectionKind::Image { image: alloc::boxed::Box::new(image), file: file_object },
+        kind: SectionKind::Image { image, file: file_object },
         chosen_base: None,
     });
     let new = NewObject::Opaque { kind: ObjectType::Section, cookie: key, signaled: None, parse: false };
@@ -389,19 +399,39 @@ pub fn start_process_listed(
         );
     }
     let l = proc.layout();
-    let ntdll = ImageSection::from_file(if proc.wow64 { sys.ntdll32 } else { ntdll })?;
-    let entries = NtdllEntries::of(&ntdll)?;
+    let ntdll_bytes = if proc.wow64 { sys.ntdll32 } else { ntdll };
+    let ntdll_path = if proc.wow64 { crate::wow64::NTDLL_PATH } else { "C:\\Windows\\System32\\ntdll.dll" };
+    let ntdll_name = sys.io.dos_file_name(&ntdll_path.encode_utf16().collect::<Vec<u16>>());
+    let cache_slot = usize::from(proc.wow64);
+    let (ntdll, entries) = match &sys.ntdll_cache[cache_slot] {
+        Some(c)
+            if c.ptr == ntdll_bytes.as_ptr() as usize && c.len == ntdll_bytes.len() && c.image.name == ntdll_name =>
+        {
+            (alloc::sync::Arc::clone(&c.image), c.entries)
+        }
+        _ => {
+            let mut parsed = ImageSection::from_file(ntdll_bytes)?;
+            let entries = NtdllEntries::of(&parsed)?;
+            parsed.name = ntdll_name;
+            let image = alloc::sync::Arc::new(parsed);
+            sys.ntdll_cache[cache_slot] = Some(crate::system::CachedNtdll {
+                ptr: ntdll_bytes.as_ptr() as usize,
+                len: ntdll_bytes.len(),
+                image: alloc::sync::Arc::clone(&image),
+                entries,
+            });
+            (image, entries)
+        }
+    };
     let subsystem = image.info.optional.subsystem;
     let (entry_rva, reserve, commit) = (
         u64::from(image.info.entry_point()),
         image.info.optional.size_of_stack_reserve,
         image.info.optional.size_of_stack_commit,
     );
-    let ntdll_path = if proc.wow64 { crate::wow64::NTDLL_PATH } else { "C:\\Windows\\System32\\ntdll.dll" };
-    let ntdll_name = sys.io.dos_file_name(&ntdll_path.encode_utf16().collect::<Vec<u16>>());
     let image_name = proc.image_name.clone();
     let (image_base, preferred) = map_image(sys, proc, b, image, file_object, thread, image_name)?;
-    let (ntdll_base, _) = map_image(sys, proc, b, ntdll, None, thread, ntdll_name)?;
+    let (ntdll_base, _) = map_image_arc(sys, proc, b, ntdll, None, thread)?;
     proc.thread_start = ntdll_base + u64::from(entries.thread_start);
     proc.apc_dispatcher = ntdll_base + u64::from(entries.apc_dispatcher);
     proc.exception_dispatcher = ntdll_base + u64::from(entries.exception_dispatcher);

@@ -112,18 +112,22 @@ pub(super) fn unregister(pid: u32) {
 /// After an NT system call (or anything else that may have queued or
 /// completed requests): wake the workers with work, deliver completions.
 pub(super) fn after_call() {
-    let (kicks, queued) = with(|s| (s.sys.io.take_kicks(), s.sys.io.has_completions()));
-    for dev in kicks {
-        kick(dev);
-    }
     // A call that queued a completion delivers it, or waits until the thread delivering it is
     // done, before it returns: its status block is written by then. Any other call only helps
     // while no thread is delivering, and never waits: [`DRAINING`] on every call put every NT
     // thread of every process in one queue (ADR 0247).
     let owed = OWES_DRAIN[crate::thread::current().slot()].swap(false, Ordering::Relaxed);
+    if super::has_pending(super::PENDING_IO_KICKS) {
+        let kicks = with(|s| s.sys.io.take_kicks());
+        for dev in kicks {
+            kick(dev);
+        }
+    }
     if owed {
         drain();
-    } else if queued && let Some(serial) = DRAINING.try_lock() {
+    } else if super::has_pending(super::PENDING_IO_COMPLETIONS)
+        && let Some(serial) = DRAINING.try_lock()
+    {
         deliver_all(serial);
     }
     kill_pending();
@@ -132,6 +136,9 @@ pub(super) fn after_call() {
 /// End the processes jobs asked to be ended (kill on close, `NtTerminateJobObject`,
 /// ADR 0169).
 pub(super) fn kill_pending() {
+    if !super::has_pending(super::PENDING_JOB_KILLS) {
+        return;
+    }
     let kills = with(|s| core::mem::take(&mut s.sys.jobs.kills));
     for (pid, status) in kills {
         let _ = super::sched::terminate_process_by_id(pid, status);

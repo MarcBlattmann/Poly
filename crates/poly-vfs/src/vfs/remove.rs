@@ -31,7 +31,7 @@ impl Vfs {
         }
         let sb = &p.dir.mount.sb;
         sb.forget(p.dir.ino, name);
-        self.name_changed(sb.fs.unlink(p.dir.ino, name))?;
+        self.name_changed_in(&p.dir, sb.fs.unlink(p.dir.ino, name))?;
         inotify::removed(&p.dir, name, &victim, false);
         Ok(())
     }
@@ -66,7 +66,7 @@ impl Vfs {
         }
         let sb = &p.dir.mount.sb;
         sb.forget(p.dir.ino, name);
-        self.name_changed(sb.fs.rmdir(p.dir.ino, name))?;
+        self.name_changed_in(&p.dir, sb.fs.rmdir(p.dir.ino, name))?;
         inotify::removed(&p.dir, name, &victim, true);
         Ok(())
     }
@@ -190,7 +190,7 @@ impl Vfs {
         let sb = &op.dir.mount.sb;
         sb.forget(op.dir.ino, old_name);
         sb.forget(np.dir.ino, new_name);
-        self.name_changed(sb.fs.rename(op.dir.ino, old_name, np.dir.ino, new_name, flags))?;
+        self.name_changed_in2(&op.dir, &np.dir, sb.fs.rename(op.dir.ino, old_name, np.dir.ino, new_name, flags))?;
         if inotify::active() {
             use inotify::mask::{IN_MOVE_SELF, IN_MOVED_FROM, IN_MOVED_TO};
             let cookie = inotify::next_cookie();

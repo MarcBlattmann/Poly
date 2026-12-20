@@ -309,12 +309,25 @@ fn the_desktop_links_units_set_the_system_dpi() {
 /// the kernel has no window-state page (this fake).
 #[test]
 fn reads_leave_the_window_state_generation_and_changes_raise_it() {
+    use crate::wmgen::{GEN_DESKTOP, GEN_KEY, GEN_WINDOW};
     use core::sync::atomic::{AtomicU64, Ordering};
     use poly_win32k::proto::{ClassRef, CreateSpec};
-    static BUMPS: AtomicU64 = AtomicU64::new(0);
-    fn bump() {
-        BUMPS.fetch_add(1, Ordering::SeqCst);
+    static WIN_BUMPS: AtomicU64 = AtomicU64::new(0);
+    static KEY_BUMPS: AtomicU64 = AtomicU64::new(0);
+    static DESK_BUMPS: AtomicU64 = AtomicU64::new(0);
+    fn bump(mask: u8) {
+        if mask & GEN_WINDOW != 0 {
+            WIN_BUMPS.fetch_add(1, Ordering::SeqCst);
+        }
+        if mask & GEN_KEY != 0 {
+            KEY_BUMPS.fetch_add(1, Ordering::SeqCst);
+        }
+        if mask & GEN_DESKTOP != 0 {
+            DESK_BUMPS.fetch_add(1, Ordering::SeqCst);
+        }
     }
+    let snap =
+        || (WIN_BUMPS.load(Ordering::SeqCst), KEY_BUMPS.load(Ordering::SeqCst), DESK_BUMPS.load(Ordering::SeqCst));
     let mut f = Fake::new();
     f.with_state(|sys, _, _| sys.win32k.wm.set_hook(bump));
     let call = |f: &mut Fake, req: Request| user_call(f, &req, 4096).1.expect("a reply");
@@ -327,13 +340,25 @@ fn reads_leave_the_window_state_generation_and_changes_raise_it() {
         CreateSpec { class: ClassRef::Name { name }, style: 0x00CF_0000, cx: 300, cy: 200, ..CreateSpec::default() };
     let Reply::Created { created } = call(&mut f, Request::CreateWindow { spec }) else { panic!("not created") };
     let h = u64::from(created.hwnd);
-    let before = BUMPS.load(Ordering::SeqCst);
+    let before = snap();
     assert!(matches!(call(&mut f, Request::Window { hwnd: h }), Reply::Window { .. }));
     assert!(matches!(call(&mut f, Request::Desktop {}), Reply::Desktop { .. }));
+    assert!(matches!(call(&mut f, Request::InputState {}), Reply::Input { .. }));
+    assert!(matches!(call(&mut f, Request::Relatives { hwnd: created.hwnd }), Reply::Relatives { .. }));
+    assert!(matches!(call(&mut f, Request::Cursor { set: false, x: 0, y: 0 }), Reply::Value { .. }));
+    assert!(matches!(call(&mut f, Request::WindowFromPoint { x: 10, y: 10, below: 0 }), Reply::Handle { .. }));
     assert_eq!(call(&mut f, Request::SharedPage {}), Reply::Value { value: 0 });
-    assert_eq!(BUMPS.load(Ordering::SeqCst), before, "reads");
+    assert_eq!(snap(), before, "reads bump nothing");
+    // Pure queue/timer operations leave all three cached domains untouched.
+    let _ = call(&mut f, Request::Post { hwnd: h, msg: 0x0400, w: 1, l: 2 });
+    let _ = call(&mut f, Request::QueueStatus { flags: 0xFFFF, clear: false });
+    assert_eq!(snap(), before, "queue operations leave cached generations untouched");
+    // Peek updates synchronous key state only (GEN_KEY), not window or desktop records.
+    let _ = call(&mut f, Request::Peek { filter: 0, min: 0, max: 0, flags: 1 });
+    assert_eq!(snap(), (before.0, before.1 + 1, before.2), "peek bumps only GEN_KEY");
+    // Window text change bumps only GEN_WINDOW.
     call(&mut f, Request::SetText { hwnd: created.hwnd, text: "x".encode_utf16().collect() });
-    assert!(BUMPS.load(Ordering::SeqCst) > before, "a change");
+    assert_eq!(snap(), (before.0 + 1, before.1 + 1, before.2), "SetText bumps only GEN_WINDOW");
 }
 
 #[test]

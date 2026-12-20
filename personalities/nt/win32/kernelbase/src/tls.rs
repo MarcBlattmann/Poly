@@ -18,22 +18,28 @@
 
 use crate::base::*;
 use crate::nt;
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use poly_kernelbase::error::*;
-use poly_kernelbase::tls::{self, Indices, Slot};
+use poly_kernelbase::tls::{self, FlsBitmap, FlsThreadData, Indices, Slot};
 use poly_rtl::critsec::CriticalSection;
 
 /// `PFLS_CALLBACK_FUNCTION`.
 type FlsCallback = unsafe extern "system" fn(*mut u8);
 
+/// Lock-free allocation bitmap mirroring `Storage.fls` so `FlsGetValue`/`FlsGetValue2`/`FlsSetValue`
+/// never acquire `SHARED.lock` on the hot path.
+static FLS_BITMAP: FlsBitmap = FlsBitmap::new();
+
 struct Storage {
     tls: Option<Indices>,
     fls: Option<Indices>,
     callbacks: BTreeMap<u32, usize>,
-    /// FLS values by thread (TEB).
-    fls_values: BTreeMap<u64, Vec<usize>>,
+    /// Live threads' `FlsThreadData` pointers (by TEB), kept so `FlsFree` can clear slots
+    /// across all live threads while `SHARED.lock` prevents concurrent `thread_detach` teardown.
+    fls_threads: BTreeMap<u64, usize>,
     /// Every live thread's TEB.
     tebs: Vec<u64>,
 }
@@ -52,7 +58,7 @@ static SHARED: Shared = Shared {
         tls: None,
         fls: None,
         callbacks: BTreeMap::new(),
-        fls_values: BTreeMap::new(),
+        fls_threads: BTreeMap::new(),
         tebs: Vec::new(),
     }),
 };
@@ -111,16 +117,49 @@ pub fn thread_attach() {
     });
 }
 
+/// This thread's `TEB.FlsData` pointer (`null` if this thread has never set an FLS value).
+#[inline]
+fn fls_data(me: u64) -> *mut FlsThreadData {
+    let at = (me + tls::TEB_FLS_DATA) as *const *mut FlsThreadData;
+    // SAFETY: `TEB_FLS_DATA` is a field of the current thread's live TEB.
+    unsafe { at.read() }
+}
+
+/// Allocate and publish `FlsThreadData` for the current thread (slow path, at most once per thread).
+#[cold]
+fn ensure_fls_data(me: u64) -> *mut FlsThreadData {
+    let ptr = Box::into_raw(FlsThreadData::new_boxed());
+    let at = (me + tls::TEB_FLS_DATA) as *mut *mut FlsThreadData;
+    // SAFETY: `TEB_FLS_DATA` is a field of the current thread's live TEB.
+    unsafe { at.write(ptr) };
+    with(|s| {
+        s.fls_threads.insert(me, ptr as usize);
+    });
+    ptr
+}
+
 /// A thread ends (`DLL_THREAD_DETACH`): its FLS callbacks, then its
 /// expansion slots and its place in the list go.
 pub fn thread_detach() {
     let me = teb();
-    let (values, callbacks) = with(|s| {
+    let fls_slot = (me + tls::TEB_FLS_DATA) as *mut *mut FlsThreadData;
+    // SAFETY: this thread's TEB; clearing before teardown prevents callbacks from seeing a freed table.
+    unsafe { fls_slot.write(core::ptr::null_mut()) };
+    let (fls_ptr, callbacks) = with(|s| {
         s.tebs.retain(|&t| t != me);
-        (s.fls_values.remove(&me).unwrap_or_default(), s.callbacks.clone())
+        (s.fls_threads.remove(&me), s.callbacks.clone())
     });
-    for (i, v) in values.into_iter().enumerate() {
-        if let (true, Some(&cb)) = (v != 0, callbacks.get(&(i as u32))) {
+    if let Some(ptr) = fls_ptr {
+        // SAFETY: unlinked from `fls_threads` under `SHARED.lock` and cleared from this thread's TEB.
+        let td = unsafe { Box::from_raw(ptr as *mut FlsThreadData) };
+        let mut pending = Vec::new();
+        td.drain_non_zero(|i, v| {
+            if let Some(&cb) = callbacks.get(&i) {
+                pending.push((cb, v));
+            }
+        });
+        drop(td);
+        for (cb, v) in pending {
             // SAFETY: the callback the program registered with FlsAlloc.
             unsafe { core::mem::transmute::<usize, FlsCallback>(cb)(v as *mut u8) };
         }
@@ -200,14 +239,18 @@ pub extern "system" fn TlsSetValue(index: u32, value: *mut u8) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "system" fn FlsAlloc(callback: Option<FlsCallback>) -> u32 {
     let r = with(|s| {
-        let i = s
-            .fls
-            .get_or_insert_with(|| Indices::with_reserved(tls::FLS_MAXIMUM_AVAILABLE, tls::FLS_RESERVED))
-            .alloc()?;
+        let fls = s.fls.get_or_insert_with(|| {
+            for r in 0..tls::FLS_RESERVED {
+                FLS_BITMAP.set(r);
+            }
+            Indices::with_reserved(tls::FLS_MAXIMUM_AVAILABLE, tls::FLS_RESERVED)
+        });
+        let i = fls.alloc()?;
         match callback {
             Some(cb) => s.callbacks.insert(i, cb as usize),
             None => s.callbacks.remove(&i),
         };
+        FLS_BITMAP.set(i);
         Some(i)
     });
     r.unwrap_or_else(|| fail(ERROR_NO_MORE_ITEMS, tls::FLS_OUT_OF_INDEXES))
@@ -221,14 +264,14 @@ pub extern "system" fn FlsFree(index: u32) -> i32 {
         if !s.fls.as_mut().is_some_and(|f| f.free(index)) {
             return None;
         }
+        FLS_BITMAP.clear(index);
         let cb = s.callbacks.remove(&index);
         let mut values = Vec::new();
-        for v in s.fls_values.values_mut() {
-            if let Some(slot) = v.get_mut(index as usize) {
-                if *slot != 0 {
-                    values.push(*slot);
-                }
-                *slot = 0;
+        for &ptr in s.fls_threads.values() {
+            // SAFETY: `SHARED.lock` prevents `thread_detach` from freeing any entry in `fls_threads`.
+            let v = unsafe { (&*(ptr as *const FlsThreadData)).take(index) };
+            if v != 0 {
+                values.push(v);
             }
         }
         Some((cb, values))
@@ -243,52 +286,50 @@ pub extern "system" fn FlsFree(index: u32) -> i32 {
     TRUE
 }
 
-/// `FlsGetValue`: as `TlsGetValue`, for an allocated index.
+/// `FlsGetValue`: as `TlsGetValue`, for an allocated index (lock-free hot path).
 #[unsafe(no_mangle)]
 pub extern "system" fn FlsGetValue(index: u32) -> *mut u8 {
-    let me = teb();
-    let r = with(|s| {
-        if !s.fls.as_ref().is_some_and(|f| f.is_allocated(index)) {
-            return None;
-        }
-        Some(s.fls_values.get(&me).and_then(|v| v.get(index as usize)).copied().unwrap_or(0))
-    });
-    match r {
-        Some(v) => {
-            set_last_error(ERROR_SUCCESS);
-            v as *mut u8
-        }
-        None => fail(ERROR_INVALID_PARAMETER, core::ptr::null_mut()),
+    if !FLS_BITMAP.is_allocated(index) {
+        return fail(ERROR_INVALID_PARAMETER, core::ptr::null_mut());
+    }
+    set_last_error(ERROR_SUCCESS);
+    let td = fls_data(teb());
+    if td.is_null() {
+        core::ptr::null_mut()
+    } else {
+        // SAFETY: `td` belongs to the current thread and lives until `thread_detach`.
+        unsafe { (*td).get(index) as *mut u8 }
     }
 }
 
 /// `FlsGetValue2` (`api-ms-win-core-fibers-l1-1-2`, which the C runtime looks up with
-/// `GetProcAddress`): `FlsGetValue` that leaves the last error alone.
+/// `GetProcAddress`): `FlsGetValue` that leaves the last error alone (lock-free hot path).
 #[unsafe(no_mangle)]
 pub extern "system" fn FlsGetValue2(index: u32) -> *mut u8 {
-    let me = teb();
-    with(|s| {
-        if !s.fls.as_ref().is_some_and(|f| f.is_allocated(index)) {
-            return 0;
-        }
-        s.fls_values.get(&me).and_then(|v| v.get(index as usize)).copied().unwrap_or(0)
-    }) as *mut u8
+    if !FLS_BITMAP.is_allocated(index) {
+        return core::ptr::null_mut();
+    }
+    let td = fls_data(teb());
+    if td.is_null() {
+        core::ptr::null_mut()
+    } else {
+        // SAFETY: `td` belongs to the current thread and lives until `thread_detach`.
+        unsafe { (*td).get(index) as *mut u8 }
+    }
 }
 
-/// `FlsSetValue`.
+/// `FlsSetValue`: lock-free once this thread's `FlsThreadData` exists.
 #[unsafe(no_mangle)]
 pub extern "system" fn FlsSetValue(index: u32, value: *mut u8) -> i32 {
+    if !FLS_BITMAP.is_allocated(index) {
+        return fail(ERROR_INVALID_PARAMETER, FALSE);
+    }
     let me = teb();
-    let ok = with(|s| {
-        if !s.fls.as_ref().is_some_and(|f| f.is_allocated(index)) {
-            return false;
-        }
-        let v = s.fls_values.entry(me).or_default();
-        if v.len() <= index as usize {
-            v.resize(index as usize + 1, 0);
-        }
-        v[index as usize] = value as usize;
-        true
-    });
-    if ok { TRUE } else { fail(ERROR_INVALID_PARAMETER, FALSE) }
+    let mut td = fls_data(me);
+    if td.is_null() {
+        td = ensure_fls_data(me);
+    }
+    // SAFETY: `td` belongs to the current thread and lives until `thread_detach`.
+    unsafe { (*td).set(index, value as usize) };
+    TRUE
 }

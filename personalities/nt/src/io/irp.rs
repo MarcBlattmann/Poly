@@ -256,6 +256,11 @@ impl IoState {
         self.irps.len()
     }
 
+    /// Whether any device worker has queued work waiting for [`Self::take_kicks`].
+    pub fn has_kicks(&self) -> bool {
+        !self.kicks.is_empty()
+    }
+
     /// Devices whose queue got work since the last call (the kernel wakes
     /// their workers).
     pub fn take_kicks(&mut self) -> Vec<u32> {

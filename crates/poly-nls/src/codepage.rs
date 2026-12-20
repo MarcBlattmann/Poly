@@ -72,6 +72,16 @@ impl PartialEq for CodePage {
 }
 impl Eq for CodePage {}
 
+/// Error from a slice-backed conversion ([`CodePage::decode_into`], [`CodePage::encode_into`],
+/// [`utf8_to_utf16_into`], [`utf16_to_utf8_into`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntoError {
+    /// Invalid input when `strict` (`MB_ERR_INVALID_CHARS` / `WC_ERR_INVALID_CHARS`).
+    InvalidChars,
+    /// Output slice is smaller than the converted result (`ERROR_INSUFFICIENT_BUFFER`).
+    InsufficientBuffer,
+}
+
 /// One character decoded from the front of a byte string.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decoded {
@@ -195,6 +205,75 @@ impl CodePage {
         }
     }
 
+    /// Zero-allocation `MultiByteToWideChar` conversion directly into `dst` (or counting the
+    /// required UTF-16 code units when `dst` is `None`).
+    pub fn decode_into(self, bytes: &[u8], strict: bool, dst: Option<&mut [u16]>) -> Result<usize, IntoError> {
+        match self.kind {
+            Kind::Utf8 => utf8_to_utf16_into(bytes, strict, dst),
+            Kind::Sbcs(table) => {
+                if bytes.is_ascii() {
+                    if let Some(buf) = dst {
+                        if buf.len() < bytes.len() {
+                            return Err(IntoError::InsufficientBuffer);
+                        }
+                        for (d, &b) in buf.iter_mut().zip(bytes) {
+                            *d = u16::from(b);
+                        }
+                    }
+                    return Ok(bytes.len());
+                }
+                if strict && bytes.iter().any(|&b| b >= 0x80 && table[usize::from(b - 0x80)] == 0) {
+                    return Err(IntoError::InvalidChars);
+                }
+                if let Some(buf) = dst {
+                    if buf.len() < bytes.len() {
+                        return Err(IntoError::InsufficientBuffer);
+                    }
+                    for (d, &b) in buf.iter_mut().zip(bytes) {
+                        *d = if b < 0x80 {
+                            u16::from(b)
+                        } else {
+                            let c = table[usize::from(b - 0x80)];
+                            if c != 0 { c } else { UNICODE_DEFAULT }
+                        };
+                    }
+                }
+                Ok(bytes.len())
+            }
+            Kind::Dbcs(_) => {
+                let mut i = 0;
+                let mut out = 0;
+                let mut overflow = false;
+                let mut dst = dst;
+                while i < bytes.len() {
+                    let (unit, adv) = match self.decode_one(&bytes[i..]) {
+                        Decoded::Char { units, len } => (units[0], len),
+                        Decoded::Incomplete if !strict => (UNICODE_DEFAULT, 1),
+                        Decoded::Invalid { len } if !strict => (UNICODE_DEFAULT, len),
+                        _ => return Err(IntoError::InvalidChars),
+                    };
+                    if let Some(buf) = dst.as_deref_mut() {
+                        if !overflow {
+                            if out < buf.len() {
+                                buf[out] = unit;
+                                out += 1;
+                            } else {
+                                overflow = true;
+                                if !strict {
+                                    return Err(IntoError::InsufficientBuffer);
+                                }
+                            }
+                        }
+                    } else {
+                        out += 1;
+                    }
+                    i += adv;
+                }
+                if overflow { Err(IntoError::InsufficientBuffer) } else { Ok(out) }
+            }
+        }
+    }
+
     /// `MultiByteToWideChar`'s conversion: `Err(())` is invalid input when
     /// `strict` (`MB_ERR_INVALID_CHARS`).
     #[allow(clippy::result_unit_err)]
@@ -238,6 +317,74 @@ impl CodePage {
             }
             Kind::Utf8 => None,
         }
+    }
+
+    /// Zero-allocation `WideCharToMultiByte` conversion (non-UTF-8) directly into `dst`, or
+    /// counting the required bytes and `used_default` when `dst` is `None`.
+    pub fn encode_into(
+        self,
+        units: &[u16],
+        default: u8,
+        mut dst: Option<&mut [u8]>,
+    ) -> Result<(usize, bool), IntoError> {
+        let mut i = 0;
+        let mut out = 0;
+        let mut used = false;
+        while i < units.len() {
+            let c = units[i];
+            if c < 0x80 {
+                if let Some(buf) = dst.as_deref_mut() {
+                    if out >= buf.len() {
+                        return Err(IntoError::InsufficientBuffer);
+                    }
+                    buf[out] = c as u8;
+                }
+                out += 1;
+                i += 1;
+                continue;
+            }
+            let code =
+                if (0xD800..0xDC00).contains(&c) && units.get(i + 1).is_some_and(|&n| (0xDC00..0xE000).contains(&n)) {
+                    i += 2;
+                    None
+                } else {
+                    i += 1;
+                    if (0xD800..0xE000).contains(&c) { None } else { self.encode_unit(c) }
+                };
+            match code {
+                Some(code) if code >= 0x100 => {
+                    if let Some(buf) = dst.as_deref_mut() {
+                        if out + 2 > buf.len() {
+                            return Err(IntoError::InsufficientBuffer);
+                        }
+                        let b = code.to_be_bytes();
+                        buf[out] = b[0];
+                        buf[out + 1] = b[1];
+                    }
+                    out += 2;
+                }
+                Some(code) => {
+                    if let Some(buf) = dst.as_deref_mut() {
+                        if out >= buf.len() {
+                            return Err(IntoError::InsufficientBuffer);
+                        }
+                        buf[out] = code as u8;
+                    }
+                    out += 1;
+                }
+                None => {
+                    if let Some(buf) = dst.as_deref_mut() {
+                        if out >= buf.len() {
+                            return Err(IntoError::InsufficientBuffer);
+                        }
+                        buf[out] = default;
+                    }
+                    out += 1;
+                    used = true;
+                }
+            }
+        }
+        Ok((out, used))
     }
 
     /// `WideCharToMultiByte`'s conversion (not UTF-8: see
@@ -409,6 +556,97 @@ pub fn decode_utf8(bytes: &[u8]) -> Decoded {
     if good == bytes.len() { Decoded::Incomplete } else { Decoded::Invalid { len: good.max(1) } }
 }
 
+/// Zero-allocation UTF-8 to UTF-16 conversion directly into `dst`, or counting the required
+/// UTF-16 code units when `dst` is `None`.
+pub fn utf8_to_utf16_into(bytes: &[u8], strict: bool, dst: Option<&mut [u16]>) -> Result<usize, IntoError> {
+    if bytes.is_ascii() {
+        if let Some(buf) = dst {
+            if buf.len() < bytes.len() {
+                return Err(IntoError::InsufficientBuffer);
+            }
+            for (d, &b) in buf.iter_mut().zip(bytes) {
+                *d = u16::from(b);
+            }
+        }
+        return Ok(bytes.len());
+    }
+    let mut i = 0;
+    let mut out = 0;
+    if let Some(buf) = dst {
+        let mut overflow = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b < 0x80 {
+                if !overflow {
+                    if out < buf.len() {
+                        buf[out] = u16::from(b);
+                        out += 1;
+                    } else {
+                        overflow = true;
+                        if !strict {
+                            return Err(IntoError::InsufficientBuffer);
+                        }
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            let (good, len) = utf8_prefix(&bytes[i..]);
+            if len == 0 || good < len {
+                if strict {
+                    return Err(IntoError::InvalidChars);
+                }
+                if out >= buf.len() {
+                    return Err(IntoError::InsufficientBuffer);
+                }
+                buf[out] = 0xFFFD;
+                out += 1;
+                i += good.max(1);
+                continue;
+            }
+            if !overflow {
+                let u = units_of(utf8_value(&bytes[i..i + len]));
+                let need = if u[1] != 0 { 2 } else { 1 };
+                if out + need <= buf.len() {
+                    buf[out] = u[0];
+                    if u[1] != 0 {
+                        buf[out + 1] = u[1];
+                    }
+                    out += need;
+                } else {
+                    overflow = true;
+                    if !strict {
+                        return Err(IntoError::InsufficientBuffer);
+                    }
+                }
+            }
+            i += len;
+        }
+        if overflow { Err(IntoError::InsufficientBuffer) } else { Ok(out) }
+    } else {
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b < 0x80 {
+                out += 1;
+                i += 1;
+                continue;
+            }
+            let (good, len) = utf8_prefix(&bytes[i..]);
+            if len == 0 || good < len {
+                if strict {
+                    return Err(IntoError::InvalidChars);
+                }
+                out += 1;
+                i += good.max(1);
+                continue;
+            }
+            out += if len == 4 { 2 } else { 1 };
+            i += len;
+        }
+        Ok(out)
+    }
+}
+
 /// UTF-8 to UTF-16: one U+FFFD per maximal invalid subpart, or `Err(())`
 /// when `strict`.
 #[allow(clippy::result_unit_err)]
@@ -457,6 +695,126 @@ pub fn chars(units: &[u16]) -> impl Iterator<Item = (Option<u32>, usize)> + '_ {
         i += 1;
         if (0xD800..0xE000).contains(&c) { Some((None, 1)) } else { Some((Some(u32::from(c)), 1)) }
     })
+}
+
+/// Zero-allocation UTF-16 to UTF-8 conversion directly into `dst`, or counting the required
+/// UTF-8 bytes when `dst` is `None`.
+pub fn utf16_to_utf8_into(units: &[u16], strict: bool, dst: Option<&mut [u8]>) -> Result<usize, IntoError> {
+    let mut i = 0;
+    let mut out = 0;
+    if let Some(buf) = dst {
+        let mut overflow = false;
+        while i < units.len() {
+            let c = units[i];
+            if c < 0x80 {
+                if !overflow {
+                    if out < buf.len() {
+                        buf[out] = c as u8;
+                        out += 1;
+                    } else {
+                        overflow = true;
+                        if !strict {
+                            return Err(IntoError::InsufficientBuffer);
+                        }
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if c < 0x800 {
+                if !overflow {
+                    if out + 2 <= buf.len() {
+                        buf[out] = 0xC0 | (c >> 6) as u8;
+                        buf[out + 1] = 0x80 | (c & 0x3F) as u8;
+                        out += 2;
+                    } else {
+                        overflow = true;
+                        if !strict {
+                            return Err(IntoError::InsufficientBuffer);
+                        }
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if (0xD800..0xDC00).contains(&c)
+                && let Some(&n) = units.get(i + 1)
+                && (0xDC00..0xE000).contains(&n)
+            {
+                if !overflow {
+                    if out + 4 <= buf.len() {
+                        let cp = 0x1_0000 + ((u32::from(c) - 0xD800) << 10) + (u32::from(n) - 0xDC00);
+                        buf[out] = 0xF0 | (cp >> 18) as u8;
+                        buf[out + 1] = 0x80 | ((cp >> 12) & 0x3F) as u8;
+                        buf[out + 2] = 0x80 | ((cp >> 6) & 0x3F) as u8;
+                        buf[out + 3] = 0x80 | (cp & 0x3F) as u8;
+                        out += 4;
+                    } else {
+                        overflow = true;
+                        if !strict {
+                            return Err(IntoError::InsufficientBuffer);
+                        }
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if (0xD800..0xE000).contains(&c) {
+                if strict {
+                    return Err(IntoError::InvalidChars);
+                }
+                if out + 3 > buf.len() {
+                    return Err(IntoError::InsufficientBuffer);
+                }
+                buf[out] = 0xEF;
+                buf[out + 1] = 0xBF;
+                buf[out + 2] = 0xBD;
+                out += 3;
+                i += 1;
+                continue;
+            }
+            if !overflow {
+                if out + 3 <= buf.len() {
+                    buf[out] = 0xE0 | (c >> 12) as u8;
+                    buf[out + 1] = 0x80 | ((c >> 6) & 0x3F) as u8;
+                    buf[out + 2] = 0x80 | (c & 0x3F) as u8;
+                    out += 3;
+                } else {
+                    overflow = true;
+                    if !strict {
+                        return Err(IntoError::InsufficientBuffer);
+                    }
+                }
+            }
+            i += 1;
+        }
+        if overflow { Err(IntoError::InsufficientBuffer) } else { Ok(out) }
+    } else {
+        while i < units.len() {
+            let c = units[i];
+            if c < 0x80 {
+                out += 1;
+                i += 1;
+            } else if c < 0x800 {
+                out += 2;
+                i += 1;
+            } else if (0xD800..0xDC00).contains(&c) && units.get(i + 1).is_some_and(|&n| (0xDC00..0xE000).contains(&n))
+            {
+                out += 4;
+                i += 2;
+            } else if (0xD800..0xE000).contains(&c) {
+                if strict {
+                    return Err(IntoError::InvalidChars);
+                }
+                out += 3;
+                i += 1;
+            } else {
+                out += 3;
+                i += 1;
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// UTF-16 to UTF-8: a lone surrogate is U+FFFD, or `Err(())` when `strict`.

@@ -217,7 +217,12 @@ mod tests {
         assert_eq!(plan.size_of_image, 0x5000);
         let img = ImageSection::from_file(&file).unwrap();
         use crate::consts::*;
-        let prot: Vec<u32> = img.pages.iter().map(|p| p.value()).collect();
+        let prot: Vec<u32> = (0..img.pages.len())
+            .map(|i| match img.pages.get(i) {
+                crate::vm::PageState::Committed(p) => p.value(),
+                crate::vm::PageState::Reserved => 0,
+            })
+            .collect();
         assert_eq!(prot, [PAGE_READONLY, PAGE_EXECUTE_READ, PAGE_WRITECOPY, PAGE_WRITECOPY, PAGE_READONLY]);
         let moved = img.relocated(0x2_0000_0000).unwrap();
         let slot = u64::from_le_bytes(moved.held().unwrap()[0x2008..0x2010].try_into().unwrap());

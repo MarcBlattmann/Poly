@@ -246,6 +246,11 @@ impl NtRegistry {
     pub fn pending_requests(&self) -> usize {
         self.requests.len()
     }
+
+    /// Whether any change notifications or completed deliveries wait for [`finish`].
+    pub fn has_pending(&self) -> bool {
+        !self.requests.is_empty() || !self.completions.is_empty()
+    }
 }
 
 /// Signal an event a request held and drop the request's reference.
@@ -259,6 +264,9 @@ fn signal(om: &mut ObjectManager, event: ObjectId) {
 /// ([`crate::dispatch_with`]).
 #[inline(never)]
 pub fn finish<K: NtKernel>(k: &mut K) {
+    if !k.has_registry_work() {
+        return;
+    }
     let caller = k.caller();
     let mine = k.with_state(|sys, _, _| {
         sys.registry.deliver(&mut sys.objects, Some(caller.process));

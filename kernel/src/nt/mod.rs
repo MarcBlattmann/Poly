@@ -831,14 +831,59 @@ fn with<R>(f: impl FnOnce(&mut NtState) -> R) -> R {
     run_noting_completions(guard.as_mut().expect("made above"), f)
 }
 
+/// Post-call pending-work bits refreshed under [`STATE`] before the lock is released, so
+/// syscall exit hooks (`registry::finish`, `sched::drain_wakes`, `io::after_call`,
+/// `io::kill_pending`, `console::drive`, `link::after_call`) take zero locks when idle.
+pub(super) const PENDING_WAKES: u32 = 1 << 0;
+pub(super) const PENDING_IO_KICKS: u32 = 1 << 1;
+pub(super) const PENDING_IO_COMPLETIONS: u32 = 1 << 2;
+pub(super) const PENDING_JOB_KILLS: u32 = 1 << 3;
+pub(super) const PENDING_CONSOLE: u32 = 1 << 4;
+pub(super) const PENDING_LINK: u32 = 1 << 5;
+pub(super) const PENDING_REGISTRY: u32 = 1 << 6;
+
+static PENDING: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn pending_bits(s: &NtState) -> u32 {
+    let mut bits = 0u32;
+    if s.sys.objects.has_wakes() {
+        bits |= PENDING_WAKES;
+    }
+    if s.sys.io.has_kicks() {
+        bits |= PENDING_IO_KICKS;
+    }
+    if s.sys.io.has_completions() {
+        bits |= PENDING_IO_COMPLETIONS;
+    }
+    if !s.sys.jobs.kills.is_empty() {
+        bits |= PENDING_JOB_KILLS;
+    }
+    if s.sys.io.has_console_work() {
+        bits |= PENDING_CONSOLE;
+    }
+    if s.sys.win32k.has_link_output() {
+        bits |= PENDING_LINK;
+    }
+    if s.sys.registry.has_pending() {
+        bits |= PENDING_REGISTRY;
+    }
+    bits
+}
+
+pub(super) fn has_pending(mask: u32) -> bool {
+    PENDING.load(core::sync::atomic::Ordering::Acquire) & mask != 0
+}
+
 /// Run `f` on the state; if it queued an I/O completion, the current thread owes a drain: it
 /// returns to user mode only after the completion is delivered (ADR 0247, [`io::after_call`]).
+/// Also refreshes [`PENDING`] while the lock is held so idle post-call hooks skip locking [`STATE`].
 fn run_noting_completions<R>(s: &mut NtState, f: impl FnOnce(&mut NtState) -> R) -> R {
     let before = s.sys.io.completions_queued();
     let r = f(s);
     if s.sys.io.completions_queued() != before {
         io::owe_drain();
     }
+    PENDING.store(pending_bits(s), core::sync::atomic::Ordering::Release);
     r
 }
 
@@ -936,6 +981,11 @@ pub fn is_nt_process(pid: u32) -> bool {
 /// and cleared under the lock, with the table; process ids past the bitmap ask the table.
 static NT_PIDS: [core::sync::atomic::AtomicU64; 1024] = [const { core::sync::atomic::AtomicU64::new(0) }; 1024];
 
+/// Which NT processes have win32k disabled (`ProcessSystemCallDisablePolicy`), mirrored from
+/// `NtProcess::win32k_disabled` (monotonic until process exit) so `win32k::dispatch` checks it
+/// without taking [`STATE`] + `ProcCell` before the call itself.
+static WIN32K_DISABLED: [core::sync::atomic::AtomicU64; 1024] = [const { core::sync::atomic::AtomicU64::new(0) }; 1024];
+
 /// Process `pid`'s word and bit in [`NT_PIDS`], if it has one.
 fn nt_pid_bit(pid: u32) -> Option<(usize, u64)> {
     let pid = pid as usize;
@@ -946,10 +996,18 @@ fn nt_pid_bit(pid: u32) -> Option<(usize, u64)> {
 fn note_nt_pid(pid: u32, present: bool) {
     if let Some((word, bit)) = nt_pid_bit(pid) {
         if present {
+            WIN32K_DISABLED[word].fetch_and(!bit, core::sync::atomic::Ordering::Release);
             NT_PIDS[word].fetch_or(bit, core::sync::atomic::Ordering::Release);
         } else {
             NT_PIDS[word].fetch_and(!bit, core::sync::atomic::Ordering::Release);
+            WIN32K_DISABLED[word].fetch_and(!bit, core::sync::atomic::Ordering::Release);
         }
+    }
+}
+
+fn note_win32k_disabled(pid: u32, disabled: bool) {
+    if disabled && let Some((word, bit)) = nt_pid_bit(pid) {
+        WIN32K_DISABLED[word].fetch_or(bit, core::sync::atomic::Ordering::Release);
     }
 }
 
@@ -987,11 +1045,23 @@ impl NtKernel for Kernel {
 
     fn with_state<R>(&mut self, f: impl FnOnce(&mut NtSystem, &mut NtProcess, &mut dyn Backend) -> R) -> R {
         let memory = &self.memory;
+        let pid = self.pid;
         with(|s| {
-            let mut proc = s.processes.get_mut(&self.pid).expect("an NT process");
+            let mut proc = s.processes.get_mut(&pid).expect("an NT process");
             let mut b = MemBackend { memory, sections: &mut s.sections };
-            f(&mut s.sys, &mut proc, &mut b)
+            let r = f(&mut s.sys, &mut proc, &mut b);
+            note_win32k_disabled(pid.0, proc.win32k_disabled);
+            r
         })
+    }
+
+    fn has_registry_work(&self) -> bool {
+        has_pending(PENDING_REGISTRY)
+    }
+
+    fn is_win32k_disabled(&self) -> Option<bool> {
+        let (word, bit) = nt_pid_bit(self.pid.0)?;
+        Some(WIN32K_DISABLED[word].load(core::sync::atomic::Ordering::Acquire) & bit != 0)
     }
 
     fn with_own_vm<R>(&mut self, f: impl FnOnce(&mut NtProcess, &mut dyn Backend) -> R) -> R {
@@ -1015,7 +1085,9 @@ impl NtKernel for Kernel {
         with(|s| {
             let mut proc = s.processes.get_mut(&pid)?;
             let mut b = MemBackend { memory: &memory, sections: &mut s.sections };
-            Some(f(&mut s.sys, &mut proc, &mut b))
+            let r = f(&mut s.sys, &mut proc, &mut b);
+            note_win32k_disabled(pid.0, proc.win32k_disabled);
+            Some(r)
         })
     }
 
@@ -2050,19 +2122,26 @@ fn boot_services(_: usize) -> usize {
 /// guard page may fire and a stack grow (the thread goes on), else it is an
 /// exception. Returns whether the faulting instruction should be retried.
 pub fn resolve_fault(pid: u32, tid: u32, memory: &Arc<Memory>, addr: u64) -> bool {
-    with(|s| {
-        let Some(mut proc) = s.processes.get_mut(&ProcessId(pid)) else { return false };
-        let mut b = MemBackend { memory, sections: &mut s.sections };
-        let tref = ThreadRef(u64::from(tid));
-        match exec::access_fault(&mut proc, &mut b, tref, addr) {
-            vm::AccessFault::StackGrown { .. } => true,
-            // Remembered for the exception it raises (ADR 0068).
-            vm::AccessFault::Exception(status) => {
+    let tref = ThreadRef(u64::from(tid));
+    // Stack growth touches only the faulting process's VM and backend (no sections), so
+    // take its own lock without contending on STATE; only record exceptions under STATE.
+    let Some(cell) = proctable::own(ProcessId(pid)) else { return false };
+    let fault = {
+        let mut proc = cell.lock();
+        let mut sections = Sections::default();
+        let mut b = MemBackend { memory, sections: &mut sections };
+        exec::access_fault(&mut proc, &mut b, tref, addr)
+    };
+    match fault {
+        vm::AccessFault::StackGrown { .. } => true,
+        // Remembered for the exception it raises (ADR 0068).
+        vm::AccessFault::Exception(status) => {
+            with(|s| {
                 s.ctl.entry(tref).or_default().page_fault = Some((addr, status));
-                false
-            }
+            });
+            false
         }
-    })
+    }
 }
 
 /// Why a PE executable could not be started.

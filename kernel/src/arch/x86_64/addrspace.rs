@@ -472,11 +472,9 @@ impl AddressSpace {
         let mut tables = self.tables.lock();
         free_slots(&tables, virt, end)?;
         self.wait_pending(virt, end);
-        let mut frames = FRAMES.lock();
-        let alloc = frames.as_mut().ok_or(MapError::OutOfMemory)?;
+        let mut lazy = LazyBuddyFrames;
         for (page, frame) in (virt..end).step_by(PAGE_SIZE as usize).zip((phys..).step_by(PAGE_SIZE as usize)) {
-            if tables.map(page, frame, PageSize::Size4K, flags, &mut BuddyFrames(alloc)).is_err() {
-                drop(frames);
+            if tables.map(page, frame, PageSize::Size4K, flags, &mut lazy).is_err() {
                 let mut reclaim = Reclaim::new();
                 for done in (virt..page).step_by(PAGE_SIZE as usize) {
                     self.unmap_page(&mut tables, &mut reclaim, done);
@@ -497,10 +495,8 @@ impl AddressSpace {
         let mut tables = self.tables.lock();
         free_slots(&tables, virt, virt + PAGE_SIZE)?;
         self.wait_pending(virt, virt + PAGE_SIZE);
-        let mut frames = FRAMES.lock();
-        let alloc = frames.as_mut().ok_or(MapError::OutOfMemory)?;
-        if tables.map(virt, frame.phys(), PageSize::Size4K, flags, &mut BuddyFrames(alloc)).is_err() {
-            drop(frames);
+        let mut lazy = LazyBuddyFrames;
+        if tables.map(virt, frame.phys(), PageSize::Size4K, flags, &mut lazy).is_err() {
             return Err(MapError::OutOfMemory);
         }
         // The frame was counted in USER_FRAMES when it was allocated.
@@ -681,14 +677,111 @@ impl AddressSpace {
             tables.translate(page).map_err(|_| MapError::NotMapped)?;
         }
         let mut flush = Flush::None;
+        let mut needs_shootdown = false;
         for page in (virt..end).step_by(PAGE_SIZE as usize) {
             // Ownership and whether the page was written stay.
-            let kept = tables.translate(page).expect("checked above").flags & (OWNED | PageFlags::DIRTY);
-            tables.update_flags(page, flags | kept).expect("checked above");
+            let old = tables.translate(page).expect("checked above").flags;
+            let new = flags | (old & (OWNED | PageFlags::DIRTY | PageFlags::ACCESSED));
+            if new != old {
+                tables.update_flags(page, new).expect("checked above");
+                flush.add_page(page);
+                if !old.only_adds_rights(new) {
+                    needs_shootdown = true;
+                }
+            }
+        }
+        if needs_shootdown {
+            self.sync_tlb(flush);
+        } else if !flush.is_none() {
+            let _irq = cpu::InterruptsOff::new();
+            if self.is_active() {
+                tlb::invalidate_current(flush);
+            }
+        }
+        Ok(())
+    }
+
+    /// Batched protection update for a set of already-mapped pages (`mprotect` / `VirtualProtect`).
+    /// Acquires the page-table lock once, skips pages that are not mapped or already have the
+    /// requested rights, and issues at most one cross-CPU TLB shootdown (and none at all when
+    /// every changed page only gained rights, as in [`grant`](Self::grant)).
+    pub fn protect_pages(&self, updates: &[(u64, Prot)]) {
+        if updates.is_empty() {
+            return;
+        }
+        let mut tables = self.tables.lock();
+        let mut flush = Flush::None;
+        let mut needs_shootdown = false;
+        for &(page, prot) in updates {
+            let Some(flags) = prot.flags() else { continue };
+            let Ok(t) = tables.translate(page) else { continue };
+            let old = t.flags;
+            let new = flags | (old & (OWNED | PageFlags::DIRTY | PageFlags::ACCESSED));
+            if new != old {
+                tables.update_flags(page, new).expect("translated above");
+                flush.add_page(page);
+                if !old.only_adds_rights(new) {
+                    needs_shootdown = true;
+                }
+            }
+        }
+        if needs_shootdown {
+            self.sync_tlb(flush);
+        } else if !flush.is_none() {
+            let _irq = cpu::InterruptsOff::new();
+            if self.is_active() {
+                tlb::invalidate_current(flush);
+            }
+        }
+    }
+
+    /// Unmap a batch of individual mapped pages (not owning their frames, or freeing owned ones)
+    /// under one page-table lock and one TLB shootdown (`mprotect(..., PROT_NONE)`).
+    pub fn unmap_pages(&self, pages: &[u64]) {
+        if pages.is_empty() {
+            return;
+        }
+        let mut tables = self.tables.lock();
+        let mut reclaim = Reclaim::new();
+        for &page in pages {
+            self.unmap_page(&mut tables, &mut reclaim, page);
+        }
+        reclaim.finish(self);
+    }
+
+    /// Unmap a batch of pages and hand out the [`UserFrame`]s the space owned, under one
+    /// page-table lock and one TLB shootdown (`mprotect(..., PROT_NONE)` parking private pages).
+    pub fn take_pages(&self, pages: &[u64]) -> alloc::vec::Vec<(u64, UserFrame)> {
+        if pages.is_empty() {
+            return alloc::vec::Vec::new();
+        }
+        let mut tables = self.tables.lock();
+        let mut flush = Flush::None;
+        let mut freed_tables = alloc::vec::Vec::new();
+        let mut taken = alloc::vec::Vec::new();
+        for &page in pages {
+            if check_range(page, PAGE_SIZE).is_err() {
+                continue;
+            }
+            let Ok((old, freed)) = tables.unmap_and_prune(page) else { continue };
             flush.add_page(page);
+            for &table in freed.as_slice() {
+                freed_tables.push(table);
+            }
+            if old.flags.contains(OWNED) {
+                self.resident.fetch_sub(1, Ordering::Relaxed);
+                taken.push((page, UserFrame { phys: old.frame }));
+            }
         }
         self.sync_tlb(flush);
-        Ok(())
+        if !freed_tables.is_empty() {
+            let mut frames = FRAMES.lock();
+            let alloc = frames.as_mut().expect("address spaces need the frame allocator");
+            for table in freed_tables {
+                alloc.free(table, 0).expect("page table freed twice");
+            }
+        }
+        taken
     }
 
     /// Give the mapped page `virt` the rights `prot` after a fault the region allows (a write to
@@ -874,6 +967,23 @@ impl AddressSpace {
         let mut flush = Flush::None;
         flush.add_page(page);
         self.sync_tlb(flush);
+    }
+}
+
+/// Allocator adapter that only locks [`FRAMES`] if `PageTables::map` actually needs to allocate
+/// or free an intermediate page-table frame (rare: 1 in 512 4 KiB mappings).
+struct LazyBuddyFrames;
+
+impl poly_paging::FrameAllocator for LazyBuddyFrames {
+    fn allocate_frame(&mut self) -> Option<u64> {
+        FRAMES.lock().as_mut()?.allocate(0)
+    }
+
+    fn deallocate_frame(&mut self, frame: u64) {
+        if let Some(alloc) = FRAMES.lock().as_mut() {
+            let freed = alloc.free(frame, 0);
+            debug_assert!(freed.is_ok(), "page-table frame {frame:#x} was not allocated: {freed:?}");
+        }
     }
 }
 

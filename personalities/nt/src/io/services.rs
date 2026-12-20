@@ -492,10 +492,8 @@ pub fn delete_file<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtStatu
 pub fn query_attributes_file<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtStatus> {
     let [attrs, out] = abi::args::<K, 2>(k, regs)?;
     let attrs = abi::read_attributes(k, attrs)?;
-    let bytes = with_named_attributes(k, &attrs, |sys, cookie| {
-        sys.io.query_info(cookie, FILE_BASIC_INFORMATION, FILE_READ_ATTRIBUTES)
-    })?;
-    abi::write(k, out, &bytes.bytes)?;
+    let bytes = query_named_attributes(k, &attrs, false)?;
+    abi::write(k, out, &bytes)?;
     Ok(STATUS_SUCCESS)
 }
 
@@ -504,11 +502,23 @@ pub fn query_attributes_file<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Resu
 pub fn query_full_attributes_file<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtStatus> {
     let [attrs, out] = abi::args::<K, 2>(k, regs)?;
     let attrs = abi::read_attributes(k, attrs)?;
-    let bytes = with_named_attributes(k, &attrs, |sys, cookie| {
-        sys.io.query_info(cookie, FILE_NETWORK_OPEN_INFORMATION, FILE_READ_ATTRIBUTES)
-    })?;
-    abi::write(k, out, &bytes.bytes)?;
+    let bytes = query_named_attributes(k, &attrs, true)?;
+    abi::write(k, out, &bytes)?;
     Ok(STATUS_SUCCESS)
+}
+
+fn query_named_attributes<K: NtKernel>(k: &mut K, attrs: &Attributes, full: bool) -> Result<Vec<u8>> {
+    let mut caller = k.caller();
+    caller.mode = poly_ntobj::Mode::Kernel;
+    let fast = k.with_state(|sys, _, _| {
+        sys.io.query_disk_attributes(&mut sys.objects, &caller, &attrs.as_object_attributes(), full)
+    });
+    if let Some(res) = fast {
+        return res;
+    }
+    let class = if full { FILE_NETWORK_OPEN_INFORMATION } else { FILE_BASIC_INFORMATION };
+    let bytes = with_named_attributes(k, attrs, |sys, cookie| sys.io.query_info(cookie, class, FILE_READ_ATTRIBUTES))?;
+    Ok(bytes.bytes)
 }
 
 // ----- NtReadFile, NtWriteFile

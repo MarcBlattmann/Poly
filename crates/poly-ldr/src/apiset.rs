@@ -55,47 +55,60 @@ pub enum ApiSet {
     Absent,
 }
 
+#[inline]
 fn lower(c: u16) -> u16 {
     if (b'A' as u16..=b'Z' as u16).contains(&c) { c + 32 } else { c }
 }
 
-/// The contract name to match: lower case, without `.dll`, without the
-/// last `-<number>`.
-fn contract(name: &[u16]) -> alloc::vec::Vec<u16> {
-    let mut n: alloc::vec::Vec<u16> = name.iter().map(|&c| lower(c)).collect();
-    let dll: alloc::vec::Vec<u16> = ".dll".encode_utf16().collect();
-    if n.ends_with(&dll) {
-        n.truncate(n.len() - 4);
-    }
-    if let Some(dash) = n.iter().rposition(|&c| c == u16::from(b'-'))
-        && dash + 1 < n.len()
-        && n[dash + 1..].iter().all(|&c| (b'0' as u16..=b'9' as u16).contains(&c))
-    {
-        n.truncate(dash);
-    }
-    n
+/// Case-insensitive comparison of a UTF-16 slice against a lowercase ASCII string (zero allocations).
+#[inline]
+fn eq_ascii_lower(name: &[u16], ascii_lower: &str) -> bool {
+    let b = ascii_lower.as_bytes();
+    name.len() == b.len() && name.iter().zip(b).all(|(&c, &a)| lower(c) == u16::from(a))
 }
 
-fn starts(name: &[u16], prefix: &str) -> bool {
-    let p: alloc::vec::Vec<u16> = prefix.encode_utf16().collect();
-    name.starts_with(&p)
+/// Whether `name` starts with `prefix` (a lowercase ASCII string), ignoring ASCII case.
+#[inline]
+fn starts_ascii_lower(name: &[u16], prefix: &str) -> bool {
+    let b = prefix.as_bytes();
+    name.len() >= b.len() && name.iter().zip(b).all(|(&c, &a)| lower(c) == u16::from(a))
+}
+
+/// Whether `name` ends with `suffix` (a lowercase ASCII string), ignoring ASCII case.
+#[inline]
+fn ends_ascii_lower(name: &[u16], suffix: &str) -> bool {
+    let b = suffix.as_bytes();
+    name.len() >= b.len() && name[name.len() - b.len()..].iter().zip(b).all(|(&c, &a)| lower(c) == u16::from(a))
+}
+
+/// The contract name slice to match: without `.dll`, without the last `-<number>`.
+fn contract_slice(mut name: &[u16]) -> &[u16] {
+    if ends_ascii_lower(name, ".dll") {
+        name = &name[..name.len() - 4];
+    }
+    if let Some(dash) = name.iter().rposition(|&c| c == u16::from(b'-'))
+        && dash + 1 < name.len()
+        && name[dash + 1..].iter().all(|&c| (b'0' as u16..=b'9' as u16).contains(&c))
+    {
+        name = &name[..dash];
+    }
+    name
 }
 
 /// Resolve a module name (a base name, no path) that may be an API set.
 pub fn resolve(name: &[u16]) -> ApiSet {
-    let low: alloc::vec::Vec<u16> = name.iter().map(|&c| lower(c)).collect();
     // `shfolder.dll` is the redistributable that gave old systems `SHGetFolderPath` (Learn, "SHGetFolderPathW":
     // "Minimum supported client: ... Shfolder.dll"); a system that has the function in `shell32.dll` has
     // `shfolder.dll` forward to it. Programs import it by name, so it is an alias of `shell32.dll` here.
-    if low == "shfolder.dll".encode_utf16().collect::<alloc::vec::Vec<u16>>() {
+    if eq_ascii_lower(name, "shfolder.dll") {
         return ApiSet::Host("shell32.dll");
     }
-    if !starts(&low, "api-") && !starts(&low, "ext-") {
+    if !starts_ascii_lower(name, "api-") && !starts_ascii_lower(name, "ext-") {
         return ApiSet::NotApiSet;
     }
-    let c = contract(name);
+    let c = contract_slice(name);
     for &(prefix, host) in TABLE {
-        if starts(&c, prefix) {
+        if starts_ascii_lower(c, prefix) {
             return host.map_or(ApiSet::Absent, ApiSet::Host);
         }
     }
@@ -107,7 +120,13 @@ pub fn present(name: &[u16]) -> bool {
     matches!(resolve(name), ApiSet::Host(_))
 }
 
+#[cfg(test)]
 extern crate alloc;
+
+#[cfg(test)]
+fn contract(name: &[u16]) -> alloc::vec::Vec<u16> {
+    contract_slice(name).iter().map(|&c| lower(c)).collect()
+}
 
 #[cfg(test)]
 mod tests {

@@ -450,6 +450,11 @@ impl Desktop {
         self.clipboard = None;
     }
 
+    /// Whether any bytes wait for the compositor's next `read`.
+    pub fn has_output(&self) -> bool {
+        !self.out.is_empty()
+    }
+
     /// The bytes to hand to the compositor's next `read`.
     pub fn take_output(&mut self) -> Vec<u8> {
         core::mem::take(&mut self.out)
