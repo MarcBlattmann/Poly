@@ -24,6 +24,7 @@ pub mod font;
 pub mod geometry;
 pub mod kill_ring;
 pub mod quartzcore;
+pub mod render;
 pub mod screen;
 pub mod text_attrs;
 pub mod view;

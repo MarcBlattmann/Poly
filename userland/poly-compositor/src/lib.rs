@@ -1050,12 +1050,15 @@ fn run(args: &[String]) -> Result<u8, String> {
                 stats.take_ns = stats.take_ns.saturating_add(os::monotonic_ns().saturating_sub(start));
             }
         }
-        // Advance async clipboard pipe transfers, then bridge any new Wayland
-        // or Windows clipboard updates (before flushing Wayland client sockets).
+        // Advance async clipboard pipe transfers, then bridge any new Wayland,
+        // Windows, or macOS clipboard/drag updates (before flushing Wayland client sockets).
         clip_bridge.polled(&fds[clip_fds], winlink.as_mut());
         clip_bridge.sync_from_wayland(&mut server, winlink.as_mut());
         if let Some(l) = &mut winlink {
             clip_bridge.sync_from_win32(&mut server, l);
+        }
+        if let Some(m) = &mut maclink {
+            sync_macos_bridge(&mut server, m, winlink.as_mut(), &mut clip_bridge);
         }
         // A Windows program's "open" with no program of its own, or its "show in folder":
         // Files does it (ADR 0223).
@@ -1201,8 +1204,11 @@ fn run(args: &[String]) -> Result<u8, String> {
             server.remove_client(id);
             conns.remove(&id);
         }
-        // If a disconnecting client owned the Wayland selection, clear Windows' clipboard too.
+        // If a disconnecting client owned the Wayland selection, clear Windows' and macOS' clipboard too.
         clip_bridge.sync_from_wayland(&mut server, winlink.as_mut());
+        if let Some(m) = &mut maclink {
+            sync_macos_bridge(&mut server, m, winlink.as_mut(), &mut clip_bridge);
+        }
 
         if dump {
             // Drawn in place, what changed is drawn first; with KMS the
@@ -1248,6 +1254,21 @@ fn publisher_of(file: &str) -> Option<String> {
         }
         f.read(buf).unwrap_or(0)
     })
+}
+
+/// Sync macOS `NSPasteboard` updates (both inbound to Wayland/Windows/siblings
+/// and outbound from Wayland/Windows) and enqueue any cross-world drag sessions
+/// started by macOS clients into `clip_bridge`.
+fn sync_macos_bridge(
+    server: &mut Server,
+    maclink: &mut macos::MacOsLink,
+    winlink: Option<&mut win32::Link>,
+    clip_bridge: &mut clipboard::ClipboardBridge,
+) {
+    clip_bridge.sync_from_macos(server, maclink, winlink);
+    for offer in maclink.take_drag_starts() {
+        clip_bridge.begin_drag_with_offer(offer);
+    }
 }
 
 fn add_fds(fds: &mut Vec<os::PollFd>, more: impl IntoIterator<Item = os::PollFd>) -> core::ops::Range<usize> {
@@ -1375,5 +1396,198 @@ mod tests {
         assert!(fds[x].iter().all(|p| p.revents == 0));
         assert!(fds[none].is_empty());
         assert!(fds[win].iter().any(|p| p.revents != 0));
+    }
+
+    /// End-to-end macOS AppKit `LayerTree` + `poly-ct` frame render committed
+    /// through `WindowServerBridge::commit_rendered_window` into `MacOsSurfaces`
+    /// and composed by `poly-compositor`, plus macOS -> Linux/Windows
+    /// clipboard and drag sync through `ClipboardBridge`.
+    #[test]
+    fn macos_rendered_window_and_clipboard_bridge_end_to_end() {
+        use poly_appkit::application::{ActivationPolicy, Application};
+        use poly_appkit::event::{
+            Menu, MenuItem, PASTEBOARD_TYPE_FILE_URL, PASTEBOARD_TYPE_HTML, PASTEBOARD_TYPE_STRING,
+        };
+        use poly_appkit::geometry::Rect as AppRect;
+        use poly_appkit::render::{ControlKind, WindowRenderScene};
+        use poly_appkit::screen::Screen;
+        use poly_appkit::view::{Button, TextField, ViewTree};
+        use poly_appkit::window::{BackingStoreType, Window, WindowId as AppWindowId, WindowStyleMask};
+        use poly_appkit::window_server::{BufferId, ShmOffer, Stream, ToCompositor, Transport, WindowServerBridge};
+        use poly_bridge::clipboard::{ClipboardFormat, decode_cf_hdrop, decode_cf_html, decode_cf_unicodetext};
+        use poly_bridge::dnd::{DROPEFFECT_COPY, NS_DRAG_OPERATION_COPY};
+        use poly_bridge::home::World;
+        use poly_wayland::compose::TITLE_HEIGHT;
+
+        struct TestBuffers(BTreeMap<(macos::ClientId, BufferId), Vec<u8>>);
+        impl macos::Buffers for TestBuffers {
+            fn pixels(&self, client: macos::ClientId, id: BufferId) -> Option<(*const u8, usize)> {
+                self.0.get(&(client, id)).map(|v| (v.as_ptr(), v.len()))
+            }
+        }
+        struct MemTransport {
+            to_comp: Vec<u8>,
+            shm: BTreeMap<BufferId, Vec<u8>>,
+        }
+        impl Transport for MemTransport {
+            fn send(&mut self, bytes: &[u8], shm: Option<ShmOffer<'_>>) -> bool {
+                self.to_comp.extend_from_slice(bytes);
+                if let Some(offer) = shm {
+                    self.shm.insert(offer.buffer, offer.bytes.to_vec());
+                }
+                true
+            }
+            fn recv(&mut self, _out: &mut Vec<u8>) -> usize {
+                0
+            }
+        }
+
+        let host = os::UnixHost::default();
+        let output = OutputConfig { width: 800, height: 600, ..OutputConfig::default() };
+        let mut server = Server::new(Config { output, ..Config::default() }, Box::new(host));
+        let mut mac = macos::MacOsSurfaces::new();
+        let mut clip_bridge = clipboard::ClipboardBridge::new();
+        let mut bufs = TestBuffers(BTreeMap::new());
+        let mut transport = MemTransport { to_comp: Vec::new(), shm: BTreeMap::new() };
+
+        let mut app = Application::new();
+        app.set_activation_policy(ActivationPolicy::Regular as i64);
+        let mut bridge = WindowServerBridge::new();
+        bridge.output_width = 800;
+        bridge.output_height = 600;
+
+        let screen = Screen {
+            frame: AppRect::new(0.0, 0.0, 800.0, 600.0),
+            visible_frame: AppRect::new(0.0, 0.0, 800.0, 576.0),
+            backing_scale_factor: 1.0,
+            ..Screen::main_default()
+        };
+        let mut win = Window::new(
+            AppWindowId(1),
+            AppRect::new(80.0, 200.0, 260.0, 140.0),
+            WindowStyleMask::new(WindowStyleMask::TITLED | WindowStyleMask::CLOSABLE),
+            BackingStoreType::Buffered,
+            false,
+            screen,
+        );
+        win.set_title(Some("AppKit Live")).unwrap();
+        let surface = bridge.create_window(&win, &mut transport);
+        win.make_key_and_order_front(app.activation_policy);
+        bridge.set_visible(&win, true, &mut transport);
+
+        let mut menu = Menu::new("Main");
+        menu.add_item(MenuItem::new("Demo", None, ""));
+        menu.add_item(MenuItem::new("File", None, ""));
+
+        let mut views = ViewTree::new();
+        let root = views.create_view(AppRect::new(0.0, 0.0, 260.0, 140.0));
+        let btn_v = views.create_view(AppRect::new(16.0, 20.0, 96.0, 28.0));
+        let tf_v = views.create_view(AppRect::new(16.0, 64.0, 200.0, 24.0));
+        views.add_subview(root, btn_v).unwrap();
+        views.add_subview(root, tf_v).unwrap();
+
+        let mut btn = Button::new(AppRect::new(0.0, 0.0, 96.0, 28.0));
+        btn.title = "Save".into();
+        btn.highlighted = true;
+        let mut tf = TextField::text_field_with_string("Ready");
+        tf.frame = AppRect::new(0.0, 0.0, 200.0, 24.0);
+        let controls = [(btn_v, ControlKind::Button(&btn)), (tf_v, ControlKind::TextField(&tf))];
+        let scene = WindowRenderScene::new(&views, Some(root)).with_menu_bar(&menu).with_controls(&controls);
+
+        let (_buf_id, rendered) = bridge.commit_rendered_window(&win, &scene, &mut transport).unwrap();
+        assert!(rendered.text_pixels_painted > 50);
+
+        // Publish macOS clipboard text first, then verify HTML separately
+        // (each `SetPasteboard` replaces the hub payload), plus a drag of a file URL.
+        bridge.set_pasteboard(PASTEBOARD_TYPE_STRING, b"hello from macOS", &mut transport);
+        bridge.start_drag(
+            win.id,
+            NS_DRAG_OPERATION_COPY,
+            PASTEBOARD_TYPE_FILE_URL,
+            b"file:///Users/poly/Documents/hello.txt",
+            &mut transport,
+        );
+
+        let mut stream = Stream::<ToCompositor>::new();
+        stream.push(&core::mem::take(&mut transport.to_comp));
+        while let Some(Ok(rec)) = stream.next_record() {
+            if let ToCompositor::AttachBuffer { buffer, .. } | ToCompositor::CommitDamage { buffer, .. } = &rec
+                && let Some(bytes) = transport.shm.get(buffer)
+            {
+                bufs.0.insert((1, *buffer), bytes.clone());
+            }
+            for act in mac.apply(1, server.scene_mut(), &rec, &bufs) {
+                match act {
+                    macos::Action::PasteboardSet { format, data, .. } => {
+                        clip_bridge.apply_macos_format(&mut server, format, &data, None).unwrap();
+                    }
+                    macos::Action::PasteboardClear { .. } => {
+                        clip_bridge.clear_from_macos(&mut server, None);
+                    }
+                    macos::Action::DragStart { offer, .. } => {
+                        clip_bridge.begin_drag_with_offer(offer);
+                    }
+                    macos::Action::DropBuffer(c, b) => {
+                        bufs.0.remove(&(c, b));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Verify window frame + menu bar composed cleanly into compositor framebuffer.
+        let scene_win = mac.window(1, surface).unwrap();
+        assert_eq!(mac.menu_bar(1, surface), Some(&["Demo".to_string(), "File".to_string()][..]));
+        server.adopt_internal_window(scene_win, "macos", true);
+        let mut fb = MemoryFramebuffer::new(800, 600);
+        server.render(&mut fb);
+        // Content origin is x=80, top_y = 600 - (200 + 140) = 260.
+        // Highlighted button sits at AppKit y = 20..48 -> top-down local y = 92..120 -> screen y = 352..380.
+        let btn_px = fb.pixel(80 + 22, 260 + 106).unwrap() & 0x00FF_FFFF;
+        let (r, g, b) = ((btn_px >> 16) & 0xFF, (btn_px >> 8) & 0xFF, btn_px & 0xFF);
+        assert!(b > 200 && g > 80 && r < 40, "expected rendered accent button in compositor fb, got #{btn_px:06x}");
+        // In-window menu bar strip sits at screen y = 260..284 (below neutral title bar).
+        let menu_bg = fb.pixel(80 + 240, 264).unwrap() & 0x00FF_FFFF;
+        assert_ne!(menu_bg, 0xFF_FF_FF, "in-window menu bar strip must render below title bar");
+        assert!(fb.pixel(80 + 20, 260 - TITLE_HEIGHT as u32 / 2).is_some());
+
+        // Verify macOS -> Linux & Windows text clipboard conversion.
+        let wl_txt = clipboard::render_hub_paste(clip_bridge.hub(), clipboard::MIME_UTF8).unwrap();
+        assert_eq!(wl_txt, b"hello from macOS");
+        let win_txt = clip_bridge.get_format(ClipboardFormat::WinUnicodeText).unwrap();
+        assert_eq!(decode_cf_unicodetext(&win_txt).unwrap(), "hello from macOS");
+
+        // Verify macOS -> Linux & Windows HTML clipboard conversion.
+        bridge.set_pasteboard(PASTEBOARD_TYPE_HTML, b"<i>mac</i>", &mut transport);
+        let mut html_stream = Stream::<ToCompositor>::new();
+        html_stream.push(&core::mem::take(&mut transport.to_comp));
+        while let Some(Ok(rec)) = html_stream.next_record() {
+            for act in mac.apply(1, server.scene_mut(), &rec, &bufs) {
+                if let macos::Action::PasteboardSet { format, data, .. } = act {
+                    clip_bridge.apply_macos_format(&mut server, format, &data, None).unwrap();
+                }
+            }
+        }
+        let wl_html = clipboard::render_hub_paste(clip_bridge.hub(), clipboard::MIME_HTML).unwrap();
+        assert_eq!(wl_html, b"<i>mac</i>");
+        let win_html = clip_bridge.get_format(ClipboardFormat::WinHtml).unwrap();
+        assert_eq!(decode_cf_html(&win_html).unwrap(), "<i>mac</i>");
+
+        // Verify macOS -> Windows drag delivery translates file URL to CF_HDROP.
+        assert_eq!(
+            clip_bridge.enter_drag_target(World::Windows, 10, 20, u64::from(DROPEFFECT_COPY)),
+            Some(u64::from(DROPEFFECT_COPY))
+        );
+        let dropped = clip_bridge.finish_drag_drop().unwrap();
+        assert_eq!(dropped.format, ClipboardFormat::WinHdrop);
+        assert_eq!(
+            decode_cf_hdrop(&dropped.payload, clip_bridge.home()).unwrap(),
+            vec!["/home/poly/Documents/hello.txt"]
+        );
+
+        // Clearing pasteboard from macOS clears both Linux and Windows representations.
+        clip_bridge.clear_from_macos(&mut server, None);
+        assert!(clip_bridge.offered_wayland_mimes().is_empty());
+        assert!(clip_bridge.offered_macos_utis().is_empty());
     }
 }
