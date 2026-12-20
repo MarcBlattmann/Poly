@@ -55,7 +55,7 @@ use poly_pkg::macos::{self, MacKind};
 use poly_pkg::windows::apps::{self as winapps, Seen, Uninstall};
 use poly_pkg::windows::msi;
 use poly_pkg::windows::program;
-use poly_pkg::{apt, deb, dpkgdb, format};
+use poly_pkg::{apt, deb, dpkgdb, flatpak, format, rpm};
 use poly_rt::fs::File;
 use poly_rt::io::Read;
 use poly_rt::process::{Child, Command, Stdio};
@@ -247,6 +247,18 @@ fn read_mac(path: &str, kind: MacKind) -> Result<macos::MacPackageInfo, poly_pkg
     macos::inspect(kind, &bytes)
 }
 
+/// What the RPM package (`.rpm`) at `path` says about itself.
+fn read_rpm(path: &str) -> Result<rpm::RpmInfo, poly_pkg::Error> {
+    let bytes = poly_rt::fs::read(path).map_err(|_| poly_pkg::Error::Truncated)?;
+    rpm::read_info(&bytes)
+}
+
+/// What the Flatpak descriptor or bundle at `path` says about itself.
+fn read_flatpak(path: &str) -> Result<flatpak::FlatpakInfo, poly_pkg::Error> {
+    let bytes = poly_rt::fs::read(path).map_err(|_| poly_pkg::Error::Truncated)?;
+    flatpak::inspect(&bytes)
+}
+
 /// The installer for `path`, with what the base root has.
 fn model_for(path: &str) -> Installer {
     if let Ok((head, _)) = read_package(path) {
@@ -261,11 +273,14 @@ fn model_for(path: &str) -> Installer {
             }
             Some(format::Format::MacPkg) => return Installer::for_mac(path, read_mac(path, MacKind::Pkg)),
             Some(format::Format::MacDmg) => return Installer::for_mac(path, read_mac(path, MacKind::Dmg)),
+            Some(format::Format::Rpm) => return Installer::for_rpm(path, read_rpm(path)),
+            Some(format::Format::Flatpak) => return Installer::for_flatpak(path, read_flatpak(path)),
             None => {
-                if let Some(tail) = read_tail(path, format::TAIL)
-                    && format::detect_with_path(path, &head, Some(&tail)) == Some(format::Format::MacDmg)
-                {
-                    return Installer::for_mac(path, read_mac(path, MacKind::Dmg));
+                let tail = read_tail(path, format::TAIL);
+                match format::detect_with_path(path, &head, tail.as_deref()) {
+                    Some(format::Format::MacDmg) => return Installer::for_mac(path, read_mac(path, MacKind::Dmg)),
+                    Some(format::Format::Flatpak) => return Installer::for_flatpak(path, read_flatpak(path)),
+                    _ => {}
                 }
             }
             _ => {}
@@ -1153,12 +1168,20 @@ pub fn main() -> i32 {
         }
     };
     model.status_fd = host.status_fd();
-    let version = match (&model.package, &model.program, &model.msi, &model.mac) {
-        (Some(p), _, _, _) => p.version.as_str(),
-        (None, Some(w), _, _) => w.version.as_str(),
-        (None, None, Some(m), _) => m.version.as_str(),
-        (None, None, None, Some(mac)) => mac.version.as_str(),
-        _ => "",
+    let version = if let Some(p) = &model.package {
+        p.version.clone()
+    } else if let Some(w) = &model.program {
+        w.version.clone()
+    } else if let Some(m) = &model.msi {
+        m.version.clone()
+    } else if let Some(mac) = &model.mac {
+        mac.version.clone()
+    } else if let Some(r) = &model.rpm {
+        r.full_version()
+    } else if let Some(fp) = &model.flatpak {
+        fp.branch.clone()
+    } else {
+        String::new()
     };
     poly_rt::println!("poly-installer: {path}: {} {version} ({:?})", model.name(), model.phase);
     if let Some(w) = &model.program {
@@ -1169,6 +1192,15 @@ pub fn main() -> i32 {
     }
     if let Some(mac) = &model.mac {
         poly_rt::println!("poly-installer: {path}: {}, {}", mac.kind_label(), mac.bundle_id);
+    }
+    if let Some(r) = &model.rpm {
+        poly_rt::println!("poly-installer: {path}: RPM ({}), {}", r.arch, rpm::FEDORA_BASE_ROOT);
+    }
+    if let Some(fp) = &model.flatpak {
+        poly_rt::println!("poly-installer: {path}: {}, {}", fp.kind_label(), fp.app_id);
+    }
+    if let Some(p) = &model.package {
+        poly_rt::println!("poly-installer: {path}: base {} ({})", p.base().label(), p.routing.reason);
     }
     let mut app = view::InstallerApp::new(model, Box::new(host));
     app.set_icon_files(Box::new(Disk));

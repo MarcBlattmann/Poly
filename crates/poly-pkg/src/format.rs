@@ -97,7 +97,9 @@ pub fn detect_with_tail(head: &[u8], tail: Option<&[u8]>) -> Option<Format> {
 
 /// The format of a file given its path, leading bytes, and optional trailing
 /// bytes. Magic bytes always win; `.pkg` / `.dmg` extensions are additionally
-/// validated against `xar!` / trailing `koly` signatures.
+/// validated against `xar!` / trailing `koly` signatures, and `.flatpak`
+/// bundles are recognised when non-empty and containing Flatpak metadata or
+/// extension match.
 pub fn detect_with_path(path: &str, head: &[u8], tail: Option<&[u8]>) -> Option<Format> {
     if let Some(fmt) = detect_with_tail(head, tail) {
         return Some(fmt);
@@ -107,6 +109,9 @@ pub fn detect_with_path(path: &str, head: &[u8], tail: Option<&[u8]>) -> Option<
     }
     if has_ext_ascii_case(path, ".dmg") && tail.is_some_and(is_dmg_tail) {
         return Some(Format::MacDmg);
+    }
+    if has_ext_ascii_case(path, ".flatpak") && !head.is_empty() {
+        return Some(Format::Flatpak);
     }
     None
 }
@@ -138,12 +143,12 @@ impl Format {
     pub fn not_yet(self) -> Option<&'static str> {
         match self {
             Format::Deb => None,
-            Format::Rpm => Some("Poly cannot install RPM packages yet. Look for a Debian package (.deb) of this app."),
+            // Installed in the Fedora base via `dnf` / `rpm` (`rpm`).
+            Format::Rpm => None,
             // Installed since ADR 0180 (`appimage`).
             Format::AppImage => None,
-            Format::Flatpak => {
-                Some("Poly cannot install Flatpak apps yet. Look for a Debian package (.deb) of this app.")
-            }
+            // Installed via `flatpak` / Flathub (`flatpak`).
+            Format::Flatpak => None,
             // ADR 0132: Snap is not supported; say where to look instead.
             Format::Snap => Some(
                 "Poly does not install Snap packages. Most apps that come as a snap also offer a Debian package (.deb).",
@@ -187,15 +192,20 @@ mod tests {
     #[test]
     fn debian_packages_and_appimages_are_installed_today() {
         assert_eq!(Format::Deb.not_yet(), None);
+        assert_eq!(Format::Rpm.not_yet(), None);
         assert_eq!(Format::AppImage.not_yet(), None);
+        assert_eq!(Format::Flatpak.not_yet(), None);
         assert_eq!(Format::WindowsProgram.not_yet(), None);
         assert_eq!(Format::WindowsInstaller.not_yet(), None);
         assert_eq!(Format::MacPkg.not_yet(), None);
         assert_eq!(Format::MacDmg.not_yet(), None);
-        for f in [Format::Rpm, Format::Flatpak, Format::Snap] {
-            let why = f.not_yet().unwrap();
-            assert!(why.contains(".deb"), "{}", f.name());
-        }
+        let why = Format::Snap.not_yet().unwrap();
+        assert!(why.contains(".deb"), "{}", Format::Snap.name());
+        assert_eq!(
+            detect_with_path("/tmp/app.flatpak", b"[Application]\nname=org.example.App\n", None),
+            Some(Format::Flatpak)
+        );
+        assert_eq!(detect_with_path("/tmp/empty.flatpak", b"", None), None);
     }
 
     #[test]

@@ -281,3 +281,55 @@ fn a_macos_app_is_planned_from_its_receipt() {
     let why = super::plan("poly-macos-com-example-hello.desktop", home, &d).unwrap_err();
     assert!(why.contains("install record is missing"), "{why}");
 }
+
+#[test]
+fn rpm_and_flatpak_apps_are_removable_and_planned() {
+    let mut d = Mem::default();
+    let home = "/home/poly/.local/share";
+    let dir = appimage::applications_dir(home);
+
+    let rpm_id = rpm::desktop_id("neocalc");
+    d.put(
+        &alloc::format!("{dir}/{rpm_id}"),
+        &alloc::format!(
+            "[Desktop Entry]\nType=Application\nName=NeoCalc\nExec=/usr/bin/neocalc\n\
+             {}=neocalc\n{}=1.4.2-1.fc41\n{}={}\n",
+            rpm::PACKAGE_KEY,
+            rpm::VERSION_KEY,
+            rpm::BASE_KEY,
+            rpm::FEDORA_BASE_ROOT
+        ),
+    );
+
+    let fp_id = flatpak::desktop_id("org.example.Editor");
+    d.put(
+        &alloc::format!("{dir}/{fp_id}"),
+        &alloc::format!(
+            "[Desktop Entry]\nType=Application\nName=Example Editor\nExec=/usr/bin/flatpak run org.example.Editor\n\
+             {}=org.example.Editor\n{}=flathub\n{}=stable\n",
+            flatpak::APP_ID_KEY,
+            flatpak::REMOTE_KEY,
+            flatpak::BRANCH_KEY
+        ),
+    );
+
+    let rem = removable(&d, home);
+    assert!(rem.contains(&rpm_id));
+    assert!(rem.contains(&fp_id));
+
+    let rp = plan(&rpm_id, home, &d).unwrap();
+    assert_eq!(
+        rp.removal,
+        Removal::Rpm {
+            name: "neocalc".into(),
+            version: "1.4.2-1.fc41".into(),
+            base_root: rpm::FEDORA_BASE_ROOT.into(),
+        }
+    );
+
+    let fp = plan(&fp_id, home, &d).unwrap();
+    assert_eq!(
+        fp.removal,
+        Removal::Flatpak { app_id: "org.example.Editor".into(), remote: "flathub".into(), branch: "stable".into() }
+    );
+}
