@@ -42,12 +42,7 @@ poly_win32_rt::fail_exports!(
     "shell32",
     value(0),
     [
-        DragAcceptFiles,
-        DragFinish,
-        DragQueryPoint,
         ExtractAssociatedIconW,
-        ExtractIconExW,
-        ExtractIconW,
         SHAddToRecentDocs,
         SHBrowseForFolderA,
         SHBrowseForFolderW,
@@ -58,6 +53,6 @@ poly_win32_rt::fail_exports!(
     ]
 );
 
-poly_win32_rt::fail_exports!("shell32", value(120), [SHCreateDirectoryExW, SHFileOperationW,]);
+poly_win32_rt::fail_exports!("shell32", value(120), [SHCreateDirectoryExW,]);
 
 poly_win32_rt::fail_exports!("shell32", value(31), [FindExecutableW,]);

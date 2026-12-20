@@ -12,7 +12,6 @@ poly_win32_rt::fail_exports!(
         CoGetInterfaceAndReleaseStream,
         CoMarshalInterThreadInterfaceInStream,
         CreateILockBytesOnHGlobal,
-        DoDragDrop,
         GetHGlobalFromILockBytes,
         ReleaseStgMedium,
         RoGetAgileReference,

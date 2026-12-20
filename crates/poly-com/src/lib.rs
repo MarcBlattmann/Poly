@@ -37,6 +37,7 @@ pub mod hresult;
 pub mod hstring;
 pub mod inproc;
 pub mod marshal;
+pub mod memstream;
 pub mod propvariant;
 pub mod security;
 pub mod spy;

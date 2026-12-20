@@ -67,6 +67,7 @@ pub const ALLOWED_DLLS: &[&str] = &[
     "imm32.dll",
     "shcore.dll",
     "dwrite.dll",
+    "d2d1.dll",
     "advapi32.dll",
     "userenv.dll",
     "version.dll",

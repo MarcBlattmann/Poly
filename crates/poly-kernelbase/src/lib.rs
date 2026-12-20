@@ -112,6 +112,7 @@ pub mod safearray;
 pub mod session;
 pub mod shell;
 pub mod shellitem;
+pub mod shellops;
 pub mod shlwapi;
 pub mod shortname;
 pub mod slist;

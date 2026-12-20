@@ -419,6 +419,30 @@ fn execute(info: &ShellExecuteInfo) -> Executed {
     };
     let no_ui = info.mask & SEE_MASK_FLAG_NO_UI != 0;
     let from_pidl = pidl.is_some();
+    // Handle URL schemes (http://, https://, mailto:, file://, etc.) before calling
+    // `GetFullPathNameW`, which would corrupt them into relative paths.
+    if !from_pidl && let Some(scheme) = poly_kernelbase::shellops::url_scheme(file) {
+        if scheme == w("file") {
+            // Best-effort strip of `file:///` prefix if present; otherwise dispatch via association.
+            if let Some(rest) = file.get(8..).filter(|_| file.len() >= 8) {
+                let local: Vec<u16> =
+                    rest.iter().map(|&c| if c == u16::from(b'/') { u16::from(b'\\') } else { c }).collect();
+                if crate::item::exists(&local).is_some() {
+                    return desktop_request(&local, false).map(|()| 0).map_err(|e| (e, SE_ERR_NOASSOC));
+                }
+            }
+        }
+        match association(&scheme, verb) {
+            Association::Command(template) => {
+                let cmd = si::expand_command(&template, file, params);
+                return start(None, &cmd, dir, info.show).map(|pi| keep(info, pi)).map_err(|e| (e, inst_of(e)));
+            }
+            Association::NoVerb => return Err((ERROR_NO_ASSOCIATION, SE_ERR_NOASSOC)),
+            Association::None => {
+                return Err((if no_ui { NO_ASSOCIATION_NO_UI } else { ERROR_NO_ASSOCIATION }, SE_ERR_NOASSOC));
+            }
+        }
+    }
     let path = match pidl {
         Some(p) => p,
         None if file.is_empty() => return Err((ERROR_FILE_NOT_FOUND, SE_ERR_FNF)),

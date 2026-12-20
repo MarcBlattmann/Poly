@@ -83,6 +83,7 @@ pub const OUTPUTS: &[&str] = &[
     "b35test.exe",
     // ADR 0170.
     "dwrite.dll",
+    "d2d1.dll",
     // ADR 0172.
     "shcore.dll",
     "dwmapi.dll",
@@ -332,6 +333,7 @@ fn cache_key(root: &Path) -> Result<u64> {
             "crates/poly-iphlp",
             "crates/poly-netapi",
             "personalities/nt/win32/dwrite",
+            "personalities/nt/win32/d2d1",
             "personalities/nt/win32/shcore",
             "personalities/nt/win32/dwmapi",
             "personalities/nt/win32/imm32",

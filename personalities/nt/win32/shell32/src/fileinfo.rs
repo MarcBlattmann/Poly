@@ -106,7 +106,7 @@ fn wide_z<const N: usize>(name: &str) -> [u16; N] {
 }
 
 /// An icon of `size` x `size` pixels with the picture of `icon`; the caller destroys it.
-fn make_icon(icon: Icon, size: u32) -> usize {
+pub(crate) fn make_icon(icon: Icon, size: u32) -> usize {
     let px = logic::icon_pixels(icon, size);
     // The mask: 1 (screen shows through) where the picture is transparent; rows of whole words.
     let stride = (size as usize).div_ceil(16) * 2;

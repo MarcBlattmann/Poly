@@ -1216,26 +1216,6 @@ pub const SYSTEM_DLLS: &[SystemDll] = &[
         forwards: &[],
     },
     SystemDll {
-        file: "d2d1.dll",
-        exports: &[
-            ("#1", Fail::Hresult),
-            ("#2", Fail::Hresult),
-            ("D2D1ComputeMaximumScaleFactor", Fail::Hresult),
-            ("D2D1ConvertColorSpace", Fail::Hresult),
-            ("D2D1CreateDevice", Fail::Hresult),
-            ("D2D1CreateDeviceContext", Fail::Hresult),
-            ("D2D1CreateFactory", Fail::Hresult),
-            ("D2D1InvertMatrix", Fail::Hresult),
-            ("D2D1IsMatrixInvertible", Fail::Hresult),
-            ("D2D1MakeRotateMatrix", Fail::Hresult),
-            ("D2D1MakeSkewMatrix", Fail::Hresult),
-            ("D2D1SinCos", Fail::Hresult),
-            ("D2D1Tan", Fail::Hresult),
-            ("D2D1Vec3Length", Fail::Hresult),
-        ],
-        forwards: &[],
-    },
-    SystemDll {
         file: "oledlg.dll",
         exports: &[
             ("OleUIAddVerbMenuA", Fail::Value(0)),

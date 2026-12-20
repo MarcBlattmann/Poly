@@ -203,6 +203,9 @@ pub static BCRYPTPRIMITIVES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/b
 /// Our `dwrite.dll` (ADR 0170), installed in `C:\Windows\System32` by
 /// [`layout`]; empty without `xtask`.
 pub static DWRITE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dwrite.dll"));
+/// Our `d2d1.dll`: Direct2D factories, geometries, brushes, bitmaps, and CPU software render targets,
+/// installed in `C:\Windows\System32` by [`layout`]; empty without `xtask`.
+pub static D2D1: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/d2d1.dll"));
 
 /// Our `userenv.dll` (ADR 0171), installed in `C:\Windows\System32` by
 /// [`layout`]; empty without `xtask`.
