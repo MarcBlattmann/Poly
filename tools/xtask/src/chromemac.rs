@@ -615,24 +615,31 @@ pub struct StagedSystem {
 
 /// One real Poly macOS dylib loaded for staging (and optional wrapping).
 struct RealFramework {
-    stem: &'static str,
-    install: &'static str,
-    real_install: &'static str,
+    stem: String,
+    install: String,
+    real_install: String,
     rel: String,
     bytes: Vec<u8>,
     exports: BTreeSet<String>,
 }
 
 fn load_real_framework(
-    stem: &'static str,
-    install: &'static str,
-    real_install: &'static str,
+    stem: &str,
+    install: &str,
+    real_install: &str,
     loaded: (String, Vec<u8>),
 ) -> Result<RealFramework> {
     debug_assert!(real_install.len() <= install.len(), "real_install {real_install:?} longer than install {install:?}");
     let (rel, bytes) = loaded;
     let exports = exported_symbols_of(&bytes)?;
-    Ok(RealFramework { stem, install, real_install, rel, bytes, exports })
+    Ok(RealFramework {
+        stem: stem.to_string(),
+        install: install.to_string(),
+        real_install: real_install.to_string(),
+        rel,
+        bytes,
+        exports,
+    })
 }
 
 /// Stage Poly's real macOS dylibs and generate Mach-O stub dylibs for all
@@ -682,8 +689,8 @@ pub fn stage_system_for(specs: &BTreeMap<String, LibSpec>, work_dir: &Path) -> R
     }
     real_libs += 1;
 
-    // 2. All other real Poly macOS runtime libraries and frameworks (12 total).
-    let real_frameworks = vec![
+    // 2. All other real Poly macOS runtime libraries and frameworks (25 total).
+    let mut real_frameworks = vec![
         load_real_framework(
             "libobjc",
             "/usr/lib/libobjc.A.dylib",
@@ -757,8 +764,20 @@ pub fn stage_system_for(specs: &BTreeMap<String, LibSpec>, work_dir: &Path) -> R
             crate::quartzcore::tree_file()?,
         )?,
     ];
+    for group in [crate::macfw_media::tree_files()?, crate::macfw_net::tree_files()?, crate::macfw_av::tree_files()?] {
+        for (rel, bytes) in group {
+            let install = format!("/{rel}");
+            let stem = short_lib_name(&install);
+            let real_install = match install.rsplit_once('/') {
+                Some((dir, _)) => format!("{dir}/R"),
+                None => install.clone(),
+            };
+            real_frameworks.push(load_real_framework(&stem, &install, &real_install, (rel, bytes))?);
+        }
+    }
     real_libs += real_frameworks.len();
-    let real_by_install: BTreeMap<&str, &RealFramework> = real_frameworks.iter().map(|fw| (fw.install, fw)).collect();
+    let real_by_install: BTreeMap<&str, &RealFramework> =
+        real_frameworks.iter().map(|fw| (fw.install.as_str(), fw)).collect();
 
     let mut add_framework_symlinks = |install_name: &str| {
         if let Some((fw_dir, rest)) = install_name.trim_start_matches('/').split_once(".framework/Versions/")
@@ -799,12 +818,12 @@ pub fn stage_system_for(specs: &BTreeMap<String, LibSpec>, work_dir: &Path) -> R
             let missing: Vec<String> = spec.symbols.iter().filter(|s| !fw.exports.contains(*s)).cloned().collect();
             let provided = spec.symbols.len() - missing.len();
             real_symbols += provided;
-            real_breakdown.push((fw.stem.into(), provided, spec.symbols.len()));
+            real_breakdown.push((fw.stem.clone(), provided, spec.symbols.len()));
             if missing.is_empty() {
                 files.push(StagedLib { path: fw.rel.clone(), bytes: fw.bytes.clone() });
             } else {
                 let mut patched = fw.bytes.clone();
-                patch_install_name(&mut patched, fw.real_install)?;
+                patch_install_name(&mut patched, &fw.real_install)?;
                 let real_rel = fw.real_install.trim_start_matches('/');
                 let real_path = sysroot.join(real_rel);
                 if let Some(p) = real_path.parent() {
@@ -837,7 +856,7 @@ pub fn stage_system_for(specs: &BTreeMap<String, LibSpec>, work_dir: &Path) -> R
 
     // Also include any real framework not present in `specs` (e.g. partial unit test).
     for fw in &real_frameworks {
-        if !specs.contains_key(fw.install) {
+        if !specs.contains_key(&fw.install) {
             files.push(StagedLib { path: fw.rel.clone(), bytes: fw.bytes.clone() });
         }
     }
@@ -1061,7 +1080,7 @@ pub fn parse_run_args(args: &[String]) -> Result<RunArgs> {
 /// Build the kernel command line for booting Chrome for Testing.
 pub fn kernel_cmdline(opts: &RunArgs) -> String {
     let mut append = format!(
-        "poly.mount=virtio0:/mnt/root poly.init=/mnt/root/{INIT_SYMLINK} poly.qemu_exit console=ttyS0 \
+        "poly.mount=virtio0:/ poly.init=/{INIT_SYMLINK} poly.qemu_exit console=ttyS0 \
          poly.terminal=off poly.net=qemu"
     );
     let chrome_args: Vec<&str> = if opts.headless && opts.extra_args.is_empty() {
@@ -1496,7 +1515,7 @@ mod tests {
         assert_eq!(a.extra_args, ["--dump-dom", "https://example.com"]);
         assert_eq!(a.resource_args, ["--memory=2G", "--cpus=2"]);
         let cmdline = kernel_cmdline(&a);
-        assert!(cmdline.contains("poly.init=/mnt/root/bin/chrome-mac"));
+        assert!(cmdline.contains("poly.init=/bin/chrome-mac"));
         assert!(cmdline.contains("poly.init.arg=--headless"));
         assert!(cmdline.contains("poly.init.arg=--dump-dom"));
         assert!(cmdline.contains("poly.init.arg=https://example.com"));
