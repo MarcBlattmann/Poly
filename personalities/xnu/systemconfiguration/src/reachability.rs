@@ -15,6 +15,7 @@ pub struct SCNetworkReachabilityObj {
     target: ReachabilityTarget,
     callback: Option<extern "C" fn(Ref, u32, *mut c_void)>,
     info: *mut c_void,
+    scheduled: bool,
 }
 
 /// Creates an `SCNetworkReachability` target for a BSD `struct sockaddr`.
@@ -37,6 +38,7 @@ pub extern "C" fn SCNetworkReachabilityCreateWithAddress(_allocator: Ref, addres
         target: ReachabilityTarget::Address(addr),
         callback: None,
         info: core::ptr::null_mut(),
+        scheduled: false,
     });
     error::set_last_error(error::kSCStatusOK);
     Box::into_raw(obj) as Ref
@@ -56,6 +58,7 @@ pub extern "C" fn SCNetworkReachabilityCreateWithName(_allocator: Ref, nodename:
         target: ReachabilityTarget::Name(String::from(name.as_str())),
         callback: None,
         info: core::ptr::null_mut(),
+        scheduled: false,
     });
     error::set_last_error(error::kSCStatusOK);
     Box::into_raw(obj) as Ref
@@ -102,7 +105,7 @@ pub extern "C" fn SCNetworkReachabilitySetCallback(
     1
 }
 
-/// Schedules `target` with the given run loop (no-op success in v0).
+/// Schedules `target` with the given run loop.
 #[unsafe(no_mangle)]
 pub extern "C" fn SCNetworkReachabilityScheduleWithRunLoop(
     target: Ref,
@@ -113,11 +116,13 @@ pub extern "C" fn SCNetworkReachabilityScheduleWithRunLoop(
         error::set_last_error(error::kSCStatusInvalidArgument);
         return 0;
     }
+    // SAFETY: `target` is a valid `SCNetworkReachabilityObj`.
+    unsafe { (*(target as *mut SCNetworkReachabilityObj)).scheduled = true };
     error::set_last_error(error::kSCStatusOK);
     1
 }
 
-/// Unschedules `target` from the given run loop (no-op success in v0).
+/// Unschedules `target` from the given run loop.
 #[unsafe(no_mangle)]
 pub extern "C" fn SCNetworkReachabilityUnscheduleFromRunLoop(
     target: Ref,
@@ -128,6 +133,8 @@ pub extern "C" fn SCNetworkReachabilityUnscheduleFromRunLoop(
         error::set_last_error(error::kSCStatusInvalidArgument);
         return 0;
     }
+    // SAFETY: `target` is a valid `SCNetworkReachabilityObj`.
+    unsafe { (*(target as *mut SCNetworkReachabilityObj)).scheduled = false };
     error::set_last_error(error::kSCStatusOK);
     1
 }

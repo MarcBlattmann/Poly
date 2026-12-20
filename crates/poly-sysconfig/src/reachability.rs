@@ -139,4 +139,28 @@ mod tests {
         sin6[23] = 1;
         assert_eq!(parse_bsd_sockaddr(&sin6), Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8080)));
     }
+
+    #[test]
+    fn address_pair_and_sockaddr_edge_cases() {
+        let local_expected = kSCNetworkReachabilityFlagsReachable
+            | kSCNetworkReachabilityFlagsIsLocalAddress
+            | kSCNetworkReachabilityFlagsIsDirect;
+        let lo = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234);
+        let ext = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);
+
+        assert_eq!(evaluate_flags(&ReachabilityTarget::AddressPair { local: ext, remote: lo }), local_expected);
+        assert_eq!(
+            evaluate_flags(&ReachabilityTarget::AddressPair { local: lo, remote: ext }),
+            kSCNetworkReachabilityFlagsReachable
+        );
+        // 0.0.0.0 (general connectivity monitor used by Chrome) reports reachable.
+        let unspec = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        assert_eq!(evaluate_flags(&ReachabilityTarget::Address(unspec)), kSCNetworkReachabilityFlagsReachable);
+
+        // Truncated or unknown family returns None.
+        assert_eq!(parse_bsd_sockaddr(&[]), None);
+        assert_eq!(parse_bsd_sockaddr(&[2, 2]), None);
+        assert_eq!(parse_bsd_sockaddr(&[8, 2, 0, 80, 1, 2, 3, 4]), None);
+        assert_eq!(parse_bsd_sockaddr(&[16, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), None);
+    }
 }

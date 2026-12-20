@@ -1,10 +1,10 @@
 //! Exported C ABI for Poly's `libdispatch.dylib`.
 
 use alloc::boxed::Box;
-use alloc::vec::Vec;
 use core::ffi::{c_char, c_void};
 use core::sync::atomic::AtomicIsize;
 
+use poly_dispatch::data::DispatchData;
 use poly_dispatch::group::{Group, NotifyItem};
 use poly_dispatch::object::ObjectMeta;
 use poly_dispatch::once::run_once;
@@ -313,9 +313,7 @@ pub unsafe extern "C" fn dispatch_set_target_queue(object: *mut c_void, queue: *
         kind::SOURCE => {
             // SAFETY: `obj_kind == SOURCE` guarantees `SourceObj`.
             let sobj = unsafe { &mut *(object as *mut SourceObj) };
-            if let Some(tid) = target_id {
-                sobj.source.target_queue = tid;
-            }
+            sobj.source.target_queue = target_id.unwrap_or(global_queue_id(GlobalQueueKind::Default));
         }
         _ => {}
     }
@@ -429,11 +427,19 @@ pub unsafe extern "C" fn dispatch_queue_get_label(queue: *const c_void) -> *cons
 pub unsafe extern "C" fn dispatch_queue_get_qos_class(queue: *const c_void, relative_priority_ptr: *mut i32) -> u32 {
     // SAFETY: caller guarantees `queue` is null or a valid dispatch queue pointer.
     let Some(qid) = (unsafe { queue_id_of(queue) }) else {
+        if !relative_priority_ptr.is_null() {
+            // SAFETY: caller guarantees non-null `relative_priority_ptr` is writable.
+            unsafe { *relative_priority_ptr = 0 };
+        }
         return 0;
     };
     let mut state = STATE.lock();
     state.ensure_init();
     let Some(q) = state.queue_ref(qid) else {
+        if !relative_priority_ptr.is_null() {
+            // SAFETY: caller guarantees non-null `relative_priority_ptr` is writable.
+            unsafe { *relative_priority_ptr = 0 };
+        }
         return 0;
     };
     if !relative_priority_ptr.is_null() {
@@ -862,9 +868,15 @@ pub unsafe extern "C" fn dispatch_group_notify(group: *mut c_void, queue: *const
         let _state = STATE.lock();
         // SAFETY: caller guarantees `group` is a valid `GroupObj`.
         let Some(hdr) = (unsafe { header_of(group) }) else {
+            drop(_state);
+            // SAFETY: `item.context` was copied via `_Block_copy` and never enqueued.
+            unsafe { sys::block_release(item.context as *const c_void) };
             return;
         };
         if hdr.kind != kind::GROUP {
+            drop(_state);
+            // SAFETY: `item.context` was copied via `_Block_copy` and never enqueued.
+            unsafe { sys::block_release(item.context as *const c_void) };
             return;
         }
         // SAFETY: `hdr.kind == GROUP` guarantees `GroupObj`.
@@ -953,30 +965,21 @@ pub unsafe extern "C" fn dispatch_semaphore_wait(dsema: *mut c_void, timeout: u6
         return 0;
     }
     let addr = dsema as usize;
-    let is_sem = {
-        // SAFETY: caller guarantees `dsema` is a valid dispatch object.
-        unsafe { header_of(dsema) }.is_some_and(|h| h.kind == kind::SEMAPHORE)
-    };
-    if !is_sem {
-        return 0;
-    }
-
     let acquired_fast = {
         let _state = STATE.lock();
+        // SAFETY: caller guarantees `dsema` is a valid dispatch object.
+        if !unsafe { header_of(dsema) }.is_some_and(|h| h.kind == kind::SEMAPHORE) {
+            return 0;
+        }
         // SAFETY: verified `kind == SEMAPHORE`.
         let obj = unsafe { &mut *(addr as *mut SemaphoreObj) };
-        obj.semaphore.try_acquire()
-    };
-    if acquired_fast {
-        return 0;
-    }
-
-    {
-        let _state = STATE.lock();
-        // SAFETY: verified `kind == SEMAPHORE`.
-        let obj = unsafe { &mut *(addr as *mut SemaphoreObj) };
+        if obj.semaphore.try_acquire() {
+            return 0;
+        }
         obj.semaphore.add_waiter();
-    }
+        false
+    };
+    let _ = acquired_fast;
 
     let rc = wait_until(timeout, || {
         let _state = STATE.lock();
@@ -1253,8 +1256,31 @@ pub unsafe extern "C" fn dispatch_source_get_data(source: *const c_void) -> usiz
 }
 
 // ---------------------------------------------------------------------------
-// Data (basic heap buffer object)
+// Data (immutable byte buffer objects)
 // ---------------------------------------------------------------------------
+
+fn alloc_data_obj(data: DispatchData) -> *mut c_void {
+    let mut state = STATE.lock();
+    let id = state.alloc_id();
+    let obj = Box::new(DataObj {
+        header: DispatchHeader { isa: 0, kind: kind::DATA, _pad: 0, id },
+        meta: ObjectMeta::new(),
+        data,
+    });
+    Box::into_raw(obj) as *mut c_void
+}
+
+/// # Safety
+/// `data` must be null or a valid `DataObj` pointer.
+unsafe fn data_ref<'a>(data: *const c_void) -> Option<&'a DispatchData> {
+    // SAFETY: caller guarantees `data` is null or starts with `DispatchHeader`.
+    let hdr = unsafe { header_of(data)? };
+    if hdr.kind != kind::DATA {
+        return None;
+    }
+    // SAFETY: `hdr.kind == DATA` guarantees `data` points to a `DataObj`.
+    Some(unsafe { &(*(data as *const DataObj)).data })
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dispatch_data_create(
@@ -1263,24 +1289,62 @@ pub unsafe extern "C" fn dispatch_data_create(
     _queue: *const c_void,
     _destructor: *const c_void,
 ) -> *mut c_void {
-    let bytes = if buffer.is_null() || size == 0 {
-        Vec::new()
+    let data = if buffer.is_null() || size == 0 {
+        DispatchData::empty()
     } else {
         // SAFETY: caller guarantees `buffer` is valid for reading `size` bytes.
         let slice = unsafe { core::slice::from_raw_parts(buffer as *const u8, size) };
-        let mut v = Vec::with_capacity(size);
-        v.extend_from_slice(slice);
-        v
+        DispatchData::from_bytes(slice)
     };
+    alloc_data_obj(data)
+}
 
-    let mut state = STATE.lock();
-    let id = state.alloc_id();
-    let obj = Box::new(DataObj {
-        header: DispatchHeader { isa: 0, kind: kind::DATA, _pad: 0, id },
-        meta: ObjectMeta::new(),
-        bytes,
-    });
-    Box::into_raw(obj) as *mut c_void
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dispatch_data_get_size(data: *const c_void) -> usize {
+    // SAFETY: caller guarantees `data` is null or a valid `DataObj`.
+    unsafe { data_ref(data) }.map_or(0, DispatchData::size)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dispatch_data_create_map(
+    data: *const c_void,
+    buffer_ptr: *mut *const c_void,
+    size_ptr: *mut usize,
+) -> *mut c_void {
+    // SAFETY: caller guarantees `data` is null or a valid `DataObj`.
+    let mapped = match unsafe { data_ref(data) } {
+        Some(d) => d.map(),
+        None => DispatchData::empty(),
+    };
+    let obj_ptr = alloc_data_obj(mapped);
+    // SAFETY: `obj_ptr` was just allocated as a live `DataObj` with `refcount == 1`.
+    let mapped_ref = unsafe { &(*(obj_ptr as *const DataObj)).data };
+    if !size_ptr.is_null() {
+        // SAFETY: caller guarantees non-null `size_ptr` is writable.
+        unsafe { *size_ptr = mapped_ref.size() };
+    }
+    if !buffer_ptr.is_null() {
+        let ptr =
+            if mapped_ref.is_empty() { core::ptr::null() } else { mapped_ref.as_bytes().as_ptr() as *const c_void };
+        // SAFETY: caller guarantees non-null `buffer_ptr` is writable.
+        unsafe { *buffer_ptr = ptr };
+    }
+    obj_ptr
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dispatch_data_create_concat(data1: *const c_void, data2: *const c_void) -> *mut c_void {
+    // SAFETY: caller guarantees `data1` and `data2` are null or valid `DataObj`s.
+    let d1 = unsafe { data_ref(data1) };
+    // SAFETY: see above.
+    let d2 = unsafe { data_ref(data2) };
+    let combined = match (d1, d2) {
+        (Some(a), Some(b)) => a.concat(b),
+        (Some(a), None) => a.clone(),
+        (None, Some(b)) => b.clone(),
+        (None, None) => DispatchData::empty(),
+    };
+    alloc_data_obj(combined)
 }
 
 // ---------------------------------------------------------------------------

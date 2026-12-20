@@ -160,15 +160,68 @@ pub extern "C" fn SecTrustCreateWithCertificates(certificates: Ref, policies: Re
     ERR_SEC_SUCCESS
 }
 
+unsafe extern "C" {
+    fn time(tloc: *mut i64) -> i64;
+}
+
+fn current_unix_time() -> i64 {
+    // SAFETY: `time(NULL)` is a plain C call with no preconditions.
+    let now = unsafe { time(core::ptr::null_mut()) };
+    if now < 0 { 0 } else { now }
+}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn SecTrustEvaluateWithError(trust_ref: Ref, _error_out: *mut Ref) -> Boolean {
+pub extern "C" fn SecTrustEvaluate(trust_ref: Ref, result_out: *mut u32) -> i32 {
+    if !cf::has_type(trust_ref, id::TRUST) || result_out.is_null() {
+        return ERR_SEC_PARAM;
+    }
+    // SAFETY: Type ID checked to be `TRUST`.
+    let trust = unsafe { &(*(trust_ref as *const TrustObj)).trust };
+    let ev = trust.evaluate(current_unix_time());
+    // SAFETY: Caller passed a valid writable `SecTrustResultType*`.
+    unsafe { *result_out = ev.result as u32 };
+    ERR_SEC_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn SecTrustEvaluateWithError(trust_ref: Ref, error_out: *mut Ref) -> Boolean {
+    if !error_out.is_null() {
+        // SAFETY: Caller passed a valid writable `CFErrorRef*`.
+        unsafe { *error_out = core::ptr::null() };
+    }
     if !cf::has_type(trust_ref, id::TRUST) {
+        if !error_out.is_null() {
+            // SAFETY: `kCFErrorDomainOSStatus` is exported by CoreFoundation.
+            unsafe {
+                *error_out = cf::CFErrorCreate(
+                    core::ptr::null(),
+                    cf::kCFErrorDomainOSStatus,
+                    ERR_SEC_PARAM as CFIndex,
+                    core::ptr::null(),
+                );
+            }
+        }
         return 0;
     }
     // SAFETY: Type ID checked to be `TRUST`.
     let trust = unsafe { &(*(trust_ref as *const TrustObj)).trust };
-    let ev = trust.evaluate(0);
-    u8::from(ev.status == ERR_SEC_SUCCESS)
+    let ev = trust.evaluate(current_unix_time());
+    if ev.status == ERR_SEC_SUCCESS {
+        1
+    } else {
+        if !error_out.is_null() {
+            // SAFETY: `kCFErrorDomainOSStatus` is exported by CoreFoundation.
+            unsafe {
+                *error_out = cf::CFErrorCreate(
+                    core::ptr::null(),
+                    cf::kCFErrorDomainOSStatus,
+                    ev.status as CFIndex,
+                    core::ptr::null(),
+                );
+            }
+        }
+        0
+    }
 }
 
 #[unsafe(no_mangle)]

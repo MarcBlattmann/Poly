@@ -99,6 +99,95 @@ fn wrap_item(item_id: u64) -> Ref {
     cf::box_obj(KeychainItemObj { h: CfObjHeader::new(&KEYCHAIN_ITEM_CLASS, id::KEYCHAIN_ITEM), item_id })
 }
 
+fn class_const_ref(class: ItemClass) -> Ref {
+    match class {
+        ItemClass::GenericPassword => read_const_ref(&raw const consts::kSecClassGenericPassword),
+        ItemClass::Certificate => read_const_ref(&raw const consts::kSecClassCertificate),
+        ItemClass::Identity => read_const_ref(&raw const consts::kSecClassIdentity),
+        ItemClass::Key => read_const_ref(&raw const consts::kSecClassKey),
+    }
+}
+
+fn set_dict_str(dict: Ref, key_sym: *const cf::Shared<cf::ConstStr>, val: Option<&str>) {
+    if let Some(s) = val {
+        let cf_val = cf::cfstring(s);
+        // SAFETY: Valid mutable dictionary, constant key, and newly allocated CFString.
+        unsafe {
+            cf::CFDictionarySetValue(dict, read_const_ref(key_sym), cf_val);
+            cf::CFRelease(cf_val);
+        }
+    }
+}
+
+fn set_dict_data(dict: Ref, key_sym: *const cf::Shared<cf::ConstStr>, val: Option<&[u8]>) {
+    if let Some(bytes) = val {
+        let cf_val = cf::cfdata(bytes);
+        // SAFETY: Valid mutable dictionary, constant key, and newly allocated CFData.
+        unsafe {
+            cf::CFDictionarySetValue(dict, read_const_ref(key_sym), cf_val);
+            cf::CFRelease(cf_val);
+        }
+    }
+}
+
+fn item_to_attrs_dict(item: &poly_mac_security::keychain::KeychainItem, include_data: bool, include_ref: bool) -> Ref {
+    let dict = cf::cfdict_mutable();
+    // SAFETY: Valid mutable dictionary and immortal class constant.
+    unsafe {
+        cf::CFDictionarySetValue(dict, read_const_ref(&raw const consts::kSecClass), class_const_ref(item.class));
+    }
+    set_dict_str(dict, &raw const consts::kSecAttrAccount, item.attrs.account.as_deref());
+    set_dict_str(dict, &raw const consts::kSecAttrService, item.attrs.service.as_deref());
+    set_dict_str(dict, &raw const consts::kSecAttrLabel, item.attrs.label.as_deref());
+    set_dict_data(dict, &raw const consts::kSecAttrApplicationLabel, item.attrs.application_label.as_deref());
+    set_dict_data(dict, &raw const consts::kSecAttrApplicationTag, item.attrs.application_tag.as_deref());
+    set_dict_str(dict, &raw const consts::kSecAttrAccessGroup, item.attrs.access_group.as_deref());
+    set_dict_str(dict, &raw const consts::kSecAttrAccessible, item.attrs.accessible.as_deref());
+    set_dict_str(dict, &raw const consts::kSecAttrKeyType, item.attrs.key_type.as_deref());
+    set_dict_str(dict, &raw const consts::kSecAttrTokenID, item.attrs.token_id.as_deref());
+    if let Some(sync) = item.attrs.synchronizable {
+        // SAFETY: Valid mutable dictionary, constant key, and immortal CFBoolean.
+        unsafe {
+            cf::CFDictionarySetValue(dict, read_const_ref(&raw const consts::kSecAttrSynchronizable), cf::cfbool(sync));
+        }
+    }
+    if let Some(bits) = item.attrs.key_size_in_bits {
+        let num = cf::cfnumber_i64(i64::from(bits));
+        // SAFETY: Valid mutable dictionary, constant key, and newly allocated CFNumber.
+        unsafe {
+            cf::CFDictionarySetValue(dict, read_const_ref(&raw const consts::kSecAttrKeySizeInBits), num);
+            cf::CFRelease(num);
+        }
+    }
+    if include_data {
+        set_dict_data(dict, &raw const consts::kSecValueData, item.attrs.value_data.as_deref());
+    }
+    if include_ref {
+        let item_ref = wrap_item(item.id);
+        // SAFETY: Valid mutable dictionary, constant key, and newly allocated KeychainItemObj.
+        unsafe {
+            cf::CFDictionarySetValue(dict, read_const_ref(&raw const consts::kSecValueRef), item_ref);
+            cf::CFRelease(item_ref);
+        }
+    }
+    dict
+}
+
+fn format_item_result(
+    item: &poly_mac_security::keychain::KeychainItem,
+    want_data: bool,
+    want_attrs: bool,
+    want_ref: bool,
+) -> Ref {
+    if want_attrs {
+        item_to_attrs_dict(item, want_data, want_ref)
+    } else if want_data {
+        item.attrs.value_data.as_deref().map(cf::cfdata).unwrap_or(core::ptr::null())
+    } else {
+        wrap_item(item.id)
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn SecItemAdd(attributes: Ref, result_out: *mut Ref) -> i32 {
     if attributes.is_null() {
@@ -112,11 +201,14 @@ pub extern "C" fn SecItemAdd(attributes: Ref, result_out: *mut Ref) -> i32 {
                 let want_data =
                     cf::read_cfbool(cf::dict_get(attributes, read_const_ref(&raw const consts::kSecReturnData)))
                         .unwrap_or(false);
-                let out = if want_data {
-                    attrs.value_data.as_deref().map(cf::cfdata).unwrap_or_default()
-                } else {
-                    wrap_item(item_id)
-                };
+                let want_attrs =
+                    cf::read_cfbool(cf::dict_get(attributes, read_const_ref(&raw const consts::kSecReturnAttributes)))
+                        .unwrap_or(false);
+                let want_ref =
+                    cf::read_cfbool(cf::dict_get(attributes, read_const_ref(&raw const consts::kSecReturnRef)))
+                        .unwrap_or(false);
+                let item = poly_mac_security::keychain::KeychainItem { id: item_id, class, attrs };
+                let out = format_item_result(&item, want_data, want_attrs, want_ref);
                 // SAFETY: Caller passed a valid out pointer.
                 unsafe { *result_out = out };
             }
@@ -139,11 +231,26 @@ pub extern "C" fn SecItemCopyMatching(query_dict: Ref, result_out: *mut Ref) -> 
     if !result_out.is_null() {
         let want_data = cf::read_cfbool(cf::dict_get(query_dict, read_const_ref(&raw const consts::kSecReturnData)))
             .unwrap_or(false);
-        let first = &items[0];
-        let out = if want_data {
-            first.attrs.value_data.as_deref().map(cf::cfdata).unwrap_or(core::ptr::null())
+        let want_attrs =
+            cf::read_cfbool(cf::dict_get(query_dict, read_const_ref(&raw const consts::kSecReturnAttributes)))
+                .unwrap_or(false);
+        let want_ref = cf::read_cfbool(cf::dict_get(query_dict, read_const_ref(&raw const consts::kSecReturnRef)))
+            .unwrap_or(false);
+        let out = if query.limit == Some(MatchLimit::All) {
+            let arr = cf::cfarray_mutable();
+            for item in &items {
+                let elem = format_item_result(item, want_data, want_attrs, want_ref);
+                if !elem.is_null() {
+                    // SAFETY: Valid mutable CFArray and retained element.
+                    unsafe {
+                        cf::CFArrayAppendValue(arr, elem);
+                        cf::CFRelease(elem);
+                    }
+                }
+            }
+            arr
         } else {
-            wrap_item(first.id)
+            format_item_result(&items[0], want_data, want_attrs, want_ref)
         };
         // SAFETY: Caller passed a valid out pointer.
         unsafe { *result_out = out };
@@ -229,6 +336,42 @@ unsafe fn bytes_from_raw(ptr: *const c_char, len: u32) -> Option<alloc::string::
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn SecKeychainAddGenericPassword(
+    _keychain: Ref,
+    service_len: u32,
+    service_name: *const c_char,
+    account_len: u32,
+    account_name: *const c_char,
+    password_len: u32,
+    password_data: *const c_void,
+    item_ref_out: *mut Ref,
+) -> i32 {
+    // SAFETY: Caller supplies valid pointer + length pairs.
+    let (service, account) = unsafe {
+        (
+            bytes_from_raw(service_name, service_len).unwrap_or_default(),
+            bytes_from_raw(account_name, account_len).unwrap_or_default(),
+        )
+    };
+    let bytes = if password_data.is_null() || password_len == 0 {
+        &[][..]
+    } else {
+        // SAFETY: Caller supplies valid password buffer pointer and byte length.
+        unsafe { core::slice::from_raw_parts(password_data.cast::<u8>(), password_len as usize) }
+    };
+    match keychain().add_generic_password(&service, &account, bytes) {
+        Ok(id) => {
+            if !item_ref_out.is_null() {
+                // SAFETY: Valid caller out pointer.
+                unsafe { *item_ref_out = wrap_item(id) };
+            }
+            ERR_SEC_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn SecKeychainFindGenericPassword(
     _keychain_or_array: Ref,
     service_len: u32,
@@ -253,7 +396,15 @@ pub extern "C" fn SecKeychainFindGenericPassword(
     if !password_data_out.is_null() && !password_len_out.is_null() {
         let data = item.attrs.value_data.unwrap_or_default();
         let len = data.len();
-        let ptr = alloc::boxed::Box::into_raw(data.into_boxed_slice()).cast::<c_void>();
+        // SAFETY: Allocate via libSystem `malloc` so `SecKeychainItemFreeContent` can free with `free`.
+        let ptr = unsafe { crate::malloc(len.max(1)) };
+        if ptr.is_null() {
+            return poly_mac_security::error::ERR_SEC_ALLOCATE;
+        }
+        if len > 0 {
+            // SAFETY: `ptr` has capacity >= `len` and does not overlap `data`.
+            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), len) };
+        }
         // SAFETY: Valid caller out pointers.
         unsafe {
             *password_len_out = len as u32;
@@ -314,6 +465,10 @@ pub extern "C" fn SecKeychainItemDelete(item_ref: Ref) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn SecKeychainItemFreeContent(_attr_list: *mut c_void, _data: *mut c_void) -> i32 {
+pub extern "C" fn SecKeychainItemFreeContent(_attr_list: *mut c_void, data: *mut c_void) -> i32 {
+    if !data.is_null() {
+        // SAFETY: `data` was allocated by `crate::malloc` in `SecKeychainFindGenericPassword`.
+        unsafe { crate::free(data) };
+    }
     ERR_SEC_SUCCESS
 }

@@ -31,6 +31,18 @@ pub extern "C" fn LSRegisterURL(in_url: Ref, _in_update: u8) -> i32 {
     }
 }
 
+/// Returns the bundle identifier of the default handler for a URL scheme.
+#[unsafe(no_mangle)]
+pub extern "C" fn LSCopyDefaultHandlerForURLScheme(in_url_scheme: Ref) -> Ref {
+    let Some(scheme) = cf::read_string(in_url_scheme) else {
+        return core::ptr::null();
+    };
+    match launch::default_handler_for_url_scheme(&scheme) {
+        Some(bundle_id) => cf::make_string(bundle_id),
+        None => core::ptr::null(),
+    }
+}
+
 /// Opens a URL via LaunchServices.
 #[unsafe(no_mangle)]
 pub extern "C" fn LSOpenCFURLRef(in_url: Ref, out_launched_url: *mut Ref) -> i32 {

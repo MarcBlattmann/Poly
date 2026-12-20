@@ -65,14 +65,34 @@ pub fn finish(pred: &AtomicIsize) {
     pred.store(OnceState::DONE, Ordering::Release);
 }
 
+/// Drop guard that resets `pred` back to [`OnceState::NOT_STARTED`] if the
+/// initializer unwinds before [`finish`] is called.
+struct OnceResetGuard<'a> {
+    pred: &'a AtomicIsize,
+    finished: bool,
+}
+
+impl Drop for OnceResetGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.pred.store(OnceState::NOT_STARTED, Ordering::Release);
+        }
+    }
+}
+
 /// Executes `f` at most once for the given predicate `pred`, spinning with
 /// [`core::hint::spin_loop`] while another caller holds [`OnceState::RUNNING`].
+///
+/// If `f` unwinds before returning, the predicate is reset to
+/// [`OnceState::NOT_STARTED`] so subsequent callers do not deadlock.
 pub fn run_once(pred: &AtomicIsize, f: impl FnOnce()) {
     loop {
         match begin(pred) {
             OnceAction::Done => return,
             OnceAction::Run => {
+                let mut guard = OnceResetGuard { pred, finished: false };
                 f();
+                guard.finished = true;
                 finish(pred);
                 return;
             }
@@ -83,8 +103,12 @@ pub fn run_once(pred: &AtomicIsize, f: impl FnOnce()) {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
     use core::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use std::vec::Vec;
 
     #[test]
     fn state_constants() {
@@ -137,5 +161,68 @@ mod tests {
         assert_eq!(begin(&pred), OnceAction::Wait);
         finish(&pred);
         assert_eq!(begin(&pred), OnceAction::Done);
+    }
+
+    #[test]
+    fn run_once_nested_different_predicates_no_deadlock() {
+        let outer = AtomicIsize::new(OnceState::NOT_STARTED);
+        let inner = AtomicIsize::new(OnceState::NOT_STARTED);
+        let log = AtomicUsize::new(0);
+
+        run_once(&outer, || {
+            run_once(&inner, || {
+                log.fetch_add(1, Ordering::SeqCst);
+            });
+            log.fetch_add(10, Ordering::SeqCst);
+        });
+        assert_eq!(log.load(Ordering::SeqCst), 11);
+        assert_eq!(outer.load(Ordering::Acquire), OnceState::DONE);
+        assert_eq!(inner.load(Ordering::Acquire), OnceState::DONE);
+    }
+
+    #[test]
+    fn run_once_resets_on_panic_and_retries() {
+        let pred = AtomicIsize::new(OnceState::NOT_STARTED);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_once(&pred, || panic!("transient failure"));
+        }));
+        assert!(res.is_err());
+        assert_eq!(pred.load(Ordering::Acquire), OnceState::NOT_STARTED);
+
+        let value = AtomicUsize::new(0);
+        run_once(&pred, || {
+            value.store(42, Ordering::Release);
+        });
+        assert_eq!(value.load(Ordering::Acquire), 42);
+        assert_eq!(pred.load(Ordering::Acquire), OnceState::DONE);
+    }
+
+    #[test]
+    fn run_once_multithreaded_executes_once_and_publishes_writes() {
+        let pred = Arc::new(AtomicIsize::new(OnceState::NOT_STARTED));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let value = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let p = Arc::clone(&pred);
+            let c = Arc::clone(&calls);
+            let v = Arc::clone(&value);
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                run_once(&p, || {
+                    c.fetch_add(1, Ordering::Relaxed);
+                    v.store(1234, Ordering::Relaxed);
+                });
+                // Acquire ordering in `run_once` guarantees the write is visible.
+                assert_eq!(v.load(Ordering::Relaxed), 1234);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 }

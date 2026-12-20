@@ -139,11 +139,13 @@ unsafe extern "C" {
     pub static kCFTypeArrayCallBacks: c_void;
     pub static kCFTypeDictionaryKeyCallBacks: c_void;
     pub static kCFTypeDictionaryValueCallBacks: c_void;
+    pub static kCFErrorDomainOSStatus: Ref;
 
     pub fn CFRelease(cf: Ref);
     pub fn CFGetTypeID(cf: Ref) -> CFTypeID;
     pub fn CFBooleanGetValue(boolean: Ref) -> Boolean;
     pub fn CFBooleanGetTypeID() -> CFTypeID;
+    pub fn CFErrorCreate(allocator: Ref, domain: Ref, code: CFIndex, user_info: Ref) -> Ref;
 
     pub fn CFDataCreate(allocator: Ref, bytes: *const u8, length: CFIndex) -> Ref;
     pub fn CFDataGetBytePtr(data: Ref) -> *const u8;

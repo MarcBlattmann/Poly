@@ -31,6 +31,11 @@ impl PowerState {
         if self.assertions.remove(&id).is_some() { kIOReturnSuccess } else { kIOReturnNotFound }
     }
 
+    /// Returns `(assertion_type, name)` for an active assertion, if present.
+    pub fn assertion_info(&self, id: u32) -> Option<(&str, &str)> {
+        self.assertions.get(&id).map(|(ty, name)| (ty.as_str(), name.as_str()))
+    }
+
     /// Number of active assertions.
     pub fn active_count(&self) -> usize {
         self.assertions.len()

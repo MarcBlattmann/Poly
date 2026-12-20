@@ -187,13 +187,40 @@ pub extern "C" fn SecTaskCreateFromSelf(_allocator: Ref) -> Ref {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn SecTaskCopySigningIdentifier(_task: Ref, _error_out: *mut Ref) -> Ref {
-    core::ptr::null()
+pub extern "C" fn SecTaskCopySigningIdentifier(task_ref: Ref, error_out: *mut Ref) -> Ref {
+    if !error_out.is_null() {
+        // SAFETY: Caller passed a valid writable `CFErrorRef*`.
+        unsafe { *error_out = core::ptr::null() };
+    }
+    if !cf::has_type(task_ref, id::TASK) {
+        return core::ptr::null();
+    }
+    // SAFETY: Type ID checked to be `TASK`.
+    let task = unsafe { &(*(task_ref as *const TaskObj)).task };
+    match task.signing_identifier.as_deref() {
+        Some(id) => cf::cfstring(id),
+        None => core::ptr::null(),
+    }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn SecTaskCopyValueForEntitlement(_task: Ref, _entitlement: Ref, _error_out: *mut Ref) -> Ref {
-    core::ptr::null()
+pub extern "C" fn SecTaskCopyValueForEntitlement(task_ref: Ref, entitlement: Ref, error_out: *mut Ref) -> Ref {
+    if !error_out.is_null() {
+        // SAFETY: Caller passed a valid writable `CFErrorRef*`.
+        unsafe { *error_out = core::ptr::null() };
+    }
+    if !cf::has_type(task_ref, id::TASK) {
+        return core::ptr::null();
+    }
+    let Some(key) = cf::read_cfstring(entitlement) else {
+        return core::ptr::null();
+    };
+    // SAFETY: Type ID checked to be `TASK`.
+    let task = unsafe { &(*(task_ref as *const TaskObj)).task };
+    match task.entitlement(&key) {
+        Some(val) => cf::cfstring(val),
+        None => core::ptr::null(),
+    }
 }
 
 #[unsafe(no_mangle)]

@@ -51,12 +51,20 @@ pub extern "C" fn AuthorizationRightGet(_right_name: *const c_char, right_def_ou
 
 #[unsafe(no_mangle)]
 pub extern "C" fn AuthorizationRightSet(
-    _auth: *mut c_void,
-    _right_name: *const c_char,
+    auth: *mut c_void,
+    right_name: *const c_char,
     _right_def: *const c_void,
     _description_key: *const c_void,
     _bundle: *const c_void,
     _locale_table_name: *const c_void,
 ) -> i32 {
+    if !auth.is_null() && !right_name.is_null() {
+        // SAFETY: `right_name` is a NUL-terminated C string per the API contract.
+        if let Ok(name) = unsafe { core::ffi::CStr::from_ptr(right_name) }.to_str() {
+            // SAFETY: `auth` came from `AuthorizationCreate`.
+            let ctx = unsafe { &mut *auth.cast::<Authorization>() };
+            return ctx.set_right(name, alloc::vec::Vec::new());
+        }
+    }
     ERR_AUTHORIZATION_SUCCESS
 }
