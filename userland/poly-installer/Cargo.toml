@@ -1,0 +1,20 @@
+[package]
+name = "poly-os-installer"
+description = "Native 6-step Poly OS Installer wizard UI in the Alpine Shell look (Phase 12), built on poly-app and poly-installer."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+poly-app.workspace = true
+poly-input.workspace = true
+poly-installer.workspace = true
+poly-rt.workspace = true
+poly-shell.workspace = true
+poly-wayland.workspace = true
+
+[lints]
+workspace = true

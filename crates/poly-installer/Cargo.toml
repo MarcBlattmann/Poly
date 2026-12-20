@@ -1,0 +1,15 @@
+[package]
+name = "poly-installer"
+description = "Phase 12 lean 6-step OS installer core: wizard state machine, pure-Rust GPT partition table writer/validator, SHA-512 crypt, installed system config generator, and deterministic installation engine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+poly-crypto.workspace = true
+
+[lints]
+workspace = true
