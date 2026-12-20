@@ -25,6 +25,7 @@ pub mod quartzcore;
 pub mod screen;
 pub mod view;
 pub mod window;
+pub mod window_server;
 
 /// Small `no_std` floating-point helpers (avoids pulling in `std` or `libm`).
 pub(crate) mod math {
