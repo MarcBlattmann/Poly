@@ -1,0 +1,11 @@
+_OBJC_CLASS_$_UTType
+_UTTagClassFilenameExtension
+_UTTagClassMIMEType
+_UTTypeContent
+_UTTypeHTML
+_UTTypeImage
+_UTTypeInternetLocation
+_UTTypeInternetShortcut
+_UTTypePNG
+_UTTypeSVG
+_UTTypeUTF8PlainText

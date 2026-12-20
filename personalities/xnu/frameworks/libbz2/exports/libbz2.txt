@@ -1,0 +1,3 @@
+_BZ2_bzDecompress
+_BZ2_bzDecompressEnd
+_BZ2_bzDecompressInit
