@@ -1,0 +1,11 @@
+[package]
+name = "poly-iosurface"
+description = "The logic of Poly's IOSurface.framework: property alignment, layout and plane validation, lock/seed/use-count state, and ID registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
