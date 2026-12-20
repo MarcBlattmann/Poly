@@ -491,7 +491,8 @@ mod tests {
         }
 
         // WideCharToMultiByte into variants (UTF-8, 1252, 437, 936)
-        let w_samples: &[(u32, u32, &[u16], Option<u8>, bool)] = &[
+        type WideSample<'a> = (u32, u32, &'a [u16], Option<u8>, bool);
+        let w_samples: &[WideSample<'_>] = &[
             (CP_UTF8, 0, &[0x41, 0xE9, 0x20AC, 0xD83D, 0xDE00], None, false),
             (CP_UTF8, 0, &[0x41, 0xD800, 0x42], None, false),
             (CP_UTF8, WC_ERR_INVALID_CHARS, &[0x41, 0xD800, 0x42], None, false),

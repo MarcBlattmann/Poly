@@ -61,13 +61,12 @@ pub fn find_child(vr: &VfsRoot, dir: &NodeRef, component: &[u16]) -> Result<Opti
     Ok(find_child_node(vr, dir, component)?.map(|(name, _)| name))
 }
 
+/// A matched directory entry name and, when resolved by exact lookup, its already-opened node.
+type FoundEntry = (Vec<u8>, Option<NodeRef>);
+
 /// Like [`find_child`], also returning the `NodeRef` if an exact lookup already
 /// resolved it so [`resolve`] avoids a redundant second `vfs.lookup`.
-fn find_child_node(
-    vr: &VfsRoot,
-    dir: &NodeRef,
-    component: &[u16],
-) -> Result<Option<(Vec<u8>, Option<NodeRef>)>, NtStatus> {
+fn find_child_node(vr: &VfsRoot, dir: &NodeRef, component: &[u16]) -> Result<Option<FoundEntry>, NtStatus> {
     let found = find_named(vr, dir, component)?;
     if found.is_none() && component.contains(&u16::from(b'~')) {
         return Ok(find_alias(vr, dir, component)?.map(|n| (n, None)));
@@ -95,7 +94,7 @@ fn find_alias(vr: &VfsRoot, dir: &NodeRef, component: &[u16]) -> Result<Option<V
 }
 
 /// [`find_child_node`] without the short names.
-fn find_named(vr: &VfsRoot, dir: &NodeRef, component: &[u16]) -> Result<Option<(Vec<u8>, Option<NodeRef>)>, NtStatus> {
+fn find_named(vr: &VfsRoot, dir: &NodeRef, component: &[u16]) -> Result<Option<FoundEntry>, NtStatus> {
     let exact = component_to_vfs(component)?;
     if !FoldCache::may_index(dir) {
         if let Some(node) = lookup_exact(vr, dir, &exact)? {
