@@ -1,0 +1,31 @@
+# Poly's own CoreVideo.framework: a real Mach-O dylib with Apple's install
+# name, built from Rust for x86_64-apple-darwin with -Zbuild-std and linked
+# by rust-lld's Mach-O flavour against Poly's libSystem, CoreFoundation, and
+# IOSurface (`cargo xtask macfw-media`). The logic lives in crates/poly-corevideo.
+[workspace]
+
+[package]
+name = "corevideo"
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "corevideo"
+crate-type = ["staticlib"]
+
+[dependencies]
+poly-corevideo = { path = "../../../crates/poly-corevideo" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+codegen-units = 1
+debug = false
+
+[profile.dev]
+panic = "abort"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

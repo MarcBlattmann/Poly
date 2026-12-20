@@ -64,6 +64,9 @@ members = [
     "crates/poly-cf",
     "crates/poly-cg",
     "crates/poly-ct",
+    "crates/poly-corevideo",
+    "crates/poly-appservices",
+    "crates/poly-carbon",
     "crates/poly-iosurface",
     "crates/poly-foundation",
     "crates/poly-coreservices",
@@ -135,7 +138,7 @@ members = [
     "userland/poly-terminal",
     "userland/poly-wl-demo",
 ]
-exclude = ["kernel", "userland/native", "personalities/nt/ntdll", "personalities/xnu/libsystem", "personalities/xnu/libdispatch", "personalities/xnu/corefoundation", "personalities/xnu/foundation", "personalities/xnu/iosurface", "personalities/xnu/coregraphics", "personalities/xnu/coretext", "personalities/xnu/iokit", "personalities/xnu/security", "personalities/xnu/systemconfiguration", "personalities/xnu/coreservices", "personalities/xnu/appkit", "personalities/xnu/quartzcore", "personalities/nt/msvc32", "personalities/nt/win32", "tests/windows/support", "tests/macos/libdispatch", "tests/macos/foundation", "tools/wintrace"]
+exclude = ["kernel", "userland/native", "personalities/nt/ntdll", "personalities/xnu/libsystem", "personalities/xnu/libdispatch", "personalities/xnu/corefoundation", "personalities/xnu/foundation", "personalities/xnu/iosurface", "personalities/xnu/coregraphics", "personalities/xnu/coretext", "personalities/xnu/corevideo", "personalities/xnu/appservices", "personalities/xnu/carbon", "personalities/xnu/iokit", "personalities/xnu/security", "personalities/xnu/systemconfiguration", "personalities/xnu/coreservices", "personalities/xnu/appkit", "personalities/xnu/quartzcore", "personalities/nt/msvc32", "personalities/nt/win32", "tests/windows/support", "tests/macos/libdispatch", "tests/macos/foundation", "tools/wintrace"]
 
 [workspace.package]
 version = "0.0.1"
@@ -201,6 +204,9 @@ poly-dispatch = { path = "crates/poly-dispatch" }
 poly-cf = { path = "crates/poly-cf" }
 poly-cg = { path = "crates/poly-cg" }
 poly-ct = { path = "crates/poly-ct" }
+poly-corevideo = { path = "crates/poly-corevideo" }
+poly-appservices = { path = "crates/poly-appservices" }
+poly-carbon = { path = "crates/poly-carbon" }
 poly-iosurface = { path = "crates/poly-iosurface" }
 poly-foundation = { path = "crates/poly-foundation" }
 poly-coreservices = { path = "crates/poly-coreservices" }
