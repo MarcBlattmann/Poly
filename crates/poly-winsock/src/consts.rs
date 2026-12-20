@@ -95,6 +95,82 @@ pub const SIOCATMARK: u32 = 0x4004_7307;
 /// `SIO_GET_EXTENSION_FUNCTION_POINTER` (`ws2def.h`:
 /// `_WSAIORW(IOC_WS2, 6)`).
 pub const SIO_GET_EXTENSION_FUNCTION_POINTER: u32 = 0xC800_0006;
+/// `SIO_KEEPALIVE_VALS` (`mstcpip.h`: `_WSAIOW(IOC_VENDOR, 4)`).
+pub const SIO_KEEPALIVE_VALS: u32 = 0x9800_0004;
+/// `SIO_UDP_CONNRESET` (`mswsock.h`: `_WSAIOW(IOC_VENDOR, 12)`).
+pub const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+/// `SIO_UDP_NETRESET` (`mswsock.h`: `_WSAIOW(IOC_VENDOR, 15)`).
+pub const SIO_UDP_NETRESET: u32 = 0x9800_000F;
+/// `SIO_GET_INTERFACE_LIST` (`ws2ipdef.h`: `_IOR('t', 127, u_long)`).
+pub const SIO_GET_INTERFACE_LIST: u32 = 0x4004_747F;
+/// `SIO_BASE_HANDLE` (`ws2def.h`: `_WSAIOR(IOC_WS2, 34)`).
+pub const SIO_BASE_HANDLE: u32 = 0x4800_0022;
+
+// ----- INTERFACE_INFO flags (ws2ipdef.h)
+
+pub const IFF_UP: u32 = 0x0000_0001;
+pub const IFF_BROADCAST: u32 = 0x0000_0002;
+pub const IFF_LOOPBACK: u32 = 0x0000_0004;
+pub const IFF_POINTTOPOINT: u32 = 0x0000_0008;
+pub const IFF_MULTICAST: u32 = 0x0000_0010;
+
+// ----- Winsock extension function GUIDs (mswsock.h, ws2def.h)
+
+const fn make_guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
+    let a = d1.to_le_bytes();
+    let b = d2.to_le_bytes();
+    let c = d3.to_le_bytes();
+    [a[0], a[1], a[2], a[3], b[0], b[1], c[0], c[1], d4[0], d4[1], d4[2], d4[3], d4[4], d4[5], d4[6], d4[7]]
+}
+
+pub const WSAID_TRANSMITFILE: [u8; 16] =
+    make_guid(0xB536_7DF0, 0xCBAC, 0x11CF, [0x95, 0xCA, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92]);
+pub const WSAID_ACCEPTEX: [u8; 16] =
+    make_guid(0xB536_7DF1, 0xCBAC, 0x11CF, [0x95, 0xCA, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92]);
+pub const WSAID_GETACCEPTEXSOCKADDRS: [u8; 16] =
+    make_guid(0xB536_7DF2, 0xCBAC, 0x11CF, [0x95, 0xCA, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92]);
+pub const WSAID_CONNECTEX: [u8; 16] =
+    make_guid(0x25A2_07B9, 0xDDF3, 0x4660, [0x8E, 0xE9, 0x76, 0xE5, 0x8C, 0x74, 0x06, 0x3E]);
+pub const WSAID_DISCONNECTEX: [u8; 16] =
+    make_guid(0x7FDA_2E11, 0x8630, 0x436F, [0xA0, 0x31, 0xF5, 0x36, 0xA6, 0xEE, 0xC1, 0x57]);
+pub const WSAID_WSARECVMSG: [u8; 16] =
+    make_guid(0xF689_D7C8, 0x6F1F, 0x436B, [0x8A, 0x53, 0xE5, 0x4F, 0xE3, 0x51, 0xC3, 0x22]);
+pub const WSAID_WSASENDMSG: [u8; 16] =
+    make_guid(0xA441_E712, 0x754F, 0x43CA, [0x84, 0xA7, 0x0D, 0xEE, 0x44, 0xCF, 0x60, 0x6D]);
+
+/// Which extension function `WSAIoctl(SIO_GET_EXTENSION_FUNCTION_POINTER)` was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Extension {
+    AcceptEx,
+    GetAcceptExSockaddrs,
+    TransmitFile,
+    ConnectEx,
+    DisconnectEx,
+    WsaRecvMsg,
+    WsaSendMsg,
+}
+
+/// Match a 16-byte GUID buffer against the known `WSAID_*` extension GUIDs.
+pub fn extension_by_guid(guid: &[u8]) -> Option<Extension> {
+    let g: &[u8; 16] = guid.get(..16)?.try_into().ok()?;
+    if *g == WSAID_ACCEPTEX {
+        Some(Extension::AcceptEx)
+    } else if *g == WSAID_GETACCEPTEXSOCKADDRS {
+        Some(Extension::GetAcceptExSockaddrs)
+    } else if *g == WSAID_TRANSMITFILE {
+        Some(Extension::TransmitFile)
+    } else if *g == WSAID_CONNECTEX {
+        Some(Extension::ConnectEx)
+    } else if *g == WSAID_DISCONNECTEX {
+        Some(Extension::DisconnectEx)
+    } else if *g == WSAID_WSARECVMSG {
+        Some(Extension::WsaRecvMsg)
+    } else if *g == WSAID_WSASENDMSG {
+        Some(Extension::WsaSendMsg)
+    } else {
+        None
+    }
+}
 
 // ----- WSAPoll (winsock2.h)
 
@@ -143,6 +219,21 @@ pub const ADDRINFO_CANONNAME: usize = 16 + PTR_SIZE;
 pub const ADDRINFO_ADDR: usize = 16 + 2 * PTR_SIZE;
 pub const ADDRINFO_NEXT: usize = 16 + 3 * PTR_SIZE;
 pub const ADDRINFO_SIZE: usize = 16 + 4 * PTR_SIZE;
+
+/// `ADDRINFOEXW` / `ADDRINFOEXA` (`ws2def.h`): four `int`s, `size_t ai_addrlen`,
+/// `canonname`, `addr`, `blob`, `size_t bloblen`, `provider`, `next` (72 bytes on x64, 44 on x86).
+pub const ADDRINFOEX_FLAGS: usize = 0;
+pub const ADDRINFOEX_FAMILY: usize = 4;
+pub const ADDRINFOEX_SOCKTYPE: usize = 8;
+pub const ADDRINFOEX_PROTOCOL: usize = 12;
+pub const ADDRINFOEX_ADDRLEN: usize = 16;
+pub const ADDRINFOEX_CANONNAME: usize = 16 + PTR_SIZE;
+pub const ADDRINFOEX_ADDR: usize = 16 + 2 * PTR_SIZE;
+pub const ADDRINFOEX_BLOB: usize = 16 + 3 * PTR_SIZE;
+pub const ADDRINFOEX_BLOBLEN: usize = 16 + 4 * PTR_SIZE;
+pub const ADDRINFOEX_PROVIDER: usize = 16 + 5 * PTR_SIZE;
+pub const ADDRINFOEX_NEXT: usize = 16 + 6 * PTR_SIZE;
+pub const ADDRINFOEX_SIZE: usize = 16 + 7 * PTR_SIZE;
 
 pub const NI_NOFQDN: i32 = 0x01;
 pub const NI_NUMERICHOST: i32 = 0x02;
@@ -297,5 +388,51 @@ mod tests {
         assert_eq!(HOSTENT_ADDRTYPE, core::mem::offset_of!(HostEnt, addrtype));
         assert_eq!(HOSTENT_LENGTH, core::mem::offset_of!(HostEnt, length));
         assert_eq!(HOSTENT_ADDR_LIST, core::mem::offset_of!(HostEnt, addr_list));
+
+        #[repr(C)]
+        struct AddrInfoEx {
+            flags: i32,
+            family: i32,
+            socktype: i32,
+            protocol: i32,
+            addrlen: usize,
+            canonname: *mut u16,
+            addr: *mut u8,
+            blob: *mut u8,
+            bloblen: usize,
+            provider: *mut u8,
+            next: *mut AddrInfoEx,
+        }
+        assert_eq!(ADDRINFOEX_SIZE, core::mem::size_of::<AddrInfoEx>());
+        assert_eq!(ADDRINFOEX_FLAGS, core::mem::offset_of!(AddrInfoEx, flags));
+        assert_eq!(ADDRINFOEX_FAMILY, core::mem::offset_of!(AddrInfoEx, family));
+        assert_eq!(ADDRINFOEX_SOCKTYPE, core::mem::offset_of!(AddrInfoEx, socktype));
+        assert_eq!(ADDRINFOEX_PROTOCOL, core::mem::offset_of!(AddrInfoEx, protocol));
+        assert_eq!(ADDRINFOEX_ADDRLEN, core::mem::offset_of!(AddrInfoEx, addrlen));
+        assert_eq!(ADDRINFOEX_CANONNAME, core::mem::offset_of!(AddrInfoEx, canonname));
+        assert_eq!(ADDRINFOEX_ADDR, core::mem::offset_of!(AddrInfoEx, addr));
+        assert_eq!(ADDRINFOEX_BLOB, core::mem::offset_of!(AddrInfoEx, blob));
+        assert_eq!(ADDRINFOEX_BLOBLEN, core::mem::offset_of!(AddrInfoEx, bloblen));
+        assert_eq!(ADDRINFOEX_PROVIDER, core::mem::offset_of!(AddrInfoEx, provider));
+        assert_eq!(ADDRINFOEX_NEXT, core::mem::offset_of!(AddrInfoEx, next));
+    }
+
+    #[test]
+    fn extension_guid_dispatch() {
+        assert_eq!(extension_by_guid(&WSAID_ACCEPTEX), Some(Extension::AcceptEx));
+        assert_eq!(extension_by_guid(&WSAID_GETACCEPTEXSOCKADDRS), Some(Extension::GetAcceptExSockaddrs));
+        assert_eq!(extension_by_guid(&WSAID_TRANSMITFILE), Some(Extension::TransmitFile));
+        assert_eq!(extension_by_guid(&WSAID_CONNECTEX), Some(Extension::ConnectEx));
+        assert_eq!(extension_by_guid(&WSAID_DISCONNECTEX), Some(Extension::DisconnectEx));
+        assert_eq!(extension_by_guid(&WSAID_WSARECVMSG), Some(Extension::WsaRecvMsg));
+        assert_eq!(extension_by_guid(&WSAID_WSASENDMSG), Some(Extension::WsaSendMsg));
+        assert_eq!(extension_by_guid(&[0u8; 16]), None);
+        assert_eq!(extension_by_guid(&WSAID_CONNECTEX[..15]), None);
+        // Longer buffers still match the leading 16 bytes.
+        let mut long = [0u8; 32];
+        long[..16].copy_from_slice(&WSAID_WSARECVMSG);
+        assert_eq!(extension_by_guid(&long), Some(Extension::WsaRecvMsg));
+        // SIO_GET_INTERFACE_LIST == _IOR('t', 127, u_long).
+        assert_eq!(SIO_GET_INTERFACE_LIST, 0x4000_0000 | (4 << 16) | ((b't' as u32) << 8) | 127);
     }
 }

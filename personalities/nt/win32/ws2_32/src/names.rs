@@ -472,6 +472,143 @@ pub unsafe extern "system" fn FreeAddrInfoW(list: *mut u8) {
     unsafe { free_list(list) }
 }
 
+// ----- GetAddrInfoExW / FreeAddrInfoExW / GetAddrInfoExCancel
+
+unsafe fn read_hints_ex(p: *const u8) -> Hints {
+    if p.is_null() {
+        return Hints::default();
+    }
+    // SAFETY: the caller's ADDRINFOEXW hints.
+    unsafe {
+        Hints {
+            flags: core::ptr::read_unaligned(p.add(ADDRINFOEX_FLAGS).cast::<i32>()),
+            family: core::ptr::read_unaligned(p.add(ADDRINFOEX_FAMILY).cast::<i32>()),
+            socktype: core::ptr::read_unaligned(p.add(ADDRINFOEX_SOCKTYPE).cast::<i32>()),
+            protocol: core::ptr::read_unaligned(p.add(ADDRINFOEX_PROTOCOL).cast::<i32>()),
+            reserved: core::ptr::read_unaligned(p.add(ADDRINFOEX_ADDRLEN).cast::<usize>()) != 0
+                || core::ptr::read_unaligned(p.add(ADDRINFOEX_CANONNAME).cast::<usize>()) != 0
+                || core::ptr::read_unaligned(p.add(ADDRINFOEX_ADDR).cast::<usize>()) != 0
+                || core::ptr::read_unaligned(p.add(ADDRINFOEX_NEXT).cast::<usize>()) != 0,
+        }
+    }
+}
+
+fn build_list_ex(entries: &[Entry], canonical: Option<&str>, flags: i32) -> Result<*mut u8, u32> {
+    let mut head: *mut u8 = core::ptr::null_mut();
+    let mut tail: *mut u8 = core::ptr::null_mut();
+    for (i, e) in entries.iter().enumerate() {
+        let (sa, salen) = addr::encode(&e.addr);
+        let name: Vec<u8> = match canonical {
+            Some(c) if i == 0 && flags & AI_CANONNAME != 0 => {
+                c.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+            }
+            _ => Vec::new(),
+        };
+        let size = ADDRINFOEX_SIZE + addr::MAX_SIZE + name.len();
+        let p = heap_alloc(size);
+        if p.is_null() {
+            // SAFETY: a list this function built.
+            unsafe { free_list_ex(head) };
+            return Err(EAI_MEMORY);
+        }
+        // SAFETY: a fresh zeroed block of `size` bytes.
+        unsafe {
+            core::ptr::write_unaligned(p.add(ADDRINFOEX_FLAGS).cast::<i32>(), e.flags);
+            core::ptr::write_unaligned(p.add(ADDRINFOEX_FAMILY).cast::<i32>(), e.family);
+            core::ptr::write_unaligned(p.add(ADDRINFOEX_SOCKTYPE).cast::<i32>(), e.socktype);
+            core::ptr::write_unaligned(p.add(ADDRINFOEX_PROTOCOL).cast::<i32>(), e.protocol);
+            core::ptr::write_unaligned(p.add(ADDRINFOEX_ADDRLEN).cast::<usize>(), salen);
+            let sap = p.add(ADDRINFOEX_SIZE);
+            core::ptr::copy_nonoverlapping(sa.as_ptr(), sap, salen);
+            core::ptr::write_unaligned(p.add(ADDRINFOEX_ADDR).cast::<*mut u8>(), sap);
+            if !name.is_empty() {
+                let np = p.add(ADDRINFOEX_SIZE + addr::MAX_SIZE);
+                core::ptr::copy_nonoverlapping(name.as_ptr(), np, name.len());
+                core::ptr::write_unaligned(p.add(ADDRINFOEX_CANONNAME).cast::<*mut u8>(), np);
+            }
+            if tail.is_null() {
+                head = p;
+            } else {
+                core::ptr::write_unaligned(tail.add(ADDRINFOEX_NEXT).cast::<*mut u8>(), p);
+            }
+        }
+        tail = p;
+    }
+    Ok(head)
+}
+
+unsafe fn free_list_ex(mut p: *mut u8) {
+    while !p.is_null() {
+        // SAFETY: a block of `build_list_ex`.
+        unsafe {
+            let next = core::ptr::read_unaligned(p.add(ADDRINFOEX_NEXT).cast::<*mut u8>());
+            heap_free(p);
+            p = next;
+        }
+    }
+}
+
+type LookupCompletionRoutine = Option<unsafe extern "system" fn(error: u32, bytes: u32, ov: *mut sock::Overlapped)>;
+
+/// `GetAddrInfoExW`: synchronous resolution returning `NO_ERROR` (0) or a WSA error.
+/// If `lpOverlapped` is provided, completes it synchronously and invokes `lpCompletionRoutine`
+/// if present.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "system" fn GetAddrInfoExW(
+    node: *const u16,
+    service: *const u16,
+    _namespace: u32,
+    _nsp_id: *const u8,
+    hints: *const u8,
+    result: *mut *mut u8,
+    _timeout: *const u8,
+    ov: *mut sock::Overlapped,
+    routine: LookupCompletionRoutine,
+    cancel_handle: *mut Handle,
+) -> i32 {
+    if !cancel_handle.is_null() {
+        // SAFETY: checked non-null; synchronous completion leaves no cancelable handle.
+        unsafe { cancel_handle.write(0) };
+    }
+    if result.is_null() {
+        set_error(WSAEINVAL);
+        return WSAEINVAL as i32;
+    }
+    // SAFETY: the caller's strings and hints.
+    let (node, service, h) = unsafe { (wstr(node), wstr(service), read_hints_ex(hints)) };
+    let r = resolve_all(node.as_deref(), service.as_deref(), &h)
+        .and_then(|(e, c)| build_list_ex(&e, c.as_deref(), h.flags));
+    let code = finish(r, result);
+    if !ov.is_null() {
+        // SAFETY: the caller's OVERLAPPED.
+        unsafe {
+            (*ov).internal = if code == 0 { 0 } else { code as usize };
+            (*ov).internal_high = 0;
+            if (*ov).event != 0 {
+                crate::SetEvent((*ov).event);
+            }
+            if let Some(cb) = routine {
+                cb(code as u32, 0, ov);
+            }
+        }
+    }
+    code
+}
+
+/// `FreeAddrInfoExW`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn FreeAddrInfoExW(list: *mut u8) {
+    // SAFETY: a list of GetAddrInfoExW's.
+    unsafe { free_list_ex(list) }
+}
+
+/// `GetAddrInfoExCancel`: `GetAddrInfoExW` completes synchronously, so no handle is active.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetAddrInfoExCancel(_handle: *const Handle) -> i32 {
+    WSA_INVALID_HANDLE as i32
+}
+
 // ----- getnameinfo
 
 fn name_info(sa: *const u8, salen: i32, flags: i32) -> Result<(SocketAddr, String, String), u32> {
@@ -905,7 +1042,7 @@ pub unsafe extern "system" fn InetPtonW(af: i32, s: *const u16, out: *mut u8) ->
 /// (Learn: a buffer too small is `ERROR_INVALID_PARAMETER`).
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn inet_ntop(af: i32, a: *const u8, out: *mut u8, len: usize) -> *const u8 {
-    if a.is_null() || out.is_null() {
+    if a.is_null() || out.is_null() || len == 0 {
         set_error(WSA_INVALID_PARAMETER);
         return core::ptr::null();
     }
@@ -934,7 +1071,7 @@ unsafe fn ntop(af: i32, a: *const u8) -> Result<String, u32> {
 /// `InetNtopW`.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn InetNtopW(af: i32, a: *const u8, out: *mut u16, len: usize) -> *const u16 {
-    if a.is_null() || out.is_null() {
+    if a.is_null() || out.is_null() || len == 0 {
         set_error(WSA_INVALID_PARAMETER);
         return core::ptr::null();
     }
@@ -948,17 +1085,6 @@ pub unsafe extern "system" fn InetNtopW(af: i32, a: *const u8, out: *mut u16, le
     }
 }
 
-/// The text of a socket address: `a.b.c.d[:port]`, `[v6][:port]` (the
-/// port left out when 0; an IPv6 address without a port has no brackets).
-fn address_text(a: &SocketAddr) -> String {
-    match (a, a.port()) {
-        (SocketAddr::V4(v), 0) => alloc::format!("{}", v.ip()),
-        (SocketAddr::V6(v), 0) if v.scope_id() == 0 => alloc::format!("{}", v.ip()),
-        (SocketAddr::V6(v), 0) => alloc::format!("{}%{}", v.ip(), v.scope_id()),
-        _ => alloc::format!("{a}"),
-    }
-}
-
 unsafe fn address_to_string(sa: *const u8, salen: u32) -> Result<String, u32> {
     check_started()?;
     if sa.is_null() {
@@ -967,7 +1093,7 @@ unsafe fn address_to_string(sa: *const u8, salen: u32) -> Result<String, u32> {
     // SAFETY: the caller's address.
     let a = addr::decode(unsafe { core::slice::from_raw_parts(sa, salen as usize) })
         .map_err(|e| if e == WSAEAFNOSUPPORT { WSAEINVAL } else { WSAEFAULT })?;
-    Ok(address_text(&a))
+    Ok(text::address_text(&a))
 }
 
 /// `WSAAddressToStringA`: `WSAEFAULT` with the length needed when the
@@ -1029,20 +1155,11 @@ pub unsafe extern "system" fn WSAAddressToStringW(
     0
 }
 
-/// Parse `a.b.c.d[:port]`, `v6`, `[v6]:port` for `af`.
-fn parse_address(s: &str, af: i32) -> Option<SocketAddr> {
-    let a = s.parse::<SocketAddr>().ok().or_else(|| {
-        let ip: IpAddr = s.parse().ok()?;
-        Some(SocketAddr::new(ip, 0))
-    })?;
-    (addr::af_of(&a) == af).then_some(a)
-}
-
 unsafe fn string_to_address(s: Option<String>, af: i32, out: *mut u8, len: *mut i32) -> i32 {
     if let Err(e) = check_started() {
         return fail(e);
     }
-    let Some(a) = s.as_deref().and_then(|s| parse_address(s, af)) else { return fail(WSAEINVAL) };
+    let Some(a) = s.as_deref().and_then(|s| text::parse_address(s, af)) else { return fail(WSAEINVAL) };
     let (b, n) = addr::encode(&a);
     if out.is_null() || len.is_null() {
         return fail(WSAEFAULT);

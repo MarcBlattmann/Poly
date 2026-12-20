@@ -8,7 +8,10 @@
 
 /// Every export, sorted.
 pub const WS2_32_EXPORTS: &[&str] = &[
+    "FreeAddrInfoExW",
     "FreeAddrInfoW",
+    "GetAddrInfoExCancel",
+    "GetAddrInfoExW",
     "GetAddrInfoW",
     "GetHostNameW",
     "GetNameInfoW",

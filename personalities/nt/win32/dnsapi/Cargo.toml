@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 [dependencies]
 poly-win32-rt = { path = "../rt" }
 poly-win32-netrt = { path = "../netrt" }
+poly-winsock = { path = "../../../../crates/poly-winsock" }
 
 [lints]
 workspace = true

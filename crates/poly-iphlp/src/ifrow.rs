@@ -46,44 +46,62 @@ fn put_wide_fixed(o: &mut Out, at: usize, s: &str, max_units: usize) {
     }
 }
 
+fn write_row(o: &mut Out, r: usize, f: &IfInfo) {
+    o.put_u64(r, f.luid());
+    o.put_u32(r + 8, f.index);
+    let guid = f.guid();
+    o.put_bytes(r + 12, &guid);
+    put_wide_fixed(o, r + 28, &f.friendly_name(), 257);
+    put_wide_fixed(o, r + 542, &f.description(), 257);
+    if f.has_physical_address() {
+        o.put_u32(r + 1056, 6);
+        o.put_bytes(r + 1060, &f.mac);
+        o.put_bytes(r + 1092, &f.mac);
+    }
+    o.put_u32(r + 1124, f.mtu);
+    o.put_u32(r + 1128, f.if_type());
+    o.put_u32(r + 1132, 0);
+    let (medium, physical, access, flags) = match f.kind {
+        Kind::Loopback => (MEDIUM_LOOPBACK, PHYSICAL_UNSPECIFIED, ACCESS_LOOPBACK, 0u8),
+        Kind::Ethernet => (MEDIUM_802_3, PHYSICAL_802_3, ACCESS_BROADCAST, HARDWARE_INTERFACE | CONNECTOR_PRESENT),
+    };
+    o.put_u32(r + 1136, medium);
+    o.put_u32(r + 1140, physical);
+    o.put_u32(r + 1144, access);
+    o.put_u32(r + 1148, 0);
+    o.put_u8(r + 1152, flags | if f.up { 0 } else { NOT_MEDIA_CONNECTED });
+    o.put_u32(r + 1156, if f.up { OPER_UP } else { OPER_DOWN });
+    o.put_u32(r + 1160, ADMIN_UP);
+    o.put_u32(r + 1164, if f.up { MEDIA_CONNECTED } else { MEDIA_DISCONNECTED });
+    o.put_u32(r + 1184, 1);
+    o.put_u64(r + 1192, f.speed);
+    o.put_u64(r + 1200, f.speed);
+}
+
 /// The `MIB_IF_TABLE2` bytes for `ifs`.
 pub fn table(ifs: &[IfInfo]) -> Vec<u8> {
     let mut o = Out::new(0);
     o.alloc(TABLE_HEADER + ifs.len() * ROW_SIZE);
     o.put_u32(0, ifs.len() as u32);
     for (i, f) in ifs.iter().enumerate() {
-        let r = TABLE_HEADER + i * ROW_SIZE;
-        o.put_u64(r, f.luid());
-        o.put_u32(r + 8, f.index);
-        let guid = f.guid();
-        o.put_bytes(r + 12, &guid);
-        put_wide_fixed(&mut o, r + 28, &f.friendly_name(), 257);
-        put_wide_fixed(&mut o, r + 542, &f.description(), 257);
-        if f.has_physical_address() {
-            o.put_u32(r + 1056, 6);
-            o.put_bytes(r + 1060, &f.mac);
-            o.put_bytes(r + 1092, &f.mac);
-        }
-        o.put_u32(r + 1124, f.mtu);
-        o.put_u32(r + 1128, f.if_type());
-        o.put_u32(r + 1132, 0);
-        let (medium, physical, access, flags) = match f.kind {
-            Kind::Loopback => (MEDIUM_LOOPBACK, PHYSICAL_UNSPECIFIED, ACCESS_LOOPBACK, 0u8),
-            Kind::Ethernet => (MEDIUM_802_3, PHYSICAL_802_3, ACCESS_BROADCAST, HARDWARE_INTERFACE | CONNECTOR_PRESENT),
-        };
-        o.put_u32(r + 1136, medium);
-        o.put_u32(r + 1140, physical);
-        o.put_u32(r + 1144, access);
-        o.put_u32(r + 1148, 0);
-        o.put_u8(r + 1152, flags | if f.up { 0 } else { NOT_MEDIA_CONNECTED });
-        o.put_u32(r + 1156, if f.up { OPER_UP } else { OPER_DOWN });
-        o.put_u32(r + 1160, ADMIN_UP);
-        o.put_u32(r + 1164, if f.up { MEDIA_CONNECTED } else { MEDIA_DISCONNECTED });
-        o.put_u32(r + 1184, 1);
-        o.put_u64(r + 1192, f.speed);
-        o.put_u64(r + 1200, f.speed);
+        write_row(&mut o, TABLE_HEADER + i * ROW_SIZE, f);
     }
     o.buf
+}
+
+/// Encode a single `MIB_IF_ROW2` matching `luid` (when non-zero) or `index` for `GetIfEntry2`.
+pub fn entry(ifs: &[IfInfo], luid: u64, index: u32) -> Option<[u8; ROW_SIZE]> {
+    let f = if luid != 0 {
+        ifs.iter().find(|f| f.luid() == luid)?
+    } else if index != 0 {
+        ifs.iter().find(|f| f.index == index)?
+    } else {
+        return None;
+    };
+    let mut o = Out::new(0);
+    o.alloc(ROW_SIZE);
+    write_row(&mut o, 0, f);
+    o.buf.try_into().ok()
 }
 
 #[cfg(test)]
@@ -136,5 +154,16 @@ mod tests {
         let b = table(&[]);
         assert_eq!(b.len(), TABLE_HEADER);
         assert_eq!(u32_at(&b, 0), 0);
+    }
+
+    #[test]
+    fn entry_finds_by_luid_or_index() {
+        let ifs = [IfInfo::loopback(), eth()];
+        let by_l = entry(&ifs, eth().luid(), 0).unwrap();
+        assert_eq!(u32_at(&by_l, 8), 2);
+        let by_i = entry(&ifs, 0, 1).unwrap();
+        assert_eq!(u64_at(&by_i, 0), IfInfo::loopback().luid());
+        assert!(entry(&ifs, 0, 0).is_none());
+        assert!(entry(&ifs, 0xdead, 0).is_none());
     }
 }

@@ -12,8 +12,51 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 pub const TYPE_A: u16 = 1;
 pub const TYPE_CNAME: u16 = 5;
 pub const TYPE_PTR: u16 = 12;
+pub const TYPE_TXT: u16 = 16;
 pub const TYPE_AAAA: u16 = 28;
+pub const TYPE_SRV: u16 = 33;
+pub const TYPE_ANY: u16 = 255;
 pub const CLASS_IN: u16 = 1;
+
+/// `DNS_RECORD` section values (`windns.h`: `DnsSectionAnswer` etc.).
+pub const SECTION_ANSWER: u32 = 1;
+pub const SECTION_AUTHORITY: u32 = 2;
+pub const SECTION_ADDITIONAL: u32 = 3;
+
+/// `DNS_NAME_FORMAT` (`windns.h`).
+pub const DNS_NAME_DOMAIN: u32 = 0;
+pub const DNS_NAME_DOMAIN_LABEL: u32 = 1;
+pub const DNS_NAME_HOSTNAME_FULL: u32 = 2;
+pub const DNS_NAME_HOSTNAME_LABEL: u32 = 3;
+pub const DNS_NAME_WILDCARD: u32 = 4;
+pub const DNS_NAME_SRV_RECORD: u32 = 5;
+
+/// `DnsValidateName_*` return codes (`winerror.h`).
+pub const DNS_ERROR_NON_RFC_NAME: u32 = 9552;
+pub const DNS_ERROR_NUMERIC_NAME: u32 = 9556;
+pub const DNS_ERROR_INVALID_NAME_CHAR: u32 = 9560;
+pub const ERROR_INVALID_NAME: u32 = 123;
+
+/// Decoded RDATA for the record types supported by `dnsapi.dll`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordData {
+    A([u8; 4]),
+    Aaaa([u8; 16]),
+    Cname(String),
+    Ptr(String),
+    Txt(Vec<String>),
+    Srv { priority: u16, weight: u16, port: u16, target: String },
+}
+
+/// One decoded DNS resource record from an answer, authority, or additional section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DnsRecord {
+    pub name: String,
+    pub rtype: u16,
+    pub ttl: u32,
+    pub section: u32,
+    pub data: RecordData,
+}
 /// The DNS port.
 pub const PORT: u16 = 53;
 /// The largest UDP answer read (RFC 1035 limits plain UDP to 512 bytes;
@@ -234,6 +277,165 @@ pub fn parse(msg: &[u8], id: u16, name: &str, qtype: u16) -> Result<Answer, DnsE
     Ok(answer)
 }
 
+/// Compare two DNS names as `DnsNameCompare_W` does (ASCII case-insensitive,
+/// ignoring a single trailing dot).
+pub fn compare_dns_names(a: &str, b: &str) -> bool {
+    same_name(a, b)
+}
+
+/// Validate a DNS name according to `DNS_NAME_FORMAT` (`windns.h`), returning
+/// `0` (`ERROR_SUCCESS`), `ERROR_INVALID_NAME` (123), `DNS_ERROR_INVALID_NAME_CHAR`
+/// (9560), `DNS_ERROR_NUMERIC_NAME` (9556), or `DNS_ERROR_NON_RFC_NAME` (9552).
+pub fn validate_dns_name(name: &str, format: u32) -> u32 {
+    if name.is_empty() || name == "." {
+        return ERROR_INVALID_NAME;
+    }
+    let trimmed = name.strip_suffix('.').unwrap_or(name);
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return ERROR_INVALID_NAME;
+    }
+    let labels: Vec<&str> = trimmed.split('.').collect();
+    let is_single_label = matches!(format, DNS_NAME_DOMAIN_LABEL | DNS_NAME_HOSTNAME_LABEL);
+    if is_single_label && labels.len() != 1 {
+        return ERROR_INVALID_NAME;
+    }
+    let is_hostname = matches!(format, DNS_NAME_HOSTNAME_FULL | DNS_NAME_HOSTNAME_LABEL);
+    let mut non_rfc = false;
+    let mut all_numeric = true;
+    for (idx, label) in labels.iter().enumerate() {
+        if label.is_empty() || label.len() > 63 {
+            return ERROR_INVALID_NAME;
+        }
+        if *label == "*" {
+            if format == DNS_NAME_WILDCARD && idx == 0 {
+                all_numeric = false;
+                continue;
+            }
+            return DNS_ERROR_INVALID_NAME_CHAR;
+        }
+        if !label.bytes().all(|b| b.is_ascii_digit()) {
+            all_numeric = false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return DNS_ERROR_INVALID_NAME_CHAR;
+        }
+        for b in label.bytes() {
+            if b.is_ascii_alphanumeric() || b == b'-' {
+                continue;
+            }
+            if b == b'_' {
+                if format == DNS_NAME_SRV_RECORD && idx < 2 {
+                    continue;
+                }
+                non_rfc = true;
+                continue;
+            }
+            if b <= b' ' || b == 0x7f || matches!(b, b'\\' | b'/' | b':' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|') {
+                return DNS_ERROR_INVALID_NAME_CHAR;
+            }
+            non_rfc = true;
+        }
+    }
+    if is_hostname && all_numeric {
+        return DNS_ERROR_NUMERIC_NAME;
+    }
+    if non_rfc {
+        return DNS_ERROR_NON_RFC_NAME;
+    }
+    0
+}
+
+/// Parse TXT RDATA (one or more length-prefixed character strings, RFC 1035 3.3.14).
+pub fn parse_txt_rdata(data: &[u8]) -> Result<Vec<String>, DnsError> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < data.len() {
+        let len = data[at] as usize;
+        let end = at + 1 + len;
+        let s = data.get(at + 1..end).ok_or(DnsError::Fail)?;
+        out.push(String::from_utf8_lossy(s).into_owned());
+        at = end;
+    }
+    Ok(out)
+}
+
+/// Parse SRV RDATA (RFC 2782: priority, weight, port, uncompressed/compressed target name).
+pub fn parse_srv_rdata(msg: &[u8], rdata: usize, rdlen: usize) -> Result<RecordData, DnsError> {
+    if rdlen < 7 {
+        return Err(DnsError::Fail);
+    }
+    let priority = u16_at(msg, rdata)?;
+    let weight = u16_at(msg, rdata + 2)?;
+    let port = u16_at(msg, rdata + 4)?;
+    let (target, _) = read_name(msg, rdata + 6)?;
+    Ok(RecordData::Srv { priority, weight, port, target })
+}
+
+/// Parse all supported resource records (`A`, `AAAA`, `CNAME`, `PTR`, `TXT`, `SRV`)
+/// from a DNS message's answer, authority, and additional sections. If `filter_type`
+/// is non-zero and not `TYPE_ANY`, only matching records (plus `CNAME` records) are kept.
+pub fn parse_records(msg: &[u8], filter_type: u16) -> Result<Vec<DnsRecord>, DnsError> {
+    if msg.len() < 12 {
+        return Err(DnsError::Fail);
+    }
+    let flags = u16_at(msg, 2)?;
+    match flags & 0xf {
+        0 => {}
+        2 => return Err(DnsError::TryAgain),
+        3 => return Err(DnsError::NotFound),
+        _ => return Err(DnsError::Fail),
+    }
+    let qd = u16_at(msg, 4)?;
+    let an = u16_at(msg, 6)?;
+    let ns = u16_at(msg, 8)?;
+    let ar = u16_at(msg, 10)?;
+    let mut at = 12;
+    for _ in 0..qd {
+        let (_, next) = read_name(msg, at)?;
+        at = next + 4;
+    }
+    let mut records = Vec::new();
+    for (count, section) in [(an, SECTION_ANSWER), (ns, SECTION_AUTHORITY), (ar, SECTION_ADDITIONAL)] {
+        for _ in 0..count {
+            let (owner, next) = read_name(msg, at)?;
+            let ty = u16_at(msg, next)?;
+            let class = u16_at(msg, next + 2)?;
+            let ttl = u32_at(msg, next + 4)?;
+            let rdlen = u16_at(msg, next + 8)? as usize;
+            let rdata = next + 10;
+            let data = msg.get(rdata..rdata + rdlen).ok_or(DnsError::Fail)?;
+            at = rdata + rdlen;
+            if class != CLASS_IN {
+                continue;
+            }
+            if filter_type != 0 && filter_type != TYPE_ANY && ty != filter_type && ty != TYPE_CNAME {
+                continue;
+            }
+            let decoded = match ty {
+                TYPE_A if rdlen == 4 => RecordData::A([data[0], data[1], data[2], data[3]]),
+                TYPE_AAAA if rdlen == 16 => {
+                    let mut a = [0u8; 16];
+                    a.copy_from_slice(data);
+                    RecordData::Aaaa(a)
+                }
+                TYPE_CNAME => {
+                    let (target, _) = read_name(msg, rdata)?;
+                    RecordData::Cname(target)
+                }
+                TYPE_PTR => {
+                    let (target, _) = read_name(msg, rdata)?;
+                    RecordData::Ptr(target)
+                }
+                TYPE_TXT => RecordData::Txt(parse_txt_rdata(data)?),
+                TYPE_SRV => parse_srv_rdata(msg, rdata, rdlen)?,
+                _ => continue,
+            };
+            records.push(DnsRecord { name: owner, rtype: ty, ttl, section, data: decoded });
+        }
+    }
+    Ok(records)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,5 +534,94 @@ mod tests {
         m[first] = 0xc0;
         m[first + 1] = first as u8;
         assert_eq!(parse(&m, 1, "www.example.com", TYPE_A), Err(DnsError::Fail));
+    }
+
+    #[test]
+    fn parse_records_handles_a_aaaa_cname_txt_srv_ptr() {
+        let mut m = Vec::new();
+        // Header: id 42, response, 1 question, 6 answers.
+        m.extend_from_slice(&42u16.to_be_bytes());
+        m.extend_from_slice(&[0x81, 0x80]);
+        m.extend_from_slice(&[0, 1, 0, 6, 0, 0, 0, 0]);
+        // Question: example.com ANY IN.
+        encode_name("example.com", &mut m).unwrap();
+        m.extend_from_slice(&TYPE_ANY.to_be_bytes());
+        m.extend_from_slice(&CLASS_IN.to_be_bytes());
+        let push_rr = |buf: &mut Vec<u8>, name: &str, ty: u16, ttl: u32, rdata: &[u8]| {
+            encode_name(name, buf).unwrap();
+            buf.extend_from_slice(&ty.to_be_bytes());
+            buf.extend_from_slice(&CLASS_IN.to_be_bytes());
+            buf.extend_from_slice(&ttl.to_be_bytes());
+            buf.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            buf.extend_from_slice(rdata);
+        };
+        // A
+        push_rr(&mut m, "example.com", TYPE_A, 120, &[93, 184, 216, 34]);
+        // AAAA
+        let mut v6 = [0u8; 16];
+        v6[0] = 0x26;
+        v6[1] = 0x06;
+        v6[15] = 1;
+        push_rr(&mut m, "example.com", TYPE_AAAA, 300, &v6);
+        // CNAME
+        let mut cname_rd = Vec::new();
+        encode_name("target.example.com", &mut cname_rd).unwrap();
+        push_rr(&mut m, "alias.example.com", TYPE_CNAME, 60, &cname_rd);
+        // PTR
+        let mut ptr_rd = Vec::new();
+        encode_name("dns.google", &mut ptr_rd).unwrap();
+        push_rr(&mut m, "8.8.8.8.in-addr.arpa", TYPE_PTR, 600, &ptr_rd);
+        // TXT (two character strings)
+        let mut txt_rd = Vec::new();
+        txt_rd.push(5);
+        txt_rd.extend_from_slice(b"v=spf");
+        txt_rd.push(4);
+        txt_rd.extend_from_slice(b"ok=1");
+        push_rr(&mut m, "example.com", TYPE_TXT, 90, &txt_rd);
+        // SRV
+        let mut srv_rd = Vec::new();
+        srv_rd.extend_from_slice(&10u16.to_be_bytes());
+        srv_rd.extend_from_slice(&20u16.to_be_bytes());
+        srv_rd.extend_from_slice(&443u16.to_be_bytes());
+        encode_name("svc.example.com", &mut srv_rd).unwrap();
+        push_rr(&mut m, "_https._tcp.example.com", TYPE_SRV, 45, &srv_rd);
+
+        let all = parse_records(&m, TYPE_ANY).unwrap();
+        assert_eq!(all.len(), 6);
+        assert_eq!(all[0].data, RecordData::A([93, 184, 216, 34]));
+        assert_eq!(all[0].ttl, 120);
+        assert_eq!(all[0].section, SECTION_ANSWER);
+        assert_eq!(all[1].data, RecordData::Aaaa(v6));
+        assert_eq!(all[2].data, RecordData::Cname(String::from("target.example.com")));
+        assert_eq!(all[3].data, RecordData::Ptr(String::from("dns.google")));
+        assert_eq!(all[4].data, RecordData::Txt(alloc::vec![String::from("v=spf"), String::from("ok=1")]));
+        assert_eq!(
+            all[5].data,
+            RecordData::Srv { priority: 10, weight: 20, port: 443, target: String::from("svc.example.com") }
+        );
+        // Filtering for TXT keeps TXT plus CNAME.
+        let txt_only = parse_records(&m, TYPE_TXT).unwrap();
+        assert_eq!(txt_only.len(), 2);
+        assert_eq!(txt_only[0].rtype, TYPE_CNAME);
+        assert_eq!(txt_only[1].rtype, TYPE_TXT);
+    }
+
+    #[test]
+    fn name_validation_and_comparison() {
+        assert!(compare_dns_names("Example.COM.", "example.com"));
+        assert!(!compare_dns_names("a.example.com", "b.example.com"));
+        assert_eq!(validate_dns_name("example.com", DNS_NAME_DOMAIN), 0);
+        assert_eq!(validate_dns_name("example.com.", DNS_NAME_HOSTNAME_FULL), 0);
+        assert_eq!(validate_dns_name("", DNS_NAME_DOMAIN), ERROR_INVALID_NAME);
+        assert_eq!(validate_dns_name(".", DNS_NAME_DOMAIN), ERROR_INVALID_NAME);
+        assert_eq!(validate_dns_name("a.b", DNS_NAME_DOMAIN_LABEL), ERROR_INVALID_NAME);
+        assert_eq!(validate_dns_name("host", DNS_NAME_HOSTNAME_LABEL), 0);
+        assert_eq!(validate_dns_name("127.0.0.1", DNS_NAME_HOSTNAME_FULL), DNS_ERROR_NUMERIC_NAME);
+        assert_eq!(validate_dns_name("bad name.com", DNS_NAME_DOMAIN), DNS_ERROR_INVALID_NAME_CHAR);
+        assert_eq!(validate_dns_name("-bad.com", DNS_NAME_DOMAIN), DNS_ERROR_INVALID_NAME_CHAR);
+        assert_eq!(validate_dns_name("_svc._tcp.example.com", DNS_NAME_SRV_RECORD), 0);
+        assert_eq!(validate_dns_name("_nonrfc.example.com", DNS_NAME_DOMAIN), DNS_ERROR_NON_RFC_NAME);
+        assert_eq!(validate_dns_name("*.example.com", DNS_NAME_WILDCARD), 0);
+        assert_eq!(validate_dns_name("*.example.com", DNS_NAME_DOMAIN), DNS_ERROR_INVALID_NAME_CHAR);
     }
 }
