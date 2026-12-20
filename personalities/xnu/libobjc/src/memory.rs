@@ -386,6 +386,14 @@ pub extern "C" fn objc_sync_exit(obj: u64) -> i32 {
 /// uncaught, which ends the process the way the sheet records it.
 #[unsafe(no_mangle)]
 pub extern "C" fn objc_exception_throw(obj: u64) -> ! {
+    let preproc = lock().exception_preprocessor;
+    let obj = if preproc != 0 {
+        // SAFETY: `objc_exception_preprocessor` is `extern "C" fn(id) -> id`.
+        let f: extern "C" fn(u64) -> u64 = unsafe { core::mem::transmute(preproc as usize) };
+        f(obj)
+    } else {
+        obj
+    };
     let name: Vec<u8> = if obj == 0 {
         b"nil".to_vec()
     } else {
@@ -403,6 +411,14 @@ pub extern "C" fn objc_exception_throw(obj: u64) -> ! {
 #[unsafe(no_mangle)]
 pub extern "C" fn objc_exception_rethrow() -> ! {
     fatal(b"libc++abi: terminating due to uncaught exception\n")
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn objc_setExceptionPreprocessor(handler: u64) -> u64 {
+    let mut g = lock();
+    let prev = g.exception_preprocessor;
+    g.exception_preprocessor = handler;
+    prev
 }
 
 #[unsafe(no_mangle)]

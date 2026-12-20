@@ -50,6 +50,13 @@ pub struct Ivar {
     pub size: u64,
 }
 
+/// A declared `@property`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Property {
+    pub name: u64,
+    pub attributes: u64,
+}
+
 /// One class or metaclass.
 #[derive(Clone, Debug)]
 pub struct Class {
@@ -70,6 +77,7 @@ pub struct Class {
     pub image: Option<usize>,
     pub init: Init,
     pub ivars: Vec<Ivar>,
+    pub properties: Vec<Property>,
 }
 
 /// An image the runtime has mapped.
@@ -239,6 +247,10 @@ impl Runtime {
                 size: u64::from(i.size),
             })
             .collect();
+        let properties = abi::property_list(m, m.u64(ro + abi::RO_BASE_PROPERTIES))
+            .into_iter()
+            .map(|p| Property { name: p.name, attributes: p.attributes })
+            .collect();
         self.classes.insert(
             cls,
             Class {
@@ -254,6 +266,7 @@ impl Runtime {
                 image,
                 init: Init::No,
                 ivars,
+                properties,
             },
         );
         self.cache.clear();
@@ -272,10 +285,15 @@ impl Runtime {
         let inst = self.methods_from_list(m, m.u64(cat + abi::CAT_INSTANCE_METHODS), true);
         let class_methods = self.methods_from_list(m, m.u64(cat + abi::CAT_CLASS_METHODS), true);
         let protos = abi::protocol_list(m, m.u64(cat + abi::CAT_PROTOCOLS));
+        let props: Vec<Property> = abi::property_list(m, m.u64(cat + abi::CAT_INSTANCE_PROPERTIES))
+            .into_iter()
+            .map(|p| Property { name: p.name, attributes: p.attributes })
+            .collect();
         let meta = self.classes[&cls].isa;
         if let Some(c) = self.classes.get_mut(&cls) {
             c.methods.splice(0..0, inst);
             c.protocols.extend(protos);
+            c.properties.splice(0..0, props);
         }
         if let Some(c) = self.classes.get_mut(&meta) {
             c.methods.splice(0..0, class_methods);
@@ -546,6 +564,7 @@ impl Runtime {
             image: None,
             init: Init::No,
             ivars: Vec::new(),
+            properties: Vec::new(),
         };
         let metaclass = Class {
             addr: meta,
@@ -601,6 +620,21 @@ impl Runtime {
             let k = self.classes.get(&c)?;
             if let Some(i) = k.ivars.iter().find(|i| m.cstr(i.name) == name) {
                 return Some(*i);
+            }
+            c = k.superclass;
+            guard += 1;
+        }
+        None
+    }
+
+    /// The declared `@property` named `name` of `cls` or a superclass.
+    pub fn find_property(&self, m: &dyn Mem, cls: u64, name: &[u8]) -> Option<Property> {
+        let mut c = cls;
+        let mut guard = 0;
+        while c != 0 && guard < 4096 {
+            let k = self.classes.get(&c)?;
+            if let Some(p) = k.properties.iter().find(|p| p.name != 0 && m.cstr(p.name) == name) {
+                return Some(*p);
             }
             c = k.superclass;
             guard += 1;

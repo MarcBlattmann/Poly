@@ -13,6 +13,7 @@ extern crate alloc;
 pub mod compare;
 pub mod file_error;
 pub mod format;
+pub mod geometry;
 pub mod notification;
 pub mod path;
 pub mod search_path;

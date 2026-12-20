@@ -203,6 +203,81 @@ pub fn copy_name(data: &[u8], name_id: u16) -> Option<String> {
     font.name(name_id)
 }
 
+/// One variation axis entry parsed from the OpenType `fvar` table.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VariationAxis {
+    pub tag: u32,
+    pub min_value: f64,
+    pub default_value: f64,
+    pub max_value: f64,
+}
+
+/// Parse variation axes from the OpenType `fvar` table (empty for non-variable fonts).
+pub fn parse_variation_axes(data: &[u8]) -> Vec<VariationAxis> {
+    let Some(fvar) = copy_table(data, u32::from_be_bytes(*b"fvar")) else {
+        return Vec::new();
+    };
+    if fvar.len() < 16 {
+        return Vec::new();
+    }
+    let axes_offset = u16::from_be_bytes([fvar[4], fvar[5]]) as usize;
+    let axis_count = u16::from_be_bytes([fvar[8], fvar[9]]) as usize;
+    let axis_size = u16::from_be_bytes([fvar[10], fvar[11]]) as usize;
+    if axis_size < 20 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(axis_count);
+    for i in 0..axis_count {
+        let base = axes_offset + i * axis_size;
+        if base + 20 > fvar.len() {
+            break;
+        }
+        let tag = u32_be(fvar, base);
+        let min_value = fixed_16_16(u32_be(fvar, base + 4));
+        let default_value = fixed_16_16(u32_be(fvar, base + 8));
+        let max_value = fixed_16_16(u32_be(fvar, base + 12));
+        out.push(VariationAxis { tag, min_value, default_value, max_value });
+    }
+    out
+}
+
+fn fixed_16_16(raw: u32) -> f64 {
+    f64::from(raw as i32) / 65536.0
+}
+
+/// Coalesced Unicode codepoint ranges `(start, length)` covered by the font's BMP `cmap`.
+pub fn covered_bmp_ranges(data: &[u8]) -> Vec<(u32, u32)> {
+    let Ok(font) = Font::parse(data) else {
+        return Vec::new();
+    };
+    let mut ranges = Vec::new();
+    let mut cur_start: Option<u32> = None;
+    let mut cur_end = 0u32;
+    for cp in 0u32..=0xFFFF {
+        let Some(ch) = char::from_u32(cp) else {
+            continue;
+        };
+        let mapped = font.glyph_index(ch).is_some_and(|g| g.0 != 0);
+        if mapped {
+            if cur_start.is_none() {
+                cur_start = Some(cp);
+                cur_end = cp;
+            } else if cp == cur_end + 1 {
+                cur_end = cp;
+            } else if let Some(s) = cur_start.replace(cp) {
+                ranges.push((s, cur_end - s + 1));
+                cur_end = cp;
+            }
+        } else if let Some(s) = cur_start.take() {
+            ranges.push((s, cur_end - s + 1));
+        }
+    }
+    if let Some(s) = cur_start {
+        ranges.push((s, cur_end - s + 1));
+    }
+    ranges
+}
+
 /// Map UTF-16 code units (handling surrogate pairs) to glyph IDs.
 /// Returns `true` if every character mapped to a valid non-zero glyph.
 pub fn glyphs_for_utf16(data: &[u8], chars: &[u16], out: &mut [u16]) -> bool {
@@ -592,5 +667,36 @@ mod tests {
         assert!((run.ascent - 80.0).abs() < 1e-9);
         assert!((run.descent - 20.0).abs() < 1e-9);
         assert!((run.leading - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn variation_axes_and_bmp_ranges() {
+        let data = minimal_test_font();
+        assert!(parse_variation_axes(&data).is_empty());
+        let ranges = covered_bmp_ranges(&data);
+        assert_eq!(ranges, vec![(u32::from(b'A'), 2)]);
+
+        // Construct a minimal fvar table with one 'wght' axis [100, 400, 900].
+        let mut fvar = vec![0u8; 16 + 20];
+        fvar[4..6].copy_from_slice(&16u16.to_be_bytes());
+        fvar[8..10].copy_from_slice(&1u16.to_be_bytes());
+        fvar[10..12].copy_from_slice(&20u16.to_be_bytes());
+        fvar[16..20].copy_from_slice(b"wght");
+        fvar[20..24].copy_from_slice(&(100i32 << 16).to_be_bytes());
+        fvar[24..28].copy_from_slice(&(400i32 << 16).to_be_bytes());
+        fvar[28..32].copy_from_slice(&(900i32 << 16).to_be_bytes());
+        let mut sfnt = vec![0u8; 12 + 16];
+        sfnt[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        sfnt[4..6].copy_from_slice(&1u16.to_be_bytes());
+        sfnt[12..16].copy_from_slice(b"fvar");
+        sfnt[20..24].copy_from_slice(&28u32.to_be_bytes());
+        sfnt[24..28].copy_from_slice(&(fvar.len() as u32).to_be_bytes());
+        sfnt.extend_from_slice(&fvar);
+        let axes = parse_variation_axes(&sfnt);
+        assert_eq!(axes.len(), 1);
+        assert_eq!(axes[0].tag, u32::from_be_bytes(*b"wght"));
+        assert!((axes[0].min_value - 100.0).abs() < 1e-6);
+        assert!((axes[0].default_value - 400.0).abs() < 1e-6);
+        assert!((axes[0].max_value - 900.0).abs() < 1e-6);
     }
 }

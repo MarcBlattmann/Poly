@@ -201,3 +201,42 @@ fn run_time_classes() {
     assert!(rt.should_resolve(sub, other));
     assert!(!rt.should_resolve(sub, other), "the resolver runs once");
 }
+
+#[test]
+fn properties_lookup_chain() {
+    let mut m = Sim::default();
+    let mut rt = Runtime::new();
+    let (root, root_meta) = (0x6000, 0x6100);
+    let (sub, sub_meta) = (0x6200, 0x6300);
+    let rn = m.alloc(b"PRoot\0");
+    let sn = m.alloc(b"PSub\0");
+    assert!(rt.allocate_class_pair(&mut m, 0, rn, root, root_meta));
+    rt.register_class_pair(&m, root);
+    assert!(rt.allocate_class_pair(&mut m, root, sn, sub, sub_meta));
+    rt.register_class_pair(&m, sub);
+
+    let pname = m.alloc(b"title\0");
+    let pattr = m.alloc(b"T@\"NSString\",C,N,V_title\0");
+    let sname = m.alloc(b"count\0");
+    let sattr = m.alloc(b"Tq,R\0");
+    rt.class_mut(root).unwrap().properties.push(crate::runtime::Property { name: pname, attributes: pattr });
+    rt.class_mut(sub).unwrap().properties.push(crate::runtime::Property { name: sname, attributes: sattr });
+
+    assert_eq!(rt.find_property(&m, sub, b"title").map(|p| p.attributes), Some(pattr));
+    assert_eq!(rt.find_property(&m, sub, b"count").map(|p| p.attributes), Some(sattr));
+    assert_eq!(rt.find_property(&m, root, b"count"), None);
+    assert_eq!(rt.find_property(&m, sub, b"missing"), None);
+
+    // abi::property_list decoding.
+    let list_addr = 0x7000;
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&1u32.to_le_bytes());
+    buf.extend_from_slice(&pname.to_le_bytes());
+    buf.extend_from_slice(&pattr.to_le_bytes());
+    for (i, b) in buf.iter().enumerate() {
+        m.bytes.insert(list_addr + i as u64, *b);
+    }
+    let decoded = crate::abi::property_list(&m, list_addr);
+    assert_eq!(decoded, alloc::vec![crate::abi::PropertyEntry { name: pname, attributes: pattr }]);
+}
