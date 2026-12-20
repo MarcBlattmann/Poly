@@ -389,16 +389,9 @@ pub unsafe extern "system" fn ioctlsocket(s: Socket, cmd: i32, arg: *mut u32) ->
     ret(r)
 }
 
-/// `SIO_KEEPALIVE_VALS`, `SIO_UDP_CONNRESET`, `SIO_UDP_NETRESET`, `SIO_BASE_HANDLE` (`mstcpip.h`,
-/// `mswsock.h`, `ws2def.h`).
-const SIO_KEEPALIVE_VALS: u32 = 0x9800_0004;
-const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
-const SIO_UDP_NETRESET: u32 = 0x9800_000F;
-const SIO_BASE_HANDLE: u32 = 0x4800_0022;
-
 /// `WSAIoctl`: the `ioctlsocket` codes; `SIO_KEEPALIVE_VALS` (TCP: `SO_KEEPALIVE` on for `onoff` 1,
 /// the idle time and interval in milliseconds, kept in seconds), `SIO_UDP_CONNRESET` and
-/// `SIO_UDP_NETRESET` (datagram sockets: accepted), `SIO_BASE_HANDLE`, and
+/// `SIO_UDP_NETRESET` (datagram sockets: accepted), `SIO_GET_INTERFACE_LIST`, `SIO_BASE_HANDLE`, and
 /// `SIO_GET_EXTENSION_FUNCTION_POINTER` ([`crate::ext`]). Overlapped control codes are not there.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn WSAIoctl(
@@ -425,6 +418,7 @@ pub unsafe extern "system" fn WSAIoctl(
     // Every code but the ones a program may call without a count writes it (with no OVERLAPPED
     // the count is mandatory).
     let needs_count = overlapped.is_null() && returned.is_null();
+    let ptr_size = core::mem::size_of::<usize>();
     match code {
         FIONBIO => {
             if input.is_null() || input_len < 4 {
@@ -492,26 +486,48 @@ pub unsafe extern "system" fn WSAIoctl(
             bytes(0);
             0
         }
-        SIO_BASE_HANDLE => {
-            if output.is_null() || output_len < 8 || needs_count {
+        SIO_GET_INTERFACE_LIST => {
+            if needs_count || output.is_null() {
                 return fail(WSAEFAULT);
             }
-            // SAFETY: eight bytes of the caller's output.
+            let mut raw = [0u8; proto::IF_LIST_MAX_BYTES];
+            let records = match afd::control() {
+                Ok(h) => match afd::ioctl(h, proto::IF_LIST, &[], &mut raw) {
+                    (STATUS_SUCCESS, n) => proto::decode_if_list(&raw[..n.min(raw.len())]),
+                    _ => Vec::new(),
+                },
+                Err(_) => Vec::new(),
+            };
+            let encoded = proto::encode_interface_list(&records);
+            bytes(encoded.len() as u32);
+            if (output_len as usize) < encoded.len() {
+                return fail(WSAEFAULT);
+            }
+            // SAFETY: `output` is non-null and holds at least `encoded.len()` bytes.
+            unsafe { core::ptr::copy_nonoverlapping(encoded.as_ptr(), output, encoded.len()) };
+            0
+        }
+        SIO_BASE_HANDLE => {
+            if output.is_null() || (output_len as usize) < ptr_size || needs_count {
+                return fail(WSAEFAULT);
+            }
+            // SAFETY: `ptr_size` bytes of the caller's output.
             unsafe { core::ptr::write_unaligned(output.cast::<usize>(), s) };
-            bytes(8);
+            bytes(ptr_size as u32);
             0
         }
         SIO_GET_EXTENSION_FUNCTION_POINTER => {
-            if input.is_null() || input_len < 16 || output.is_null() || output_len < 8 || needs_count {
+            if input.is_null() || input_len < 16 || output.is_null() || (output_len as usize) < ptr_size || needs_count
+            {
                 return fail(WSAEFAULT);
             }
             // SAFETY: sixteen bytes of the caller's GUID.
             let guid = unsafe { core::slice::from_raw_parts(input, 16) };
             match crate::ext::pointer(guid) {
                 Some(f) => {
-                    // SAFETY: eight bytes of the caller's output.
+                    // SAFETY: `ptr_size` bytes of the caller's output.
                     unsafe { core::ptr::write_unaligned(output.cast::<usize>(), f) };
-                    bytes(8);
+                    bytes(ptr_size as u32);
                     0
                 }
                 None => fail(WSAEINVAL),
@@ -829,7 +845,7 @@ unsafe fn wsa_send(
     }
     let mut total = 0usize;
     for b in bufs {
-        match do_send(s, b.buf, b.len as usize, 0, to) {
+        match do_send(s, b.buf, b.len as usize, flags as i32, to) {
             Ok(k) => {
                 total += k;
                 if k < b.len as usize {
@@ -902,7 +918,7 @@ unsafe fn wsa_recv(
     ov: *mut Overlapped,
     routine: Option<CompletionRoutine>,
 ) -> i32 {
-    let in_flags = if flags.is_null() {
+    let in_flags = if flags.is_null() || (!from.is_null() && fromlen.is_null()) {
         return fail(WSAEFAULT);
     } else {
         // SAFETY: the caller's flags.

@@ -95,6 +95,8 @@ pub fn new_virtual(fs: FsType, root: RootOptions) -> Result<Arc<dyn FileSystem>,
         // mq_overview(7): the queues of the IPC namespace of the process
         // that mounts it.
         FsType::Mqueue => super::mqueuefs::for_current(),
+        // Unified cgroup v2 hierarchy: every mount shares the global tree.
+        FsType::Cgroup2 => super::cgroup::shared(),
         FsType::Ext2 | FsType::Squashfs => return Err(Errno::ENOTBLK),
         FsType::Overlay | FsType::Fuse => return Err(Errno::EINVAL),
     })

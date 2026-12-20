@@ -453,7 +453,8 @@ pub fn open_thread<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtStatu
     if access as u32 == 0 {
         return Err(STATUS_ACCESS_DENIED);
     }
-    let tid = ThreadRef(abi::read_u64(k, client_ptr + 8)?);
+    let tid_ptr = client_ptr.checked_add(8).ok_or(STATUS_ACCESS_VIOLATION)?;
+    let tid = ThreadRef(abi::read_u64(k, tid_ptr)?);
     let caller = k.caller();
     let h = k.with_state(|sys, _, _| {
         let id = sys.objects.thread_object(tid).ok_or(STATUS_INVALID_CID)?;
@@ -1124,7 +1125,8 @@ pub fn resume_process<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtSt
 /// buffer say which groups the caller wants; we fill those we support.
 pub fn get_context_thread<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtStatus> {
     let [h, ctx_ptr] = abi::args::<K, 2>(k, regs)?;
-    let want = abi::read_u32(k, ctx_ptr + CTX_FLAGS as u64)?;
+    let flags_ptr = ctx_ptr.checked_add(CTX_FLAGS as u64).ok_or(STATUS_ACCESS_VIOLATION)?;
+    let want = abi::read_u32(k, flags_ptr)?;
     let tid = thread_of(k, Handle(h), THREAD_GET_CONTEXT)?;
     let ctx = k.get_context(tid)?;
     let mut buf = alloc::vec![0u8; CONTEXT_SIZE];
@@ -1137,7 +1139,8 @@ pub fn get_context_thread<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<
 /// `NtSetContextThread(ThreadHandle, Context*)`.
 pub fn set_context_thread<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtStatus> {
     let [h, ctx_ptr] = abi::args::<K, 2>(k, regs)?;
-    let want = abi::read_u32(k, ctx_ptr + CTX_FLAGS as u64)?;
+    let flags_ptr = ctx_ptr.checked_add(CTX_FLAGS as u64).ok_or(STATUS_ACCESS_VIOLATION)?;
+    let want = abi::read_u32(k, flags_ptr)?;
     let tid = thread_of(k, Handle(h), THREAD_SET_CONTEXT)?;
     let mut buf = alloc::vec![0u8; CONTEXT_SIZE];
     abi::read(k, ctx_ptr, &mut buf)?;

@@ -33,13 +33,36 @@ fn u16_at(r: Read<'_>, at: u64) -> Option<u16> {
     r(at, &mut b).then(|| u16::from_le_bytes(b))
 }
 
+fn u64_off(r: Read<'_>, base: u64, off: u64) -> Option<u64> {
+    u64_at(r, base.checked_add(off)?)
+}
+
+fn u32_off(r: Read<'_>, base: u64, off: u64) -> Option<u32> {
+    u32_at(r, base.checked_add(off)?)
+}
+
+fn u16_off(r: Read<'_>, base: u64, off: u64) -> Option<u16> {
+    u16_at(r, base.checked_add(off)?)
+}
+
+fn byte_off(r: Read<'_>, base: u64, off: u64) -> Option<u8> {
+    r_byte(r, base.checked_add(off)?)
+}
+
+fn unicode_off(r: Read<'_>, base: u64, off: u64) -> String {
+    match base.checked_add(off) {
+        Some(at) => unicode(r, at),
+        None => String::from("?"),
+    }
+}
+
 fn hex(v: Option<u64>) -> String {
     v.map_or_else(|| String::from("?"), |v| format!("{v:#x}"))
 }
 
 /// The `UNICODE_STRING` at `at`, as text (at most 120 characters).
 pub fn unicode(r: Read<'_>, at: u64) -> String {
-    let (Some(len), Some(buf)) = (u16_at(r, at), u64_at(r, at + 8)) else { return String::from("?") };
+    let (Some(len), Some(buf)) = (u16_at(r, at), u64_off(r, at, 8)) else { return String::from("?") };
     if len == 0 || buf == 0 {
         return String::from("\"\"");
     }
@@ -55,21 +78,24 @@ pub fn unicode(r: Read<'_>, at: u64) -> String {
 /// One list of `PEB_LDR_DATA` (`head` the `LIST_ENTRY`, `link_offset` where the entry's links are
 /// in `LDR_DATA_TABLE_ENTRY`), as lines.
 fn list(r: Read<'_>, name: &str, head: u64, link_offset: u64, out: &mut Vec<String>) {
-    let (flink, blink) = (u64_at(r, head), u64_at(r, head + 8));
+    let (flink, blink) = (u64_at(r, head), u64_off(r, head, 8));
     out.push(format!("  {name}: head {head:#x} flink {} blink {}", hex(flink), hex(blink)));
     let mut at = flink.unwrap_or(0);
     let mut n = 0;
     while at != head && at != 0 && n < 64 {
-        let entry = at - link_offset;
+        let Some(entry) = at.checked_sub(link_offset) else {
+            out.push(format!("    [{n}] <invalid link {at:#x} < {link_offset:#x}>"));
+            break;
+        };
         let line = format!(
             "    [{n}] entry {entry:#x} base {} entry point {} size {} full {} base name {} links {} {}",
-            hex(u64_at(r, entry + 0x30)),
-            hex(u64_at(r, entry + 0x38)),
-            hex(u32_at(r, entry + 0x40).map(u64::from)),
-            unicode(r, entry + 0x48),
-            unicode(r, entry + 0x58),
+            hex(u64_off(r, entry, 0x30)),
+            hex(u64_off(r, entry, 0x38)),
+            hex(u32_off(r, entry, 0x40).map(u64::from)),
+            unicode_off(r, entry, 0x48),
+            unicode_off(r, entry, 0x58),
             hex(u64_at(r, at)),
-            hex(u64_at(r, at + 8)),
+            hex(u64_off(r, at, 8)),
         );
         out.push(line);
         match u64_at(r, at) {
@@ -86,54 +112,60 @@ fn list(r: Read<'_>, name: &str, head: u64, link_offset: u64, out: &mut Vec<Stri
 /// The report: lines describing the PEB at `teb + 0x60`'s target.
 pub fn describe(r: Read<'_>, teb: u64) -> Vec<String> {
     let mut out = Vec::new();
-    let peb = u64_at(r, teb + 0x60).unwrap_or(0);
+    let peb = u64_off(r, teb, 0x60).unwrap_or(0);
     out.push(format!(
         "peb {peb:#x}: image base {} ldr {} params {} heap {} api set map {} session {} os {}.{}.{} processors {}",
-        hex(u64_at(r, peb + 0x10)),
-        hex(u64_at(r, peb + 0x18)),
-        hex(u64_at(r, peb + 0x20)),
-        hex(u64_at(r, peb + 0x30)),
-        hex(u64_at(r, peb + 0x68)),
-        hex(u32_at(r, peb + 0x2C0).map(u64::from)),
-        hex(u32_at(r, peb + 0x118).map(u64::from)),
-        hex(u32_at(r, peb + 0x11C).map(u64::from)),
-        hex(u16_at(r, peb + 0x120).map(u64::from)),
-        hex(u32_at(r, peb + 0xB8).map(u64::from)),
+        hex(u64_off(r, peb, 0x10)),
+        hex(u64_off(r, peb, 0x18)),
+        hex(u64_off(r, peb, 0x20)),
+        hex(u64_off(r, peb, 0x30)),
+        hex(u64_off(r, peb, 0x68)),
+        hex(u32_off(r, peb, 0x2C0).map(u64::from)),
+        hex(u32_off(r, peb, 0x118).map(u64::from)),
+        hex(u32_off(r, peb, 0x11C).map(u64::from)),
+        hex(u16_off(r, peb, 0x120).map(u64::from)),
+        hex(u32_off(r, peb, 0xB8).map(u64::from)),
     ));
-    let ldr = u64_at(r, peb + 0x18).unwrap_or(0);
+    let ldr = u64_off(r, peb, 0x18).unwrap_or(0);
     if ldr == 0 {
         out.push(String::from("ldr: NULL"));
     } else {
         out.push(format!(
             "ldr {ldr:#x}: length {} initialized {}",
             hex(u32_at(r, ldr).map(u64::from)),
-            hex(r_byte(r, ldr + 4).map(u64::from))
+            hex(byte_off(r, ldr, 4).map(u64::from))
         ));
-        list(r, "in load order", ldr + 0x10, 0x00, &mut out);
-        list(r, "in memory order", ldr + 0x20, 0x10, &mut out);
-        list(r, "in initialization order", ldr + 0x30, 0x20, &mut out);
+        if let Some(h) = ldr.checked_add(0x10) {
+            list(r, "in load order", h, 0x00, &mut out);
+        }
+        if let Some(h) = ldr.checked_add(0x20) {
+            list(r, "in memory order", h, 0x10, &mut out);
+        }
+        if let Some(h) = ldr.checked_add(0x30) {
+            list(r, "in initialization order", h, 0x20, &mut out);
+        }
     }
-    let pp = u64_at(r, peb + 0x20).unwrap_or(0);
+    let pp = u64_off(r, peb, 0x20).unwrap_or(0);
     if pp == 0 {
         out.push(String::from("process parameters: NULL"));
     } else {
         out.push(format!(
             "params {pp:#x}: length {} flags {} console {} console flags {} std in/out/err {} {} {} cwd {} cwd handle {} \
              dll path {} image {} command line {} environment {} size {}",
-            hex(u32_at(r, pp + 4).map(u64::from)),
-            hex(u32_at(r, pp + 8).map(u64::from)),
-            hex(u64_at(r, pp + 0x10)),
-            hex(u32_at(r, pp + 0x18).map(u64::from)),
-            hex(u64_at(r, pp + 0x20)),
-            hex(u64_at(r, pp + 0x28)),
-            hex(u64_at(r, pp + 0x30)),
-            unicode(r, pp + 0x38),
-            hex(u64_at(r, pp + 0x48)),
-            unicode(r, pp + 0x50),
-            unicode(r, pp + 0x60),
-            unicode(r, pp + 0x70),
-            hex(u64_at(r, pp + 0x80)),
-            hex(u64_at(r, pp + 0x3F0)),
+            hex(u32_off(r, pp, 4).map(u64::from)),
+            hex(u32_off(r, pp, 8).map(u64::from)),
+            hex(u64_off(r, pp, 0x10)),
+            hex(u32_off(r, pp, 0x18).map(u64::from)),
+            hex(u64_off(r, pp, 0x20)),
+            hex(u64_off(r, pp, 0x28)),
+            hex(u64_off(r, pp, 0x30)),
+            unicode_off(r, pp, 0x38),
+            hex(u64_off(r, pp, 0x48)),
+            unicode_off(r, pp, 0x50),
+            unicode_off(r, pp, 0x60),
+            unicode_off(r, pp, 0x70),
+            hex(u64_off(r, pp, 0x80)),
+            hex(u64_off(r, pp, 0x3F0)),
         ));
     }
     let k = KUSER_SHARED_DATA;
@@ -142,13 +174,13 @@ pub fn describe(r: Read<'_>, teb: u64) -> Vec<String> {
         Some(tick) => out.push(format!(
             "KUSER_SHARED_DATA {k:#x}: tick count low {tick:#x} multiplier {} nt build {} product type {} major {} minor {} \
              suite {} processor features[0..4] {:?}",
-            hex(u32_at(r, k + 4).map(u64::from)),
-            hex(u32_at(r, k + 0x260).map(u64::from)),
-            hex(u32_at(r, k + 0x264).map(u64::from)),
-            hex(u32_at(r, k + 0x26C).map(u64::from)),
-            hex(u32_at(r, k + 0x270).map(u64::from)),
-            hex(u32_at(r, k + 0x2D0).map(u64::from)),
-            (0..4).map(|i| r_byte(r, k + 0x274 + i).unwrap_or(0xFF)).collect::<Vec<u8>>(),
+            hex(u32_off(r, k, 4).map(u64::from)),
+            hex(u32_off(r, k, 0x260).map(u64::from)),
+            hex(u32_off(r, k, 0x264).map(u64::from)),
+            hex(u32_off(r, k, 0x26C).map(u64::from)),
+            hex(u32_off(r, k, 0x270).map(u64::from)),
+            hex(u32_off(r, k, 0x2D0).map(u64::from)),
+            (0..4).map(|i| byte_off(r, k, 0x274 + i).unwrap_or(0xFF)).collect::<Vec<u8>>(),
         )),
     }
     out
@@ -158,15 +190,15 @@ pub fn describe(r: Read<'_>, teb: u64) -> Vec<String> {
 /// own image first: what a stack walk needs to find each module's unwind data.
 pub fn module_bases(r: Read<'_>, teb: u64) -> Vec<u64> {
     let mut out = Vec::new();
-    let peb = u64_at(r, teb + 0x60).unwrap_or(0);
-    let ldr = u64_at(r, peb + 0x18).unwrap_or(0);
+    let peb = u64_off(r, teb, 0x60).unwrap_or(0);
+    let ldr = u64_off(r, peb, 0x18).unwrap_or(0);
     if ldr == 0 {
         return out;
     }
-    let head = ldr + 0x10;
+    let Some(head) = ldr.checked_add(0x10) else { return out };
     let mut at = u64_at(r, head).unwrap_or(0);
     while at != head && at != 0 && out.len() < 256 {
-        if let Some(base) = u64_at(r, at + 0x30).filter(|&b| b != 0) {
+        if let Some(base) = u64_off(r, at, 0x30).filter(|&b| b != 0) {
             out.push(base);
         }
         at = u64_at(r, at).unwrap_or(0);
@@ -199,17 +231,17 @@ pub struct ModuleSpan {
 /// Every module on `PEB.Ldr`'s load-order list (at most 256) with its size and base name.
 pub fn modules(r: Read<'_>, teb: u64) -> Vec<ModuleSpan> {
     let mut out = Vec::new();
-    let peb = u64_at(r, teb + 0x60).unwrap_or(0);
-    let ldr = u64_at(r, peb + 0x18).unwrap_or(0);
+    let peb = u64_off(r, teb, 0x60).unwrap_or(0);
+    let ldr = u64_off(r, peb, 0x18).unwrap_or(0);
     if ldr == 0 {
         return out;
     }
-    let head = ldr + 0x10;
+    let Some(head) = ldr.checked_add(0x10) else { return out };
     let mut at = u64_at(r, head).unwrap_or(0);
     while at != head && at != 0 && out.len() < 256 {
-        if let Some(base) = u64_at(r, at + 0x30).filter(|&b| b != 0) {
-            let size = u64::from(u32_at(r, at + 0x40).unwrap_or(0));
-            let name = unicode(r, at + 0x58).trim_matches('"').into();
+        if let Some(base) = u64_off(r, at, 0x30).filter(|&b| b != 0) {
+            let size = u64::from(u32_off(r, at, 0x40).unwrap_or(0));
+            let name = unicode_off(r, at, 0x58).trim_matches('"').into();
             out.push(ModuleSpan { base, size, name });
         }
         at = u64_at(r, at).unwrap_or(0);
@@ -222,18 +254,18 @@ pub fn modules(r: Read<'_>, teb: u64) -> Vec<ModuleSpan> {
 /// (a 32-bit `UNICODE_STRING`: length, size, a 4-byte pointer) at +0x2C.
 pub fn modules32(r: Read<'_>, teb: u64) -> Vec<ModuleSpan> {
     let mut out = Vec::new();
-    let peb = u64::from(u32_at(r, teb + 0x30).unwrap_or(0));
-    let ldr = u64::from(u32_at(r, peb + 0xC).unwrap_or(0));
+    let peb = u64::from(u32_off(r, teb, 0x30).unwrap_or(0));
+    let ldr = u64::from(u32_off(r, peb, 0xC).unwrap_or(0));
     if ldr == 0 {
         return out;
     }
-    let head = ldr + 0xC;
+    let Some(head) = ldr.checked_add(0xC) else { return out };
     let mut at = u64::from(u32_at(r, head).unwrap_or(0));
     while at != head && at != 0 && out.len() < 256 {
-        if let Some(base) = u32_at(r, at + 0x18).filter(|&b| b != 0) {
-            let size = u64::from(u32_at(r, at + 0x20).unwrap_or(0));
-            let length = usize::from(u16_at(r, at + 0x2C).unwrap_or(0) / 2).min(120);
-            let buffer = u64::from(u32_at(r, at + 0x30).unwrap_or(0));
+        if let Some(base) = u32_off(r, at, 0x18).filter(|&b| b != 0) {
+            let size = u64::from(u32_off(r, at, 0x20).unwrap_or(0));
+            let length = usize::from(u16_off(r, at, 0x2C).unwrap_or(0) / 2).min(120);
+            let buffer = u64::from(u32_off(r, at, 0x30).unwrap_or(0));
             let mut bytes = alloc::vec![0u8; length * 2];
             let name = if length != 0 && r(buffer, &mut bytes) {
                 let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
@@ -784,5 +816,23 @@ mod tests {
         m.q(0x3000 + 0x18, 0);
         let lines = describe(&m.reader(), 0x1000);
         assert!(lines.iter().any(|l| l.contains("a link is NULL")), "{lines:?}");
+    }
+
+    #[test]
+    fn overflow_teb_and_underflow_flink_do_not_panic() {
+        let mut m = Mem::new();
+        // TEB near u64::MAX must never panic on `teb + 0x60`.
+        assert!(modules(&m.reader(), u64::MAX).is_empty());
+        assert!(modules32(&m.reader(), u64::MAX).is_empty());
+        assert!(module_bases(&m.reader(), u64::MAX).is_empty());
+        let _ = describe(&m.reader(), u64::MAX);
+
+        // A corrupt Flink pointing at 0x8 (< link_offset 0x10 or 0x20) must not underflow.
+        m.q(0x1000 + 0x60, 0x2000);
+        m.q(0x2000 + 0x18, 0x3000);
+        m.q(0x3000 + 0x10, 0x8);
+        m.q(0x3000 + 0x20, 0x8);
+        m.q(0x3000 + 0x30, 0x8);
+        let _ = describe(&m.reader(), 0x1000);
     }
 }

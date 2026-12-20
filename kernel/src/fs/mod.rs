@@ -36,6 +36,7 @@
 //! blocks never stalls the process's other descriptors.
 
 pub mod cache;
+pub mod cgroup;
 pub mod devices;
 pub mod disk;
 mod disk_tests;
@@ -141,5 +142,13 @@ pub fn init(boot: &BootInfo, held: Option<Region>) {
     crate::linux::task::init_namespaces();
     if let Some(arg) = boot.arg(disk::MOUNT_ARG) {
         disk::mount_from_cmdline(arg);
+        if arg.split(',').any(|s| s.split(':').nth(1) == Some("/")) {
+            let v = self::vfs();
+            if let Ok(ctx) = v.root_context() {
+                devices::install_nodes(v, &ctx);
+                mounts::make_block_nodes(v, &ctx);
+                proc::mount_all(v, &ctx);
+            }
+        }
     }
 }

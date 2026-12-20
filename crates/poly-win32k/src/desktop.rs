@@ -242,6 +242,32 @@ impl Desktop {
         })
     }
 
+    /// Like [`set_title`](Self::set_title), comparing directly against a UTF-16 slice so unchanged
+    /// titles allocate nothing during `Surfaces::sync`.
+    pub fn set_title_utf16(&mut self, id: SurfaceId, utf16: &[u16]) -> bool {
+        self.with(id, |s| {
+            let same = if s.title.is_ascii() && utf16.len() == s.title.len() {
+                s.title.as_bytes().iter().zip(utf16).all(|(&b, &u)| u16::from(b) == u)
+            } else {
+                let mut chars = s.title.chars();
+                let mut decoded =
+                    char::decode_utf16(utf16.iter().copied()).map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER));
+                loop {
+                    match (chars.next(), decoded.next()) {
+                        (Some(a), Some(b)) if a == b => {}
+                        (None, None) => break true,
+                        _ => break false,
+                    }
+                }
+            };
+            (!same).then(|| {
+                let text = String::from_utf16_lossy(utf16);
+                s.title = text.clone();
+                ToCompositor::Title { surface: id, text }
+            })
+        })
+    }
+
     pub fn set_visible(&mut self, id: SurfaceId, shown: bool) -> bool {
         self.with(id, |s| {
             (s.shown != shown).then(|| {
@@ -323,6 +349,11 @@ impl Desktop {
 
     /// A new buffer for layer `layer` of the surface (made with the layer if it is new): memory of
     /// the app's that the compositor maps (ADR 0224). `None` for an unknown surface.
+    /// Whether `id` is currently a live desktop surface.
+    pub fn has_surface(&self, id: SurfaceId) -> bool {
+        self.surfaces.contains_key(&id)
+    }
+
     pub fn layer_buffer(
         &mut self,
         id: SurfaceId,
@@ -448,6 +479,11 @@ impl Desktop {
     /// desktop/Wayland side becomes the clipboard owner).
     pub fn clear_replayed_clipboard(&mut self) {
         self.clipboard = None;
+    }
+
+    /// Whether any bytes wait for the compositor's next `read`.
+    pub fn has_output(&self) -> bool {
+        !self.out.is_empty()
     }
 
     /// The bytes to hand to the compositor's next `read`.
@@ -776,5 +812,31 @@ mod tests {
         assert_eq!(events[2], FromCompositor::Request { surface: s, request: Request::Close });
         assert_eq!(d.frame(), FrameMetrics::POLY);
         assert_eq!(d.errors(), 0);
+    }
+
+    #[test]
+    fn set_title_utf16_skips_unchanged_and_emits_on_change() {
+        let mut d = Desktop::new();
+        d.receive(&hello());
+        let s = d.create(SurfaceKind::TopLevel, 0, true);
+        d.take_output();
+        let ascii: Vec<u16> = "Hello World".encode_utf16().collect();
+        d.set_title_utf16(s, &ascii);
+        assert_eq!(
+            records(&d.take_output()),
+            vec![ToCompositor::Title { surface: s, text: String::from("Hello World") }]
+        );
+        // Repeating the same ASCII title emits nothing.
+        d.set_title_utf16(s, &ascii);
+        assert!(d.take_output().is_empty());
+        // Non-ASCII title emits once, then stays silent when repeated.
+        let uni: Vec<u16> = "Übersicht — Poly".encode_utf16().collect();
+        d.set_title_utf16(s, &uni);
+        assert_eq!(
+            records(&d.take_output()),
+            vec![ToCompositor::Title { surface: s, text: String::from("Übersicht — Poly") }]
+        );
+        d.set_title_utf16(s, &uni);
+        assert!(d.take_output().is_empty());
     }
 }

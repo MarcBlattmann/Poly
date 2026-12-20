@@ -213,11 +213,12 @@ pub struct Wm {
     windows: BTreeMap<Xid, Window>,
     /// Managed windows in the order they were mapped (`_NET_CLIENT_LIST`).
     clients: Vec<Xid>,
-    pending: BTreeMap<u64, Pending>,
+    /// In-flight requests awaiting a reply/error, in increasing sequence order.
+    pending: VecDeque<(u64, Pending)>,
     /// Events that came before the atoms were known.
     deferred: VecDeque<(Event, bool)>,
     focus: Option<Xid>,
-    actions: VecDeque<Action>,
+    actions: Vec<Action>,
     running: bool,
     broken: bool,
 }
@@ -240,10 +241,10 @@ impl Wm {
             check_window: 0,
             windows: BTreeMap::new(),
             clients: Vec::new(),
-            pending: BTreeMap::new(),
+            pending: VecDeque::new(),
             deferred: VecDeque::new(),
             focus: None,
-            actions: VecDeque::new(),
+            actions: Vec::new(),
             running: false,
             broken: false,
         }
@@ -256,7 +257,23 @@ impl Wm {
 
     /// What the compositor must do (taken).
     pub fn take_actions(&mut self) -> Vec<Action> {
-        self.actions.drain(..).collect()
+        core::mem::take(&mut self.actions)
+    }
+
+    fn take_pending(&mut self, sequence: u64) -> Option<Pending> {
+        while let Some(&(seq, _)) = self.pending.front() {
+            if seq == sequence {
+                return self.pending.pop_front().map(|(_, p)| p);
+            }
+            if seq < sequence {
+                // Replies and errors arrive in sequence order; earlier tracked
+                // requests with no reply (e.g. `RootSelect`) already succeeded.
+                self.pending.pop_front();
+            } else {
+                return None;
+            }
+        }
+        None
     }
 
     /// Whether the atoms are known and the window manager runs.
@@ -295,7 +312,7 @@ impl Wm {
     }
 
     fn log(&mut self, s: String) {
-        self.actions.push_back(Action::Log(s));
+        self.actions.push(Action::Log(s));
     }
 
     /// Bytes read from the descriptor: handle everything complete.
@@ -324,7 +341,7 @@ impl Wm {
                 self.broken = true;
                 self.log(format!("the X server refused the window manager: {why}"));
             }
-            Incoming::Reply { sequence, bytes } => match self.pending.remove(&sequence) {
+            Incoming::Reply { sequence, bytes } => match self.take_pending(sequence) {
                 Some(Pending::Atom(i)) => {
                     self.atoms.set(i, crate::request::intern_atom_reply(&bytes));
                     self.atoms_left -= 1;
@@ -339,7 +356,7 @@ impl Wm {
                 Some(Pending::Composite) => self.redirect(&bytes),
                 Some(Pending::RootSelect) | Some(Pending::CompositeVersion) | None => {}
             },
-            Incoming::Error { sequence, error } => match self.pending.remove(&sequence) {
+            Incoming::Error { sequence, error } => match self.take_pending(sequence) {
                 Some(Pending::RootSelect) if error.code == error_code::ACCESS => {
                     self.log("another X window manager is running (BadAccess on the root window)".into());
                 }
@@ -379,17 +396,17 @@ impl Wm {
         self.send(&Request::ChangeHosts { insert: true, family: 5, address: APP_USER_ACCESS });
         for (i, name) in Atoms::NAMES.iter().enumerate() {
             let seq = self.send(&Request::InternAtom { only_if_exists: false, name: name.as_bytes() });
-            self.pending.insert(seq, Pending::Atom(i));
+            self.pending.push_back((seq, Pending::Atom(i)));
         }
         self.atoms_left = Atoms::NAMES.len();
         // Rootless Xwayland gives surfaces to the windows a compositing
         // manager redirects (Composite's RedirectSubwindows, manual).
         let seq = self.send(&Request::QueryExtension { name: composite::NAME });
-        self.pending.insert(seq, Pending::Composite);
+        self.pending.push_back((seq, Pending::Composite));
         let mask = event_mask::SUBSTRUCTURE_REDIRECT | event_mask::SUBSTRUCTURE_NOTIFY | event_mask::PROPERTY_CHANGE;
         let root = self.root;
         let seq = self.send(&Request::ChangeWindowAttributes { window: root, values: &[(cw::EVENT_MASK, mask)] });
-        self.pending.insert(seq, Pending::RootSelect);
+        self.pending.push_back((seq, Pending::RootSelect));
         self.check_window = self.conn.generate_id().unwrap_or(0);
         let check = self.check_window;
         self.send(&Request::CreateWindow {
@@ -418,14 +435,36 @@ impl Wm {
         let version = composite::query_version(0, 4);
         let seq =
             self.send(&Request::Extension { major, minor: composite::QUERY_VERSION, body: &version, reply: true });
-        self.pending.insert(seq, Pending::CompositeVersion);
+        self.pending.push_back((seq, Pending::CompositeVersion));
         let body = composite::redirect_subwindows(self.root, composite::REDIRECT_MANUAL);
         self.send(&Request::Extension { major, minor: composite::REDIRECT_SUBWINDOWS, body: &body, reply: false });
     }
 
     fn set_property32(&mut self, window: Xid, property: Xid, ty: Xid, values: &[u32]) {
-        let data = icccm::u32_data(values);
-        self.send(&Request::ChangeProperty { mode: prop_mode::REPLACE, window, property, ty, format: 32, data: &data });
+        if values.len() <= 16 {
+            let mut buf = [0u8; 64];
+            for (i, &v) in values.iter().enumerate() {
+                buf[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            self.send(&Request::ChangeProperty {
+                mode: prop_mode::REPLACE,
+                window,
+                property,
+                ty,
+                format: 32,
+                data: &buf[..values.len() * 4],
+            });
+        } else {
+            let data = icccm::u32_data(values);
+            self.send(&Request::ChangeProperty {
+                mode: prop_mode::REPLACE,
+                window,
+                property,
+                ty,
+                format: 32,
+                data: &data,
+            });
+        }
     }
 
     fn atoms_known(&mut self, policy: &mut dyn Policy) {
@@ -447,7 +486,7 @@ impl Wm {
             self.send(&Request::SetSelectionOwner { owner: check, selection, time: CURRENT_TIME });
         }
         self.running = true;
-        self.actions.push_back(Action::Ready);
+        self.actions.push(Action::Ready);
         while let Some((event, send_event)) = self.deferred.pop_front() {
             self.event(event, send_event, policy);
         }
@@ -479,7 +518,7 @@ impl Wm {
             long_offset: 0,
             long_length: 2048,
         });
-        self.pending.insert(seq, Pending::Property { window, property });
+        self.pending.push_back((seq, Pending::Property { window, property }));
     }
 
     /// Start following a new top-level window.
@@ -491,7 +530,7 @@ impl Wm {
         for p in self.watched() {
             self.read_property(id, p);
         }
-        self.actions.push_back(Action::Changed(id));
+        self.actions.push(Action::Changed(id));
     }
 
     fn property(&mut self, window: Xid, property: Xid, p: &crate::request::PropertyReply) {
@@ -504,22 +543,46 @@ impl Wm {
             predefined::WM_HINTS => w.input = icccm::input_hint(p),
             predefined::WM_NORMAL_HINTS => w.size_hints = SizeHints::parse(p),
             predefined::WM_TRANSIENT_FOR => {
-                w.transient_for = p.u32s().first().copied().filter(|&t| t != 0 && t != window);
+                w.transient_for = p.u32_at(0).filter(|&t| t != 0 && t != window);
             }
             _ if property == a._NET_WM_NAME => w.net_wm_name = text(p),
             _ if property == a.WM_PROTOCOLS => w.protocols = p.u32s(),
             _ if property == a._NET_WM_WINDOW_TYPE => w.window_type = p.u32s(),
             _ if property == a._MOTIF_WM_HINTS => w.decorations = icccm::motif_decorations(p),
-            _ if property == a._NET_WM_PID => w.pid = p.u32s().first().copied(),
+            _ if property == a._NET_WM_PID => w.pid = p.u32_at(0),
             _ => return,
         }
-        self.actions.push_back(Action::Changed(window));
+        self.actions.push(Action::Changed(window));
     }
 
     fn update_client_list(&mut self) {
         self.clients.retain(|id| self.windows.get(id).is_some_and(|w| w.managed));
-        let (root, list, prop) = (self.root, self.clients.clone(), self.atoms._NET_CLIENT_LIST);
-        self.set_property32(root, prop, predefined::WINDOW, &list);
+        let (root, prop) = (self.root, self.atoms._NET_CLIENT_LIST);
+        if self.clients.len() <= 16 {
+            let mut buf = [0u8; 64];
+            let n = self.clients.len();
+            for (i, &v) in self.clients.iter().enumerate() {
+                buf[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            self.send(&Request::ChangeProperty {
+                mode: prop_mode::REPLACE,
+                window: root,
+                property: prop,
+                ty: predefined::WINDOW,
+                format: 32,
+                data: &buf[..n * 4],
+            });
+        } else {
+            let data = icccm::u32_data(&self.clients);
+            self.send(&Request::ChangeProperty {
+                mode: prop_mode::REPLACE,
+                window: root,
+                property: prop,
+                ty: predefined::WINDOW,
+                format: 32,
+                data: &data,
+            });
+        }
     }
 
     fn lost_focus(&mut self, window: Xid) {
@@ -551,7 +614,7 @@ impl Wm {
                     Some(w) => {
                         w.mapped = true;
                         w.override_redirect = override_redirect;
-                        self.actions.push_back(Action::Changed(window));
+                        self.actions.push(Action::Changed(window));
                     }
                     None => {
                         let mut w = Window::new(window);
@@ -577,7 +640,7 @@ impl Wm {
                     self.update_client_list();
                 }
                 self.lost_focus(window);
-                self.actions.push_back(Action::Changed(window));
+                self.actions.push(Action::Changed(window));
             }
             Event::DestroyNotify { window, .. } => {
                 if self.windows.remove(&window).is_some() {
@@ -585,7 +648,7 @@ impl Wm {
                     if self.clients.contains(&window) {
                         self.update_client_list();
                     }
-                    self.actions.push_back(Action::Destroyed(window));
+                    self.actions.push(Action::Destroyed(window));
                 }
             }
             Event::ReparentNotify { window, parent, x, y, override_redirect, .. } => {
@@ -598,7 +661,7 @@ impl Wm {
                 } else if self.windows.remove(&window).is_some() {
                     // No longer a top-level window.
                     self.lost_focus(window);
-                    self.actions.push_back(Action::Destroyed(window));
+                    self.actions.push(Action::Destroyed(window));
                 }
             }
             Event::ConfigureNotify { event, window, x, y, width, height, override_redirect, .. } => {
@@ -608,7 +671,7 @@ impl Wm {
                 let Some(w) = self.windows.get_mut(&window) else { return };
                 (w.x, w.y, w.width, w.height) = (x.into(), y.into(), width.into(), height.into());
                 w.override_redirect = override_redirect;
-                self.actions.push_back(Action::Changed(window));
+                self.actions.push(Action::Changed(window));
             }
             Event::ConfigureRequest { window, x, y, width, height, border_width, value_mask, .. } => {
                 self.configure_request(window, (x, y, width, height, border_width), value_mask);
@@ -630,14 +693,14 @@ impl Wm {
                 }
                 if ty == a.WL_SURFACE_SERIAL {
                     let serial = u64::from(d[0]) | u64::from(d[1]) << 32;
-                    self.actions.push_back(Action::Associate { window, surface: SurfaceRef::Serial(serial) });
+                    self.actions.push(Action::Associate { window, surface: SurfaceRef::Serial(serial) });
                 } else if ty == a.WL_SURFACE_ID {
-                    self.actions.push_back(Action::Associate { window, surface: SurfaceRef::Id(d[0]) });
+                    self.actions.push(Action::Associate { window, surface: SurfaceRef::Id(d[0]) });
                 } else if self.windows.get(&window).is_some_and(|w| w.managed) {
                     if ty == a._NET_ACTIVE_WINDOW {
-                        self.actions.push_back(Action::Activate(window));
+                        self.actions.push(Action::Activate(window));
                     } else if ty == a._NET_WM_MOVERESIZE && d[2] == MOVERESIZE_MOVE {
-                        self.actions.push_back(Action::Move(window));
+                        self.actions.push(Action::Move(window));
                     }
                 }
             }
@@ -674,12 +737,21 @@ impl Wm {
         (sized.width, sized.height) = (width, height);
         let parent = w.transient_for.and_then(|p| self.windows.get(&p));
         let (x, y) = policy.place(&sized, parent);
-        let mut values = alloc::vec![(config::X, x as u32), (config::Y, y as u32), (config::BORDER_WIDTH, 0)];
+        let mut values = [(0u16, 0u32); 5];
+        let mut n = 0;
+        values[n] = (config::X, x as u32);
+        n += 1;
+        values[n] = (config::Y, y as u32);
+        n += 1;
         if (width, height) != old_size {
-            values.push((config::WIDTH, width));
-            values.push((config::HEIGHT, height));
+            values[n] = (config::WIDTH, width);
+            n += 1;
+            values[n] = (config::HEIGHT, height);
+            n += 1;
         }
-        self.send(&Request::ConfigureWindow { window, values: &values });
+        values[n] = (config::BORDER_WIDTH, 0);
+        n += 1;
+        self.send(&Request::ConfigureWindow { window, values: &values[..n] });
         let extents = policy.frame_extents();
         if let Some(w) = self.windows.get_mut(&window) {
             (w.x, w.y, w.width, w.height, w.managed) = (x, y, width, height, true);
@@ -692,7 +764,7 @@ impl Wm {
             self.clients.push(window);
         }
         self.update_client_list();
-        self.actions.push_back(Action::Changed(window));
+        self.actions.push(Action::Changed(window));
     }
 
     fn configure_request(&mut self, window: Xid, geometry: (i16, i16, u16, u16, u16), mask: u16) {
@@ -706,18 +778,28 @@ impl Wm {
                 (config::HEIGHT, u32::from(height)),
                 (config::BORDER_WIDTH, u32::from(border)),
             ];
-            let values: Vec<(u16, u32)> = all.into_iter().filter(|(bit, _)| mask & bit != 0).collect();
-            self.send(&Request::ConfigureWindow { window, values: &values });
+            let mut values = [(0u16, 0u32); 5];
+            let mut n = 0;
+            for item in all {
+                if mask & item.0 != 0 {
+                    values[n] = item;
+                    n += 1;
+                }
+            }
+            self.send(&Request::ConfigureWindow { window, values: &values[..n] });
             return;
         };
         let (managed, wx, wy, ww, wh, hints) = (w.managed, w.x, w.y, w.width, w.height, w.size_hints);
-        let mut values = Vec::new();
+        let mut values = [(0u16, 0u32); 5];
+        let mut n = 0;
         if !managed {
             if mask & config::X != 0 {
-                values.push((config::X, x as i32 as u32));
+                values[n] = (config::X, x as i32 as u32);
+                n += 1;
             }
             if mask & config::Y != 0 {
-                values.push((config::Y, y as i32 as u32));
+                values[n] = (config::Y, y as i32 as u32);
+                n += 1;
             }
         }
         if mask & (config::WIDTH | config::HEIGHT) != 0 {
@@ -725,18 +807,22 @@ impl Wm {
             let want_h = if mask & config::HEIGHT != 0 { u32::from(height) } else { wh };
             let (cw, ch) = hints.constrain(want_w, want_h);
             if cw != ww {
-                values.push((config::WIDTH, cw));
+                values[n] = (config::WIDTH, cw);
+                n += 1;
             }
             if ch != wh {
-                values.push((config::HEIGHT, ch));
+                values[n] = (config::HEIGHT, ch);
+                n += 1;
             }
         }
         if mask & config::BORDER_WIDTH != 0 && border != 0 {
-            values.push((config::BORDER_WIDTH, 0));
+            values[n] = (config::BORDER_WIDTH, 0);
+            n += 1;
         }
-        let changes_geometry = values.iter().any(|(bit, _)| *bit != config::BORDER_WIDTH);
-        if !values.is_empty() {
-            self.send(&Request::ConfigureWindow { window, values: &values });
+        let slice = &values[..n];
+        let changes_geometry = slice.iter().any(|(bit, _)| *bit != config::BORDER_WIDTH);
+        if !slice.is_empty() {
+            self.send(&Request::ConfigureWindow { window, values: slice });
         }
         if !changes_geometry {
             // Nothing moved or resized: tell the client where it is.

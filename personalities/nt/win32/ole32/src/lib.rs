@@ -668,6 +668,37 @@ pub extern "system" fn RevokeDragDrop(hwnd: usize) -> Hresult {
     S_OK
 }
 
+/// `DoDragDrop(pDataObj, pDropSource, dwOKEffects, pdwEffect)`: validates inputs and OLE state,
+/// asks `IDropSource::QueryContinueDrag(FALSE, 0)` once, and completes cleanly with
+/// `DRAGDROP_S_CANCEL` (or `DRAGDROP_S_DROP` if the source requests immediate drop).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn DoDragDrop(
+    data_obj: *mut c_void,
+    drop_source: *mut c_void,
+    _ok_effects: u32,
+    effect_out: *mut u32,
+) -> Hresult {
+    /// `DRAGDROP_S_DROP` / `DRAGDROP_S_CANCEL` (`winerror.h`).
+    const DRAGDROP_S_DROP: Hresult = 0x0004_0100;
+    const DRAGDROP_S_CANCEL: Hresult = 0x0004_0101;
+    if data_obj.is_null() || drop_source.is_null() || effect_out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: caller's out parameter.
+    unsafe { effect_out.write(0) };
+    if state().ole == 0 {
+        return CO_E_NOTINITIALIZED;
+    }
+    // SAFETY: `drop_source` is an `IDropSource`; slot 3 is `QueryContinueDrag(fEscapePressed, grfKeyState)`.
+    let hr = unsafe {
+        let vtbl = *(drop_source as *const *const usize);
+        let query_continue: unsafe extern "system" fn(*mut c_void, i32, u32) -> Hresult =
+            core::mem::transmute(*vtbl.add(3));
+        query_continue(drop_source, 0, 0)
+    };
+    if hr == DRAGDROP_S_DROP { DRAGDROP_S_DROP } else { DRAGDROP_S_CANCEL }
+}
+
 /// The last `OleUninitialize` of the thread: its drop targets are released.
 fn release_drop_targets() {
     // SAFETY: no preconditions.
@@ -2223,6 +2254,7 @@ pub unsafe extern "system" fn GetErrorInfo(reserved: u32, out: *mut *mut c_void)
 
 mod delayed;
 mod globalopts;
+mod ole_extra;
 mod oop;
 mod stream;
 

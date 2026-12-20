@@ -202,9 +202,13 @@ impl Message {
             let b: [u8; 4] = prefix[at..at + 4].try_into().unwrap_or([0; 4]);
             if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }
         };
-        let (body, fields) = (word(4) as usize, word(12) as usize);
-        let total = (16 + fields).next_multiple_of(8) + body;
-        Some(if total > MAX_MESSAGE { Err(Error("message too long")) } else { Ok(total) })
+        let (body, fields) = (u64::from(word(4)), u64::from(word(12)));
+        let total = (16u64 + fields).next_multiple_of(8) + body;
+        Some(if total > MAX_MESSAGE as u64 {
+            Err(Error("message too long"))
+        } else {
+            usize::try_from(total).map_err(|_| Error("message too long"))
+        })
     }
 
     /// Decode one whole message.
@@ -277,6 +281,7 @@ impl Message {
 #[derive(Debug, Default)]
 pub struct Stream {
     buf: Vec<u8>,
+    pos: usize,
 }
 
 impl Stream {
@@ -286,20 +291,28 @@ impl Stream {
 
     /// The next complete message (`Some(Err)`: the stream is broken).
     pub fn next_message(&mut self) -> Option<Result<Message>> {
-        let len = match Message::length(&self.buf)? {
+        let unread = &self.buf[self.pos..];
+        let len = match Message::length(unread)? {
             Ok(len) => len,
             Err(e) => return Some(Err(e)),
         };
-        if self.buf.len() < len {
+        if unread.len() < len {
             return None;
         }
-        let rest = self.buf.split_off(len);
-        let bytes = core::mem::replace(&mut self.buf, rest);
-        Some(Message::decode(&bytes))
+        let decoded = Message::decode(&unread[..len]);
+        self.pos += len;
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos >= 4096 && self.pos * 2 >= self.buf.len() {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+        Some(decoded)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
+        self.pos >= self.buf.len()
     }
 }
 

@@ -9,7 +9,6 @@ poly_win32_rt::fail_exports!(
     win32,
     [
         WinHttpDetectAutoProxyConfigUrl,
-        WinHttpGetDefaultProxyConfiguration,
         WinHttpQueryAuthSchemes,
         WinHttpSetCredentials,
         WinHttpWebSocketClose,

@@ -20,6 +20,35 @@ pub fn is_flip(effect: u32) -> bool {
     effect == effect::FLIP_SEQUENTIAL || effect == effect::FLIP_DISCARD
 }
 
+/// Whether `color_space` (`DXGI_COLOR_SPACE_TYPE`) can be presented on a swap chain with `format`
+/// and `effect` (`IDXGISwapChain.GetBuffer.yaml` `colour_space`).
+pub fn color_space_supported(format: u32, effect: u32, color_space: u32) -> bool {
+    // R16G16B16A16_FLOAT (10) flip-discard supports scRGB linear (1).
+    if format == 10 && effect == effect::FLIP_DISCARD {
+        return color_space == 1;
+    }
+    // B8G8R8A8_UNORM (87) flip-sequential supports sRGB (0), BT.709 (2), BT.2020 PQ (12) and
+    // BT.2020 G22 (20).
+    if format == 87 && effect == effect::FLIP_SEQUENTIAL {
+        return matches!(color_space, 0 | 2 | 12 | 20);
+    }
+    // All other swap chains support sRGB full range (0).
+    color_space == 0
+}
+
+/// Validate `IDXGISwapChain1::{Get,Set}Rotation` (`IDXGISwapChain.GetBuffer.yaml` `rotation`).
+/// Only flip-model swap chains support rotation (1..=4).
+pub fn check_rotation(effect: u32, rotation: Option<u32>) -> Result<(), HRESULT> {
+    if !is_flip(effect) {
+        return Err(DXGI_ERROR_INVALID_CALL);
+    }
+    match rotation {
+        None => Ok(()),
+        Some(1..=4) => Ok(()),
+        Some(_) => Err(DXGI_ERROR_INVALID_CALL),
+    }
+}
+
 /// Check a description for a window (`composition` false) or for DirectComposition.
 pub fn check(d: &Desc1, composition: bool) -> Result<(), HRESULT> {
     let call = Err(DXGI_ERROR_INVALID_CALL);
@@ -298,5 +327,31 @@ mod tests {
         x = d(4, 2);
         x[6] = 0x220;
         assert_eq!(check(&x, true), Err(DXGI_ERROR_INVALID_CALL));
+    }
+
+    #[test]
+    fn color_space_and_rotation() {
+        assert!(color_space_supported(87, effect::DISCARD, 0));
+        assert!(!color_space_supported(87, effect::DISCARD, 12));
+        assert!(color_space_supported(28, effect::SEQUENTIAL, 0));
+        assert!(!color_space_supported(28, effect::SEQUENTIAL, 1));
+        for cs in [0, 2, 12, 20] {
+            assert!(color_space_supported(87, effect::FLIP_SEQUENTIAL, cs));
+        }
+        assert!(!color_space_supported(87, effect::FLIP_SEQUENTIAL, 1));
+        assert!(!color_space_supported(87, effect::FLIP_SEQUENTIAL, 99));
+        assert!(color_space_supported(10, effect::FLIP_DISCARD, 1));
+        assert!(!color_space_supported(10, effect::FLIP_DISCARD, 0));
+
+        assert_eq!(check_rotation(effect::DISCARD, None), Err(DXGI_ERROR_INVALID_CALL));
+        assert_eq!(check_rotation(effect::SEQUENTIAL, Some(1)), Err(DXGI_ERROR_INVALID_CALL));
+        assert_eq!(check_rotation(effect::FLIP_SEQUENTIAL, None), Ok(()));
+        assert_eq!(check_rotation(effect::FLIP_DISCARD, None), Ok(()));
+        for r in 1..=4 {
+            assert_eq!(check_rotation(effect::FLIP_SEQUENTIAL, Some(r)), Ok(()));
+            assert_eq!(check_rotation(effect::FLIP_DISCARD, Some(r)), Ok(()));
+        }
+        assert_eq!(check_rotation(effect::FLIP_DISCARD, Some(0)), Err(DXGI_ERROR_INVALID_CALL));
+        assert_eq!(check_rotation(effect::FLIP_DISCARD, Some(5)), Err(DXGI_ERROR_INVALID_CALL));
     }
 }

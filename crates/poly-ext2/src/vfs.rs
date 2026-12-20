@@ -14,7 +14,21 @@ impl<D: BlockIo, L: RawLock> Ext2<D, L> {
     /// Runs an operation that changes nothing visible but may update access
     /// times when the volume is writable.
     fn access_op<R>(&self, f: impl FnOnce(&mut crate::Ctx<'_, D>) -> Result<R>) -> Result<R> {
-        if self.read_only() { self.read_op(f) } else { self.write_op(f) }
+        let mut st = self.state.lock();
+        let ro = st.read_only;
+        let mut ctx = self.ctx(&mut st);
+        if !ro {
+            ctx.journal_reserve()?;
+        }
+        let r = f(&mut ctx);
+        if ro {
+            return r;
+        }
+        let flushed = ctx.ind_flush().and_then(|()| ctx.flush_bitmaps());
+        match (r, flushed) {
+            (Ok(v), Ok(())) => Ok(v),
+            (Err(e), _) | (Ok(_), Err(e)) => Err(e),
+        }
     }
 }
 

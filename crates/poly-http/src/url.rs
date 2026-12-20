@@ -279,7 +279,13 @@ pub fn create(p: &Parts, escaped: bool) -> Result<String, UrlError> {
         }
         out.push('@');
     }
-    out.push_str(p.host);
+    if p.host.contains(':') && !p.host.starts_with('[') {
+        out.push('[');
+        out.push_str(p.host);
+        out.push(']');
+    } else {
+        out.push_str(p.host);
+    }
     if p.port != 0 && p.port != scheme.default_port() {
         out.push(':');
         out.push_str(&p.port.to_string());
@@ -354,6 +360,136 @@ fn ascii_eq(units: &[u16], s: &str) -> bool {
 
 fn find_any(url: &[u16], from: usize, pats: &[u8]) -> Option<usize> {
     url[from..].iter().position(|&u| u < 0x80 && pats.contains(&(u as u8))).map(|i| i + from)
+}
+
+// ----- Redirect handling (RFC 9110 §15.4, RFC 3986 §5.2)
+
+/// `WINHTTP_OPTION_REDIRECT_POLICY_*` (`winhttp.h`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedirectPolicy {
+    /// Never follow redirects (`0`).
+    Never = 0,
+    /// Follow redirects except HTTPS to HTTP downgrades (`1`, default).
+    DisallowHttpsToHttp = 1,
+    /// Follow all redirects including HTTPS to HTTP (`2`).
+    Always = 2,
+}
+
+impl RedirectPolicy {
+    pub fn from_option(v: u64) -> RedirectPolicy {
+        match v {
+            0 => RedirectPolicy::Never,
+            2 => RedirectPolicy::Always,
+            _ => RedirectPolicy::DisallowHttpsToHttp,
+        }
+    }
+}
+
+/// Normalize dot segments in a path (RFC 3986 §5.2.4).
+fn remove_dot_segments(path: &str) -> String {
+    let trailing_slash = path.ends_with('/');
+    let mut stack: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            s => stack.push(s),
+        }
+    }
+    if stack.is_empty() {
+        return "/".to_string();
+    }
+    let mut out = String::new();
+    for s in stack {
+        out.push('/');
+        out.push_str(s);
+    }
+    if trailing_slash {
+        out.push('/');
+    }
+    out
+}
+
+/// Resolve a `Location` header value against `base` (RFC 3986 §5.2).
+pub fn resolve_redirect(base: &Url, location: &str) -> Result<Url, UrlError> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return Err(UrlError::Invalid);
+    }
+    // Absolute URL with scheme.
+    if loc.contains("://") {
+        return parse(loc);
+    }
+    let loc = loc.split('#').next().unwrap_or("");
+    // Protocol-relative URL (`//host[:port]/path`).
+    if let Some(rest) = loc.strip_prefix("//") {
+        let scheme = match base.scheme {
+            Scheme::Http => "http://",
+            Scheme::Https => "https://",
+        };
+        return parse(&alloc::format!("{scheme}{rest}"));
+    }
+    // Path / query reference against base origin.
+    let (base_path, _) = base.path.split_once('?').unwrap_or((&base.path, ""));
+    let path = if loc.starts_with('/') {
+        let (p, q) = loc.split_once('?').map_or((loc, None), |(p, q)| (p, Some(q)));
+        let norm = remove_dot_segments(p);
+        match q {
+            Some(q) => alloc::format!("{norm}?{q}"),
+            None => norm,
+        }
+    } else if loc.starts_with('?') {
+        alloc::format!("{base_path}{loc}")
+    } else {
+        let (rel, q) = loc.split_once('?').map_or((loc, None), |(p, q)| (p, Some(q)));
+        let dir = match base_path.rfind('/') {
+            Some(i) => &base_path[..=i],
+            None => "/",
+        };
+        let norm = remove_dot_segments(&alloc::format!("{dir}{rel}"));
+        match q {
+            Some(q) => alloc::format!("{norm}?{q}"),
+            None => norm,
+        }
+    };
+    if path.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return Err(UrlError::Invalid);
+    }
+    Ok(Url {
+        scheme: base.scheme,
+        host: base.host.clone(),
+        port: base.port,
+        path,
+        user: base.user.clone(),
+        password: base.password.clone(),
+    })
+}
+
+/// Decide the next `(method, url)` for an HTTP redirect status under
+/// `policy` (RFC 9110 §15.4). Returns `None` if the status is not a
+/// redirect, policy forbids it, or `location` is invalid.
+pub fn redirect_action(
+    policy: RedirectPolicy,
+    status: u16,
+    method: &str,
+    current: &Url,
+    location: &str,
+) -> Option<(String, Url)> {
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) || policy == RedirectPolicy::Never {
+        return None;
+    }
+    let next = resolve_redirect(current, location).ok()?;
+    if policy == RedirectPolicy::DisallowHttpsToHttp && current.scheme == Scheme::Https && next.scheme == Scheme::Http {
+        return None;
+    }
+    let next_method = match status {
+        303 if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") => "GET",
+        301 | 302 if method.eq_ignore_ascii_case("POST") => "GET",
+        _ => method,
+    };
+    Some((next_method.to_string(), next))
 }
 
 #[cfg(test)]
@@ -502,5 +638,46 @@ mod tests {
             (c.port, text(&units, &c.path), text(&units, &c.extra)),
             (8080, "/a/b".to_string(), "?c=d".to_string())
         );
+    }
+
+    #[test]
+    fn ipv6_create_and_crack_round_trip() {
+        let parts = Parts { scheme: "https", host: "::1", port: 8443, path: "/api", extra: "?v=1", ..Parts::default() };
+        let url = create(&parts, false).unwrap();
+        assert_eq!(url, "https://[::1]:8443/api?v=1");
+        let units = wide(&url);
+        let c = crack(&units).unwrap();
+        assert_eq!((text(&units, &c.host), c.port, c.scheme_id), ("::1".to_string(), 8443, 2));
+        assert_eq!((text(&units, &c.path), text(&units, &c.extra)), ("/api".to_string(), "?v=1".to_string()));
+    }
+
+    #[test]
+    fn resolves_and_filters_redirects() {
+        let base = parse("https://example.com:8443/a/b/c?x=1").unwrap();
+        assert_eq!(resolve_redirect(&base, "https://other.test/z").unwrap().host, "other.test");
+        let proto_rel = resolve_redirect(&base, "//cdn.example.com/file.bin").unwrap();
+        assert_eq!(
+            (proto_rel.scheme, proto_rel.host.as_str(), proto_rel.port),
+            (Scheme::Https, "cdn.example.com", 443)
+        );
+        assert_eq!(resolve_redirect(&base, "/root/../next").unwrap().path, "/next");
+        assert_eq!(resolve_redirect(&base, "?y=2").unwrap().path, "/a/b/c?y=2");
+        assert_eq!(resolve_redirect(&base, "../up/./page.html?k=v").unwrap().path, "/a/up/page.html?k=v");
+        assert_eq!(resolve_redirect(&base, ""), Err(UrlError::Invalid));
+
+        // Redirect policies and method rewriting.
+        assert_eq!(redirect_action(RedirectPolicy::Never, 302, "GET", &base, "/x"), None);
+        assert_eq!(
+            redirect_action(RedirectPolicy::DisallowHttpsToHttp, 302, "GET", &base, "http://example.com/x"),
+            None
+        );
+        let down = redirect_action(RedirectPolicy::Always, 302, "GET", &base, "http://example.com/x").unwrap();
+        assert_eq!((down.0.as_str(), down.1.scheme), ("GET", Scheme::Http));
+        assert_eq!(redirect_action(RedirectPolicy::DisallowHttpsToHttp, 301, "POST", &base, "/new").unwrap().0, "GET");
+        assert_eq!(redirect_action(RedirectPolicy::DisallowHttpsToHttp, 302, "POST", &base, "/new").unwrap().0, "GET");
+        assert_eq!(redirect_action(RedirectPolicy::DisallowHttpsToHttp, 303, "PUT", &base, "/new").unwrap().0, "GET");
+        assert_eq!(redirect_action(RedirectPolicy::DisallowHttpsToHttp, 307, "POST", &base, "/new").unwrap().0, "POST");
+        assert_eq!(redirect_action(RedirectPolicy::DisallowHttpsToHttp, 308, "POST", &base, "/new").unwrap().0, "POST");
+        assert_eq!(redirect_action(RedirectPolicy::Always, 200, "GET", &base, "/new"), None);
     }
 }

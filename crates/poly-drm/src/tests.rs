@@ -1939,3 +1939,82 @@ fn a_client_follows_a_resize_with_new_buffers_and_a_new_mode() {
     let c = ModeCrtc::decode(&g);
     assert_eq!((c.fb_id, c.mode.hdisplay, c.mode.vdisplay), (fb, 1313, 877));
 }
+
+#[test]
+fn cursor_and_cursor2_set_move_hide_and_clean_up_on_close() {
+    let mut t = T::one();
+    let (f, crtc, _, _, _) = t.showing();
+    let cur_bo = t.dumb(f, 64, 64);
+
+    // MODE_CURSOR2 sets buffer, position, and hotspot.
+    let mut c2 = Cursor2 {
+        flags: cursor::BO | cursor::MOVE,
+        crtc_id: crtc,
+        x: 120,
+        y: 80,
+        width: 64,
+        height: 64,
+        handle: cur_bo.handle,
+        hot_x: 4,
+        hot_y: 6,
+    }
+    .to_bytes();
+    t.ok(f, ioctl::MODE_CURSOR2, &mut c2);
+    assert_eq!(t.dev.cursor_geometry(0), Some((120, 80, 64, 64, 4, 6)));
+
+    // MODE_CURSOR moves without replacing BO.
+    let mut c1 = Cursor { flags: cursor::MOVE, crtc_id: crtc, x: 200, y: 150, ..Cursor::default() }.to_bytes();
+    t.ok(f, ioctl::MODE_CURSOR, &mut c1);
+    assert_eq!(t.dev.cursor_geometry(0), Some((200, 150, 64, 64, 4, 6)));
+
+    // Oversized cursor (> 64x64) is rejected.
+    let mut bad =
+        Cursor { flags: cursor::BO, crtc_id: crtc, width: 128, height: 64, handle: cur_bo.handle, ..Cursor::default() }
+            .to_bytes();
+    assert_eq!(t.call(f, ioctl::MODE_CURSOR, &mut bad), Err(Errno::EINVAL));
+
+    // Handle 0 hides the cursor.
+    let mut hide = Cursor { flags: cursor::BO, crtc_id: crtc, handle: 0, ..Cursor::default() }.to_bytes();
+    t.ok(f, ioctl::MODE_CURSOR, &mut hide);
+    assert_eq!(t.dev.cursor_geometry(0), None);
+
+    // Closing the file cleans up an active cursor BO reference.
+    t.ok(f, ioctl::MODE_CURSOR2, &mut c2);
+    assert!(t.dev.cursor_geometry(0).is_some());
+    t.dev.close(f, t.now);
+    assert_eq!(t.dev.cursor_geometry(0), None);
+    assert_eq!(t.dev.object_counts(), (0, 0));
+}
+
+#[test]
+fn vt_switch_master_handover_between_two_compositors_and_console() {
+    let mut t = T::one();
+    let (a, crtc, conn, fb_a, mode) = t.showing();
+    let b = t.dev.open(Node::Primary);
+    assert_eq!(t.dev.master(), Some(a));
+
+    // Compositor B cannot take master while A holds it.
+    assert_eq!(t.call(b, ioctl::SET_MASTER, &mut []), Err(Errno::EBUSY));
+
+    // A drops master and VT switches to text console -> console gets display back.
+    t.calls();
+    t.ok(a, ioctl::DROP_MASTER, &mut []);
+    t.dev.on_vt_switch(true, t.now);
+    assert!(!t.dev.display_taken());
+    assert!(t.calls().contains(&Call::GiveBack));
+
+    // Switch to compositor B's graphics VT -> B takes master and shows its framebuffer.
+    t.dev.on_vt_switch(false, t.now);
+    t.ok(b, ioctl::SET_MASTER, &mut []);
+    assert_eq!(t.dev.master(), Some(b));
+    let db = t.dumb(b, mode.hdisplay as u32, mode.vdisplay as u32);
+    let fb_b = t.addfb2(b, &db, mode.hdisplay as u32, mode.vdisplay as u32).unwrap();
+    assert_eq!(t.setcrtc(b, crtc, fb_b, conn, Some(mode)), Ok(Reply::Done(0)));
+    assert!(t.dev.display_taken());
+
+    // B drops master, A re-acquires master and re-presents fb_a cleanly.
+    t.ok(b, ioctl::DROP_MASTER, &mut []);
+    t.ok(a, ioctl::SET_MASTER, &mut []);
+    assert_eq!(t.dev.master(), Some(a));
+    assert_eq!(t.setcrtc(a, crtc, fb_a, conn, Some(mode)), Ok(Reply::Done(0)));
+}

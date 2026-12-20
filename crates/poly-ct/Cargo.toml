@@ -1,0 +1,15 @@
+[package]
+name = "poly-ct"
+description = "The logic of Poly's CoreText.framework: font metrics, sfnt table access, character-to-glyph mapping, glyph outlines, kerning, and run/line layout built on poly-font and poly-cg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+poly-cg = { path = "../poly-cg" }
+poly-font = { path = "../poly-font" }
+
+[lints]
+workspace = true

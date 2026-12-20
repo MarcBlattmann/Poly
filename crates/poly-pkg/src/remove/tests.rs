@@ -238,3 +238,98 @@ fn an_msi_app_is_planned_from_its_manifest() {
     let why = super::plan("poly-windows-widget-studio.desktop", home, &d).unwrap_err();
     assert!(why.contains("install record is missing"), "{why}");
 }
+
+#[test]
+fn a_macos_app_is_planned_from_its_receipt() {
+    let mut d = disk();
+    let home = "/home/poly/.local/share";
+    let apps = alloc::format!("{home}/applications");
+    let receipt_path = macos::receipt_path(macos::RECEIPTS_DIR, "com.example.hello");
+    d.put(
+        &alloc::format!("{apps}/poly-macos-com-example-hello.desktop"),
+        &alloc::format!(
+            "[Desktop Entry]\nType=Application\nName=Hello Mac\nExec=/Applications/HelloMac.app/Contents/MacOS/HelloMac\n\
+             X-Poly-Mac-Package-Id=com.example.hello\nX-Poly-Mac-Kind=pkg\nX-Poly-Mac-Version=2.1.0\n\
+             X-Poly-Mac-Receipt={receipt_path}\n"
+        ),
+    );
+    d.put(
+        &receipt_path,
+        "id=com.example.hello\nversion=2.1.0\ntitle=Hello Mac\nroot=/Applications\n\
+         receipt=/Library/Receipts/poly/com.example.hello.receipt\n\
+         file=/Applications/HelloMac.app/Contents/MacOS/HelloMac\n",
+    );
+    d.sizes.insert("/Applications/HelloMac.app/Contents/MacOS/HelloMac".into(), 65_536);
+
+    let rem = removable(&d, home);
+    assert!(rem.contains(&"poly-macos-com-example-hello.desktop".to_string()));
+    let p = plan("poly-macos-com-example-hello.desktop", home, &d).unwrap();
+    assert_eq!(p.app, "Hello Mac");
+    assert_eq!(
+        p.removal,
+        Removal::Mac {
+            package_id: "com.example.hello".into(),
+            kind: macos::MacKind::Pkg,
+            version: "2.1.0".into(),
+            size: 65_536,
+        }
+    );
+    assert_eq!(p.apps, [("poly-macos-com-example-hello.desktop".to_string(), "Hello Mac".to_string())]);
+
+    // Missing receipt is refused cleanly.
+    d.files.remove(&receipt_path);
+    let why = super::plan("poly-macos-com-example-hello.desktop", home, &d).unwrap_err();
+    assert!(why.contains("install record is missing"), "{why}");
+}
+
+#[test]
+fn rpm_and_flatpak_apps_are_removable_and_planned() {
+    let mut d = Mem::default();
+    let home = "/home/poly/.local/share";
+    let dir = appimage::applications_dir(home);
+
+    let rpm_id = rpm::desktop_id("neocalc");
+    d.put(
+        &alloc::format!("{dir}/{rpm_id}"),
+        &alloc::format!(
+            "[Desktop Entry]\nType=Application\nName=NeoCalc\nExec=/usr/bin/neocalc\n\
+             {}=neocalc\n{}=1.4.2-1.fc41\n{}={}\n",
+            rpm::PACKAGE_KEY,
+            rpm::VERSION_KEY,
+            rpm::BASE_KEY,
+            rpm::FEDORA_BASE_ROOT
+        ),
+    );
+
+    let fp_id = flatpak::desktop_id("org.example.Editor");
+    d.put(
+        &alloc::format!("{dir}/{fp_id}"),
+        &alloc::format!(
+            "[Desktop Entry]\nType=Application\nName=Example Editor\nExec=/usr/bin/flatpak run org.example.Editor\n\
+             {}=org.example.Editor\n{}=flathub\n{}=stable\n",
+            flatpak::APP_ID_KEY,
+            flatpak::REMOTE_KEY,
+            flatpak::BRANCH_KEY
+        ),
+    );
+
+    let rem = removable(&d, home);
+    assert!(rem.contains(&rpm_id));
+    assert!(rem.contains(&fp_id));
+
+    let rp = plan(&rpm_id, home, &d).unwrap();
+    assert_eq!(
+        rp.removal,
+        Removal::Rpm {
+            name: "neocalc".into(),
+            version: "1.4.2-1.fc41".into(),
+            base_root: rpm::FEDORA_BASE_ROOT.into(),
+        }
+    );
+
+    let fp = plan(&fp_id, home, &d).unwrap();
+    assert_eq!(
+        fp.removal,
+        Removal::Flatpak { app_id: "org.example.Editor".into(), remote: "flathub".into(), branch: "stable".into() }
+    );
+}

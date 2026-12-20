@@ -98,6 +98,203 @@ pub fn read_control_files(deb: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Error> {
     control_files(&m.name, ar::data(deb, &m)?)
 }
 
+/// Root path of the Debian stable compatibility base.
+pub const DEBIAN_BASE_ROOT: &str = "/var/lib/poly/bases/debian";
+
+/// Root path of the Ubuntu LTS compatibility base.
+pub const UBUNTU_LTS_BASE_ROOT: &str = "/var/lib/poly/bases/ubuntu-lts";
+
+/// Which `.deb` compatibility base a package should be routed into (ADR 0132).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DebBase {
+    /// Standard Debian stable base (`/var/lib/poly/bases/debian`).
+    #[default]
+    DebianStable,
+    /// Ubuntu LTS base (`/var/lib/poly/bases/ubuntu-lts`).
+    UbuntuLts,
+}
+
+impl DebBase {
+    /// Filesystem root for this base.
+    pub fn root(self) -> &'static str {
+        match self {
+            DebBase::DebianStable => DEBIAN_BASE_ROOT,
+            DebBase::UbuntuLts => UBUNTU_LTS_BASE_ROOT,
+        }
+    }
+
+    /// Human-readable name for the installer UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            DebBase::DebianStable => "Debian stable",
+            DebBase::UbuntuLts => "Ubuntu LTS",
+        }
+    }
+
+    /// Short badge text for the installer confirmation view.
+    pub fn badge(self) -> &'static str {
+        match self {
+            DebBase::DebianStable => "Debian stable",
+            DebBase::UbuntuLts => "Ubuntu LTS",
+        }
+    }
+}
+
+/// The base-routing decision and a human-readable explanation for why it was chosen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebRouting {
+    pub base: DebBase,
+    pub reason: String,
+}
+
+impl Default for DebRouting {
+    fn default() -> Self {
+        DebRouting { base: DebBase::DebianStable, reason: "Compatible with the Debian stable base".to_string() }
+    }
+}
+
+impl DebRouting {
+    /// Filesystem root for the selected base.
+    pub fn root(&self) -> &'static str {
+        self.base.root()
+    }
+}
+
+/// Ubuntu-specific package prefixes or exact names that do not exist in standard
+/// Debian stable installations.
+const UBUNTU_PACKAGE_PREFIXES: &[&str] = &["ubuntu-", "unity-", "libunity", "apport"];
+const UBUNTU_PACKAGE_NAMES: &[&str] = &["libappindicator3-1", "libappindicator1", "whoopsie"];
+
+fn contains_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+/// Parse the leading `major.minor` pair from a Debian version constraint string
+/// such as `2.39-0ubuntu8`, `2.38`, `2.34+deb12u1`, or `1:2.40`.
+fn parse_glibc_version(ver: &str) -> Option<(u32, u32)> {
+    let trimmed = ver.trim();
+    let after_epoch = trimmed.split_once(':').map_or(trimmed, |(_, rest)| rest);
+    let mut parts = after_epoch.split('.');
+    let major_str = parts.next()?;
+    let minor_raw = parts.next()?;
+    let minor_digits: String = minor_raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if major_str.is_empty() || minor_digits.is_empty() {
+        return None;
+    }
+    let major = major_str.parse::<u32>().ok()?;
+    let minor = minor_digits.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+/// Check whether a dependency name is specific to Ubuntu.
+fn is_ubuntu_package(name: &str) -> bool {
+    let base = name.split(':').next().unwrap_or(name);
+    UBUNTU_PACKAGE_NAMES.contains(&base) || UBUNTU_PACKAGE_PREFIXES.iter().any(|p| base.starts_with(p))
+}
+
+/// Check whether a Debian `lib*t64` time64 package name is present.
+fn is_t64_library(name: &str) -> bool {
+    let base = name.split(':').next().unwrap_or(name);
+    base.starts_with("lib") && base.ends_with("t64")
+}
+
+/// Inspect a package's `Control` paragraph (`Version`, `Maintainer`,
+/// `Original-Maintainer`, `Pre-Depends`, `Depends`) and choose whether it
+/// belongs in Poly's Debian stable base or Ubuntu LTS base.
+pub fn classify_base(p: &Paragraph) -> DebRouting {
+    let version = p.get("Version").unwrap_or("").trim();
+    if contains_ascii_case(version, "ubuntu") {
+        return DebRouting {
+            base: DebBase::UbuntuLts,
+            reason: alloc::format!("Version '{version}' is built for Ubuntu"),
+        };
+    }
+
+    for field in ["Maintainer", "Original-Maintainer"] {
+        let val = p.get(field).unwrap_or("").trim();
+        if contains_ascii_case(val, "ubuntu") {
+            return DebRouting {
+                base: DebBase::UbuntuLts,
+                reason: alloc::format!("{field} identifies Ubuntu ({val})"),
+            };
+        }
+    }
+
+    let explicitly_debian = contains_ascii_case(version, "+deb")
+        || contains_ascii_case(version, "~deb")
+        || contains_ascii_case(p.get("Maintainer").unwrap_or(""), "debian");
+
+    let mut t64_hit: Option<String> = None;
+    let mut glibc_hit: Option<(u32, u32)> = None;
+
+    for field in ["Pre-Depends", "Depends"] {
+        let folded = p.folded(field).unwrap_or_default();
+        for group in folded.split(',') {
+            for alt in group.split('|') {
+                let item = alt.trim();
+                if item.is_empty() {
+                    continue;
+                }
+                let pkg = item.split([' ', '(', '[', '<']).next().unwrap_or("");
+                if is_ubuntu_package(pkg) {
+                    return DebRouting {
+                        base: DebBase::UbuntuLts,
+                        reason: alloc::format!("{field} requires Ubuntu package '{pkg}'"),
+                    };
+                }
+                if let Some(rest) = item.split_once('(').and_then(|(_, r)| r.split_once(')').map(|(c, _)| c)) {
+                    let constraint = rest.trim();
+                    if contains_ascii_case(constraint, "ubuntu") {
+                        return DebRouting {
+                            base: DebBase::UbuntuLts,
+                            reason: alloc::format!("{field} pins Ubuntu version of '{pkg}' ({constraint})"),
+                        };
+                    }
+                    let base_pkg = pkg.split(':').next().unwrap_or(pkg);
+                    if base_pkg == "libc6"
+                        && let Some(ver_str) = constraint.strip_prefix(">=").or_else(|| constraint.strip_prefix(">>"))
+                        && let Some(ver) = parse_glibc_version(ver_str)
+                    {
+                        glibc_hit = match glibc_hit {
+                            Some(prev) if prev >= ver => Some(prev),
+                            _ => Some(ver),
+                        };
+                    }
+                }
+                if t64_hit.is_none() && is_t64_library(pkg) {
+                    t64_hit = Some(pkg.split(':').next().unwrap_or(pkg).to_string());
+                }
+            }
+        }
+    }
+
+    if !explicitly_debian {
+        if let Some((maj, min)) = glibc_hit
+            && (maj > 2 || (maj == 2 && min >= 38))
+        {
+            return DebRouting {
+                base: DebBase::UbuntuLts,
+                reason: alloc::format!("Requires glibc >= {maj}.{min} without Debian metadata; routing to Ubuntu LTS"),
+            };
+        }
+        if let Some(lib) = t64_hit {
+            return DebRouting {
+                base: DebBase::UbuntuLts,
+                reason: alloc::format!(
+                    "Depends on time64 library '{lib}' without Debian metadata; routing to Ubuntu LTS"
+                ),
+            };
+        }
+    }
+
+    DebRouting::default()
+}
+
 /// What a package says about itself (its `control` file, deb-control(5)).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Info {
@@ -118,6 +315,8 @@ pub struct Info {
     /// The packages it needs (`Pre-Depends` and `Depends`: the first
     /// alternative of each).
     pub depends: Vec<String>,
+    /// Chosen compatibility base (Debian stable or Ubuntu LTS) and why.
+    pub routing: DebRouting,
 }
 
 impl Info {
@@ -144,6 +343,7 @@ impl Info {
                 }
             }
         }
+        let routing = classify_base(p);
         Ok(Info {
             name,
             version: get("Version"),
@@ -155,7 +355,18 @@ impl Info {
             section: get("Section"),
             installed_kib: p.get("Installed-Size").and_then(|s| s.trim().parse().ok()),
             depends,
+            routing,
         })
+    }
+
+    /// The selected `.deb` compatibility base.
+    pub fn base(&self) -> DebBase {
+        self.routing.base
+    }
+
+    /// Root path of the selected `.deb` compatibility base.
+    pub fn base_root(&self) -> &'static str {
+        self.routing.root()
     }
 
     /// The maintainer without the e-mail address (`Name <address>`).
@@ -176,7 +387,9 @@ pub fn human_kib(kib: u64) -> String {
     if kib < 1024 {
         return alloc::format!("{kib} KB");
     }
-    let (value, unit) = if kib < 1024 * 1024 { (kib * 10 / 1024, "MB") } else { (kib * 10 / (1024 * 1024), "GB") };
+    let kib128 = u128::from(kib);
+    let (value, unit) =
+        if kib < 1024 * 1024 { (kib128 * 10 / 1024, "MB") } else { (kib128 * 10 / (1024 * 1024), "GB") };
     alloc::format!("{}.{} {unit}", value / 10, value % 10)
 }
 
@@ -274,5 +487,81 @@ Description: says hello in a window\n A small program.\n";
         assert_eq!(human_kib(812), "812 KB");
         assert_eq!(human_kib(1297), "1.2 MB");
         assert_eq!(human_kib(1024 * 1024 * 2 + 150_000), "2.1 GB");
+    }
+
+    #[test]
+    fn debian_packages_route_to_debian_stable_base() {
+        let ctrl = "Package: galculator\nVersion: 2.1.4-2+deb13u1\nArchitecture: amd64\n\
+Maintainer: Debian QA Group <packages@qa.debian.org>\n\
+Depends: libc6 (>= 2.34), libgtk-3-0t64 (>= 3.21.5)\n";
+        let info = Info::parse(ctrl).unwrap();
+        assert_eq!(info.base(), DebBase::DebianStable);
+        assert_eq!(info.base_root(), DEBIAN_BASE_ROOT);
+        assert_eq!(DEBIAN_BASE_ROOT, "/var/lib/poly/bases/debian");
+        assert!(!info.routing.reason.is_empty());
+
+        // Plain Debian package without +deb suffix and older glibc stays Debian.
+        let ctrl2 = "Package: hello\nVersion: 2.10-3\nArchitecture: amd64\n\
+Maintainer: Example <ex@example.org>\n\
+Depends: libc6 (>= 2.34)\n";
+        assert_eq!(Info::parse(ctrl2).unwrap().base(), DebBase::DebianStable);
+
+        // Debian package explicitly targeting trixie glibc 2.41 with Debian maintainer.
+        let ctrl3 = "Package: deb-app\nVersion: 1.0-1\nArchitecture: amd64\n\
+Maintainer: Debian Rust Maintainers <pkg-rust-maintainers@alioth-lists.debian.net>\n\
+Depends: libc6 (>= 2.41)\n";
+        assert_eq!(Info::parse(ctrl3).unwrap().base(), DebBase::DebianStable);
+    }
+
+    #[test]
+    fn ubuntu_packages_route_to_ubuntu_lts_base() {
+        // 1. Version containing ubuntu.
+        let v = Info::parse("Package: foo\nVersion: 1.2-3ubuntu1\nArchitecture: amd64\n").unwrap();
+        assert_eq!(v.base(), DebBase::UbuntuLts);
+        assert_eq!(v.base_root(), "/var/lib/poly/bases/ubuntu-lts");
+        assert!(v.routing.reason.contains("ubuntu"), "{}", v.routing.reason);
+
+        // 2. Maintainer referencing Ubuntu.
+        let m = Info::parse(
+            "Package: bar\nVersion: 1.0-1\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\n",
+        )
+        .unwrap();
+        assert_eq!(m.base(), DebBase::UbuntuLts);
+        assert!(m.routing.reason.contains("Ubuntu"), "{}", m.routing.reason);
+
+        // 3. Versioned dependency pinned to Ubuntu.
+        let dep_ver = Info::parse("Package: baz\nVersion: 1.0\nPre-Depends: libc6 (>= 2.39-0ubuntu8.3)\n").unwrap();
+        assert_eq!(dep_ver.base(), DebBase::UbuntuLts);
+        assert!(dep_ver.routing.reason.contains("ubuntu"), "{}", dep_ver.routing.reason);
+
+        // 4. Ubuntu-specific package dependency.
+        let u_pkg = Info::parse("Package: qux\nVersion: 1.0\nDepends: libc6, ubuntu-minimal\n").unwrap();
+        assert_eq!(u_pkg.base(), DebBase::UbuntuLts);
+        assert!(u_pkg.routing.reason.contains("ubuntu-minimal"), "{}", u_pkg.routing.reason);
+
+        // 5. Third-party package with glibc >= 2.38 and no Debian metadata.
+        let glibc = Info::parse(
+            "Package: thirdparty\nVersion: 2.0\nMaintainer: Acme Corp <hi@acme.example>\nDepends: libc6 (>= 2.39)\n",
+        )
+        .unwrap();
+        assert_eq!(glibc.base(), DebBase::UbuntuLts);
+        assert!(glibc.routing.reason.contains("2.39"), "{}", glibc.routing.reason);
+
+        // 6. Third-party package with lib*t64 and no Debian metadata.
+        let t64 = Info::parse(
+            "Package: t64app\nVersion: 1.0\nMaintainer: Acme Corp <hi@acme.example>\nDepends: libgtk-3-0t64\n",
+        )
+        .unwrap();
+        assert_eq!(t64.base(), DebBase::UbuntuLts);
+        assert!(t64.routing.reason.contains("libgtk-3-0t64"), "{}", t64.routing.reason);
+    }
+
+    #[test]
+    fn glibc_version_parser_handles_epochs_and_revisions() {
+        assert_eq!(parse_glibc_version("2.39-0ubuntu8.3"), Some((2, 39)));
+        assert_eq!(parse_glibc_version("2.34+deb12u1"), Some((2, 34)));
+        assert_eq!(parse_glibc_version("1:2.40"), Some((2, 40)));
+        assert_eq!(parse_glibc_version("2.38"), Some((2, 38)));
+        assert_eq!(parse_glibc_version("invalid"), None);
     }
 }

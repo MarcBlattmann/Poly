@@ -287,7 +287,20 @@ impl Desktop {
             sound: self.mixer.as_ref().map(|m| if m.card.is_empty() { "sound card 0".into() } else { m.card.clone() }),
             network: status::describe(self.shell.network()),
             session_bus: self.bus.as_ref().map_or_else(|| "none".into(), SessionBus::address),
+            desktop: Self::probe_desktops(),
         }
+    }
+
+    fn probe_desktops() -> poly_shell::settings_ui::DesktopSettingsState {
+        let mut owned: Vec<(String, String)> = Vec::new();
+        for name in ["gnome.desktop", "gnome-wayland.desktop", "plasma.desktop", "plasmawayland.desktop"] {
+            let path = format!("{}/{name}", poly_session::WAYLAND_SESSIONS_DIR);
+            if let Ok(text) = fs::read_to_string(&path) {
+                owned.push((String::from(name), text));
+            }
+        }
+        let refs: Vec<(&str, &str)> = owned.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
+        poly_shell::settings_ui::DesktopSettingsState::with_probed_sessions(poly_session::POLY_SESSION_ID, &refs)
     }
 
     /// An input event: window management keys, the launcher's hotkeys and
@@ -659,7 +672,7 @@ impl Desktop {
             None => {
                 use poly_shell::theme::settings as t;
                 let (lw, lh) = server.scene().logical_size();
-                let size = (t::WIDTH.min(lw - 40), t::HEIGHT.min(lh - 80));
+                let size = (t::WIDTH.min(lw.saturating_sub(40)).max(1), t::HEIGHT.min(lh.saturating_sub(80)).max(1));
                 let id = server.add_internal_window("Settings", "poly.settings", size.0, size.1);
                 self.settings_win = Some(SettingsWin { id, size });
                 println!("poly-compositor: settings window opened");
@@ -673,6 +686,9 @@ impl Desktop {
         let s = server.output().scale;
         let (lw, lh) = w.size;
         let (bw, bh) = s.buffer_size(lw, lh);
+        if bw <= 0 || bh <= 0 {
+            return;
+        }
         let mut fb = MemoryFramebuffer::new(bw as u32, bh as u32);
         self.shell.draw_settings(&mut fb, lw, lh, s, &self.info, realtime_secs());
         server.set_internal_pixels(w.id, fb.width_px(), fb.height_px(), fb.pixels(), None);
@@ -732,11 +748,37 @@ impl Desktop {
     /// Apply a settings change: the shell's part, then the system's
     /// (keymap, mixer, output), save the file, draw the window again.
     fn apply_change(&mut self, change: Change, server: &mut Server) {
+        match &change {
+            Change::SwitchDesktop(target) => {
+                self.handle_switch_desktop(target, server);
+                self.draw_settings(server);
+                return;
+            }
+            Change::InstallDesktop(target) => {
+                if let Ok(plan) = self.info.desktop.plan_package_action(target, true) {
+                    self.info.desktop.status_message =
+                        Some(format!("Install queued for {} ({} MB download)", target, plan.download_mb));
+                    println!("poly-compositor: desktop install plan: {}", plan.apt_args.join(" "));
+                }
+                self.draw_settings(server);
+                return;
+            }
+            Change::RemoveDesktop(target) => {
+                if let Ok(plan) = self.info.desktop.plan_package_action(target, false) {
+                    self.info.desktop.status_message = Some(format!("Removal queued for {target}"));
+                    println!("poly-compositor: desktop remove plan: {}", plan.apt_args.join(" "));
+                }
+                self.draw_settings(server);
+                return;
+            }
+            _ => {}
+        }
         if !self.shell.apply(&change) {
             self.draw_settings(server);
             return;
         }
         match &change {
+            Change::SwitchDesktop(_) | Change::InstallDesktop(_) | Change::RemoveDesktop(_) => {}
             // The window manager reads these from the settings when it acts.
             Change::Tiling(_) | Change::SnapKeys(_) | Change::SnapDrag(_) => {}
             Change::Theme(t) => {
@@ -810,6 +852,45 @@ impl Desktop {
         }
         self.save_settings();
         self.draw_settings(server);
+    }
+
+    fn handle_switch_desktop(&mut self, target: &str, server: &mut Server) {
+        let uid = os::getuid();
+        let gid = uid;
+        let home = poly_rt::env::var("HOME")
+            .map(String::from)
+            .unwrap_or_else(|| if uid == 0 { "/root".into() } else { "/home/poly".into() });
+        let user = poly_rt::env::var("USER")
+            .map(String::from)
+            .unwrap_or_else(|| if uid == 0 { "root".into() } else { "poly".into() });
+        let now_ns = os::monotonic_ns();
+        let token = format!("sw-{uid}-{now_ns:x}");
+        let req = match self.info.desktop.request_switch_now(uid, gid, &user, &home, target, now_ns, &token) {
+            Ok(r) => r,
+            Err(err) => {
+                self.info.desktop.status_message = Some(format!("Cannot switch to {target}: {err:?}"));
+                return;
+            }
+        };
+        let prefs = poly_session::SharedUserPrefs::from_poly_shell_conf(&self.shell.settings().to_text());
+        let sync_plan = poly_session::build_sync_plan(target, &home, &prefs, &[]);
+        for file in &sync_plan.files {
+            if let Err(e) = save_file(&file.path, &file.content) {
+                eprintln!("poly-compositor: prefs sync {}: {e}", file.path);
+            }
+        }
+        let mut reg = self.info.desktop.to_registry();
+        let mut coord = poly_session::SwitchCoordinator::new();
+        let open_ids: Vec<String> = server.managed_windows().iter().map(|w| w.app_id.clone()).collect();
+        if let Ok(steps) = coord.begin(req, &reg, open_ids, false) {
+            for step in steps {
+                if let poly_session::SwitchStep::WriteHandoffToken { path, contents, .. } = step {
+                    let _ = save_file(&path, &contents);
+                }
+            }
+        }
+        let _ = &mut reg;
+        println!("poly-compositor: quick-switch to {target} prepared");
     }
 
     fn save_settings(&self) {

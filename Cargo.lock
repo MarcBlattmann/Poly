@@ -97,6 +97,10 @@ name = "poly-abi"
 version = "0.0.1"
 
 [[package]]
+name = "poly-accelerate"
+version = "0.0.1"
+
+[[package]]
 name = "poly-acpi"
 version = "0.0.1"
 
@@ -110,6 +114,19 @@ dependencies = [
  "poly-shell",
  "poly-wayland",
 ]
+
+[[package]]
+name = "poly-appkit"
+version = "0.0.1"
+dependencies = [
+ "poly-bridge",
+ "poly-cg",
+ "poly-ct",
+]
+
+[[package]]
+name = "poly-appservices"
+version = "0.0.1"
 
 [[package]]
 name = "poly-audio"
@@ -139,10 +156,40 @@ name = "poly-bpf"
 version = "0.0.1"
 
 [[package]]
+name = "poly-bridge"
+version = "0.0.1"
+dependencies = [
+ "poly-png",
+]
+
+[[package]]
+name = "poly-carbon"
+version = "0.0.1"
+
+[[package]]
 name = "poly-cf"
 version = "0.0.1"
 dependencies = [
  "poly-libsystem",
+]
+
+[[package]]
+name = "poly-cfnetwork"
+version = "0.0.1"
+
+[[package]]
+name = "poly-cg"
+version = "0.0.1"
+dependencies = [
+ "poly-iosurface",
+ "poly-libm",
+]
+
+[[package]]
+name = "poly-cgroup"
+version = "0.0.1"
+dependencies = [
+ "poly-vfs",
 ]
 
 [[package]]
@@ -165,12 +212,15 @@ version = "0.0.1"
 name = "poly-compositor"
 version = "0.0.1"
 dependencies = [
+ "poly-appkit",
+ "poly-bridge",
  "poly-dbus",
  "poly-drm",
  "poly-fbdev",
  "poly-font",
  "poly-input",
  "poly-rt",
+ "poly-session",
  "poly-shell",
  "poly-wayland",
  "poly-win32k",
@@ -187,6 +237,22 @@ dependencies = [
 
 [[package]]
 name = "poly-console"
+version = "0.0.1"
+
+[[package]]
+name = "poly-coreaudio"
+version = "0.0.1"
+
+[[package]]
+name = "poly-coremedia"
+version = "0.0.1"
+
+[[package]]
+name = "poly-coreservices"
+version = "0.0.1"
+
+[[package]]
+name = "poly-corevideo"
 version = "0.0.1"
 
 [[package]]
@@ -217,10 +283,25 @@ name = "poly-crypto"
 version = "0.0.1"
 
 [[package]]
+name = "poly-ct"
+version = "0.0.1"
+dependencies = [
+ "poly-cg",
+ "poly-font",
+]
+
+[[package]]
 name = "poly-cxxeh"
 version = "0.0.1"
 dependencies = [
  "poly-seh",
+]
+
+[[package]]
+name = "poly-d2d"
+version = "0.0.1"
+dependencies = [
+ "poly-libm",
 ]
 
 [[package]]
@@ -229,6 +310,10 @@ version = "0.0.1"
 
 [[package]]
 name = "poly-dbus"
+version = "0.0.1"
+
+[[package]]
+name = "poly-dispatch"
 version = "0.0.1"
 
 [[package]]
@@ -296,6 +381,30 @@ name = "poly-font"
 version = "0.0.1"
 
 [[package]]
+name = "poly-foreign-bridge"
+version = "0.0.1"
+dependencies = [
+ "poly-dbus",
+]
+
+[[package]]
+name = "poly-foreign-bridged"
+version = "0.0.1"
+dependencies = [
+ "poly-dbus",
+ "poly-foreign-bridge",
+ "poly-session",
+]
+
+[[package]]
+name = "poly-foundation"
+version = "0.0.1"
+dependencies = [
+ "poly-cf",
+ "poly-libsystem",
+]
+
+[[package]]
 name = "poly-fuse"
 version = "0.0.1"
 dependencies = [
@@ -313,6 +422,14 @@ dependencies = [
 [[package]]
 name = "poly-gfx"
 version = "0.0.1"
+
+[[package]]
+name = "poly-greeter"
+version = "0.0.1"
+dependencies = [
+ "poly-installer",
+ "poly-session",
+]
 
 [[package]]
 name = "poly-hda"
@@ -338,6 +455,14 @@ name = "poly-input"
 version = "0.0.1"
 
 [[package]]
+name = "poly-installer"
+version = "0.0.1"
+dependencies = [
+ "poly-crypto",
+ "poly-session",
+]
+
+[[package]]
 name = "poly-installer-app"
 version = "0.0.1"
 dependencies = [
@@ -348,6 +473,14 @@ dependencies = [
  "poly-shell",
  "poly-wayland",
 ]
+
+[[package]]
+name = "poly-iokit"
+version = "0.0.1"
+
+[[package]]
+name = "poly-iosurface"
+version = "0.0.1"
 
 [[package]]
 name = "poly-iphlp"
@@ -412,6 +545,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "poly-mac-extra"
+version = "0.0.1"
+
+[[package]]
+name = "poly-mac-metal"
+version = "0.0.1"
+
+[[package]]
+name = "poly-mac-network"
+version = "0.0.1"
+
+[[package]]
+name = "poly-mac-pkg"
+version = "0.0.1"
+dependencies = [
+ "poly-cf",
+ "poly-compress",
+ "poly-cpio",
+ "poly-crypto",
+ "poly-png",
+ "poly-vfs",
+]
+
+[[package]]
+name = "poly-mac-security"
+version = "0.0.1"
+dependencies = [
+ "poly-crypto",
+ "poly-random",
+ "poly-x509",
+]
+
+[[package]]
+name = "poly-mac-syslibs"
+version = "0.0.1"
+
+[[package]]
 name = "poly-mach"
 version = "0.0.1"
 
@@ -463,6 +633,18 @@ version = "0.0.1"
 dependencies = [
  "poly-dyld",
  "poly-macho",
+]
+
+[[package]]
+name = "poly-os-installer"
+version = "0.0.1"
+dependencies = [
+ "poly-app",
+ "poly-input",
+ "poly-installer",
+ "poly-rt",
+ "poly-shell",
+ "poly-wayland",
 ]
 
 [[package]]
@@ -560,6 +742,7 @@ version = "0.0.1"
 dependencies = [
  "poly-compress",
  "poly-lnk",
+ "poly-mac-pkg",
  "poly-pe",
  "poly-png",
  "poly-registry",
@@ -635,6 +818,14 @@ name = "poly-seh"
 version = "0.0.1"
 
 [[package]]
+name = "poly-session"
+version = "0.0.1"
+dependencies = [
+ "poly-crypto",
+ "poly-dbus",
+]
+
+[[package]]
 name = "poly-shell"
 version = "0.0.1"
 dependencies = [
@@ -643,6 +834,7 @@ dependencies = [
  "poly-gfx",
  "poly-input",
  "poly-png",
+ "poly-session",
  "poly-wayland",
  "poly-x509",
 ]
@@ -669,6 +861,10 @@ dependencies = [
  "poly-ldr",
  "poly-pe",
 ]
+
+[[package]]
+name = "poly-sysconfig"
+version = "0.0.1"
 
 [[package]]
 name = "poly-taskschd"
@@ -707,11 +903,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "poly-udev"
+version = "0.0.1"
+dependencies = [
+ "poly-bpf",
+ "poly-input",
+ "poly-procfs",
+ "poly-vfs",
+]
+
+[[package]]
 name = "poly-unix"
 version = "0.0.1"
 dependencies = [
  "poly-vfs",
 ]
+
+[[package]]
+name = "poly-uxtheme"
+version = "0.0.1"
 
 [[package]]
 name = "poly-vdso"

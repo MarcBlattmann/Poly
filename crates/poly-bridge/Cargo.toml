@@ -1,0 +1,14 @@
+[package]
+name = "poly-bridge"
+description = "Phase 8 cross-world integration bridges: unified home/path mapping, shared clipboard format hub, drag-and-drop negotiation, and unified file picker contract across Linux, Windows, and macOS personalities. no_std with alloc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+poly-png = { workspace = true }
+
+[lints]
+workspace = true

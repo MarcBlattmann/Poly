@@ -1,0 +1,7 @@
+_CIDetectorAccuracy
+_CIDetectorAccuracyHigh
+_CIDetectorAccuracyLow
+_CIDetectorTypeFace
+_CIDetectorTypeText
+_OBJC_CLASS_$_CIDetector
+_OBJC_CLASS_$_CIImage

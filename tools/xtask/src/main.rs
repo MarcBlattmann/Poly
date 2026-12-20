@@ -83,6 +83,9 @@
 //!                       it says so and succeeds); not part of `ci`
 //!   macos fetch-chrome [x64|arm64]
 //!                       download the pinned Chrome for Testing for macOS into the cache (macimports.rs)
+//!   chrome-mac <fetch|stubs|disk|run>
+//!                       download Chrome for Testing (mac-x64), generate x86_64 Mach-O stub frameworks,
+//!                       build target/poly-chrome-mac-disk.img, and run it in QEMU (chromemac.rs)
 //!   macos imports <app|zip|file|chrome-x64|chrome-arm64>... [--report <file.md>]
 //!                       what a macOS app's Mach-O files link and import, by name, against the
 //!                       SDK framework map in coverage/macos (ADR 0157; docs/macos/chrome-mac-imports.md)
@@ -92,6 +95,12 @@
 //!                       (Linux), make target/poly-chromium-disk.img
 //!   chromium [--release] [--fresh-disk] [--scale=N] [STEP...]
 //!                       boot Chromium's disk to the desktop, steps as for toolkits (--scale=N: a HiDPI desktop)
+//!   appkit [--out <dir>] [--cache-key]
+//!                       build Poly's AppKit.framework (first slice), verify it, optionally copy
+//!                       it into <dir>/System/Library/Frameworks (appkit.rs)
+//!   quartzcore [--out <dir>] [--cache-key]
+//!                       build Poly's QuartzCore.framework, verify it, optionally copy it into
+//!                       <dir>/System/Library/Frameworks (quartzcore.rs)
 //!   corefoundation [--out <dir>] [--cache-key]
 //!                       build Poly's CoreFoundation.framework (or take it from the content-hash
 //!                       cache), verify it, optionally copy it into <dir>/System/Library/Frameworks
@@ -138,9 +147,11 @@
 
 mod aarch64;
 mod accel;
+mod appkit;
 mod asmlabels;
 mod busybox;
 mod chromecalls;
+mod chromemac;
 mod chrometrace;
 mod chrometry;
 mod chromewin;
@@ -158,6 +169,7 @@ mod ext2disk;
 mod ext4disk;
 mod font;
 mod fonts;
+mod foundation;
 mod gitwin;
 mod hostaudio;
 mod hostfs;
@@ -167,10 +179,17 @@ mod input;
 mod installer;
 mod installer2;
 mod ktest;
+mod libdispatch;
 mod libobjc;
 mod libsearch;
 mod libsystem;
 mod linuxchrome;
+mod macfw;
+mod macfw_av;
+mod macfw_extra;
+mod macfw_media;
+mod macfw_net;
+mod macfw_sys;
 mod macho;
 mod macho_a64;
 mod macho_specs;
@@ -183,6 +202,7 @@ mod ntdll;
 mod prebuilt;
 mod programs;
 mod progress;
+mod quartzcore;
 mod quicklint;
 mod resources;
 mod rfb;
@@ -298,8 +318,24 @@ const COMMANDS: &[&str] = &[
     "nls-tables",
     "system-messages",
     "libsystem",
+    "libdispatch",
     "libobjc",
     "corefoundation",
+    "foundation",
+    "iosurface",
+    "coregraphics",
+    "coretext",
+    "iokit",
+    "security",
+    "systemconfiguration",
+    "coreservices",
+    "macfw-media",
+    "appkit",
+    "quartzcore",
+    "macfw-net",
+    "macfw-av",
+    "macfw-extra",
+    "macfw-sys",
     "ntdll",
     "win32",
     "wow64",
@@ -312,6 +348,7 @@ const COMMANDS: &[&str] = &[
     "toolkits",
     "chromium",
     "a64-diff",
+    "chrome-mac",
     "chrome-win",
     "win-app",
     "macos",
@@ -341,8 +378,24 @@ fn dispatch(args: &[String]) -> Result {
         Some("fonts") => fonts::command(rest),
         Some("wayland") => wayland::run(&root(), rest),
         Some("libsystem") => libsystem::command(rest),
+        Some("libdispatch") => libdispatch::command(rest),
         Some("libobjc") => libobjc::command(rest),
         Some("corefoundation") => corefoundation::command(rest),
+        Some("foundation") => foundation::command(rest),
+        Some("iosurface") => macfw::command(&macfw::IOSURFACE, rest),
+        Some("coregraphics") => macfw::command(&macfw::COREGRAPHICS, rest),
+        Some("coretext") => macfw::command(&macfw::CORETEXT, rest),
+        Some("iokit") => macfw::command(&macfw::IOKIT, rest),
+        Some("security") => macfw::command(&macfw::SECURITY, rest),
+        Some("systemconfiguration") => macfw::command(&macfw::SYSTEMCONFIGURATION, rest),
+        Some("coreservices") => macfw::command(&macfw::CORESERVICES, rest),
+        Some("macfw-media") => macfw_media::command(rest),
+        Some("appkit") => appkit::command(rest),
+        Some("quartzcore") => quartzcore::command(rest),
+        Some("macfw-net") => macfw_net::command(rest),
+        Some("macfw-av") => macfw_av::command(rest),
+        Some("macfw-extra") => macfw_extra::command(rest),
+        Some("macfw-sys") => macfw_sys::command(rest),
         Some("ntdll") => ntdll::command(rest),
         Some("win32") => win32::command(rest),
         Some("wow64") => wow64::command(rest),
@@ -355,6 +408,7 @@ fn dispatch(args: &[String]) -> Result {
         Some("toolkits") => toolkits::command(rest),
         Some("chromium") => chromium::command(rest),
         Some("a64-diff") => a64_diff(rest),
+        Some("chrome-mac") => chromemac::command(rest),
         Some("chrome-win") => chromewin::command(rest),
         Some("win-app") => winapps::command(rest),
         Some("macos") => macimports::command(rest),
@@ -1725,6 +1779,8 @@ const BOOT_GROUPS: &[BootGroup] = &[
     // An SDK-linked C program with Poly's own libSystem.B.dylib (libsystem.rs,
     // ADR 0258).
     ("libsystem", libsystem::boot_test),
+    // A dynamically linked program exercising Poly's own libdispatch.dylib (GCD).
+    ("libdispatch", libdispatch::boot_test),
     // An Objective-C program with Poly's own libobjc.A.dylib (libobjc.rs,
     // ADR 0261).
     ("objc", libobjc::boot_test),
@@ -1733,6 +1789,9 @@ const BOOT_GROUPS: &[BootGroup] = &[
     // CoreFoundation's spec tests and a C program with Poly's own
     // CoreFoundation.framework (corefoundation.rs, ADR 0260).
     ("corefoundation", corefoundation::boot_test),
+    // A dynamically linked Objective-C/Foundation smoke test with Poly's own
+    // Foundation.framework.
+    ("foundation", foundation::boot_test),
     // BusyBox as init, its shell typed into on the serial console (busybox.rs).
     ("busybox", busybox::boot_test),
     // bash, coreutils, Python and gcc from the persistent ext4 root disk
@@ -1897,9 +1956,11 @@ const CI_BOOT_SHARDS: [(&str, &[&str]); 19] = [
             "macho-mach",
             "macho-a64",
             "libsystem",
+            "libdispatch",
             "objc",
             "objc-spec",
             "corefoundation",
+            "foundation",
             "busybox",
             "rootdisk",
             "toolkits",
@@ -2256,6 +2317,14 @@ fn fmt_checks(plan: &quicklint::Plan) -> Result {
                 .arg(root().join("personalities/xnu/libsystem/Cargo.toml")),
         )?;
     }
+    if plan.libdispatch {
+        step(
+            "fmt (libdispatch)",
+            cargo()
+                .args(["fmt", "--check", "--manifest-path"])
+                .arg(root().join("personalities/xnu/libdispatch/Cargo.toml")),
+        )?;
+    }
     if plan.libobjc {
         step(
             "fmt (libobjc)",
@@ -2270,6 +2339,44 @@ fn fmt_checks(plan: &quicklint::Plan) -> Result {
             cargo()
                 .args(["fmt", "--check", "--manifest-path"])
                 .arg(root().join("personalities/xnu/corefoundation/Cargo.toml")),
+        )?;
+    }
+    if plan.foundation {
+        step(
+            "fmt (foundation)",
+            cargo()
+                .args(["fmt", "--check", "--manifest-path"])
+                .arg(root().join("personalities/xnu/foundation/Cargo.toml")),
+        )?;
+    }
+    for (on, fw) in [
+        (plan.iosurface, &macfw::IOSURFACE),
+        (plan.coregraphics, &macfw::COREGRAPHICS),
+        (plan.coretext, &macfw::CORETEXT),
+        (plan.iokit, &macfw::IOKIT),
+        (plan.security, &macfw::SECURITY),
+        (plan.systemconfiguration, &macfw::SYSTEMCONFIGURATION),
+        (plan.coreservices, &macfw::CORESERVICES),
+    ] {
+        if on {
+            step(
+                &format!("fmt ({})", fw.name),
+                cargo().args(["fmt", "--check", "--manifest-path"]).arg(root().join(fw.crate_dir).join("Cargo.toml")),
+            )?;
+        }
+    }
+    if plan.appkit {
+        step(
+            "fmt (appkit)",
+            cargo().args(["fmt", "--check", "--manifest-path"]).arg(root().join("personalities/xnu/appkit/Cargo.toml")),
+        )?;
+    }
+    if plan.quartzcore {
+        step(
+            "fmt (quartzcore)",
+            cargo()
+                .args(["fmt", "--check", "--manifest-path"])
+                .arg(root().join("personalities/xnu/quartzcore/Cargo.toml")),
         )?;
     }
     if plan.win32 {
@@ -2395,6 +2502,10 @@ fn lint_units(plan: &quicklint::Plan) -> Result {
     if plan.libsystem {
         libsystem::lint()?;
     }
+    // Poly's libdispatch, for its Darwin target.
+    if plan.libdispatch {
+        libdispatch::lint()?;
+    }
     // Poly's libobjc, for its Darwin target (ADR 0261).
     if plan.libobjc {
         libobjc::lint()?;
@@ -2402,6 +2513,30 @@ fn lint_units(plan: &quicklint::Plan) -> Result {
     // Poly's CoreFoundation, for its Darwin target (ADR 0260).
     if plan.corefoundation {
         corefoundation::lint()?;
+    }
+    // Poly's Foundation, for its Darwin target.
+    if plan.foundation {
+        foundation::lint()?;
+    }
+    for (on, fw) in [
+        (plan.iosurface, &macfw::IOSURFACE),
+        (plan.coregraphics, &macfw::COREGRAPHICS),
+        (plan.coretext, &macfw::CORETEXT),
+        (plan.iokit, &macfw::IOKIT),
+        (plan.security, &macfw::SECURITY),
+        (plan.systemconfiguration, &macfw::SYSTEMCONFIGURATION),
+        (plan.coreservices, &macfw::CORESERVICES),
+    ] {
+        if on {
+            macfw::lint(fw)?;
+        }
+    }
+    // Poly's AppKit and QuartzCore, for their Darwin target.
+    if plan.appkit {
+        appkit::lint()?;
+    }
+    if plan.quartzcore {
+        quartzcore::lint()?;
     }
     Ok(())
 }

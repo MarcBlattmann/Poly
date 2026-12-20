@@ -17,7 +17,9 @@ fn data(name: &str) -> Vec<u8> {
 struct Files(BTreeMap<String, Vec<u8>>);
 
 impl FileSystem for Files {
-    fn read(&mut self, path: &str) -> Option<Vec<u8>> {
+    type File = Vec<u8>;
+
+    fn open(&mut self, path: &str) -> Option<Vec<u8>> {
         self.0.get(path).cloned()
     }
 }
@@ -85,7 +87,7 @@ fn load(file: &str, linker: &'static str) -> Loaded {
     let mut mem = Sim::load(&p);
     // The function symbols of the program, by address.
     let exe = &p.images[0];
-    let m = exe.macho().unwrap();
+    let m = poly_macho::MachO::parse(&exe.file[exe.slice.start as usize..exe.slice.end as usize]).unwrap();
     let st = m.symtab().unwrap().unwrap();
     let mut names = BTreeMap::new();
     for sym in st.iter() {

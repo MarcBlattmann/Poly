@@ -240,11 +240,19 @@ pub fn install(vfs: &Vfs, ctx: &FsContext) {
         return;
     }
     *FB.lock() = Some(fb);
+    install_node(vfs, ctx);
+    kprintln!("fbdev: /dev/fb0 (char 29,0): {}x{} XRGB8888 on {}", mode.width, mode.height, info.device);
+}
+
+/// Make `/dev/fb0` on the current root file system if the device is registered.
+pub fn install_node(vfs: &Vfs, ctx: &FsContext) {
+    if device().is_none() {
+        return;
+    }
     match vfs.mknod(ctx, &Cred::root(), At::Cwd, b"/dev/fb0", FileType::CharDevice, 0o660, FB0) {
         Ok(()) | Err(Errno::EEXIST) => {}
         Err(e) => kprintln!("fbdev: /dev/fb0: {}", e.name()),
     }
-    kprintln!("fbdev: /dev/fb0 (char 29,0): {}x{} XRGB8888 on {}", mode.width, mode.height, info.device);
 }
 
 // --- Tests ------------------------------------------------------------------

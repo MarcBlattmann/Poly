@@ -206,6 +206,13 @@ impl Win32k {
                         self.wm.mutate().set_clipboard_from_bridge(payload.text, payload.dib, 0, &mut fx);
                     }
                 }
+                FromCompositor::DropFiles { surface, x, y, files } => {
+                    if let Some(hwnd) = self.surfaces.hwnd_of(surface)
+                        && let Some(i) = self.wm.info(hwnd)
+                    {
+                        self.wm.mutate().link_drop_files(hwnd, x, y - i.menu_bar, &files, &mut fx);
+                    }
+                }
                 _ => {}
             }
         }
@@ -233,6 +240,11 @@ impl Win32k {
     /// The answers to consent prompts that came with the last bytes (ADR 0222).
     pub fn take_consent_answers(&mut self) -> alloc::vec::Vec<(u32, bool)> {
         core::mem::take(&mut self.consent_answers)
+    }
+
+    /// Whether win32k has bytes waiting for the compositor's next `read`.
+    pub fn has_link_output(&self) -> bool {
+        self.desktop.has_output()
     }
 
     /// The device: what to hand the compositor's next `read`.
@@ -290,7 +302,8 @@ pub fn dispatch<K: NtKernel>(k: &mut K, regs: &mut SyscallRegs) -> Outcome {
     let number = regs.rax as u32;
     let (table, index) = decode(number);
     debug_assert_eq!(table, Table::Win32k);
-    if k.with_state(|_, p, _| p.win32k_disabled) {
+    let disabled = k.is_win32k_disabled().unwrap_or_else(|| k.with_state(|_, p, _| p.win32k_disabled));
+    if disabled {
         regs.rax = u64::from(LOCKDOWN_STATUS.0);
         return Outcome::Handled;
     }
@@ -315,9 +328,16 @@ fn call<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtStatus, NtStatus
     if req_len == 0 || req_len > MAX_REQUEST {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let mut bytes = vec![0u8; req_len as usize];
-    abi::read(k, req_ptr, &mut bytes)?;
-    let req: Request = wire::decode(&bytes).ok_or(STATUS_INVALID_PARAMETER)?;
+    let mut stack_buf = [0u8; 256];
+    let mut heap_buf;
+    let bytes: &mut [u8] = if req_len as usize <= stack_buf.len() {
+        &mut stack_buf[..req_len as usize]
+    } else {
+        heap_buf = vec![0u8; req_len as usize];
+        &mut heap_buf
+    };
+    abi::read(k, req_ptr, bytes)?;
+    let req: Request = wire::decode(bytes).ok_or(STATUS_INVALID_PARAMETER)?;
     let caller = k.caller();
     let ctx = Ctx { pid: caller.process.0, tid: caller.thread.0 as u32, now: k.monotonic_100ns() / 10_000 };
     // Window stations and desktops make handles and read the caller's descriptors: the NT side's.
@@ -326,7 +346,7 @@ fn call<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtStatus, NtStatus
     } else {
         call_wm(k, &caller, ctx, req)
     };
-    let out = wire::encode(&reply);
+    let out = wire::encode_small(&reply);
     abi::write_u64(k, out_len_ptr, out.len() as u64)?;
     if out.len() as u64 > out_cap {
         return Ok(STATUS_BUFFER_TOO_SMALL);
@@ -360,13 +380,11 @@ fn call_wm<K: NtKernel>(k: &mut K, caller: &poly_ntobj::Caller, ctx: Ctx, req: R
             // A layered window passes the hit through where it shows nothing.
             Request::WindowFromPoint { x, y, below } => {
                 let mut below = below;
-                let mut fx = Effects::default();
                 // The caller's units to physical pixels (ADR 0231).
                 let u = sys.win32k.wm.units_of((ctx.pid, ctx.tid));
                 let (x, y) = (u.to_phys(x), u.to_phys(y));
                 loop {
-                    let r = sys.win32k.wm.mutate().handle_phys(ctx, Request::WindowFromPoint { x, y, below }, &mut fx);
-                    let Reply::Handle { hwnd } = r else { return r };
+                    let hwnd = sys.win32k.wm.window_from_point_read(x, y, below);
                     let w = &sys.win32k;
                     let mut top = hwnd;
                     while let Some(i) = w.wm.info(top) {
@@ -379,7 +397,7 @@ fn call_wm<K: NtKernel>(k: &mut K, caller: &poly_ntobj::Caller, ctx: Ctx, req: R
                         below = top;
                         continue;
                     }
-                    return r;
+                    return Reply::Handle { hwnd };
                 }
             }
             Request::ScreenPixel { x, y } => {
@@ -433,12 +451,123 @@ fn call_wm<K: NtKernel>(k: &mut K, caller: &poly_ntobj::Caller, ctx: Ctx, req: R
             }
             _ => {}
         }
+        let gen_mask = request_gen_mask(&req);
+        let needs_sync = request_needs_sync(&req);
         let mut fx = Effects::default();
-        let reply = sys.win32k.wm.mutate().handle(ctx, req, &mut fx);
+        let reply = sys.win32k.wm.mutate_mask(gen_mask).handle(ctx, req, &mut fx);
         sys.win32k.wake(&mut sys.objects, &fx);
-        sys.win32k.sync();
+        if needs_sync {
+            sys.win32k.sync();
+        }
         reply
     })
+}
+
+/// Which shared-page generations (`wmgen::GEN_*`) a mutating `Request` can affect.
+fn request_gen_mask(req: &Request) -> u8 {
+    use crate::wmgen::{GEN_ALL, GEN_DESKTOP, GEN_KEY, GEN_WINDOW};
+    match req {
+        // Pure queue, timer, focus, send/reply, clipboard, caret, cursor, paint-invalidation,
+        // and class-registration calls never alter `WinInfo`, `Desktop`, or synchronous key state.
+        Request::Post { .. }
+        | Request::PostThread { .. }
+        | Request::PostQuit { .. }
+        | Request::QueueStatus { .. }
+        | Request::SetTimer { .. }
+        | Request::KillTimer { .. }
+        | Request::AsyncKeyState { .. }
+        | Request::InputIdle { .. }
+        | Request::SendStart { .. }
+        | Request::SendCopy { .. }
+        | Request::SendWait { .. }
+        | Request::SendDone { .. }
+        | Request::Reply { .. }
+        | Request::Cursor { .. }
+        | Request::TrackMouse { .. }
+        | Request::RegisterMessage { .. }
+        | Request::RegisterClass { .. }
+        | Request::UnregisterClass { .. }
+        | Request::Caret { .. }
+        | Request::Clip { .. }
+        | Request::Ime { .. }
+        | Request::Queue {}
+        | Request::Redraw { .. }
+        | Request::Painted { .. }
+        | Request::SetInput { .. }
+        | Request::GiveForeground { .. }
+        | Request::NextActive { .. }
+        | Request::AcceptFiles { .. } => 0,
+        // Input retrieval and keyboard state changes affect only `GEN_KEY`.
+        Request::Peek { .. }
+        | Request::SetKeyboardState { .. }
+        | Request::SendInput { .. }
+        | Request::AttachInput { .. } => GEN_KEY,
+        // Window geometry/style/hierarchy/title/layered/class-long changes affect only `GEN_WINDOW`.
+        Request::CreateWindow { .. }
+        | Request::SetRects { .. }
+        | Request::FinishCreate { .. }
+        | Request::Free { .. }
+        | Request::SetLong { .. }
+        | Request::SetStyle { .. }
+        | Request::SetText { .. }
+        | Request::ZOrder { .. }
+        | Request::ZReport { .. }
+        | Request::SetParent { .. }
+        | Request::SetState { .. }
+        | Request::SetDc { .. }
+        | Request::SetClassLong { .. }
+        | Request::Layered { .. }
+        | Request::LayeredChildren {}
+        | Request::WindowRgn { .. }
+        | Request::SetMinPos { .. }
+        | Request::MenuBar { .. }
+        | Request::ImeAssoc { .. }
+        | Request::DpiFrame { .. } => GEN_WINDOW,
+        // Display/DPI changes affect window coordinates and desktop metrics.
+        Request::Dpi { set: true, .. } | Request::SetScale { .. } => GEN_WINDOW | GEN_DESKTOP,
+        Request::Dpi { set: false, .. } => 0,
+        _ => GEN_ALL,
+    }
+}
+
+/// Whether `req` can change top-level surfaces, foreground activation, or the clipboard bridge
+/// (`Win32k::sync`). Skipping `sync()` on message-pump and timer traffic avoids walking every
+/// top-level window and allocating UTF-8 titles under `STATE` on every `PeekMessage`/`PostMessage`.
+fn request_needs_sync(req: &Request) -> bool {
+    !matches!(
+        req,
+        Request::Peek { .. }
+            | Request::Post { .. }
+            | Request::PostThread { .. }
+            | Request::PostQuit { .. }
+            | Request::QueueStatus { .. }
+            | Request::SetTimer { .. }
+            | Request::KillTimer { .. }
+            | Request::AsyncKeyState { .. }
+            | Request::InputIdle { .. }
+            | Request::SetKeyboardState { .. }
+            | Request::SendInput { .. }
+            | Request::AttachInput { .. }
+            | Request::SendStart { .. }
+            | Request::SendCopy { .. }
+            | Request::SendWait { .. }
+            | Request::SendDone { .. }
+            | Request::Reply { .. }
+            | Request::Cursor { .. }
+            | Request::TrackMouse { .. }
+            | Request::RegisterMessage { .. }
+            | Request::RegisterClass { .. }
+            | Request::UnregisterClass { .. }
+            | Request::SetDc { .. }
+            | Request::Caret { .. }
+            | Request::Ime { .. }
+            | Request::ImeAssoc { .. }
+            | Request::Queue {}
+            | Request::Redraw { .. }
+            | Request::Painted { .. }
+            | Request::Dpi { set: false, .. }
+            | Request::AcceptFiles { .. }
+    )
 }
 
 /// Map the window-state page into `proc` on its first ask (ADR 0249): its address, 0 if the kernel
@@ -472,7 +601,12 @@ fn commit<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtStatus, NtStat
     if size.is_none() {
         return commit_child(k, hwnd, pixels, width, height, stride);
     }
-    if size != Some((width, height)) || width > MAX_SIDE || height > MAX_SIDE || stride < u64::from(width) * 4 {
+    if size != Some((width, height))
+        || width > MAX_SIDE
+        || height > MAX_SIDE
+        || stride < u64::from(width) * 4
+        || stride > u64::from(MAX_SIDE) * 4
+    {
         return Err(STATUS_INVALID_PARAMETER);
     }
     // In pieces of whole rows: a maximized window's surface is larger than
@@ -485,7 +619,9 @@ fn commit<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtStatus, NtStat
         let n = piece.min(height - y) as usize;
         let part = &mut bytes[..n * row];
         for (i, chunk) in part.chunks_mut(row).enumerate() {
-            abi::read(k, pixels + (u64::from(y) + i as u64) * stride, chunk)?;
+            let off = (u64::from(y) + i as u64).checked_mul(stride).ok_or(STATUS_INVALID_PARAMETER)?;
+            let src = pixels.checked_add(off).ok_or(poly_ntobj::status::STATUS_ACCESS_VIOLATION)?;
+            abi::read(k, src, chunk)?;
         }
         let ok = k.with_state(|sys, _, _| {
             let w = &mut sys.win32k;
@@ -515,7 +651,12 @@ fn commit_area<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtStatus, N
     if size.is_none() {
         return commit_child(k, hwnd, pixels, width, height, stride);
     }
-    if size != Some((width, height)) || width > MAX_SIDE || height > MAX_SIDE || stride < u64::from(width) * 4 {
+    if size != Some((width, height))
+        || width > MAX_SIDE
+        || height > MAX_SIDE
+        || stride < u64::from(width) * 4
+        || stride > u64::from(MAX_SIDE) * 4
+    {
         return Err(STATUS_INVALID_PARAMETER);
     }
     let mut r = [0u8; 16];
@@ -535,7 +676,12 @@ fn commit_area<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtStatus, N
         let n = piece.min(bottom - y) as usize;
         let part = &mut bytes[..n * span];
         for (i, chunk) in part.chunks_mut(span).enumerate() {
-            abi::read(k, pixels + (u64::from(y) + i as u64) * stride + u64::from(left) * 4, chunk)?;
+            let row_off = (u64::from(y) + i as u64).checked_mul(stride).ok_or(STATUS_INVALID_PARAMETER)?;
+            let src = pixels
+                .checked_add(row_off)
+                .and_then(|p| p.checked_add(u64::from(left) * 4))
+                .ok_or(poly_ntobj::status::STATUS_ACCESS_VIOLATION)?;
+            abi::read(k, src, chunk)?;
         }
         let ok = k.with_state(|sys, _, _| {
             let w = &mut sys.win32k;
@@ -640,6 +786,7 @@ fn commit_child<K: NtKernel>(
         || width > MAX_SIDE
         || height > MAX_SIDE
         || stride < u64::from(width) * 4
+        || stride > u64::from(MAX_SIDE) * 4
     {
         return Err(STATUS_INVALID_PARAMETER);
     }
@@ -651,7 +798,9 @@ fn commit_child<K: NtKernel>(
         let n = piece.min(height - y) as usize;
         let part = &mut bytes[..n * row];
         for (i, chunk) in part.chunks_mut(row).enumerate() {
-            abi::read(k, pixels + (u64::from(y) + i as u64) * stride, chunk)?;
+            let off = (u64::from(y) + i as u64).checked_mul(stride).ok_or(STATUS_INVALID_PARAMETER)?;
+            let src = pixels.checked_add(off).ok_or(poly_ntobj::status::STATUS_ACCESS_VIOLATION)?;
+            abi::read(k, src, chunk)?;
         }
         let ok = k.with_state(|sys, _, _| {
             let w = &mut sys.win32k;

@@ -16,8 +16,8 @@
 //! child that exits, or execs, leaves the parent its pages without a copy.
 
 use super::{
-    FaultError, Inner, MapError, Memory, MemoryError, PAGE_SIZE, Prot, SharedFrame, SharedPage, UserFrame, map_error,
-    page_prot, read_only,
+    FaultError, Inner, Memory, MemoryError, PAGE_SIZE, Prot, SharedFrame, SharedPage, UserFrame, map_error, page_prot,
+    read_only,
 };
 use crate::sync::Mutex;
 use alloc::collections::BTreeMap;
@@ -216,31 +216,6 @@ impl Memory {
             self.space.map_owned(page, frame, rights)
         };
         Some(r.map_err(map_error))
-    }
-
-    /// `mprotect` of a page holding a shared frame: unmapped for
-    /// `PROT_NONE` (the entry keeps the frame), else mapped with `prot`,
-    /// read-only in a private region (a write copies it).
-    pub(super) fn protect_shared(&self, inner: &mut Inner, page: u64, prot: Prot) -> Result<(), MemoryError> {
-        let region_shared = inner.map.find(page).is_some_and(|v| v.is_shared());
-        let s = inner.shared.get_mut(&page).expect("the caller checked");
-        if prot == Prot::NONE {
-            if s.mapped {
-                self.space.unmap(page, PAGE_SIZE).map_err(|_| MemoryError::OutOfMemory)?;
-                s.mapped = false;
-            }
-            return Ok(());
-        }
-        let rights = page_prot(if region_shared { prot } else { read_only(prot) });
-        let r = if s.mapped {
-            self.space.protect(page, PAGE_SIZE, rights)
-        } else {
-            // SAFETY: as in `map_shared`.
-            unsafe { self.space.map_frames(page, s.frame.phys(), PAGE_SIZE, rights) }
-        };
-        r.map_err(|_: MapError| MemoryError::OutOfMemory)?;
-        s.mapped = true;
-        Ok(())
     }
 
     /// Pages of this memory that share a frame with another memory or a

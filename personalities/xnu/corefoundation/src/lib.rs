@@ -26,18 +26,25 @@ extern crate alloc;
 
 mod allocator;
 mod array;
+mod attr_string;
 mod base;
 mod bundle;
+mod charset;
 mod data;
 mod date;
 mod dict;
+mod error;
 mod format;
+mod locale;
+mod mach_port;
+mod notification;
 mod number;
 mod prefs;
 mod runloop;
 mod string;
 mod sys;
 mod url;
+mod uuid;
 
 /// A library-wide variable. v0 has one thread, so nothing locks it; each
 /// user takes it once per call and never across a callback into the

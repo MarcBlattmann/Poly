@@ -178,6 +178,23 @@ pub fn install(vfs: &Vfs, ctx: &FsContext) {
     for (id, dev) in devices {
         vfs.register_char_device(id, dev).expect("each device number is registered once");
     }
+    // Register /dev/loop-control and /dev/fuse once (ADR 0168).
+    crate::loopdev::install(vfs);
+    crate::fuse::install(vfs);
+    // Register /dev/fb0 (ADR 0107) and /dev/win32k (ADR 0131) once, after /dev exists.
+    let mut ctx = ctx.clone();
+    ctx.set_umask(0);
+    let root = Cred::root();
+    let _ = vfs.mkdir(&ctx, &root, At::Cwd, b"/dev", 0o755);
+    crate::fbdev::install(vfs, &ctx);
+    crate::nt::link::install(vfs, &ctx);
+    install_nodes(vfs, &ctx);
+}
+
+/// Make the standard `/dev`, `/tmp`, `/proc` directories, device nodes, and
+/// symlinks on the current root file system without re-registering character
+/// device drivers. Safe to call again after mounting a new root on `/`.
+pub fn install_nodes(vfs: &Vfs, ctx: &FsContext) {
     // Modes exactly as given, not masked by a umask.
     let mut ctx = ctx.clone();
     ctx.set_umask(0);
@@ -192,9 +209,6 @@ pub fn install(vfs: &Vfs, ctx: &FsContext) {
     for (path, target) in LINKS {
         made += created(vfs.symlink(&ctx, &root, target, At::Cwd, path), path);
     }
-    // /dev/loop-control (ADR 0168).
-    crate::loopdev::install(vfs);
-    crate::fuse::install(vfs);
     let _ = created(
         vfs.mknod(&ctx, &root, At::Cwd, b"/dev/fuse", FileType::CharDevice, 0o666, crate::fuse::FUSE_DEV),
         b"/dev/fuse",
@@ -205,10 +219,9 @@ pub fn install(vfs: &Vfs, ctx: &FsContext) {
     );
     // /dev/input/event* for the input devices found so far (ADR 0103).
     crate::input::install_nodes(vfs, &ctx);
-    // /dev/fb0 over the display (ADR 0107).
-    crate::fbdev::install(vfs, &ctx);
-    // /dev/win32k, the desktop link to win32k (ADR 0131).
-    crate::nt::link::install(vfs, &ctx);
+    // /dev/fb0 and /dev/win32k nodes (drivers already registered once above).
+    crate::fbdev::install_node(vfs, &ctx);
+    crate::nt::link::install_node(vfs, &ctx);
     crate::kprintln!(
         "fs: devices console (5,1), tty (5,0), null (1,3), zero (1,5), full (1,7), random (1,8), urandom (1,9); \
          {made} of {} directories, nodes and links made",

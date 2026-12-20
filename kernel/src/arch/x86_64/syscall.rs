@@ -377,7 +377,11 @@ fn system_call(frame: *mut TrapFrame) -> bool {
     frame.rcx = frame.rip;
     frame.r11 = frame.rflags;
     let me = super::percpu::this().kernel_rsp.load(Ordering::Relaxed);
-    if FAIL_RETURN.compare_exchange(me, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+    // Test-only hook: check with a read first so every SMP syscall return does not
+    // bounce FAIL_RETURN's cache line in Exclusive state via an unconditional CAS.
+    if FAIL_RETURN.load(Ordering::Relaxed) == me
+        && FAIL_RETURN.compare_exchange(me, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
         // A kernel-mode SS selector: IRETQ refuses it (RPL 0 for a return
         // to ring 3) with #GP before it changes privilege.
         frame.ss = u64::from(KERNEL_DATA);

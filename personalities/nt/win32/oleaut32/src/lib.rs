@@ -431,7 +431,8 @@ pub unsafe extern "system" fn SafeArrayDestroy(psa: *mut u8) -> u32 {
         let features = sa_read::<u16>(psa, sa::SA_FEATURES);
         let size = sa_read::<u32>(psa, sa::SA_ELEMENT_SIZE) as usize;
         let data = sa_read::<*mut u8>(psa, sa::SA_DATA);
-        let count: u64 = sa_bounds(psa).iter().map(|b| u64::from(b.0)).product();
+        let bounds = sa_bounds(psa);
+        let count: u64 = if bounds.is_empty() { 0 } else { bounds.iter().map(|b| u64::from(b.0)).product() };
         let kind = sa::element_of(features);
         if !data.is_null() && kind != Element::Bits {
             for i in 0..count as usize {
@@ -527,20 +528,20 @@ pub unsafe extern "system" fn SafeArrayUnaccessData(psa: *mut u8) -> u32 {
     S_OK
 }
 
-/// Where the element `indices` names is, with the element kind and size. Poly's element
-/// functions take one-dimensional arrays (what `SafeArrayCreateVector` makes); an array of more
-/// dimensions is `E_INVALIDARG`.
+/// Where the element `indices` names is, with the element kind and size. Supports 1D and
+/// multi-dimensional arrays in column-major order (`poly_kernelbase::safearray::element_offset`).
 ///
 /// # Safety
-/// `psa` is a descriptor, `indices` its indexes.
+/// `psa` is a descriptor, `indices` holds `cDims` indexes.
 unsafe fn sa_element(psa: *const u8, indices: *const i32) -> Result<(*mut u8, Element, usize), u32> {
-    // SAFETY: the caller's descriptor and index vector (one index).
+    // SAFETY: the caller's descriptor and index vector (`bounds.len()` entries).
     unsafe {
         let bounds = sa_bounds(psa);
-        if bounds.len() != 1 {
+        if bounds.is_empty() {
             return Err(E_INVALIDARG);
         }
-        let at = sa::position(bounds[0], indices.read_unaligned())?;
+        let idx: alloc::vec::Vec<i32> = (0..bounds.len()).map(|i| indices.add(i).read_unaligned()).collect();
+        let at = sa::element_offset(&bounds, &idx)?;
         let size = sa_read::<u32>(psa, sa::SA_ELEMENT_SIZE) as usize;
         let data = sa_read::<*mut u8>(psa, sa::SA_DATA);
         if data.is_null() {

@@ -1,0 +1,10 @@
+_getsectiondata
+_swap_fat_arch
+_swap_fat_header
+_swap_linkedit_data_command
+_swap_load_command
+_swap_mach_header
+_swap_mach_header_64
+_swap_segment_command
+_swap_segment_command_64
+_swap_symtab_command

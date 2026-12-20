@@ -377,6 +377,11 @@ impl ObjectManager {
         self.flush_deferred();
     }
 
+    /// Whether any satisfied wait is queued for [`Self::pop_wake`].
+    pub fn has_wakes(&self) -> bool {
+        !self.wakes.is_empty()
+    }
+
     /// The next satisfied wait, oldest first.
     pub fn pop_wake(&mut self) -> Option<Wake> {
         self.wakes.pop_front()
@@ -462,6 +467,8 @@ impl ObjectManager {
             self.settle(m);
         }
         self.threads.remove(&thread);
+        self.forget_thread_token(thread);
+        self.wakes.retain(|w| w.thread != thread);
         self.flush_deferred();
     }
 

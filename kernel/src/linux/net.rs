@@ -28,7 +28,7 @@
 
 mod netlink;
 
-pub use netlink::{NetlinkFile, interfaces, interfaces_of};
+pub use netlink::{NetlinkFile, interfaces, interfaces_of, trigger_uevent};
 
 use super::Thread;
 use super::services::vfs_errno;
@@ -529,7 +529,7 @@ impl LinuxNet for Thread<'_> {
                 let sock = UnixSocket::new_in(namespace(), scope_of(&ns), unix_type(kind.ty)?, self.unix_creds());
                 Arc::new(UnixFile::new(sock))
             }
-            Family::Netlink => NetlinkFile::new(kind.ty, self.process.pid, ns),
+            Family::Netlink => NetlinkFile::new(kind.ty, kind.protocol, self.process.pid, ns),
         };
         self.install_socket(object, new)
     }
@@ -743,12 +743,15 @@ impl LinuxNet for Thread<'_> {
                 }
             }
             Sock::Netlink(n) => {
-                match &msg.to {
-                    None | Some(SockAddr::Netlink { pid: 0, .. }) => {}
-                    Some(SockAddr::Netlink { .. }) => return Err(Errno::ECONNREFUSED),
+                let (dst_pid, dst_groups) = match &msg.to {
+                    None => (0, 0),
+                    Some(SockAddr::Netlink { pid, groups }) => (*pid, *groups),
                     Some(_) => return Err(Errno::EINVAL),
-                }
-                n.request(msg.data);
+                };
+                let c = self.unix_creds();
+                let creds = Ucred { pid: c.pid, uid: c.uid, gid: c.gid };
+                let privileged = net_admin(n.netns());
+                n.send(dst_pid, dst_groups, msg.data, creds, privileged)?;
                 Ok(msg.data.len())
             }
             Sock::Raw(_) => Err(Errno::ENETUNREACH),
@@ -795,8 +798,9 @@ impl LinuxNet for Thread<'_> {
             }
             Sock::Netlink(n) => {
                 let wait = timeout(nonblock || req.dontwait, n.timeouts().0);
-                let (len, full_len) = self.wait_for(n.queue(), PollEvents::READABLE, wait, || n.read(buf, req.peek))?;
-                Ok(RecvMsg { len, full_len, from: Some(SockAddr::Netlink { pid: 0, groups: 0 }), ..RecvMsg::default() })
+                let (len, full_len, from, creds) =
+                    self.wait_for(n.queue(), PollEvents::READABLE, wait, || n.recv_packet(buf, req.peek))?;
+                Ok(RecvMsg { len, full_len, from: Some(from), creds, ..RecvMsg::default() })
             }
             Sock::Raw(r) => {
                 let wait = timeout(nonblock || req.dontwait, r.timeouts.lock().0);

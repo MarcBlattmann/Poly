@@ -82,7 +82,7 @@ impl<F: Clone + PartialEq> VmMap<F> {
     /// Lock or unlock every region (mlockall(2) `MCL_CURRENT`,
     /// munlockall(2)).
     pub fn set_all_locked(&mut self, on: bool) {
-        let ranges: Vec<(u64, u64)> = self.vmas.values().map(|v| (v.start, v.end)).collect();
+        let ranges: Vec<(u64, u64)> = self.vmas.iter().map(|v| (v.start, v.end)).collect();
         for (s, e) in ranges {
             // Changing a flag on whole regions never splits one: the map
             // count cannot grow.
@@ -102,7 +102,7 @@ impl<F: Clone + PartialEq> VmMap<F> {
 
     /// Bytes in locked regions (`VmLck`).
     pub fn locked_bytes(&self) -> u64 {
-        self.vmas.values().filter(|v| v.locked).map(Vma::size).sum()
+        self.vmas.iter().filter(|v| v.locked).map(Vma::size).sum()
     }
 
     /// Bytes of `[addr, end)` in locked regions.
@@ -112,7 +112,7 @@ impl<F: Clone + PartialEq> VmMap<F> {
 
     /// Bytes mapped in all (the size of the address space, `VmSize`).
     pub fn mapped_bytes(&self) -> u64 {
-        self.vmas.values().map(Vma::size).sum()
+        self.vmas.iter().map(Vma::size).sum()
     }
 
     /// Whether any part of `[start, end)` is sealed ([`Vma::sealed`]).

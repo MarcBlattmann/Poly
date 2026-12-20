@@ -145,6 +145,13 @@ pub trait Driver: Send + Sync {
     fn device_ioctl(&self, _request: u32) -> Option<alloc::vec::Vec<u8>> {
         None
     }
+
+    /// Device-specific ioctl with access to `arg` and [`Host`] (used by
+    /// virtual consoles for `VT_*` and `KD*` ioctls). Called without the
+    /// terminal's state lock held.
+    fn ioctl(&self, request: u32, arg: u64, host: &dyn Host) -> Option<Result<u64>> {
+        self.device_ioctl(request).map(|bytes| host.copy_to_user(arg, &bytes).map(|()| 0))
+    }
 }
 
 /// The terminals of one machine: what they share (the host, which
@@ -922,8 +929,8 @@ impl Tty {
             }
             _ => match self.common_ioctl(request, arg, true) {
                 Some(result) => result,
-                None => match self.driver.device_ioctl(request) {
-                    Some(bytes) => self.put(arg, &bytes).map(|_| 0),
+                None => match self.driver.ioctl(request, arg, host) {
+                    Some(result) => result,
                     None => Err(Errno::ENOTTY),
                 },
             },

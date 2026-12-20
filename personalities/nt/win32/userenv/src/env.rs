@@ -300,3 +300,105 @@ pub unsafe extern "system" fn DestroyEnvironmentBlock(environment: *mut u16) -> 
     unsafe { LocalFree(environment.cast()) };
     1
 }
+
+/// `ERROR_INSUFFICIENT_BUFFER` (`winerror.h`).
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+/// Write a UTF-16 string into a caller-sized buffer following `userenv`'s `lpcchSize` convention.
+unsafe fn write_wide_sized(src: &str, out: *mut u16, size: *mut u32) -> i32 {
+    if size.is_null() {
+        // SAFETY: a plain call.
+        unsafe { SetLastError(ERROR_INVALID_PARAMETER) };
+        return 0;
+    }
+    let units: Vec<u16> = src.encode_utf16().collect();
+    let needed = (units.len() + 1) as u32;
+    // SAFETY: `size` checked non-null.
+    let cap = unsafe { size.read_unaligned() };
+    if out.is_null() || cap < needed {
+        // SAFETY: `size` checked non-null.
+        unsafe {
+            size.write_unaligned(needed);
+            SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        }
+        return 0;
+    }
+    // SAFETY: `out` holds at least `needed` writable UTF-16 units.
+    unsafe {
+        if !units.is_empty() {
+            core::ptr::copy_nonoverlapping(units.as_ptr(), out, units.len());
+        }
+        out.add(units.len()).write(0);
+        size.write_unaligned(needed);
+    }
+    1
+}
+
+/// `GetProfilesDirectoryW(lpProfilesDir, lpcchSize)` (`userenv.h`).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetProfilesDirectoryW(dir: *mut u16, size: *mut u32) -> i32 {
+    // SAFETY: caller's buffer and size pointer.
+    unsafe { write_wide_sized("C:\\Users", dir, size) }
+}
+
+/// `GetUserProfileDirectoryW(hToken, lpProfileDir, lpcchSize)` (`userenv.h`).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetUserProfileDirectoryW(token: Handle, dir: *mut u16, size: *mut u32) -> i32 {
+    let profile = match user_of(token) {
+        Ok(Some(u)) if !u.profile.is_empty() => u.profile,
+        Ok(_) => String::from("C:\\Users\\poly"),
+        Err(e) => {
+            // SAFETY: a plain call.
+            unsafe { SetLastError(e) };
+            return 0;
+        }
+    };
+    // SAFETY: caller's buffer and size pointer.
+    unsafe { write_wide_sized(&profile, dir, size) }
+}
+
+/// `ExpandEnvironmentStringsForUserW(hToken, lpSrc, lpDest, dwSize)` (`userenv.h`).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn ExpandEnvironmentStringsForUserW(
+    token: Handle,
+    src: *const u16,
+    dest: *mut u16,
+    size: u32,
+) -> i32 {
+    if src.is_null() || dest.is_null() || size == 0 {
+        // SAFETY: a plain call.
+        unsafe { SetLastError(ERROR_INVALID_PARAMETER) };
+        return 0;
+    }
+    let user = match user_of(token) {
+        Ok(u) => u,
+        Err(e) => {
+            // SAFETY: a plain call.
+            unsafe { SetLastError(e) };
+            return 0;
+        }
+    };
+    let mut n = 0usize;
+    // SAFETY: `src` is a NUL-terminated UTF-16 string.
+    while unsafe { *src.add(n) } != 0 {
+        n += 1;
+    }
+    // SAFETY: `n` units verified above.
+    let src_str = String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(src, n) });
+    let block = defenv::build(&Registry, &defenv::POLY_LAYOUT, user.as_ref(), machine(), own_environment());
+    let expanded = block.expand(&src_str);
+    let units: Vec<u16> = expanded.encode_utf16().collect();
+    if units.len() + 1 > size as usize {
+        // SAFETY: a plain call.
+        unsafe { SetLastError(ERROR_INSUFFICIENT_BUFFER) };
+        return 0;
+    }
+    // SAFETY: `dest` holds at least `units.len() + 1` writable UTF-16 units.
+    unsafe {
+        if !units.is_empty() {
+            core::ptr::copy_nonoverlapping(units.as_ptr(), dest, units.len());
+        }
+        dest.add(units.len()).write(0);
+    }
+    1
+}

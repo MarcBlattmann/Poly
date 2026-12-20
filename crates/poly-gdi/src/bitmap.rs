@@ -205,7 +205,7 @@ impl Bitmap {
     }
 
     /// The bytes of logical row `y` (inside the bitmap), `stride` of them.
-    fn row_ptr(&self, y: i32) -> *mut u8 {
+    pub(crate) fn row_ptr(&self, y: i32) -> *mut u8 {
         // SAFETY: the row is inside the bitmap's `stride * height` bytes.
         unsafe { self.base().add(self.row_offset(y)) }
     }
@@ -224,6 +224,42 @@ impl Bitmap {
             core::ptr::copy(src.row_ptr(sy).add(sx as usize * 4), self.row_ptr(y).add(x as usize * 4), n as usize * 4);
         }
         self.mark_drawn([x, y, x + n, y + 1]);
+    }
+
+    /// Copy `n` pixels of 32 bits within this same bitmap from `(sx, sy)` to `(x, y)`.
+    pub fn copy_self_row32(&mut self, x: i32, y: i32, sx: i32, sy: i32, n: i32) {
+        if n <= 0 {
+            return;
+        }
+        // SAFETY: both spans lie inside this bitmap's rows; `ptr::copy` handles overlap.
+        unsafe {
+            core::ptr::copy(self.row_ptr(sy).add(sx as usize * 4), self.row_ptr(y).add(x as usize * 4), n as usize * 4);
+        }
+        self.mark_drawn([x, y, x + n, y + 1]);
+    }
+
+    /// Fill `[x, x + w) x [y, y + h)` in a 32-bpp bitmap with raw pixel value `v`.
+    pub fn fill_rect32(&mut self, x: i32, y: i32, w: i32, h: i32, v: u32) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let n = w as usize;
+        let x_off = x as usize * 4;
+        for row in y..y + h {
+            // SAFETY: `[x, x + w)` lies inside row `row` of this 32-bpp bitmap.
+            let dst = unsafe { self.row_ptr(row).add(x_off) };
+            if (dst as usize).is_multiple_of(core::mem::align_of::<u32>()) {
+                // SAFETY: `dst` is 4-byte aligned and points to `n` valid `u32` pixels in the row.
+                let slice = unsafe { core::slice::from_raw_parts_mut(dst as *mut u32, n) };
+                slice.fill(v);
+            } else {
+                for i in 0..n {
+                    // SAFETY: `i < n`, within the row's pixel span.
+                    unsafe { (dst as *mut u32).add(i).write_unaligned(v) };
+                }
+            }
+        }
+        self.mark_drawn([x, y, x + w, y + h]);
     }
 
     /// Store a raw value (inside the bitmap).

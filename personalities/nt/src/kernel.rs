@@ -267,6 +267,20 @@ pub trait NtKernel {
         Err(poly_ntobj::status::STATUS_NOT_IMPLEMENTED)
     }
 
+    /// Whether the registry may have pending change notifications or completions
+    /// to deliver (`registry::finish`). Defaults to `true` so host test kernels
+    /// always run delivery; the kernel answers from an atomic pending bitmask.
+    fn has_registry_work(&self) -> bool {
+        true
+    }
+
+    /// Lock-free check of whether the calling process has win32k disabled
+    /// (`ProcessSystemCallDisablePolicy`). `None` falls back to reading
+    /// `NtProcess::win32k_disabled` under the NT state lock.
+    fn is_win32k_disabled(&self) -> Option<bool> {
+        None
+    }
+
     /// The CPU the calling thread runs on (`NtGetCurrentProcessorNumber`).
     fn current_processor(&mut self) -> u32 {
         0

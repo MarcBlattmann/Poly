@@ -222,6 +222,7 @@ impl Vfs {
             table.mounts.push(m.clone());
             let below = m.take_subtree();
             table.mounts.extend(below);
+            table.sync_covering_hints();
             return Ok(());
         }
         // Attached: only within its own namespace.
@@ -253,6 +254,7 @@ impl Vfs {
         m.set_parent(Some((dst.mount.clone(), dst.ino)));
         let base = base_of(&m);
         table.reorder(base);
+        table.sync_covering_hints();
         Ok(())
     }
 
@@ -356,6 +358,7 @@ impl Vfs {
             new_mount.set_parent(None);
             table.reorder(new_mount.id);
             table.rebase(old_mount.id, new_mount.id);
+            table.sync_covering_hints();
         }
         let new_pin = new_top.pin()?;
         if root_was_old {

@@ -225,10 +225,86 @@ impl Wm {
             Request::Desktop {} => self.desktop_reply(ctx.key()),
             Request::GetLong { hwnd, index, size } => self.get_long(*hwnd, *index, *size),
             Request::KeyboardState {} => Reply::Keys { keys: self.keys_of(ctx.key()) },
+            Request::Relatives { hwnd } => self.relatives(*hwnd),
+            Request::GetText { hwnd } => match self.get(*hwnd) {
+                Some(w) => Reply::Text { text: w.text.clone() },
+                None => Reply::Error { code: crate::wm::ERROR_INVALID_WINDOW_HANDLE },
+            },
+            Request::ClassInfo { class, .. } => match self.find_class(ctx.pid, class) {
+                Some(i) => Reply::Class { info: Self::class_info(self.classes[i].as_ref().expect("found")) },
+                None => Reply::Error { code: crate::wm::ERROR_CLASS_DOES_NOT_EXIST },
+            },
+            Request::ClassLong { hwnd, index } => self.class_long(*hwnd, *index),
+            Request::ClassName { hwnd } => match self.get(*hwnd) {
+                Some(w) => {
+                    Reply::Text { text: self.classes[w.class].as_ref().map(|c| c.name.clone()).unwrap_or_default() }
+                }
+                None => Reply::Error { code: crate::wm::ERROR_INVALID_WINDOW_HANDLE },
+            },
+            Request::FindWindow { class, title, parent, after } => {
+                self.find_window(ctx, class.clone(), title.clone(), *parent, *after)
+            }
+            Request::GetWindow { hwnd, cmd } => self.get_window(*hwnd, *cmd),
+            Request::Ancestor { hwnd, flags } => self.ancestor(*hwnd, *flags),
+            Request::GetParent { hwnd } => {
+                if !self.is_window(*hwnd) {
+                    Reply::Error { code: crate::wm::ERROR_INVALID_WINDOW_HANDLE }
+                } else {
+                    Reply::Handle { hwnd: self.parent_of(*hwnd as u32) }
+                }
+            }
+            Request::IsChild { parent, child } => Reply::Bool { value: self.is_child(*parent, *child) },
+            Request::KeyboardLayout {} => Reply::Value { value: u64::from(self.layout.id()) },
+            Request::Update { hwnd } => self.update_of(*hwnd),
+            Request::InputState {} => self.input_reply(ctx.key()),
+            Request::MayTakeForeground {} => Reply::Bool { value: self.may_take_foreground(ctx.key()) },
+            Request::ActivationHistory {} => {
+                let k = self.input_key(ctx.key());
+                Reply::Windows { hwnds: self.queues.get(&k).map(|q| q.activated.clone()).unwrap_or_default() }
+            }
+            Request::ThreadInput { tid } => self.thread_input(ctx.pid, *tid),
+            Request::DefaultIme { tid } => {
+                let tid = if *tid == 0 { ctx.tid } else { *tid };
+                Reply::Handle { hwnd: self.default_ime(tid) }
+            }
+            Request::ThreadHasWindows { tid } => Reply::Bool {
+                value: *tid != 0
+                    && (self.slots.iter().flatten().any(|w| w.thread.1 == *tid)
+                        || self.shell_owner.is_some_and(|k| k.1 == *tid) && self.shell_window() != 0),
+            },
+            Request::ShellWindow {} => Reply::Handle { hwnd: self.shell_window() },
+            Request::Cursor { set: false, .. } => {
+                Reply::Value { value: u64::from(self.cursor.0 as u32) | (u64::from(self.cursor.1 as u32) << 32) }
+            }
+            Request::PaintOrder { root } => {
+                Reply::Windows { hwnds: self.paint_order(ctx.key(), (*root != 0).then_some(*root)) }
+            }
+            Request::MessageInfo {} => {
+                let (t, x, y) = self.queues.get(&ctx.key()).map_or((0, 0, 0), |q| q.last);
+                Reply::Value { value: u64::from(t) | (u64::from(x as u16) << 32) | (u64::from(y as u16) << 48) }
+            }
+            Request::InSend {} => {
+                Reply::Bool { value: self.queues.get(&ctx.key()).is_some_and(|q| !q.receiving.is_empty()) }
+            }
+            Request::IdleState { pid } => Reply::Value { value: u64::from(self.input_idle.state(*pid)) },
+            Request::TimerProc { hwnd, id, timer_proc } => Reply::Bool {
+                value: *timer_proc != 0
+                    && self
+                        .timers
+                        .iter()
+                        .any(|t| u64::from(t.hwnd) == *hwnd & 0xFFFF_FFFF && t.id == *id && t.proc_ == *timer_proc),
+            },
             _ => return None,
         };
         let u = self.units_of(ctx.key());
         Some(if u.identity() { reply } else { self.reply_to_caller(&u, reply) })
+    }
+
+    /// Read-only `WindowFromPoint` at physical coordinates `(x, y)` below `below`,
+    /// without mutating the window manager or bumping any generation.
+    pub fn window_from_point_read(&self, x: i32, y: i32, below: u32) -> u32 {
+        let h = self.window_from_point_below(x, y, true, below);
+        if h == self.desktop && self.keeper != 0 { self.keeper } else { h }
     }
 
     /// [`Wm::handle`] for a request whose coordinates are physical already.

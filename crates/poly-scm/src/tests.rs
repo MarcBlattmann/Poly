@@ -390,6 +390,19 @@ fn the_database_survives_a_reload_and_marked_services_go() {
     let mut e = Env::new();
     let m = e.mgr();
     let h = e.create(m, "Keep").unwrap();
+    e.scm
+        .change(
+            &e.c(ME),
+            h,
+            Change {
+                ty: SERVICE_NO_CHANGE,
+                start: SERVICE_NO_CHANGE,
+                error: SERVICE_NO_CHANGE,
+                group: Some(w("Network")),
+                ..Change::default()
+            },
+        )
+        .unwrap();
     e.scm.change2(&e.c(ME), h, 1, Config2::Description(Some(w("d")))).unwrap();
     let gone = e.create(m, "Gone").unwrap();
     e.scm.delete(&e.c(ME), gone).unwrap();
@@ -397,6 +410,11 @@ fn the_database_survives_a_reload_and_marked_services_go() {
     let mut again = Scm::new();
     again.load(&mut e.reg, 6);
     assert_eq!(again.service(&w("keep")).unwrap().config.description, Some(w("d")));
+    assert_eq!(again.service(&w("keep")).unwrap().config.group, w("Network"));
+    let m2 = u64::from(again.open_manager(&e.c(ME), SC_MANAGER_ENUMERATE_SERVICE).unwrap());
+    let listed = again.enumerate(&e.c(ME), m2, SERVICE_WIN32, SERVICE_STATE_ALL, Some(&w("network"))).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0, w("Keep"));
     assert!(again.service(&w("Gone")).is_none());
     assert!(!e.key_exists("Gone"));
 }

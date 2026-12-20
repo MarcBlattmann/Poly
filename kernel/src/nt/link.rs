@@ -47,6 +47,8 @@ struct Link {
 
 /// The device, once installed (only cloned under this lock).
 static LINK: SpinLock<Option<Arc<Link>>> = SpinLock::new(None);
+/// True while [`Link::early`] holds bytes written by the compositor before the NT state existed.
+static HAS_EARLY: AtomicBool = AtomicBool::new(false);
 
 fn link() -> Option<Arc<Link>> {
     LINK.lock().clone()
@@ -57,7 +59,11 @@ impl Link {
     /// state); true when there is something to read.
     fn pump(&self) -> bool {
         let mut out = self.out.lock();
-        let early = core::mem::take(&mut *self.early.lock());
+        let early = {
+            let mut g = self.early.lock();
+            HAS_EARLY.store(false, Ordering::Release);
+            core::mem::take(&mut *g)
+        };
         let more = with_existing(|s| {
             if !early.is_empty() {
                 s.sys.link_receive(&early);
@@ -67,7 +73,13 @@ impl Link {
         match more {
             Some(bytes) => out.extend_from_slice(&bytes),
             // Still no NT state: keep the greeting for later.
-            None => self.early.lock().extend_from_slice(&early),
+            None => {
+                if !early.is_empty() {
+                    let mut g = self.early.lock();
+                    g.extend_from_slice(&early);
+                    HAS_EARLY.store(true, Ordering::Release);
+                }
+            }
         }
         !out.is_empty()
     }
@@ -91,7 +103,11 @@ impl CharDevice for Node {
             return Err(Errno::EBUSY);
         }
         l.out.lock().clear();
-        l.early.lock().clear();
+        {
+            let mut g = l.early.lock();
+            g.clear();
+            HAS_EARLY.store(false, Ordering::Release);
+        }
         Ok(Some(Arc::new(LinkFile(l))))
     }
 }
@@ -103,7 +119,11 @@ impl Drop for LinkFile {
     fn drop(&mut self) {
         with_existing(|s| s.sys.link_closed());
         self.0.out.lock().clear();
-        self.0.early.lock().clear();
+        {
+            let mut g = self.0.early.lock();
+            g.clear();
+            HAS_EARLY.store(false, Ordering::Release);
+        }
         self.0.open.store(false, Ordering::SeqCst);
     }
 }
@@ -126,6 +146,7 @@ impl CharDevice for LinkFile {
         let handled = early.is_empty() && with_existing(|s| s.sys.link_receive(buf)).is_some();
         if !handled {
             early.extend_from_slice(buf);
+            HAS_EARLY.store(true, Ordering::Release);
         }
         drop(early);
         let readable = self.0.pump();
@@ -185,6 +206,9 @@ pub fn mapping(
 /// After an NT system call: what win32k produced for the compositor wakes
 /// its poll.
 pub fn after_call() {
+    if !super::has_pending(super::PENDING_LINK) && !HAS_EARLY.load(Ordering::Acquire) {
+        return;
+    }
     let Some(l) = link() else { return };
     if l.open.load(Ordering::Relaxed) && l.pump() {
         l.queue.notify(PollEvents::READABLE);
@@ -203,6 +227,14 @@ pub fn install(vfs: &Vfs, ctx: &FsContext) {
         return;
     }
     *LINK.lock() = Some(l);
+    install_node(vfs, ctx);
+}
+
+/// Make `/dev/win32k` on the current root file system if the device is registered.
+pub fn install_node(vfs: &Vfs, ctx: &FsContext) {
+    if link().is_none() {
+        return;
+    }
     match vfs.mknod(ctx, &Cred::root(), At::Cwd, b"/dev/win32k", FileType::CharDevice, 0o600, WIN32K) {
         Ok(()) | Err(Errno::EEXIST) => {}
         Err(e) => crate::kprintln!("win32k: /dev/win32k: {}", e.name()),

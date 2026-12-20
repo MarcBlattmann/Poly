@@ -86,6 +86,16 @@ impl Registry {
         self.opens.get(open.index, open.generation).and_then(|o| o.watch.as_ref()).map_or(0, |w| w.pending.len())
     }
 
+    /// Total pending watch requests across all open handles.
+    pub fn total_pending_requests(&self) -> usize {
+        self.opens.iter().filter_map(|(_, o)| o.watch.as_ref()).map(|w| w.pending.len()).sum()
+    }
+
+    /// Completed notifications waiting to be popped.
+    pub fn fired_count(&self) -> usize {
+        self.fired.len()
+    }
+
     /// The next completed request.
     pub fn pop_fired(&mut self) -> Option<Fired> {
         self.fired.pop_front()

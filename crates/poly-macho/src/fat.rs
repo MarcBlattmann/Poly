@@ -12,6 +12,8 @@
 //! is inside the file, not empty, and no slice overlaps the table or another
 //! slice. After that [`Fat::arches`] and [`Fat::slice`] cannot fail.
 
+use core::ops::Range;
+
 use crate::bytes::{slice, u32_be, u64_be};
 use crate::consts::*;
 use crate::error::{Error, Result};
@@ -21,6 +23,10 @@ use crate::header::{Cpu, CpuKind, FileKind};
 /// the limit keeps the overlap check cheap and rejects Java class files,
 /// which start with the same magic and a version number in this place.
 pub const MAX_FAT_ARCHES: usize = 64;
+
+/// Largest prefix needed to parse any valid universal file's header and slice
+/// table (`FAT_HEADER_SIZE + MAX_FAT_ARCHES * FAT_ARCH_64_SIZE`).
+pub const MAX_FAT_HEADER_SIZE: usize = FAT_HEADER_SIZE + MAX_FAT_ARCHES * FAT_ARCH_64_SIZE;
 
 /// One slice of a universal file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,21 +52,34 @@ pub struct Fat<'a> {
 impl<'a> Fat<'a> {
     /// Validates the header and the slice table of a universal file.
     pub fn parse(data: &'a [u8]) -> Result<Fat<'a>> {
-        let is64 = match FileKind::detect(data)? {
+        Fat::parse_prefix(data, data.len() as u64)
+    }
+
+    /// Validates the header and slice table of a universal file from a prefix
+    /// of its bytes (`prefix`) and its full byte length (`file_len`).
+    ///
+    /// At most [`MAX_FAT_HEADER_SIZE`] bytes of `prefix` are ever needed.
+    /// Slice bounds are checked against `file_len` so a loader can locate its
+    /// CPU slice without reading the entire universal file into memory.
+    pub fn parse_prefix(prefix: &'a [u8], file_len: u64) -> Result<Fat<'a>> {
+        if prefix.len() as u64 > file_len {
+            return Err(Error::Truncated);
+        }
+        let is64 = match FileKind::detect(prefix)? {
             FileKind::Fat => false,
             FileKind::Fat64 => true,
             _ => return Err(Error::NotMachO),
         };
-        let count = u32_be(data, 4).ok_or(Error::Truncated)? as usize;
+        let count = u32_be(prefix, 4).ok_or(Error::Truncated)? as usize;
         if count > MAX_FAT_ARCHES {
             return Err(Error::TooManyArches);
         }
         let entry = if is64 { FAT_ARCH_64_SIZE } else { FAT_ARCH_SIZE };
         let table_end = FAT_HEADER_SIZE + count * entry;
-        if data.len() < table_end {
+        if prefix.len() < table_end {
             return Err(Error::Truncated);
         }
-        let fat = Fat { data, count, is64 };
+        let fat = Fat { data: prefix, count, is64 };
         // Bounds, emptiness and alignment of every slice.
         for i in 0..count {
             let a = fat.arch_at(i).ok_or(Error::Truncated)?;
@@ -71,7 +90,7 @@ impl<'a> Fat<'a> {
                 return Err(Error::BadSliceAlign);
             }
             let end = a.offset.checked_add(a.size).ok_or(Error::Truncated)?;
-            if end > data.len() as u64 {
+            if end > file_len {
                 return Err(Error::Truncated);
             }
             if a.offset < table_end as u64 {
@@ -191,6 +210,31 @@ pub fn select_slice(data: &[u8], kind: CpuKind) -> Result<&[u8]> {
         FileKind::Thin64 => {
             let h = crate::header::Header::parse(data)?;
             if h.cpu.kind() == kind { Ok(data) } else { Err(Error::NoMatchingArch) }
+        }
+        FileKind::Thin32 => Err(Error::Unsupported32Bit),
+        FileKind::ThinBigEndian => Err(Error::UnsupportedBigEndian),
+    }
+}
+
+/// The byte range of the Mach-O slice for `kind` inside a file of length
+/// `file_len`, determined from its leading `prefix` bytes (at most
+/// [`MAX_FAT_HEADER_SIZE`] bytes needed for universal files,
+/// [`MACH_HEADER_64_SIZE`] for thin files).
+///
+/// For a thin file matching `kind`, returns `0..file_len`.
+pub fn select_slice_range(prefix: &[u8], file_len: u64, kind: CpuKind) -> Result<Range<u64>> {
+    if prefix.len() as u64 > file_len {
+        return Err(Error::Truncated);
+    }
+    match FileKind::detect(prefix)? {
+        FileKind::Fat | FileKind::Fat64 => {
+            let fat = Fat::parse_prefix(prefix, file_len)?;
+            let arch = fat.find_kind(kind).ok_or(Error::NoMatchingArch)?;
+            Ok(arch.offset..arch.offset + arch.size)
+        }
+        FileKind::Thin64 => {
+            let h = crate::header::Header::parse(prefix)?;
+            if h.cpu.kind() == kind { Ok(0..file_len) } else { Err(Error::NoMatchingArch) }
         }
         FileKind::Thin32 => Err(Error::Unsupported32Bit),
         FileKind::ThinBigEndian => Err(Error::UnsupportedBigEndian),

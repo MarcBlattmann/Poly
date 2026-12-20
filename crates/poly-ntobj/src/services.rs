@@ -245,6 +245,9 @@ impl ObjectManager {
                 self.add_pointer(id);
                 self.assign_new_security(caller, id, kind, attrs.security, true);
                 let handle = self.new_handle(table, id, granted, flags, caller.process);
+                if handle.is_err() {
+                    self.unlink(id);
+                }
                 self.release_pointer(id);
                 handle.map(|handle| Created { handle, object: id, status: STATUS_SUCCESS })
             }

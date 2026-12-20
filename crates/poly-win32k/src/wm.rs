@@ -73,6 +73,41 @@ const POINTER_MESSAGES: &[u32] = &[
     0x0083, // WM_NCCALCSIZE
 ];
 
+/// `WM_DROPFILES` (`shellapi.h`).
+pub const WM_DROPFILES: u32 = 0x0233;
+/// The `msg` of an [`Incoming`] that delivers a desktop-link file drop
+/// ([`Wm::link_drop_files`]): `data` holds the encoded `DROPFILES` (`CF_HDROP`)
+/// bytes; `user32` allocates an `HGLOBAL` from them and invokes the window's
+/// procedure with `WM_DROPFILES`, `wParam = hdrop`, `lParam = 0`.
+/// Distinct from `DESKTOP_SET_POS` (`0x5059_0001`), `dpi::DPI_CHANGED` (`0x5059_0002`),
+/// and `dpi::DPI_MOVE` (`0x5059_0003`).
+pub const DESKTOP_DROPFILES: u32 = 0x5059_0004;
+/// Size of the `DROPFILES` header (`shlobj_core.h`): `pFiles` (u32), `pt` (2 * i32),
+/// `fNC` (u32), `fWide` (u32).
+pub const DROPFILES_HEADER_SIZE: usize = 20;
+
+/// Encode a Unicode `DROPFILES` (`CF_HDROP`) block: 20-byte header with client/non-client
+/// drop point `(x, y)`, `fWide = 1`, followed by UTF-16LE NUL-terminated paths and an extra
+/// trailing UTF-16LE NUL terminator.
+pub fn encode_dropfiles(x: i32, y: i32, non_client: bool, files: &[alloc::string::String]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(DROPFILES_HEADER_SIZE + 2);
+    out.extend_from_slice(&(DROPFILES_HEADER_SIZE as u32).to_le_bytes());
+    out.extend_from_slice(&x.to_le_bytes());
+    out.extend_from_slice(&y.to_le_bytes());
+    out.extend_from_slice(&(u32::from(non_client)).to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    for f in files {
+        for u in f.encode_utf16() {
+            if u != 0 {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&0u16.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
 /// The `msg` of an [`Incoming`] with no window procedure (`wndproc` 0) that
 /// the compositor's resize of a window hands its thread
 /// ([`Wm::configure_from_desktop`]): `user32` calls `SetWindowPos` for the
@@ -211,6 +246,8 @@ struct Window {
     frame_pin: u32,
     /// What `WM_DPICHANGED` suggested last (`dpiscale::suggest`).
     suggest: Option<crate::dpiscale::SuggestBase>,
+    /// Whether `DragAcceptFiles(hwnd, TRUE)` was called on this window.
+    accept_files: bool,
 }
 
 #[derive(Debug, Default)]
@@ -297,6 +334,25 @@ struct ZPlan {
     raised: Vec<u32>,
 }
 
+/// Diagnostic snapshot of [`Wm`] resource table sizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WmResourceCounts {
+    pub live_windows: usize,
+    pub queues: usize,
+    pub sends: usize,
+    pub timers: usize,
+    pub attached: usize,
+    pub fg_seen: usize,
+    pub fg_right: usize,
+    pub proc_dpi: usize,
+    pub thread_dpi: usize,
+    pub layered_children: usize,
+    pub tracking: usize,
+    pub dirty_paint: u32,
+    pub ime_ctxs: usize,
+    pub ime_defaults: usize,
+}
+
 /// The session's window manager.
 #[derive(Debug)]
 pub struct Wm {
@@ -376,6 +432,9 @@ pub struct Wm {
     shell_owner: Option<Key>,
     /// Which processes have looked at, or blocked on, an empty queue (ADR 0245).
     input_idle: crate::idle::InputIdle,
+    /// Number of live windows with a non-empty update region or `RDW_INTERNALPAINT`.
+    /// Lets idle `PeekMessage`/`QueueStatus` skip scanning the window tree in O(1).
+    dirty_paint: u32,
 }
 
 impl Default for Wm {
@@ -390,6 +449,13 @@ pub fn upcase(s: &[u16]) -> Vec<u16> {
     s.iter().map(|&c| upcase_char(c)).collect()
 }
 
+/// Case-insensitive UTF-16 equality matching [`upcase`] without allocating.
+#[inline]
+pub(crate) fn eq_upcase(a: &[u16], b: &[u16]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(&x, &y)| upcase_char(x) == upcase_char(y))
+}
+
+#[inline]
 fn upcase_char(c: u16) -> u16 {
     match c {
         0x61..=0x7A => c - 0x20,
@@ -447,6 +513,7 @@ impl Wm {
             monitor_dpi: 96,
             shell_owner: None,
             input_idle: crate::idle::InputIdle::default(),
+            dirty_paint: 0,
         };
         // Index 0 is never a window.
         wm.slots.push(None);
@@ -552,6 +619,19 @@ impl Wm {
     }
 
     fn atom_for(&mut self, name: &[u16]) -> u16 {
+        if name.len() <= 256 {
+            let mut buf = [0u16; 256];
+            for (dst, &c) in buf[..name.len()].iter_mut().zip(name.iter()) {
+                *dst = upcase_char(c);
+            }
+            if let Some(&a) = self.atoms.get(&buf[..name.len()]) {
+                return a;
+            }
+            let a = self.next_atom;
+            self.next_atom = self.next_atom.wrapping_add(1).max(0xC000);
+            self.atoms.insert(buf[..name.len()].to_vec(), a);
+            return a;
+        }
         let key = upcase(name);
         if let Some(&a) = self.atoms.get(&key) {
             return a;
@@ -560,6 +640,15 @@ impl Wm {
         self.next_atom = self.next_atom.wrapping_add(1).max(0xC000);
         self.atoms.insert(key, a);
         a
+    }
+
+    #[inline]
+    pub(super) fn adjust_dirty_paint(&mut self, before: bool, after: bool) {
+        if !before && after {
+            self.dirty_paint += 1;
+        } else if before && !after {
+            self.dirty_paint = self.dirty_paint.saturating_sub(1);
+        }
     }
 
     // ----- handles
@@ -634,7 +723,12 @@ impl Wm {
     /// The desktop's children, topmost first (the desktop link's
     /// candidates for a surface).
     pub fn top_levels(&self) -> Vec<u32> {
-        self.get(u64::from(self.desktop)).map_or_else(Vec::new, |d| d.children.clone())
+        self.top_levels_slice().to_vec()
+    }
+
+    /// Borrowed view of the desktop's top-level children, topmost first.
+    pub fn top_levels_slice(&self) -> &[u32] {
+        self.get(u64::from(self.desktop)).map_or(&[], |d| d.children.as_slice())
     }
 
     /// A window's layered attributes: (colour key, alpha, flags, any
@@ -734,12 +828,19 @@ impl Wm {
     fn find_class(&self, pid: u32, class: &ClassRef) -> Option<usize> {
         let matches = |c: &Class| match class {
             ClassRef::Atom { atom } => c.atom == *atom,
-            ClassRef::Name { name } => upcase(&c.name) == upcase(name),
+            ClassRef::Name { name } => eq_upcase(&c.name, name),
         };
-        let local = self.classes.iter().position(|c| c.as_ref().is_some_and(|c| c.pid == pid && matches(c)));
-        local.or_else(|| {
-            self.classes.iter().position(|c| c.as_ref().is_some_and(|c| c.pid == SYSTEM_DESKTOP_PID && matches(c)))
-        })
+        let mut system_hit = None;
+        for (i, slot) in self.classes.iter().enumerate() {
+            let Some(c) = slot else { continue };
+            if c.pid == pid && matches(c) {
+                return Some(i);
+            }
+            if system_hit.is_none() && c.pid == SYSTEM_DESKTOP_PID && matches(c) {
+                system_hit = Some(i);
+            }
+        }
+        system_hit
     }
 
     fn class_info(c: &Class) -> ClassInfo {
@@ -760,10 +861,8 @@ impl Wm {
     }
 
     fn register_class(&mut self, ctx: Ctx, s: ClassSpec) -> Reply {
-        let exists = self
-            .classes
-            .iter()
-            .any(|c| c.as_ref().is_some_and(|c| c.pid == ctx.pid && upcase(&c.name) == upcase(&s.name)));
+        let exists =
+            self.classes.iter().any(|c| c.as_ref().is_some_and(|c| c.pid == ctx.pid && eq_upcase(&c.name, &s.name)));
         if exists {
             return err(ERROR_CLASS_ALREADY_EXISTS);
         }
@@ -800,7 +899,7 @@ impl Wm {
                 c.pid == ctx.pid
                     && match &class {
                         ClassRef::Atom { atom } => c.atom == *atom,
-                        ClassRef::Name { name } => upcase(&c.name) == upcase(name),
+                        ClassRef::Name { name } => eq_upcase(&c.name, name),
                     }
             })
         });
@@ -987,11 +1086,8 @@ impl Wm {
         // thread's first window) takes part in the z order of the
         // interactive session: it is in its owner's band and is made
         // directly below it (GetFocus.yaml `ime_window`).
-        let helper = self.display.interactive
-            && parent == self.desktop
-            && owner != 0
-            && class_name.len() == 3
-            && upcase(&class_name) == [73, 77, 69];
+        let helper =
+            self.display.interactive && parent == self.desktop && owner != 0 && eq_upcase(&class_name, &[73, 77, 69]);
         if helper && self.get(u64::from(owner)).is_some_and(|o| o.ex_style & WS_EX_TOPMOST != 0) {
             win.ex_style |= WS_EX_TOPMOST;
         }
@@ -1011,9 +1107,8 @@ impl Wm {
             let new = crate::zorder::Top { hwnd, queue: self.input_key(ctx.key()), flags, owner };
             let list = self.tops();
             // The text services' window lies directly above the default IME window that owns it.
-            let ime_ui = self.display.interactive
-                && owner != 0
-                && upcase(&class_name) == upcase(&"MSCTFIME UI".encode_utf16().collect::<Vec<u16>>());
+            const MSCTFIME_UI: [u16; 11] = [77, 83, 67, 84, 70, 73, 77, 69, 32, 85, 73];
+            let ime_ui = self.display.interactive && owner != 0 && eq_upcase(&class_name, &MSCTFIME_UI);
             let slot = match list.iter().position(|t| t.hwnd == owner) {
                 Some(i) if ime_ui => i,
                 _ => crate::zorder::new_slot(&list, &new, self.barrier(ctx.key())),
@@ -1062,7 +1157,8 @@ impl Wm {
             .copied()
             .find(|&h| {
                 self.get(u64::from(h)).is_some_and(|w| {
-                    w.thread.1 == tid && self.classes[w.class].as_ref().is_some_and(|c| upcase(&c.name) == [73, 77, 69])
+                    w.thread.1 == tid
+                        && self.classes[w.class].as_ref().is_some_and(|c| eq_upcase(&c.name, &[73, 77, 69]))
                 })
             })
             .unwrap_or(0)
@@ -1107,6 +1203,9 @@ impl Wm {
         let Some(idx) = self.index(u64::from(hwnd)) else { return };
         self.rehome_helpers(hwnd);
         let w = self.slots[idx].take().expect("valid");
+        if w.paint.is_dirty() {
+            self.dirty_paint = self.dirty_paint.saturating_sub(1);
+        }
         self.free.push(idx);
         if let Some(p) = self.get_mut(u64::from(w.parent)) {
             p.children.retain(|&c| c != hwnd);
@@ -1121,6 +1220,9 @@ impl Wm {
         if self.hover.is_some_and(|h| h.0 == hwnd) {
             self.hover = None;
         }
+        if self.last_click.is_some_and(|c| c.1 == hwnd) {
+            self.last_click = None;
+        }
         self.pointer.transparent.retain(|&t| t != hwnd);
         self.clip.window_gone(hwnd);
         for q in self.queues.values_mut() {
@@ -1128,6 +1230,7 @@ impl Wm {
         }
         for q in self.queues.values_mut() {
             q.posted.retain(|m| m.hwnd != hwnd);
+            q.raw.retain(|m| m.hwnd != hwnd);
         }
         self.timers.retain(|t| t.hwnd != hwnd);
         // Children not destroyed with it (another thread's) are freed too.
@@ -1406,7 +1509,6 @@ impl Wm {
                 },
             },
         };
-        let title = title.map(|t| upcase(&t));
         let start = if after == 0 {
             0
         } else {
@@ -1442,7 +1544,7 @@ impl Wm {
                 continue;
             }
             if let Some(t) = &title
-                && upcase(&w.text) != *t
+                && !eq_upcase(&w.text, t)
             {
                 continue;
             }
@@ -1456,7 +1558,7 @@ impl Wm {
         self.classes.iter().flatten().find_map(|c| {
             let hit = match class {
                 ClassRef::Atom { atom } => c.atom == *atom,
-                ClassRef::Name { name } => upcase(&c.name) == upcase(name),
+                ClassRef::Name { name } => eq_upcase(&c.name, name),
             };
             hit.then_some(c.atom)
         })
@@ -1811,6 +1913,46 @@ impl Wm {
         fx.wake.push(to);
     }
 
+    /// Record whether `hwnd` accepts dropped files (`DragAcceptFiles`).
+    pub fn set_accept_files(&mut self, hwnd: u32, accept: bool) -> bool {
+        let Some(w) = self.get_mut(u64::from(hwnd)) else { return false };
+        w.accept_files = accept;
+        true
+    }
+
+    /// Whether `hwnd` accepts `WM_DROPFILES` drops (either via `DragAcceptFiles` or `WS_EX_ACCEPTFILES`).
+    pub fn accepts_files(&self, hwnd: u32) -> bool {
+        self.get(u64::from(hwnd)).is_some_and(|w| w.accept_files || (w.ex_style & WS_EX_ACCEPTFILES != 0))
+    }
+
+    /// Deliver a desktop-link file drop onto `hwnd` at client coordinates `(x, y)`.
+    /// Windows that neither called `DragAcceptFiles(hwnd, TRUE)` nor have `WS_EX_ACCEPTFILES`
+    /// ignore the drop cleanly and return `false`.
+    pub fn link_drop_files(
+        &mut self,
+        hwnd: u32,
+        x: i32,
+        y: i32,
+        files: &[alloc::string::String],
+        fx: &mut Effects,
+    ) -> bool {
+        let Some(w) = self.get(u64::from(hwnd)) else { return false };
+        if !(w.accept_files || (w.ex_style & WS_EX_ACCEPTFILES != 0)) || w.thread.0 == SYSTEM_DESKTOP_PID {
+            return false;
+        }
+        let to = w.thread;
+        let data = encode_dropfiles(x, y, false, files);
+        let id = self.next_send;
+        self.next_send += 1;
+        let incoming = Incoming { id, hwnd, msg: DESKTOP_DROPFILES, w: 0, l: 0, wndproc: 0, data: Some(data) };
+        self.sends.insert(id, Send { from: DESKTOP_SENDER, to, incoming, result: None, collected: false });
+        let q = self.queue(to);
+        q.sent.push_back(id);
+        q.changed |= QS_SENDMESSAGE;
+        fx.wake.push(to);
+        true
+    }
+
     /// The desktop's keyboard layout (its settings' name, ADR 0209): keys
     /// become virtual keys, and `user32` characters, by it.
     pub fn set_layout(&mut self, layout: crate::kbd::Layout) {
@@ -1824,6 +1966,9 @@ impl Wm {
 
     /// Mark the caller's timers that fell due (once each) in `changed`.
     fn refresh_timers(&mut self, key: Key, now: u64) {
+        if self.timers.is_empty() {
+            return;
+        }
         let mut new = false;
         for t in self.timers.iter_mut().filter(|t| t.thread == key) {
             if t.due <= now && !t.flagged {
@@ -1846,27 +1991,24 @@ impl Wm {
                 bits |= QS_SENDMESSAGE;
             }
         }
-        if self.timers.iter().any(|t| t.thread == key && t.due <= now) {
+        if !self.timers.is_empty() && self.timers.iter().any(|t| t.thread == key && t.due <= now) {
             bits |= QS_TIMER;
         }
         bits | self.paint_status(key) | self.raw_status(key)
     }
 
     fn peek(&mut self, ctx: Ctx, filter: u64, min: u32, max: u32, flags: u32) -> Reply {
-        self.check_hover(ctx, &mut Effects::default());
+        if self.hover.is_some() {
+            self.check_hover(ctx, &mut Effects::default());
+        }
         let cursor = self.cursor;
         let key = ctx.key();
         let thread_only = filter as u32 == u32::MAX;
         if filter != 0 && !thread_only && !self.is_window(filter) {
             return err(ERROR_INVALID_WINDOW_HANDLE);
         }
-        self.refresh_timers(key, ctx.now);
-        self.queue(key).changed = 0;
-        // Messages other threads sent come first, whatever the filter.
-        if let Some(id) = self.queue(key).sent.pop_front() {
-            self.queue(key).receiving.push(id);
-            let incoming = self.sends.get(&id).map(|s| s.incoming.clone()).unwrap_or_default();
-            return Reply::Incoming { incoming };
+        if !self.timers.is_empty() {
+            self.refresh_timers(key, ctx.now);
         }
         let qs = flags >> 16;
         let want = |bit: u32| qs == 0 || qs & bit != 0;
@@ -1875,28 +2017,42 @@ impl Wm {
         let filter_hwnd = filter as u32;
         let matches =
             |m: &Msg| in_range(m.msg) && if thread_only { m.hwnd == 0 } else { filter == 0 || m.hwnd == filter_hwnd };
-        if want(QS_POSTMESSAGE) {
-            let q = self.queue(key);
-            if let Some(i) = q.posted.iter().position(matches) {
-                let m = if remove { q.posted.remove(i).expect("found") } else { q.posted[i].clone() };
-                return Reply::Message { msg: m };
-            }
-            if let Some(code) = q.quit {
-                if remove {
-                    q.quit = None;
+        {
+            let q = self.queues.entry(key).or_default();
+            q.changed = 0;
+            // Messages other threads sent come first, whatever the filter.
+            // Skip stale IDs whose sender exited and removed its `Send` record.
+            while let Some(id) = q.sent.pop_front() {
+                if let Some(s) = self.sends.get(&id) {
+                    let incoming = s.incoming.clone();
+                    q.receiving.push(id);
+                    return Reply::Incoming { incoming };
                 }
-                return Reply::Message {
-                    msg: Msg {
-                        hwnd: 0,
-                        msg: WM_QUIT,
-                        w: u64::from(code),
-                        l: 0,
-                        time: ctx.now as u32,
-                        x: cursor.0,
-                        y: cursor.1,
-                        private: 0,
-                    },
-                };
+            }
+            if want(QS_POSTMESSAGE) {
+                if !q.posted.is_empty()
+                    && let Some(i) = q.posted.iter().position(matches)
+                {
+                    let m = if remove { q.posted.remove(i).expect("found") } else { q.posted[i].clone() };
+                    return Reply::Message { msg: m };
+                }
+                if let Some(code) = q.quit {
+                    if remove {
+                        q.quit = None;
+                    }
+                    return Reply::Message {
+                        msg: Msg {
+                            hwnd: 0,
+                            msg: WM_QUIT,
+                            w: u64::from(code),
+                            l: 0,
+                            time: ctx.now as u32,
+                            x: cursor.0,
+                            y: cursor.1,
+                            private: 0,
+                        },
+                    };
+                }
             }
         }
         if (want(raw::QS_KEY) || want(raw::QS_MOUSEMOVE) || want(raw::QS_MOUSEBUTTON))
@@ -1904,13 +2060,14 @@ impl Wm {
         {
             return Reply::Message { msg: m };
         }
-        if want(QS_PAINT)
+        if self.dirty_paint > 0
+            && want(QS_PAINT)
             && in_range(WM_PAINT)
             && let Some(m) = self.paint_message(ctx, filter, thread_only)
         {
             return Reply::Message { msg: m };
         }
-        if want(QS_TIMER) && in_range(WM_TIMER) {
+        if !self.timers.is_empty() && want(QS_TIMER) && in_range(WM_TIMER) {
             let due = self
                 .timers
                 .iter()
@@ -1935,13 +2092,17 @@ impl Wm {
                     private: 0,
                 };
                 if remove {
-                    t.due = ctx.now + t.period;
+                    t.due = ctx.now.saturating_add(t.period);
                     t.flagged = false;
                 }
                 return Reply::Message { msg: m };
             }
         }
-        let next = self.timers.iter().filter(|t| t.thread == key).map(|t| t.due.saturating_sub(ctx.now)).min();
+        let next = if self.timers.is_empty() {
+            None
+        } else {
+            self.timers.iter().filter(|t| t.thread == key).map(|t| t.due.saturating_sub(ctx.now)).min()
+        };
         let next = match (next, self.hover_due(ctx.now)) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -1997,10 +2158,12 @@ impl Wm {
             Some(_) => {}
         }
         let key = ctx.key();
-        if let Some(next) = self.queue(key).sent.pop_front() {
-            self.queue(key).receiving.push(next);
-            let incoming = self.sends.get(&next).map(|s| s.incoming.clone()).unwrap_or_default();
-            return Reply::Incoming { incoming };
+        while let Some(next) = self.queue(key).sent.pop_front() {
+            if let Some(s) = self.sends.get(&next) {
+                let incoming = s.incoming.clone();
+                self.queue(key).receiving.push(next);
+                return Reply::Incoming { incoming };
+            }
         }
         Reply::Pending {}
     }
@@ -2042,6 +2205,7 @@ impl Wm {
 
     fn set_timer(&mut self, ctx: Ctx, hwnd: u64, id: u64, elapse: u32, proc_: u64) -> Reply {
         let period = u64::from(elapse.clamp(TIMER_MINIMUM, 0x7FFF_FFFF));
+        let due = ctx.now.saturating_add(period);
         if hwnd != 0 {
             let Some(w) = self.get(hwnd) else { return err(ERROR_INVALID_WINDOW_HANDLE) };
             let thread = w.thread;
@@ -2049,19 +2213,11 @@ impl Wm {
             match self.timers.iter_mut().find(|t| t.hwnd == h && t.id == id) {
                 Some(t) => {
                     t.period = period;
-                    t.due = ctx.now + period;
+                    t.due = due;
                     t.proc_ = proc_;
                     t.flagged = false;
                 }
-                None => self.timers.push(Timer {
-                    thread,
-                    hwnd: h,
-                    id,
-                    period,
-                    due: ctx.now + period,
-                    proc_,
-                    flagged: false,
-                }),
+                None => self.timers.push(Timer { thread, hwnd: h, id, period, due, proc_, flagged: false }),
             }
             return Reply::Value { value: if id == 0 { 1 } else { id } };
         }
@@ -2070,14 +2226,14 @@ impl Wm {
             && let Some(t) = self.timers.iter_mut().find(|t| t.hwnd == 0 && t.thread == key && t.id == id)
         {
             t.period = period;
-            t.due = ctx.now + period;
+            t.due = due;
             t.proc_ = proc_;
             t.flagged = false;
             return Reply::Value { value: id };
         }
         let id = self.next_thread_timer;
         self.next_thread_timer += 1;
-        self.timers.push(Timer { thread: key, hwnd: 0, id, period, due: ctx.now + period, proc_, flagged: false });
+        self.timers.push(Timer { thread: key, hwnd: 0, id, period, due, proc_, flagged: false });
         Reply::Value { value: id }
     }
 
@@ -2116,6 +2272,8 @@ impl Wm {
         }
         self.timers.retain(|t| t.thread != key);
         self.fg_right.remove(&key);
+        self.attached.retain(|&k, &mut v| k != key && v != key);
+        self.thread_dpi.remove(&key);
         self.clip.thread_gone(pid, tid);
         self.ime.thread_gone(key);
         if let Some(q) = self.queues.remove(&key) {
@@ -2126,20 +2284,64 @@ impl Wm {
                 }
             }
         }
-        self.sends.retain(|_, s| s.from != key && !(s.from == DESKTOP_SENDER && s.to == key));
+        self.sends.retain(|_, s| {
+            s.from != key && !(s.from == DESKTOP_SENDER && s.to == key) && !(s.to == key && s.collected)
+        });
     }
 
-    /// A process ended: its threads' state and its classes go.
+    /// A process ended: its threads' state, per-process metadata, and classes go.
     pub fn process_exited(&mut self, pid: u32, fx: &mut Effects) {
         self.clip.process_gone(pid);
+        self.ime.process_gone(pid);
         if self.shell_owner.is_some_and(|k| k.0 == pid) {
             self.shell_owner = None;
         }
         self.input_idle.forget(pid);
-        let threads: Vec<u32> = self.queues.keys().filter(|k| k.0 == pid).map(|k| k.1).collect();
+        self.fg_seen.remove(&pid);
+        self.proc_dpi.remove(&pid);
+        self.layered_children.remove(&pid);
+        let mut threads = alloc::collections::BTreeSet::new();
+        for &k in self.queues.keys() {
+            if k.0 == pid {
+                threads.insert(k.1);
+            }
+        }
+        for t in &self.timers {
+            if t.thread.0 == pid {
+                threads.insert(t.thread.1);
+            }
+        }
+        for s in self.sends.values() {
+            if s.from.0 == pid {
+                threads.insert(s.from.1);
+            }
+            if s.to.0 == pid {
+                threads.insert(s.to.1);
+            }
+        }
+        for &k in &self.fg_right {
+            if k.0 == pid {
+                threads.insert(k.1);
+            }
+        }
+        for (&k, &v) in &self.attached {
+            if k.0 == pid {
+                threads.insert(k.1);
+            }
+            if v.0 == pid {
+                threads.insert(v.1);
+            }
+        }
+        for &k in self.thread_dpi.keys() {
+            if k.0 == pid {
+                threads.insert(k.1);
+            }
+        }
         for t in threads {
             self.thread_exited(pid, t, fx);
         }
+        self.attached.retain(|&k, &mut v| k.0 != pid && v.0 != pid);
+        self.thread_dpi.retain(|k, _| k.0 != pid);
         let owned: Vec<u32> = (1..self.slots.len())
             .filter(|&i| self.slots[i].as_ref().is_some_and(|w| w.thread.0 == pid))
             .map(|i| (u32::from(self.gens[i]) << 16) | i as u32)
@@ -2154,13 +2356,35 @@ impl Wm {
         }
     }
 
+    /// Snapshot of resource counts for leak diagnostics and stress tests.
+    pub fn resource_counts(&self) -> WmResourceCounts {
+        let live_windows = self.slots.iter().filter(|s| s.is_some()).count();
+        let (ime_ctxs, ime_defaults) = self.ime.counts();
+        WmResourceCounts {
+            live_windows,
+            queues: self.queues.len(),
+            sends: self.sends.len(),
+            timers: self.timers.len(),
+            attached: self.attached.len(),
+            fg_seen: self.fg_seen.len(),
+            fg_right: self.fg_right.len(),
+            proc_dpi: self.proc_dpi.len(),
+            thread_dpi: self.thread_dpi.len(),
+            layered_children: self.layered_children.len(),
+            tracking: self.tracking.len(),
+            dirty_paint: self.dirty_paint,
+            ime_ctxs,
+            ime_defaults,
+        }
+    }
+
     /// Whether a thread has something its event should report: posted or
     /// sent messages, a quit request, a reply to its send.
     pub fn has_pending(&self, key: Key) -> bool {
         self.queues
             .get(&key)
             .is_some_and(|q| !q.posted.is_empty() || !q.sent.is_empty() || q.quit.is_some() || !q.raw.is_empty())
-            || self.sends.values().any(|s| s.from == key && s.result.is_some())
+            || self.sends.values().any(|s| s.from == key && s.result.is_some() && !s.collected)
     }
 
     /// The thread that owns a queue with this id, if one has a queue.
@@ -2213,11 +2437,19 @@ impl Wm {
                 if let Some(r) = window_rel {
                     w.window_rel = r;
                 }
+                let mut dirty_delta = None;
                 if let Some(r) = client_rel {
                     w.client_rel = r;
                     // What is invalid stays inside the client area.
-                    let client = crate::rgn::Rgn::rect(Rect::new(0, 0, r.width().max(0), r.height().max(0)));
-                    w.paint.upd = w.paint.upd.intersect(&client);
+                    if !w.paint.upd.is_empty() {
+                        let before = w.paint.is_dirty();
+                        let client = crate::rgn::Rgn::rect(Rect::new(0, 0, r.width().max(0), r.height().max(0)));
+                        w.paint.upd = w.paint.upd.intersect(&client);
+                        dirty_delta = Some((before, w.paint.is_dirty()));
+                    }
+                }
+                if let Some((before, after)) = dirty_delta {
+                    self.adjust_dirty_paint(before, after);
                 }
                 Reply::Ok {}
             }
@@ -2332,6 +2564,13 @@ impl Wm {
                 Some(w) => Reply::Value { value: u64::from(core::mem::replace(&mut w.ime, code)) },
                 None => err(ERROR_INVALID_WINDOW_HANDLE),
             },
+            Request::AcceptFiles { hwnd, accept } => {
+                if self.set_accept_files(hwnd, accept) {
+                    Reply::Ok {}
+                } else {
+                    err(ERROR_INVALID_WINDOW_HANDLE)
+                }
+            }
             Request::CursorShape { .. }
             | Request::ScreenPixel { .. }
             | Request::LayeredContent { .. }
@@ -2529,15 +2768,20 @@ impl Wm {
                 let key = ctx.key();
                 // A hover that is due is posted now, so that a wait for input ends with it
                 // (WM_MOUSEHOVER.yaml `timing`).
-                self.check_hover(ctx, fx);
+                if self.hover.is_some() {
+                    self.check_hover(ctx, fx);
+                }
                 self.refresh_timers(key, ctx.now);
                 let now = self.status_now(key, ctx.now);
-                let next_timer_ms = self
-                    .timers
-                    .iter()
-                    .filter(|t| t.thread == key && !t.flagged)
-                    .map(|t| t.due.saturating_sub(ctx.now))
-                    .min();
+                let next_timer_ms = if self.timers.is_empty() {
+                    None
+                } else {
+                    self.timers
+                        .iter()
+                        .filter(|t| t.thread == key && !t.flagged)
+                        .map(|t| t.due.saturating_sub(ctx.now))
+                        .min()
+                };
                 let next_timer_ms = match (next_timer_ms, self.hover_due(ctx.now)) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
@@ -2601,6 +2845,7 @@ impl Window {
             own: None,
             frame_pin: 0,
             suggest: None,
+            accept_files: false,
         }
     }
 }
@@ -3049,6 +3294,77 @@ mod tests {
         wm.handle(A, Request::SendDone { id, result: 99 }, &mut fx);
         assert_eq!(wm.handle(A, Request::InSend {}, &mut fx), Reply::Bool { value: false });
     }
+
+    #[test]
+    fn dirty_paint_tracks_all_paint_mutations_accurately() {
+        let mut wm = Wm::new();
+        wm.set_display(crate::metrics::Display::INTERACTIVE);
+        reg(&mut wm, "C");
+        let mut fx = Effects::default();
+        assert_eq!(wm.dirty_paint, 0);
+
+        let h1 = create(&mut wm, A, "C", WS_POPUP | WS_VISIBLE, 0, 0);
+        let h2 = create(&mut wm, A, "C", WS_POPUP | WS_VISIBLE, 0, 0);
+        let r = Some(Rect::new(0, 0, 100, 100));
+        wm.handle(A, Request::SetRects { hwnd: h1, window_rel: r, client_rel: r }, &mut fx);
+        wm.handle(A, Request::SetRects { hwnd: h2, window_rel: r, client_rel: r }, &mut fx);
+        assert_eq!(wm.dirty_paint, 0);
+
+        // Invalidate both -> dirty_paint == 2.
+        wm.handle(A, Request::Redraw { hwnd: h1, rects: vec![], whole: true, flags: paint::RDW_INVALIDATE }, &mut fx);
+        wm.handle(A, Request::Redraw { hwnd: h2, rects: vec![], whole: true, flags: paint::RDW_INVALIDATE }, &mut fx);
+        assert_eq!(wm.dirty_paint, 2);
+
+        // Peek finds WM_PAINT while dirty_paint > 0.
+        assert!(matches!(
+            wm.handle(A, Request::Peek { filter: 0, min: 0, max: 0, flags: PM_REMOVE }, &mut fx),
+            Reply::Message { msg } if msg.msg == WM_PAINT
+        ));
+
+        // Shrink h1's client rect to empty -> clips update region to empty -> dirty_paint == 1.
+        wm.handle(
+            A,
+            Request::SetRects { hwnd: h1, window_rel: None, client_rel: Some(Rect::new(0, 0, 0, 0)) },
+            &mut fx,
+        );
+        assert_eq!(wm.dirty_paint, 1);
+
+        // Hide h2 -> clear_paint_tree -> dirty_paint == 0, Peek returns Empty.
+        wm.handle(
+            A,
+            Request::SetState {
+                hwnd: h2,
+                visible: Some(false),
+                minimized: None,
+                maximized: None,
+                normal: None,
+                size_move_pending: None,
+            },
+            &mut fx,
+        );
+        assert_eq!(wm.dirty_paint, 0);
+        assert!(matches!(
+            wm.handle(A, Request::Peek { filter: 0, min: 0, max: 0, flags: PM_REMOVE }, &mut fx),
+            Reply::Empty { .. }
+        ));
+
+        // Show h2 (marks dirty) then Free it -> dirty_paint returns to 0.
+        wm.handle(
+            A,
+            Request::SetState {
+                hwnd: h2,
+                visible: Some(true),
+                minimized: None,
+                maximized: None,
+                normal: None,
+                size_move_pending: None,
+            },
+            &mut fx,
+        );
+        assert_eq!(wm.dirty_paint, 1);
+        wm.handle(A, Request::Free { hwnd: h2 }, &mut fx);
+        assert_eq!(wm.dirty_paint, 0);
+    }
 }
 
 /// The window under a still pointer (`wm::pointer`).
@@ -3153,5 +3469,304 @@ mod pointer_tests {
         let b = popup(&mut wm, A, Rect::new(150, 120, 300, 250));
         show(&mut wm, A, b, true);
         assert_eq!(drain(&mut wm, A), []);
+    }
+
+    #[test]
+    fn drop_files_delivers_cf_hdrop_only_to_accepting_windows() {
+        let mut wm = Wm::new();
+        reg(&mut wm, "C");
+        let files = alloc::vec![
+            alloc::string::String::from(r"C:\Users\poly\Desktop\readme.txt"),
+            alloc::string::String::from(r"Z:\tmp\café.png"),
+        ];
+
+        // Plain window ignores drops cleanly.
+        let plain = create(&mut wm, A, "C", WS_POPUP, 0, 0);
+        let mut fx = Effects::default();
+        assert!(!wm.accepts_files(plain));
+        assert!(!wm.link_drop_files(plain, 10, 20, &files, &mut fx));
+        assert!(fx.wake.is_empty());
+        assert!(matches!(
+            wm.handle(A, Request::Peek { filter: 0, min: 0, max: 0, flags: PM_REMOVE }, &mut fx),
+            Reply::Empty { .. }
+        ));
+
+        // DragAcceptFiles(hwnd, TRUE) enables delivery of DESKTOP_DROPFILES with exact UTF-16
+        // double-NUL file list and client coordinates.
+        assert_eq!(wm.handle(A, Request::AcceptFiles { hwnd: plain, accept: true }, &mut fx), Reply::Ok {});
+        assert!(wm.accepts_files(plain));
+        assert!(wm.link_drop_files(plain, 42, 84, &files, &mut fx));
+        assert_eq!(fx.wake, [(A.pid, A.tid)]);
+        let Reply::Incoming { incoming } = wm.handle(A, Request::Peek { filter: 0, min: 0, max: 0, flags: 0 }, &mut fx)
+        else {
+            panic!("expected DESKTOP_DROPFILES incoming");
+        };
+        assert_eq!((incoming.hwnd, incoming.msg, incoming.wndproc), (plain, DESKTOP_DROPFILES, 0));
+        let bytes = incoming.data.as_deref().expect("DROPFILES payload");
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), DROPFILES_HEADER_SIZE as u32);
+        assert_eq!(i32::from_le_bytes(bytes[4..8].try_into().unwrap()), 42);
+        assert_eq!(i32::from_le_bytes(bytes[8..12].try_into().unwrap()), 84);
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 0, "fNC = FALSE (client coords)");
+        assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 1, "fWide = TRUE (UTF-16LE)");
+        let units: Vec<u16> =
+            bytes[DROPFILES_HEADER_SIZE..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let mut expected = Vec::new();
+        for f in &files {
+            expected.extend(f.encode_utf16());
+            expected.push(0);
+        }
+        expected.push(0);
+        assert_eq!(units, expected);
+
+        // Revoking DragAcceptFiles stops future drops.
+        assert_eq!(wm.handle(A, Request::AcceptFiles { hwnd: plain, accept: false }, &mut fx), Reply::Ok {});
+        assert!(!wm.accepts_files(plain));
+        assert!(!wm.link_drop_files(plain, 1, 2, &files, &mut fx));
+
+        // Window created with WS_EX_ACCEPTFILES accepts drops without AcceptFiles request.
+        let Reply::Created { created } = wm.handle(
+            A,
+            Request::CreateWindow {
+                spec: CreateSpec {
+                    ex_style: WS_EX_ACCEPTFILES,
+                    class: ClassRef::Name { name: "C".encode_utf16().collect() },
+                    style: WS_POPUP,
+                    x: 0,
+                    y: 0,
+                    cx: 200,
+                    cy: 150,
+                    parent: 0,
+                    menu: 0,
+                    instance: 0,
+                    ansi: false,
+                },
+            },
+            &mut fx,
+        ) else {
+            panic!("CreateWindow failed");
+        };
+        assert!(wm.accepts_files(created.hwnd));
+        assert!(wm.link_drop_files(created.hwnd, -5, 17, &files, &mut fx));
+
+        // Dispatching DESKTOP_DROPFILES via user::run_incoming delivers WM_DROPFILES(hdrop, 0).
+        struct DropEnv {
+            hdrop: core::cell::Cell<Option<Vec<u8>>>,
+            got: core::cell::Cell<Option<(u32, u32, u64, u64)>>,
+            done: core::cell::Cell<Option<u64>>,
+        }
+        impl crate::user::Env for DropEnv {
+            fn call(&self, req: Request) -> Reply {
+                match req {
+                    Request::Window { hwnd } => {
+                        Reply::Window { info: WinInfo { hwnd: hwnd as u32, wndproc: 0xDEAD, ..WinInfo::default() } }
+                    }
+                    Request::SendDone { result, .. } => {
+                        self.done.set(Some(result));
+                        Reply::Ok {}
+                    }
+                    _ => Reply::Ok {},
+                }
+            }
+            fn call_proc(&self, proc_: u64, hwnd: u32, msg: u32, w: u64, l: u64) -> u64 {
+                assert_eq!(proc_, 0xDEAD);
+                self.got.set(Some((hwnd, msg, w, l)));
+                1
+            }
+            fn tid(&self) -> u32 {
+                1
+            }
+            fn set_last_error(&self, _: u32) {}
+            fn tick(&self) -> u32 {
+                0
+            }
+            fn wait_queue(&self, _: Option<u64>) {}
+            fn wait_handles(&self, _: &[u64], _: bool, _: Option<u64>, _: bool, _: bool) -> u32 {
+                0
+            }
+            fn fill_rect(&self, _: u64, _: crate::user::CRect, _: u64) {}
+            fn delete_dc(&self, _: u64) {}
+            fn paint_dc(&self, _: u32, _: Option<&[Rect]>) -> u64 {
+                0
+            }
+            fn release_dc(&self, _: u32, _: u64) {}
+            fn make_region(&self, _: &[Rect]) -> u64 {
+                0
+            }
+            fn delete_object(&self, _: u64) {}
+            fn make_hdrop(&self, bytes: &[u8]) -> u64 {
+                self.hdrop.set(Some(bytes.to_vec()));
+                0xBEEF
+            }
+        }
+        let drop_env = DropEnv {
+            hdrop: core::cell::Cell::new(None),
+            got: core::cell::Cell::new(None),
+            done: core::cell::Cell::new(None),
+        };
+        crate::user::run_incoming(&drop_env, &incoming);
+        assert_eq!(drop_env.got.get(), Some((plain, WM_DROPFILES, 0xBEEF, 0)));
+        assert_eq!(drop_env.done.get(), Some(1));
+        assert_eq!(drop_env.hdrop.take().as_deref(), Some(bytes));
+    }
+
+    #[test]
+    fn process_exit_churn_reclaims_all_wm_resources_including_queueless_threads() {
+        let mut wm = Wm::new();
+        let baseline = wm.resource_counts();
+
+        for cycle in 0u32..120 {
+            let pid = 100 + cycle;
+            let t_main = Ctx { pid, tid: 1, now: u64::from(cycle) * 10 };
+            let t_queueless = Ctx { pid, tid: 2, now: u64::from(cycle) * 10 };
+            let mut fx = Effects::default();
+
+            let cls = alloc::format!("StressCls_{cycle}");
+            let spec = ClassSpec {
+                name: cls.encode_utf16().collect(),
+                wndproc: 0x1000,
+                unicode: true,
+                ..ClassSpec::default()
+            };
+            let _ = wm.handle(t_main, Request::RegisterClass { spec }, &mut fx);
+
+            let hwnd = create(&mut wm, t_main, &cls, WS_POPUP | WS_VISIBLE, 0, 0);
+            let _child = create(&mut wm, t_main, &cls, WS_CHILD | WS_VISIBLE, u64::from(hwnd), 0);
+            let _ = wm.handle(t_main, Request::AcceptFiles { hwnd, accept: true }, &mut fx);
+            let _ = wm.handle(t_main, Request::TrackMouse { hwnd, flags: 2, hover: 50 }, &mut fx);
+            let _ = wm.handle(t_main, Request::LayeredChildren {}, &mut fx);
+            let _ = wm.handle(
+                t_main,
+                Request::SetTimer { hwnd: u64::from(hwnd), id: 1, elapse: 25, timer_proc: 0 },
+                &mut fx,
+            );
+            // Queue-less thread sets a thread timer + DPI + AttachInput without ever peeking a queue.
+            let _ = wm.handle(t_queueless, Request::SetTimer { hwnd: 0, id: 0, elapse: 50, timer_proc: 0 }, &mut fx);
+            let _ = wm.handle(t_queueless, Request::Dpi { set: true, process: false, awareness: 2 }, &mut fx);
+            let _ = wm.handle(t_main, Request::Dpi { set: true, process: true, awareness: 2 }, &mut fx);
+            let _ = wm.handle(t_queueless, Request::AttachInput { tid: t_main.tid, attach: true }, &mut fx);
+
+            // Abruptly kill the process without calling DestroyWindow/KillTimer/UnregisterClass.
+            wm.process_exited(pid, &mut fx);
+
+            let after = wm.resource_counts();
+            assert_eq!(after, baseline, "WM resource leak on cycle {cycle}: {after:?} != {baseline:?}");
+        }
+    }
+
+    #[test]
+    fn stale_sender_exit_and_reply_message_receiver_exit_never_corrupt_or_leak_sends() {
+        let mut wm = Wm::new();
+        let a = Ctx { pid: 10, tid: 1, now: 1 };
+        let b = Ctx { pid: 11, tid: 2, now: 1 };
+        let mut fx = Effects::default();
+        let spec =
+            ClassSpec { name: "C".encode_utf16().collect(), wndproc: 0x1000, unicode: true, ..ClassSpec::default() };
+        let _ = wm.handle(b, Request::RegisterClass { spec }, &mut fx);
+
+        let hwnd_b = create(&mut wm, b, "C", WS_POPUP, 0, 0);
+
+        // Case 1: Sender A sends to B, then A exits BEFORE B peeks.
+        let Reply::Started { id: id1 } =
+            wm.handle(a, Request::SendStart { hwnd: u64::from(hwnd_b), msg: 0x0401, w: 1, l: 2 }, &mut fx)
+        else {
+            panic!("expected Started");
+        };
+        assert_ne!(id1, 0);
+        wm.thread_exited(a.pid, a.tid, &mut fx);
+        // B peeks: must skip the dead send cleanly (NOT deliver bogus Incoming::default()!).
+        assert!(matches!(
+            wm.handle(b, Request::Peek { filter: 0, min: 0, max: 0, flags: PM_REMOVE }, &mut fx),
+            Reply::Empty { .. }
+        ));
+        assert!(wm.queues.get(&b.key()).unwrap().receiving.is_empty());
+
+        // Case 2: Sender A2 sends to B, B peeks, B calls ReplyMessage, A2 collects, then B exits before SendDone.
+        let a2 = Ctx { pid: 12, tid: 3, now: 2 };
+        let Reply::Started { id: id2 } =
+            wm.handle(a2, Request::SendStart { hwnd: u64::from(hwnd_b), msg: 0x0402, w: 3, l: 4 }, &mut fx)
+        else {
+            panic!("expected Started");
+        };
+        assert!(matches!(
+            wm.handle(b, Request::Peek { filter: 0, min: 0, max: 0, flags: PM_REMOVE }, &mut fx),
+            Reply::Incoming { incoming } if incoming.id == id2
+        ));
+        assert_eq!(wm.handle(b, Request::Reply { result: 42 }, &mut fx), Reply::Bool { value: true });
+        assert_eq!(wm.handle(a2, Request::SendWait { id: id2 }, &mut fx), Reply::Done { result: 42 });
+        // Once A2 collected the reply, has_pending(a2) must NOT spin true!
+        assert!(!wm.has_pending(a2.key()));
+        // Now B exits before SendDone: the collected send record must not leak.
+        wm.thread_exited(b.pid, b.tid, &mut fx);
+        assert!(wm.sends.is_empty(), "collected send leaked after receiver exit");
+        assert!(!wm.has_pending(a2.key()));
+    }
+
+    #[test]
+    fn set_timer_near_u64_max_does_not_overflow() {
+        let mut wm = Wm::new();
+        let c = Ctx { pid: 1, tid: 1, now: u64::MAX - 5 };
+        let mut fx = Effects::default();
+        let r = wm.handle(c, Request::SetTimer { hwnd: 0, id: 0, elapse: 100, timer_proc: 0 }, &mut fx);
+        assert!(matches!(r, Reply::Value { value } if value != 0));
+        let c2 = Ctx { pid: 1, tid: 1, now: u64::MAX };
+        let _ = wm.handle(c2, Request::Peek { filter: 0, min: 0, max: 0, flags: PM_REMOVE }, &mut fx);
+    }
+
+    #[test]
+    fn multithreaded_wm_send_peek_reply_exit_stress() {
+        extern crate std;
+        use std::sync::Mutex;
+
+        let wm = Mutex::new(Wm::new());
+        let wm_ref = &wm;
+        std::thread::scope(|scope| {
+            for round in 0u32..4 {
+                scope.spawn(move || {
+                    let base_pid = 200 + round * 10;
+                    for i in 0u32..25 {
+                        let pid = base_pid + (i % 5);
+                        let c1 = Ctx { pid, tid: 1, now: u64::from(i) * 10 };
+                        let c2 = Ctx { pid, tid: 2, now: u64::from(i) * 10 };
+                        let mut fx = Effects::default();
+                        let mut g = wm_ref.lock().unwrap();
+                        let cls = alloc::format!("MT_{round}_{i}");
+                        let spec = ClassSpec {
+                            name: cls.encode_utf16().collect(),
+                            wndproc: 0x1000,
+                            unicode: true,
+                            ..ClassSpec::default()
+                        };
+                        let _ = g.handle(c1, Request::RegisterClass { spec }, &mut fx);
+                        let h = create(&mut g, c1, &cls, WS_POPUP, 0, 0);
+                        let _ =
+                            g.handle(c2, Request::SendStart { hwnd: u64::from(h), msg: 0x0405, w: 1, l: 2 }, &mut fx);
+                        drop(g);
+                        std::thread::yield_now();
+                        let mut g = wm_ref.lock().unwrap();
+                        if let Reply::Incoming { incoming } =
+                            g.handle(c1, Request::Peek { filter: 0, min: 0, max: 0, flags: PM_REMOVE }, &mut fx)
+                        {
+                            let _ = g.handle(c1, Request::Reply { result: 7 }, &mut fx);
+                            let _ = g.handle(c1, Request::SendDone { id: incoming.id, result: 7 }, &mut fx);
+                        }
+                        if i % 3 == 0 {
+                            g.process_exited(pid, &mut fx);
+                        }
+                    }
+                    let mut fx = Effects::default();
+                    let mut g = wm_ref.lock().unwrap();
+                    for off in 0..5 {
+                        g.process_exited(base_pid + off, &mut fx);
+                    }
+                });
+            }
+        });
+
+        let g = wm.lock().unwrap();
+        let counts = g.resource_counts();
+        assert_eq!(counts.queues, 0);
+        assert_eq!(counts.sends, 0);
+        assert_eq!(counts.timers, 0);
+        assert_eq!(counts.attached, 0);
     }
 }

@@ -91,6 +91,10 @@ pub fn take_user_frame(alloc: &mut BuddyAllocator<'_>, floor: u64) -> Option<u64
 /// refusal wakes the out-of-memory policy.
 pub fn after_user_allocation(got: bool) {
     let free = FRAMES.lock().as_ref().map_or(0, |f| f.free_frames());
+    after_user_allocation_with_free(got, free);
+}
+
+fn after_user_allocation_with_free(got: bool, free: u64) {
     if free <= low_watermark() {
         crate::fs::cache::kick();
     }
@@ -103,8 +107,11 @@ pub fn after_user_allocation(got: bool) {
 /// One frame for user memory or the page cache, not zeroed, if more than the reserve is free.
 pub fn allocate_user_frame() -> Option<u64> {
     let floor = user_floor();
-    let phys = FRAMES.lock().as_mut().and_then(|f| take_user_frame(f, floor));
-    after_user_allocation(phys.is_some());
+    let (phys, free) = match FRAMES.lock().as_mut() {
+        Some(f) => (take_user_frame(f, floor), f.free_frames()),
+        None => (None, 0),
+    };
+    after_user_allocation_with_free(phys.is_some(), free);
     phys
 }
 

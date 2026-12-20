@@ -318,7 +318,9 @@ pub fn run_spec(kernel: &Path, syms: &Arc<Symbols>) -> Result<Vec<SpecResult>> {
         let b = std::fs::read(dir.join("bin").join(n)).map_err(|e| format!("{SPEC}/bin/{n}: {e}"))?;
         tree.files.push((format!("bin/objc/{n}"), 0o755, b));
     }
-    tree.files.push(("etc/objc-tests.txt".into(), 0o644, list.as_bytes().to_vec()));
+    let runner_list: String =
+        names.iter().copied().filter(|n| !SPEC_SKIP_RUN.contains(n)).map(|n| format!("{n}\n")).collect();
+    tree.files.push(("etc/objc-tests.txt".into(), 0o644, runner_list.into_bytes()));
     let image =
         initramfs::write(&root(), "poly-objc-spec-initramfs.cpio", &initramfs::programs_image_with(&programs, &tree))?;
     let b = run_as_init(kernel, syms, &image, "objc-spec-runner", "runner: done")?;
@@ -343,6 +345,13 @@ pub fn run_spec(kernel: &Path, syms: &Arc<Symbols>) -> Result<Vec<SpecResult>> {
     }
     Ok(results)
 }
+
+/// Spec tests in [`SPEC_NOT_YET`] that must not be executed by
+/// `objc-spec-runner` until real thread creation (`bsdthread_create`) lands:
+/// `libsystem_pthread` now exports `pthread_create` returning `EAGAIN`, and
+/// these tests ignore the return code and busy-wait (`while (!ready) {}`) for
+/// a worker thread that never starts.
+const SPEC_SKIP_RUN: &[&str] = &["syncenter_threads", "syncexit_recursive"];
 
 /// Spec tests that cannot pass on Poly yet, and why (they are run and
 /// reported, not failed on). None of the reasons is in libobjc's own

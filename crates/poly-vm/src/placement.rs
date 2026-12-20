@@ -46,7 +46,9 @@ impl<F: Clone + PartialEq> VmMap<F> {
     /// Whether `[start, end)` is free of regions and of stack guard gaps.
     pub(super) fn is_free(&self, start: u64, end: u64) -> bool {
         let gap = self.layout.stack_guard_gap;
-        for v in self.vmas.range(..end.saturating_add(gap)).rev().map(|(_, v)| v) {
+        let bound = end.saturating_add(gap);
+        let hi = self.starts.partition_point(|&s| s < bound);
+        for v in self.vmas[..hi].iter().rev() {
             if v.end <= start {
                 // Ends are sorted: nothing further down reaches the range.
                 return true;
@@ -64,7 +66,9 @@ impl<F: Clone + PartialEq> VmMap<F> {
         let gap = self.layout.stack_guard_gap;
         let min = self.layout.min_addr;
         let mut top = limit;
-        for v in self.vmas.range(..limit.saturating_add(gap)).rev().map(|(_, v)| v) {
+        let bound = limit.saturating_add(gap);
+        let hi = self.starts.partition_point(|&s| s < bound);
+        for v in self.vmas[..hi].iter().rev() {
             let (bs, be) = v.blocked(gap);
             let floor = be.max(min);
             if top >= floor && top - floor >= len {
@@ -88,8 +92,9 @@ impl<F: Clone + PartialEq> VmMap<F> {
     fn bottom_up_in(&self, len: u64, base: u64, max: u64) -> Option<u64> {
         let gap = self.layout.stack_guard_gap;
         let mut lo = base;
-        let straddling = self.vmas.range(..base).next_back().map(|(_, v)| v).filter(|v| v.end > base);
-        for v in straddling.into_iter().chain(self.vmas.range(base..).map(|(_, v)| v)) {
+        let first_ge = self.starts.partition_point(|&s| s < base);
+        let start_idx = if first_ge > 0 && self.vmas[first_ge - 1].end > base { first_ge - 1 } else { first_ge };
+        for v in &self.vmas[start_idx..] {
             let (bs, be) = v.blocked(gap);
             if bs >= lo && bs - lo >= len {
                 return (lo <= max && max - lo >= len).then_some(lo);

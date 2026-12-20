@@ -7,13 +7,5 @@
 poly_win32_rt::fail_exports!(
     "mfplat",
     hresult,
-    [
-        MFCreateCollection,
-        MFCreateSourceResolver,
-        MFGetStrideForBitmapInfoHeader,
-        MFInvokeCallback,
-        MFTEnum,
-        MFTGetInfo,
-        MFUnwrapMediaType,
-    ]
+    [MFCreateCollection, MFCreateSourceResolver, MFInvokeCallback, MFTGetInfo, MFUnwrapMediaType,]
 );

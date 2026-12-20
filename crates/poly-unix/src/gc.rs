@@ -25,7 +25,7 @@
 //! keeping things. The kernel calls it after a close while anything is in
 //! flight.
 
-use crate::{Namespace, Packet, UnixFile, UnixSocket};
+use crate::{Namespace, Packet, StreamMeta, UnixFile, UnixSocket};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -42,9 +42,10 @@ struct FileRefs {
 impl Namespace {
     /// Purge the queues of sockets only reachable through other such
     /// queues (see the module documentation); returns how many open files
-    /// were released. Cheap when nothing is in flight.
+    /// were released. Cheap when no Unix sockets are in flight (e.g. during
+    /// Wayland SHM memfd passing).
     pub fn collect(&self) -> usize {
-        if self.in_flight() == 0 {
+        if self.unix_in_flight.load(Ordering::Acquire) == 0 {
             return 0;
         }
         let one = self.collecting.lock();
@@ -58,7 +59,8 @@ impl Namespace {
         for h in &holders {
             let mut out = Vec::new();
             let mut s = h.state.lock();
-            for f in s.rx.iter().flat_map(|p| p.rights.iter()) {
+            for f in s.rx.iter().flat_map(|p| p.rights.iter()).chain(s.stream_meta.iter().flat_map(|m| m.rights.iter()))
+            {
                 let key = Arc::as_ptr(f) as usize;
                 let r = files.entry(key).or_default();
                 r.in_queues += 1;
@@ -102,7 +104,8 @@ impl Namespace {
             }
         }
         // Purge the rest.
-        let mut purged: Vec<Packet> = Vec::new();
+        let mut purged_pkts: Vec<Packet> = Vec::new();
+        let mut purged_meta: Vec<StreamMeta> = Vec::new();
         for (sock, key) in &candidate_sockets {
             if live.contains_key(key) {
                 continue;
@@ -110,15 +113,24 @@ impl Namespace {
             let Some(&i) = index.get(sock) else { continue };
             let mut s = holders[i].state.lock();
             s.rx_bytes = 0;
-            purged.extend(s.rx.drain(..));
+            s.stream_buf.clear();
+            holders[i].rx_bytes_atomic.store(0, Ordering::Release);
+            holders[i].rx_packets_atomic.store(0, Ordering::Release);
+            purged_pkts.extend(s.rx.drain(..));
+            purged_meta.extend(s.stream_meta.drain(..));
             s.holds_rights = false;
         }
-        let released: usize = purged.iter().map(|p| p.rights.len()).sum();
-        self.in_flight.fetch_sub(released, Ordering::SeqCst);
+        let mut released = 0usize;
+        for p in &purged_pkts {
+            released += p.rights.len();
+            self.sub_in_flight(&p.rights);
+        }
+        for m in &purged_meta {
+            released += m.rights.len();
+            self.sub_in_flight(&m.rights);
+        }
         // Forget holders without descriptors (they come back on the next
         // send with descriptors).
-        // (Checked with the list unlocked: a socket whose last reference
-        // goes here is dropped, with its queue, outside every lock.)
         let listed = core::mem::take(&mut *self.holding.lock());
         let kept: alloc::vec::Vec<_> =
             listed.into_iter().filter(|w| w.upgrade().is_some_and(|s| s.state.lock().holds_rights)).collect();
@@ -126,7 +138,8 @@ impl Namespace {
         drop(one);
         drop(holders);
         // No lock held: dropping the files closes the sockets of the cycle.
-        drop(purged);
+        drop(purged_pkts);
+        drop(purged_meta);
         released
     }
 }

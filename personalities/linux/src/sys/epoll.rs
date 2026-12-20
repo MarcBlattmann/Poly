@@ -142,9 +142,22 @@ fn wait_events(
         Waited::Done(events) => events,
         Waited::Interrupted => return Err(eintr_if_acting(k)),
     };
-    let bytes: Vec<u8> = events.iter().flat_map(|e| e.to_bytes()).collect();
-    if !bytes.is_empty() {
-        k.copy_to_user(out, &bytes)?;
+    if !events.is_empty() {
+        const STACK_EVENTS: usize = 32;
+        if events.len() <= STACK_EVENTS {
+            let mut raw = [0u8; STACK_EVENTS * EpollEvent::SIZE];
+            for (i, e) in events.iter().enumerate() {
+                let off = i * EpollEvent::SIZE;
+                raw[off..off + EpollEvent::SIZE].copy_from_slice(&e.to_bytes());
+            }
+            k.copy_to_user(out, &raw[..events.len() * EpollEvent::SIZE])?;
+        } else {
+            let mut bytes = Vec::with_capacity(events.len() * EpollEvent::SIZE);
+            for e in &events {
+                bytes.extend_from_slice(&e.to_bytes());
+            }
+            k.copy_to_user(out, &bytes)?;
+        }
     }
     Ok(events.len() as u64)
 }

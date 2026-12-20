@@ -1,0 +1,3 @@
+_OBJC_CLASS_$_CLLocationManager
+_kCLLocationAccuracyBest
+_kCLLocationAccuracyHundredMeters

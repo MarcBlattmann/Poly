@@ -23,6 +23,14 @@
 //! - [`windows`]: Windows programs and installers (ADR 0230): what a
 //!   `.exe` says about itself, the shortcuts and `Uninstall` keys an installer
 //!   leaves, the launcher entries made from them;
+//! - [`macos`]: macOS `.pkg` and `.dmg` packages backed by `poly-mac-pkg`:
+//!   inspection, XDG desktop entry generation, install into `/Applications`,
+//!   and receipt-backed uninstall;
+//! - [`rpm`]: clean-room RPM v3/v4 lead + signature + header reader and Fedora
+//!   base install/uninstall plan (`dnf` / `rpm`, XDG launcher registration);
+//! - [`flatpak`]: `.flatpakref`, `.flatpakrepo`, and `.flatpak` bundle
+//!   inspection, portal permissions summary, and Flathub install/run/uninstall
+//!   plan;
 //! - [`installer`]: the installer's model: what its window says and which
 //!   command comes next.
 //!
@@ -43,9 +51,12 @@ pub mod ar;
 pub mod control;
 pub mod deb;
 pub mod dpkgdb;
+pub mod flatpak;
 pub mod format;
 pub mod installer;
+pub mod macos;
 pub mod remove;
+pub mod rpm;
 pub mod tar;
 pub mod windows;
 

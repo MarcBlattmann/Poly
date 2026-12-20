@@ -134,22 +134,23 @@ pub fn layout(font: &Font<'_>, text: &str, opts: &LayoutOptions) -> TextLayout {
                 pending_spaces = Some(piece.range);
                 continue;
             }
-            let spaces_w = pending_spaces.as_ref().map_or(0.0, |s| run_width(s, prev));
-            let after_spaces =
-                pending_spaces.as_ref().and_then(|s| text[s.clone()].chars().last()).map(glyph_of).or(prev);
-            let word_w = run_width(&piece.range, after_spaces);
-            let has_content = out.glyphs.len() > line_start_glyph;
-            if let Some(max) = opts.max_width
-                && has_content
-                && x + spaces_w + word_w > max
-            {
-                finish(&mut out, line_start_glyph, line_text_start..line_end_text, line_width, baseline);
-                baseline += line_height;
-                line_start_glyph = out.glyphs.len();
-                line_text_start = piece.range.start;
-                x = 0.0;
-                prev = None;
-                pending_spaces = None;
+            if let Some(max) = opts.max_width {
+                let has_content = out.glyphs.len() > line_start_glyph;
+                if has_content {
+                    let spaces_w = pending_spaces.as_ref().map_or(0.0, |s| run_width(s, prev));
+                    let after_spaces =
+                        pending_spaces.as_ref().and_then(|s| text[s.clone()].chars().last()).map(glyph_of).or(prev);
+                    let word_w = run_width(&piece.range, after_spaces);
+                    if x + spaces_w + word_w > max {
+                        finish(&mut out, line_start_glyph, line_text_start..line_end_text, line_width, baseline);
+                        baseline += line_height;
+                        line_start_glyph = out.glyphs.len();
+                        line_text_start = piece.range.start;
+                        x = 0.0;
+                        prev = None;
+                        pending_spaces = None;
+                    }
+                }
             }
             let mut place = |range: Range<usize>, x: &mut f32, prev: &mut Option<GlyphId>| {
                 for (i, c) in text[range.clone()].char_indices() {
@@ -202,14 +203,15 @@ pub fn layout(font: &Font<'_>, text: &str, opts: &LayoutOptions) -> TextLayout {
 /// padding), rendering glyphs through `cache` (`font_id` is the font's
 /// number there) at quarter-pixel positions.
 pub fn render_layout(font: &Font<'_>, font_id: u32, cache: &mut GlyphCache, l: &TextLayout, mode: RenderMode) -> Image {
-    let w = ceil(l.width) as u32 + 2;
-    let h = ceil(l.height) as u32 + 2;
+    const MAX_DIM: u32 = 16_384;
+    let w = (ceil(l.width.max(0.0)) as u32).saturating_add(2).min(MAX_DIM);
+    let h = (ceil(l.height.max(0.0)) as u32).saturating_add(2).min(MAX_DIM);
     let mut img = Image::new(w, h, mode);
     for g in &l.glyphs {
         let (whole, sub) = quantize(g.x + 1.0);
         let key = GlyphKey::new(font_id, l.size_px, g.glyph, sub, mode);
         let bm = cache.get(font, key);
-        img.draw(bm, whole, crate::math::round(g.y) as i32 + 1);
+        img.draw(bm, whole, (crate::math::round(g.y) as i32).saturating_add(1));
     }
     img
 }

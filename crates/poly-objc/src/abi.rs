@@ -63,6 +63,7 @@ pub const CAT_CLASS: u64 = 8;
 pub const CAT_INSTANCE_METHODS: u64 = 16;
 pub const CAT_CLASS_METHODS: u64 = 24;
 pub const CAT_PROTOCOLS: u64 = 32;
+pub const CAT_INSTANCE_PROPERTIES: u64 = 40;
 
 pub const PROTO_NAME: u64 = 8;
 pub const PROTO_PROTOCOLS: u64 = 16;
@@ -138,6 +139,28 @@ pub fn ivar_list(m: &dyn Mem, list: u64) -> Vec<IvarEntry> {
     for i in 0..count {
         let e = list + 8 + i * entsize;
         out.push(IvarEntry { offset_ptr: m.u64(e), name: m.u64(e + 8), types: m.u64(e + 16), size: m.u32(e + 28) });
+    }
+    out
+}
+
+/// A property as an image describes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PropertyEntry {
+    pub name: u64,
+    pub attributes: u64,
+}
+
+/// The entries of the property list at `list` (0: none).
+pub fn property_list(m: &dyn Mem, list: u64) -> Vec<PropertyEntry> {
+    let mut out = Vec::new();
+    if list == 0 {
+        return out;
+    }
+    let entsize = u64::from(m.u32(list)).max(16);
+    let count = u64::from(m.u32(list + 4)).min(1 << 16);
+    for i in 0..count {
+        let e = list + 8 + i * entsize;
+        out.push(PropertyEntry { name: m.u64(e), attributes: m.u64(e + 8) });
     }
     out
 }

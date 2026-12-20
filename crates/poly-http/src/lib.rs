@@ -33,6 +33,7 @@
 
 extern crate alloc;
 
+pub mod compress;
 pub mod consts;
 pub mod date;
 pub mod exports;

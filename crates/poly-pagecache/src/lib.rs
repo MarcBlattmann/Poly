@@ -228,29 +228,151 @@ impl<F: PageFrame> Page<F> {
     }
 }
 
-/// A page in the index, and its place in the LRU order.
-struct Slot<F> {
-    page: Arc<Page<F>>,
-    stamp: u64,
+const NONE: u32 = u32::MAX;
+
+#[inline]
+fn hash_key(k: Key) -> usize {
+    let a = (u64::from(k.fs) << 32) ^ k.ino;
+    let mut h = a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k.index.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 30)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (h ^ (h >> 31)) as usize
 }
 
-/// Every cached page, the LRU order and the dirty set.
+/// Chunk size for `Index::slots`: 4,096 slots (~96 KiB per chunk), staying well
+/// below the kernel buddy allocator's 4 MiB maximum contiguous allocation even
+/// when caching hundreds of thousands of pages.
+const SLOT_CHUNK_SHIFT: usize = 12;
+const SLOT_CHUNK: usize = 1 << SLOT_CHUNK_SHIFT;
+const SLOT_CHUNK_MASK: usize = SLOT_CHUNK - 1;
+
+/// Chunk size for `Index::table`: 16,384 `u32` entries (64 KiB per chunk),
+/// keeping every hash-table growth well below the 4 MiB kernel allocation cap.
+const TABLE_CHUNK_SHIFT: usize = 14;
+const TABLE_CHUNK: usize = 1 << TABLE_CHUNK_SHIFT;
+const TABLE_CHUNK_MASK: usize = TABLE_CHUNK - 1;
+
+/// A page in the index, and its place in the intrusive LRU list.
+struct Slot<F> {
+    page: Option<Arc<Page<F>>>,
+    stamp: u64,
+    /// More-recently-used neighbour (`NONE` at `head`).
+    prev: u32,
+    /// Less-recently-used neighbour (`NONE` at `tail`); when free, links the free list.
+    next: u32,
+}
+
+/// Every cached page, the O(1) hash index, the intrusive O(1) LRU order, the
+/// per-inode page index (for range drops/scans), and the dirty set.
 struct Index<F> {
-    pages: BTreeMap<Key, Slot<F>>,
-    /// Use stamps, oldest first, to the page last used then.
-    lru: BTreeMap<u64, Key>,
+    /// Fixed-size 96 KiB slot chunks so growth never triggers a >4 MiB contiguous allocation.
+    slots: Vec<alloc::boxed::Box<[Slot<F>]>>,
+    /// Total slot indices ever handed out (`<= slots.len() * SLOT_CHUNK`).
+    slot_count: usize,
+    /// Power-of-2 open-addressed hash table (`Key` -> slot index, `NONE` = empty),
+    /// stored in <=64 KiB chunks.
+    table: Vec<alloc::boxed::Box<[u32]>>,
+    table_len: usize,
+    /// Most-recently-used slot index.
+    head: u32,
+    /// Least-recently-used slot index.
+    tail: u32,
+    /// Head of recycled slot free list.
+    free_head: u32,
+    count: usize,
+    /// Per-inode sorted page indexes (touched only on insert/remove, never on lookup).
+    by_inode: BTreeMap<(FsId, Ino), BTreeSet<u64>>,
     dirty: BTreeSet<Key>,
     clock: u64,
 }
 
 impl<F> Index<F> {
     fn new() -> Index<F> {
-        Index { pages: BTreeMap::new(), lru: BTreeMap::new(), dirty: BTreeSet::new(), clock: 0 }
+        Index {
+            slots: Vec::new(),
+            slot_count: 0,
+            table: Vec::new(),
+            table_len: 0,
+            head: NONE,
+            tail: NONE,
+            free_head: NONE,
+            count: 0,
+            by_inode: BTreeMap::new(),
+            dirty: BTreeSet::new(),
+            clock: 0,
+        }
     }
 
+    #[inline]
+    fn slot(&self, idx: u32) -> &Slot<F> {
+        let i = idx as usize;
+        &self.slots[i >> SLOT_CHUNK_SHIFT][i & SLOT_CHUNK_MASK]
+    }
+
+    #[inline]
+    fn slot_mut(&mut self, idx: u32) -> &mut Slot<F> {
+        let i = idx as usize;
+        &mut self.slots[i >> SLOT_CHUNK_SHIFT][i & SLOT_CHUNK_MASK]
+    }
+
+    #[inline]
+    fn table_get(&self, pos: usize) -> u32 {
+        self.table[pos >> TABLE_CHUNK_SHIFT][pos & TABLE_CHUNK_MASK]
+    }
+
+    #[inline]
+    fn table_set(&mut self, pos: usize, val: u32) {
+        self.table[pos >> TABLE_CHUNK_SHIFT][pos & TABLE_CHUNK_MASK] = val;
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
     fn stamp(&mut self) -> u64 {
         self.clock += 1;
         self.clock
+    }
+
+    #[inline]
+    fn find_slot(&self, key: &Key) -> Option<u32> {
+        let len = self.table_len;
+        if len == 0 {
+            return None;
+        }
+        let mask = len - 1;
+        let mut pos = hash_key(*key) & mask;
+        loop {
+            let idx = self.table_get(pos);
+            if idx == NONE {
+                return None;
+            }
+            if let Some(p) = &self.slot(idx).page
+                && p.key == *key
+            {
+                return Some(idx);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn contains_key(&self, key: &Key) -> bool {
+        self.find_slot(key).is_some()
+    }
+
+    #[inline]
+    fn get_slot_touch(&mut self, key: &Key) -> Option<u32> {
+        let idx = self.find_slot(key)?;
+        let age = self.touch_age();
+        let clock = self.clock;
+        if clock - self.slot(idx).stamp > age {
+            let stamp = self.stamp();
+            self.slot_mut(idx).stamp = stamp;
+            self.move_to_front(idx);
+        }
+        Some(idx)
     }
 
     /// The page, marked as just used. A page used a moment ago (within the
@@ -258,33 +380,212 @@ impl<F> Index<F> {
     /// its place: most lookups of a hot page (a program's code faulting in
     /// from several processes) then neither move it in the LRU order nor
     /// take more than a lookup in the index (ADR 0148).
+    #[inline]
     fn get(&mut self, key: &Key) -> Option<Arc<Page<F>>> {
-        let age = self.touch_age();
-        let clock = self.clock;
-        let slot = self.pages.get_mut(key)?;
-        if clock - slot.stamp <= age {
-            return Some(Arc::clone(&slot.page));
-        }
-        let stamp = self.stamp();
-        let slot = self.pages.get_mut(key)?;
-        self.lru.remove(&slot.stamp);
-        slot.stamp = stamp;
-        self.lru.insert(stamp, *key);
-        Some(Arc::clone(&slot.page))
+        let idx = self.get_slot_touch(key)?;
+        self.slot(idx).page.as_ref().map(Arc::clone)
+    }
+
+    /// Borrow a cached page without cloning its `Arc` (touches LRU).
+    #[inline]
+    fn get_ref(&mut self, key: &Key) -> Option<&Page<F>> {
+        let idx = self.get_slot_touch(key)?;
+        self.slot(idx).page.as_deref()
+    }
+
+    /// Look up without touching LRU.
+    #[inline]
+    fn peek(&self, key: &Key) -> Option<&Arc<Page<F>>> {
+        let idx = self.find_slot(key)?;
+        self.slot(idx).page.as_ref()
     }
 
     /// How many uses ago a page may have been used and still count as just
     /// used: 1/16 of the pages cached.
+    #[inline]
     fn touch_age(&self) -> u64 {
-        (self.pages.len() / 16) as u64
+        (self.count / 16) as u64
     }
 
     /// The cached pages of inode `ino` of `fs` with indexes from `first` on
     /// (`count` at most), without marking them used: fault-around takes the
     /// neighbours of a page that was used.
     fn run(&self, fs: FsId, ino: Ino, first: u64, count: u64) -> Vec<Arc<Page<F>>> {
+        if count == 0 {
+            return Vec::new();
+        }
         let end = first.saturating_add(count.saturating_sub(1));
-        self.pages.range(Key::new(fs, ino, first)..=Key::new(fs, ino, end)).map(|(_, s)| Arc::clone(&s.page)).collect()
+        if count <= 64 {
+            let mut out = Vec::new();
+            let mut idx = first;
+            loop {
+                if let Some(p) = self.peek(&Key::new(fs, ino, idx)) {
+                    out.push(Arc::clone(p));
+                }
+                if idx == end {
+                    break;
+                }
+                idx += 1;
+            }
+            return out;
+        }
+        let Some(set) = self.by_inode.get(&(fs, ino)) else {
+            return Vec::new();
+        };
+        set.range(first..=end).filter_map(|&i| self.peek(&Key::new(fs, ino, i)).map(Arc::clone)).collect()
+    }
+
+    fn ensure_capacity(&mut self, extra: usize) {
+        let cap = self.table_len;
+        let need = self.count + extra;
+        if cap == 0 || need * 8 > cap * 5 {
+            let mut new_cap = cap.max(64);
+            while need * 8 > new_cap * 5 {
+                new_cap *= 2;
+            }
+            let n_chunks = new_cap.div_ceil(TABLE_CHUNK);
+            let chunk_size = new_cap.min(TABLE_CHUNK);
+            let mut new_table = Vec::with_capacity(n_chunks);
+            for _ in 0..n_chunks {
+                new_table.push(vec![NONE; chunk_size].into_boxed_slice());
+            }
+            let mask = new_cap - 1;
+            let mut cur = self.head;
+            while cur != NONE {
+                let s = self.slot(cur);
+                let k = s.page.as_ref().expect("occupied").key;
+                let next = s.next;
+                let mut pos = hash_key(k) & mask;
+                while new_table[pos >> TABLE_CHUNK_SHIFT][pos & TABLE_CHUNK_MASK] != NONE {
+                    pos = (pos + 1) & mask;
+                }
+                new_table[pos >> TABLE_CHUNK_SHIFT][pos & TABLE_CHUNK_MASK] = cur;
+                cur = next;
+            }
+            self.table = new_table;
+            self.table_len = new_cap;
+        }
+    }
+
+    #[inline]
+    fn table_insert(&mut self, key: Key, slot_idx: u32) {
+        let mask = self.table_len - 1;
+        let mut pos = hash_key(key) & mask;
+        while self.table_get(pos) != NONE {
+            pos = (pos + 1) & mask;
+        }
+        self.table_set(pos, slot_idx);
+    }
+
+    /// Backward-shift deletion from open-addressed table (keeps zero tombstones).
+    fn table_remove(&mut self, key: Key, slot_idx: u32) {
+        let len = self.table_len;
+        if len == 0 {
+            return;
+        }
+        let mask = len - 1;
+        let mut pos = hash_key(key) & mask;
+        loop {
+            let idx = self.table_get(pos);
+            if idx == NONE {
+                return;
+            }
+            if idx == slot_idx {
+                break;
+            }
+            pos = (pos + 1) & mask;
+        }
+        let mut hole = pos;
+        let mut cur = (hole + 1) & mask;
+        loop {
+            let idx = self.table_get(cur);
+            if idx == NONE {
+                self.table_set(hole, NONE);
+                return;
+            }
+            let k = self.slot(idx).page.as_ref().expect("occupied").key;
+            let home = hash_key(k) & mask;
+            let dist_cur = cur.wrapping_sub(home) & mask;
+            let dist_hole = hole.wrapping_sub(home) & mask;
+            if dist_hole < dist_cur {
+                self.table_set(hole, idx);
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn link_front(&mut self, idx: u32) {
+        let old_head = self.head;
+        let s = self.slot_mut(idx);
+        s.prev = NONE;
+        s.next = old_head;
+        if old_head != NONE {
+            self.slot_mut(old_head).prev = idx;
+        } else {
+            self.tail = idx;
+        }
+        self.head = idx;
+    }
+
+    #[inline]
+    fn unlink(&mut self, idx: u32) {
+        let (prev, next) = {
+            let s = self.slot(idx);
+            (s.prev, s.next)
+        };
+        if prev != NONE {
+            self.slot_mut(prev).next = next;
+        } else {
+            self.head = next;
+        }
+        if next != NONE {
+            self.slot_mut(next).prev = prev;
+        } else {
+            self.tail = prev;
+        }
+    }
+
+    #[inline]
+    fn move_to_front(&mut self, idx: u32) {
+        if self.head == idx {
+            return;
+        }
+        self.unlink(idx);
+        self.link_front(idx);
+    }
+
+    fn alloc_slot(&mut self, page: Arc<Page<F>>, stamp: u64) -> u32 {
+        if self.free_head != NONE {
+            let idx = self.free_head;
+            let next_free = {
+                let s = self.slot_mut(idx);
+                let next = s.next;
+                s.page = Some(page);
+                s.stamp = stamp;
+                s.prev = NONE;
+                s.next = NONE;
+                next
+            };
+            self.free_head = next_free;
+            idx
+        } else {
+            let idx = self.slot_count as u32;
+            let chunk = self.slot_count >> SLOT_CHUNK_SHIFT;
+            if chunk == self.slots.len() {
+                let mut v = Vec::with_capacity(SLOT_CHUNK);
+                v.resize_with(SLOT_CHUNK, || Slot { page: None, stamp: 0, prev: NONE, next: NONE });
+                self.slots.push(v.into_boxed_slice());
+            }
+            self.slot_count += 1;
+            let s = self.slot_mut(idx);
+            s.page = Some(page);
+            s.stamp = stamp;
+            s.prev = NONE;
+            s.next = NONE;
+            idx
+        }
     }
 
     fn insert(&mut self, page: Arc<Page<F>>) {
@@ -292,25 +593,53 @@ impl<F> Index<F> {
         let stamp = self.stamp();
         // The inode lock keeps a key from being filled twice; replace
         // cleanly anyway.
-        if let Some(old) = self.pages.insert(key, Slot { page, stamp }) {
-            self.lru.remove(&old.stamp);
+        if let Some(existing) = self.find_slot(&key) {
             self.dirty.remove(&key);
+            let s = self.slot_mut(existing);
+            s.page = Some(page);
+            s.stamp = stamp;
+            self.move_to_front(existing);
+            return;
         }
-        self.lru.insert(stamp, key);
+        self.ensure_capacity(1);
+        let idx = self.alloc_slot(page, stamp);
+        self.count += 1;
+        self.link_front(idx);
+        self.table_insert(key, idx);
+        self.by_inode.entry((key.fs, key.ino)).or_default().insert(key.index);
+    }
+
+    fn remove_slot(&mut self, idx: u32) -> Arc<Page<F>> {
+        let key = self.slot(idx).page.as_ref().expect("occupied").key;
+        self.table_remove(key, idx);
+        self.unlink(idx);
+        let free_head = self.free_head;
+        let s = self.slot_mut(idx);
+        let page = s.page.take().expect("occupied");
+        s.prev = NONE;
+        s.next = free_head;
+        self.free_head = idx;
+        self.count -= 1;
+        if let Some(set) = self.by_inode.get_mut(&(key.fs, key.ino)) {
+            set.remove(&key.index);
+            if set.is_empty() {
+                self.by_inode.remove(&(key.fs, key.ino));
+            }
+        }
+        self.dirty.remove(&key);
+        page.dirty.store(false, Relaxed);
+        page
     }
 
     fn remove(&mut self, key: &Key) -> Option<Arc<Page<F>>> {
-        let slot = self.pages.remove(key)?;
-        self.lru.remove(&slot.stamp);
-        self.dirty.remove(key);
-        slot.page.dirty.store(false, Relaxed);
-        Some(slot.page)
+        let idx = self.find_slot(key)?;
+        Some(self.remove_slot(idx))
     }
 
     /// Whether `page` is the page the index holds for its key (and not one
     /// that was dropped from the index while someone still held it).
     fn holds(&self, page: &Arc<Page<F>>) -> bool {
-        self.pages.get(&page.key).is_some_and(|s| Arc::ptr_eq(&s.page, page))
+        self.peek(&page.key).is_some_and(|p| Arc::ptr_eq(p, page))
     }
 
     fn mark_dirty(&mut self, page: &Arc<Page<F>>) {
@@ -339,12 +668,37 @@ impl<F> Index<F> {
         pick: &dyn Fn(&Arc<Page<F>>) -> bool,
     ) -> (Vec<Arc<Page<F>>>, Option<core::ops::Bound<Key>>) {
         use core::ops::Bound;
-        let (mut keys, mut looked, mut last) = (Vec::new(), 0, None);
-        for (k, slot) in self.pages.range((from, Bound::Included(hi))).take(DROP_BATCH) {
-            looked += 1;
-            last = Some(*k);
-            if pick(&slot.page) {
-                keys.push(*k);
+        let (lo_pair, first_idx_bound) = match from {
+            Bound::Included(k) => ((k.fs, k.ino), Bound::Included(k.index)),
+            Bound::Excluded(k) => ((k.fs, k.ino), Bound::Excluded(k.index)),
+            Bound::Unbounded => ((0, 0), Bound::Unbounded),
+        };
+        let hi_pair = (hi.fs, hi.ino);
+        if lo_pair > hi_pair {
+            return (Vec::new(), None);
+        }
+        let (mut keys, mut looked, mut last) = (Vec::new(), 0usize, None);
+        'outer: for (&(fs, ino), set) in self.by_inode.range(lo_pair..=hi_pair) {
+            let idx_lo = if (fs, ino) == lo_pair { first_idx_bound } else { Bound::Unbounded };
+            let idx_hi = if (fs, ino) == hi_pair { Bound::Included(hi.index) } else { Bound::Unbounded };
+            match (idx_lo, idx_hi) {
+                (Bound::Included(a), Bound::Included(b)) if a > b => continue,
+                (Bound::Excluded(a), Bound::Included(b)) if a >= b => continue,
+                (Bound::Excluded(u64::MAX), _) => continue,
+                _ => {}
+            }
+            for &idx in set.range((idx_lo, idx_hi)) {
+                let k = Key::new(fs, ino, idx);
+                looked += 1;
+                last = Some(k);
+                if let Some(page) = self.peek(&k)
+                    && pick(page)
+                {
+                    keys.push(k);
+                }
+                if looked == DROP_BATCH {
+                    break 'outer;
+                }
             }
         }
         let pages = keys.iter().filter_map(|k| self.remove(k)).collect();
@@ -352,39 +706,52 @@ impl<F> Index<F> {
     }
 
     fn has_inode(&self, fs: FsId, ino: Ino) -> bool {
-        self.pages.range(Key::new(fs, ino, 0)..=Key::new(fs, ino, u64::MAX)).next().is_some()
+        self.by_inode.contains_key(&(fs, ino))
+    }
+
+    fn fs_inodes(&self, fs: FsId) -> Vec<Ino> {
+        self.by_inode.range((fs, 0)..=(fs, Ino::MAX)).map(|((_, ino), _)| *ino).collect()
+    }
+
+    fn fs_page_count(&self, fs: FsId) -> usize {
+        self.by_inode.range((fs, 0)..=(fs, Ino::MAX)).map(|(_, s)| s.len()).sum()
+    }
+
+    fn inode_pages_in_range(&self, fs: FsId, ino: Ino, first: u64, end: u64) -> Vec<u64> {
+        if first >= end {
+            return Vec::new();
+        }
+        self.by_inode.get(&(fs, ino)).map(|s| s.range(first..end).copied().collect()).unwrap_or_default()
     }
 
     /// Up to `excess` clean pages that nobody but the index holds, taken
     /// out, least recently used first, looking at [`DROP_BATCH`] pages at
     /// most. A page looked at that cannot go (dirty, or held: mapped, being
     /// copied) gets a second chance: it moves to the newest end of the
-    /// order, so the next eviction does not look at it again. (Without it
-    /// every page added to a full cache walked past the same dirty and
-    /// mapped pages at the old end, under the index's lock: Google Chrome's
-    /// 450 MB package took ten minutes to unpack.) The pages taken, and how
-    /// many were looked at.
+    /// order, so the next eviction does not look at it again. The pages taken,
+    /// and how many were looked at.
     fn evict_batch(&mut self, excess: usize, at_most: usize) -> (Vec<Arc<Page<F>>>, usize) {
-        let oldest: Vec<Key> = self.lru.values().take(DROP_BATCH.min(at_most)).copied().collect();
-        let (mut victims, mut looked) = (Vec::new(), 0);
-        for key in oldest {
-            if victims.len() == excess {
-                break;
-            }
+        let scan_limit = DROP_BATCH.min(at_most).min(self.count);
+        let mut victims = Vec::new();
+        let mut looked = 0usize;
+        let mut cur = self.tail;
+        while cur != NONE && victims.len() < excess && looked < scan_limit {
+            let prev = self.slot(cur).prev;
             looked += 1;
-            let page = &self.pages[&key].page;
-            if !page.dirty.load(Relaxed) && Arc::strong_count(page) == 1 {
-                victims.push(key);
+            let evictable = {
+                let page = self.slot(cur).page.as_ref().expect("occupied");
+                !page.dirty.load(Relaxed) && Arc::strong_count(page) == 1
+            };
+            if evictable {
+                victims.push(self.remove_slot(cur));
             } else {
                 let stamp = self.stamp();
-                if let Some(slot) = self.pages.get_mut(&key) {
-                    self.lru.remove(&slot.stamp);
-                    slot.stamp = stamp;
-                    self.lru.insert(stamp, key);
-                }
+                self.slot_mut(cur).stamp = stamp;
+                self.move_to_front(cur);
             }
+            cur = prev;
         }
-        (victims.iter().filter_map(|k| self.remove(k)).collect(), looked)
+        (victims, looked)
     }
 }
 
@@ -441,8 +808,19 @@ pub(crate) struct FsState<L> {
     pub(crate) changed: AtomicBool,
 }
 
-/// The lock of each inode that has (or had lately) pages.
-type InodeLocks<L> = BTreeMap<(FsId, Ino), Arc<Lock<L, ()>>>;
+type InodeLock<L> = Arc<Lock<L, ()>>;
+
+/// The lock of each inode that has (or had lately) pages, with a 1-slot MRU cache.
+struct InodeLocks<L> {
+    last: Option<(FsId, Ino, InodeLock<L>)>,
+    map: BTreeMap<(FsId, Ino), InodeLock<L>>,
+}
+
+impl<L> InodeLocks<L> {
+    fn new() -> Self {
+        Self { last: None, map: BTreeMap::new() }
+    }
+}
 
 /// The state every handle shares.
 pub(crate) struct Core<F, L> {
@@ -457,7 +835,16 @@ pub(crate) struct Core<F, L> {
 impl<F: PageFrame, L: RawLock + Default> Core<F, L> {
     /// The lock of inode `ino` of `fs` (made on first use).
     pub(crate) fn inode_lock(&self, fs: FsId, ino: Ino) -> Arc<Lock<L, ()>> {
-        Arc::clone(self.inodes.lock().entry((fs, ino)).or_insert_with(|| Arc::new(Lock::new(()))))
+        let mut guard = self.inodes.lock();
+        if let Some((lfs, lino, ref lock)) = guard.last
+            && lfs == fs
+            && lino == ino
+        {
+            return Arc::clone(lock);
+        }
+        let lock = Arc::clone(guard.map.entry((fs, ino)).or_insert_with(|| Arc::new(Lock::new(()))));
+        guard.last = Some((fs, ino, Arc::clone(&lock)));
+        lock
     }
 
     /// The cached page for `key`, counted as a hit or a miss.
@@ -468,8 +855,18 @@ impl<F: PageFrame, L: RawLock + Default> Core<F, L> {
         page
     }
 
-    pub(crate) fn is_cached(&self, key: &Key) -> bool {
-        self.index.lock().pages.contains_key(key)
+    /// Count how many consecutive pages from `start` (at least 1, at most `max`)
+    /// are not cached yet, under a single lock acquisition.
+    pub(crate) fn uncached_run(&self, fs: FsId, ino: Ino, start: u64, max: usize) -> usize {
+        if max <= 1 {
+            return max;
+        }
+        let index = self.index.lock();
+        let mut run = 1usize;
+        while run < max && !index.contains_key(&Key::new(fs, ino, start + run as u64)) {
+            run += 1;
+        }
+        run
     }
 
     pub(crate) fn has_inode(&self, fs: FsId, ino: Ino) -> bool {
@@ -482,7 +879,7 @@ impl<F: PageFrame, L: RawLock + Default> Core<F, L> {
         if let Some(f) = F::alloc() {
             return Ok(f);
         }
-        let pages = self.index.lock().pages.len();
+        let pages = self.index.lock().len();
         self.shrink(pages.saturating_sub(EVICT_ON_FAILURE));
         F::alloc().ok_or(Errno::ENOMEM)
     }
@@ -497,12 +894,33 @@ impl<F: PageFrame, L: RawLock + Default> Core<F, L> {
         let over = {
             let mut index = self.index.lock();
             index.insert(Arc::clone(&page));
-            index.pages.len() > self.limit.load(Relaxed)
+            index.len() > self.limit.load(Relaxed)
         };
         if over {
             self.shrink_looking(self.limit.load(Relaxed), INSERT_SCAN);
         }
         page
+    }
+
+    /// Insert a batch of already-filled pages under a single index lock hold,
+    /// returning the first page. Moves `pages` into the index before shrinking
+    /// so read-ahead tail pages have `strong_count == 1` and are evictable if
+    /// the cache is over its limit.
+    pub(crate) fn insert_batch(&self, pages: Vec<Arc<Page<F>>>) -> Arc<Page<F>> {
+        let count = pages.len();
+        let first = Arc::clone(&pages[0]);
+        let over = {
+            let mut index = self.index.lock();
+            index.ensure_capacity(count);
+            for p in pages {
+                index.insert(p);
+            }
+            index.len() > self.limit.load(Relaxed)
+        };
+        if over {
+            self.shrink_looking(self.limit.load(Relaxed), INSERT_SCAN.saturating_mul(count.max(1)));
+        }
+        first
     }
 
     pub(crate) fn mark_dirty(&self, page: &Arc<Page<F>>) {
@@ -551,8 +969,8 @@ impl<F: PageFrame, L: RawLock + Default> Core<F, L> {
             // looked at and none of them can go.
             let (evicted, n, done) = {
                 let mut index = self.index.lock();
-                let excess = index.pages.len().saturating_sub(target);
-                if excess == 0 || spared >= index.pages.len() || looked >= budget {
+                let excess = index.len().saturating_sub(target);
+                if excess == 0 || spared >= index.len() || looked >= budget {
                     (Vec::new(), 0, true)
                 } else {
                     let (evicted, n) = index.evict_batch(excess, budget - looked);
@@ -635,8 +1053,8 @@ impl<F: PageFrame, L: RawLock + Default> Core<F, L> {
         {
             let mut index = self.index.lock();
             for k in keys {
-                if let Some(slot) = index.pages.get(k) {
-                    let page = Arc::clone(&slot.page);
+                if let Some(p) = index.peek(k) {
+                    let page = Arc::clone(p);
                     if index.take_dirty(&page) {
                         pages.push(page);
                     }
@@ -701,7 +1119,7 @@ impl<F: PageFrame, L: RawLock + Default> Core<F, L> {
     fn stats(&self) -> Stats {
         let (pages, dirty) = {
             let index = self.index.lock();
-            (index.pages.len(), index.dirty.len())
+            (index.len(), index.dirty.len())
         };
         let c = &self.c;
         Stats {
@@ -730,14 +1148,19 @@ impl<F: PageFrame, L: RawLock + Default> Core<F, L> {
         self.filesystems.lock().remove(&fs);
         let n = self.remove_range(Key::new(fs, 0, 0), Key::new(fs, Ino::MAX, u64::MAX), &|_| true);
         self.c.discarded.fetch_add(n as u64, Relaxed);
-        self.inodes.lock().retain(|(f, _), _| *f != fs);
+        let mut inodes = self.inodes.lock();
+        if inodes.last.as_ref().is_some_and(|(f, _, _)| *f == fs) {
+            inodes.last = None;
+        }
+        inodes.map.retain(|(f, _), _| *f != fs);
     }
 
     /// Forget inode locks nobody holds whose inode has no pages.
     fn prune_inode_locks(&self) {
         let mut inodes = self.inodes.lock();
+        inodes.last = None;
         let index = self.index.lock();
-        inodes.retain(|(fs, ino), lock| Arc::strong_count(lock) > 1 || index.has_inode(*fs, *ino));
+        inodes.map.retain(|(fs, ino), lock| Arc::strong_count(lock) > 1 || index.has_inode(*fs, *ino));
     }
 }
 
@@ -789,7 +1212,7 @@ impl<F: PageFrame, L: RawLock + Default> PageCache<F, L> {
         PageCache {
             core: Arc::new(Core {
                 index: Lock::new(Index::new()),
-                inodes: Lock::new(BTreeMap::new()),
+                inodes: Lock::new(InodeLocks::new()),
                 filesystems: Lock::new(BTreeMap::new()),
                 next_fs: AtomicU32::new(1),
                 limit: AtomicUsize::new(limit),

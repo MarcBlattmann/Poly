@@ -447,6 +447,11 @@ pub const KDF_PARTYUINFO: u32 = 9;
 pub const KDF_PARTYVINFO: u32 = 10;
 pub const KDF_SUPPPUBINFO: u32 = 11;
 pub const KDF_SUPPPRIVINFO: u32 = 12;
+pub const KDF_LABEL: u32 = 13;
+pub const KDF_CONTEXT: u32 = 14;
+pub const KDF_SALT: u32 = 15;
+pub const KDF_ITERATION_COUNT: u32 = 16;
+pub const KDF_HKDF_INFO: u32 = 20;
 /// `TLS1_0_PROTOCOL_VERSION` .. `TLS1_2_PROTOCOL_VERSION` (`bcrypt.h`).
 pub const TLS1_0: u32 = 0x0301;
 pub const TLS1_1: u32 = 0x0302;
@@ -561,6 +566,116 @@ pub fn derive(z: &[u8], kdf: &str, p: &KdfParams<'_>, want: Option<usize>) -> Re
         out.truncate(w);
     }
     Ok(out)
+}
+
+/// `BCryptKeyDerivation` over a symmetric KDF key (`PBKDF2`, `HKDF`,
+/// `SP800_108_CTR_HMAC`, `SP800_56A_CONCAT`, `TLS1_1_KDF`, `TLS1_2_KDF`).
+/// `hkdf_salt` is optional salt supplied for HKDF extract (if any).
+pub fn key_derivation(
+    kind: crate::cng::KdfKind,
+    secret: &[u8],
+    p: &KdfParams<'_>,
+    want: usize,
+    hkdf_hash: Option<HashAlg>,
+    hkdf_salt: Option<&[u8]>,
+) -> Result<Vec<u8>, NtStatus> {
+    use crate::cng::KdfKind;
+    if want == 0 {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    match kind {
+        KdfKind::Pbkdf2 => {
+            let h = hash_param(p, HashAlg::Sha256)?;
+            let salt = param(p, KDF_SALT).unwrap_or(&[]);
+            let iterations = match param(p, KDF_ITERATION_COUNT) {
+                None => 10_000u64,
+                Some(b) if b.len() == 8 => u64::from_le_bytes(b.try_into().unwrap()),
+                Some(b) if b.len() == 4 => u64::from(u32::from_le_bytes(b.try_into().unwrap())),
+                Some(_) => return Err(STATUS_INVALID_PARAMETER),
+            };
+            if iterations == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let mut out = alloc::vec![0u8; want];
+            poly_crypto::pbkdf2::pbkdf2_hmac(h, secret, salt, iterations, &mut out);
+            Ok(out)
+        }
+        KdfKind::Hkdf => {
+            let h = match hkdf_hash {
+                Some(h) => h,
+                None => hash_param(p, HashAlg::Sha256)?,
+            };
+            let hlen = h.output_len();
+            if want > 255 * hlen {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            // RFC 5869 Extract (if salt given; otherwise PRK is secret directly
+            // when no salt was finalized, or empty zero-salt extract when salt
+            // is explicitly empty).
+            let prk = match hkdf_salt {
+                Some(salt) => {
+                    let zeros = alloc::vec![0u8; hlen];
+                    let k = if salt.is_empty() { &zeros[..] } else { salt };
+                    poly_crypto::hmac(h, k, secret)
+                }
+                None => secret.to_vec(),
+            };
+            let info = param(p, KDF_HKDF_INFO).unwrap_or(&[]);
+            let mut okm = Vec::with_capacity(want + hlen);
+            let mut t = Vec::new();
+            let mut counter = 1u8;
+            while okm.len() < want {
+                let mut m = poly_crypto::Hmac::new(h, &prk);
+                m.update(&t);
+                m.update(info);
+                m.update(&[counter]);
+                t = m.finish();
+                okm.extend_from_slice(&t);
+                counter = counter.checked_add(1).ok_or(STATUS_INVALID_PARAMETER)?;
+            }
+            okm.truncate(want);
+            Ok(okm)
+        }
+        KdfKind::Sp800108CtrHmac => {
+            // NIST SP 800-108 counter mode with HMAC PRF:
+            // K(i) = HMAC(KI, [i]_32 || Label || 0x00 || Context || [L]_32)
+            let h = hash_param(p, HashAlg::Sha256)?;
+            let label = param(p, KDF_LABEL).unwrap_or(&[]);
+            let context = param(p, KDF_CONTEXT).unwrap_or(&[]);
+            let l_bits = (want as u32).saturating_mul(8).to_be_bytes();
+            let mut out = Vec::with_capacity(want + h.output_len());
+            let mut i = 1u32;
+            while out.len() < want {
+                let mut m = poly_crypto::Hmac::new(h, secret);
+                m.update(&i.to_be_bytes());
+                m.update(label);
+                m.update(&[0u8]);
+                m.update(context);
+                m.update(&l_bits);
+                out.extend_from_slice(&m.finish());
+                i = i.checked_add(1).ok_or(STATUS_INVALID_PARAMETER)?;
+            }
+            out.truncate(want);
+            Ok(out)
+        }
+        KdfKind::Sp80056aConcat => derive(secret, BCRYPT_KDF_SP80056A_CONCAT, p, Some(want)),
+        KdfKind::Tls11 | KdfKind::Tls12 => {
+            let label = param(p, KDF_LABEL).or_else(|| param(p, KDF_TLS_PRF_LABEL)).ok_or(STATUS_INVALID_PARAMETER)?;
+            let seed = param(p, KDF_TLS_PRF_SEED).or_else(|| param(p, KDF_CONTEXT)).ok_or(STATUS_INVALID_PARAMETER)?;
+            let ls = [label, seed].concat();
+            let mut out = alloc::vec![0u8; want];
+            if kind == KdfKind::Tls12 {
+                p_hash(hash_param(p, HashAlg::Sha256)?, secret, &ls, &mut out);
+            } else {
+                let half = secret.len().div_ceil(2);
+                let mut b = alloc::vec![0u8; want];
+                p_hash(HashAlg::Md5, &secret[..half], &ls, &mut out);
+                p_hash(HashAlg::Sha1, &secret[secret.len() - half..], &ls, &mut b);
+                out.iter_mut().zip(&b).for_each(|(o, x)| *o ^= x);
+            }
+            Ok(out)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -735,5 +850,53 @@ mod tests {
         assert_eq!(out[..32], b1[..]);
         assert_eq!(out.len(), 48);
         assert!(derive(&z, BCRYPT_KDF_TLS_PRF, &[(KDF_TLS_PRF_LABEL, &b"x"[..])], None).is_err());
+    }
+
+    #[test]
+    fn key_derivation_hkdf_pbkdf2_and_sp800108() {
+        use crate::cng::KdfKind;
+
+        // RFC 5869 Test Case 1 (HKDF-SHA256).
+        let ikm = hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b");
+        let salt = hex("000102030405060708090a0b0c");
+        let info = hex("f0f1f2f3f4f5f6f7f8f9");
+        let okm =
+            key_derivation(KdfKind::Hkdf, &ikm, &[(KDF_HKDF_INFO, &info[..])], 42, Some(HashAlg::Sha256), Some(&salt))
+                .unwrap();
+        assert_eq!(okm, hex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"));
+
+        // PBKDF2 via BCryptKeyDerivation (RFC 6070 test case 2).
+        let sha1 = crate::cng::wide_bytes("SHA1");
+        let iters = 2u64.to_le_bytes();
+        let dk = key_derivation(
+            KdfKind::Pbkdf2,
+            b"password",
+            &[(KDF_HASH_ALGORITHM, &sha1[..]), (KDF_SALT, &b"salt"[..]), (KDF_ITERATION_COUNT, &iters[..])],
+            20,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(dk, hex("ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957"));
+
+        // SP800-108 counter mode HMAC-SHA256.
+        let sha256 = crate::cng::wide_bytes("SHA256");
+        let ctr = key_derivation(
+            KdfKind::Sp800108CtrHmac,
+            b"master-key",
+            &[(KDF_HASH_ALGORITHM, &sha256[..]), (KDF_LABEL, &b"lbl"[..]), (KDF_CONTEXT, &b"ctx"[..])],
+            32,
+            None,
+            None,
+        )
+        .unwrap();
+        let expected = poly_crypto::hmac(
+            HashAlg::Sha256,
+            b"master-key",
+            &[&1u32.to_be_bytes()[..], b"lbl", &[0], b"ctx", &256u32.to_be_bytes()].concat(),
+        );
+        assert_eq!(ctr, expected);
+
+        assert_eq!(key_derivation(KdfKind::Hkdf, &ikm, &[], 0, None, None), Err(STATUS_INVALID_PARAMETER));
     }
 }

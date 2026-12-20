@@ -24,6 +24,7 @@ dependencies = [
 name = "audioses"
 version = "0.0.1"
 dependencies = [
+ "poly-audio",
  "poly-win32-rt",
 ]
 
@@ -142,6 +143,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "d2d1"
+version = "0.0.1"
+dependencies = [
+ "poly-d2d",
+ "poly-win32-gui",
+ "poly-win32-rt",
+]
+
+[[package]]
 name = "d3d11"
 version = "0.0.1"
 dependencies = [
@@ -154,6 +164,7 @@ dependencies = [
 name = "dbghelp"
 version = "0.0.1"
 dependencies = [
+ "poly-backtrace",
  "poly-win32-netrt",
  "poly-win32-rt",
 ]
@@ -162,6 +173,7 @@ dependencies = [
 name = "dcomp"
 version = "0.0.1"
 dependencies = [
+ "poly-d3d",
  "poly-win32-rt",
 ]
 
@@ -180,6 +192,7 @@ version = "0.0.1"
 dependencies = [
  "poly-win32-netrt",
  "poly-win32-rt",
+ "poly-winsock",
 ]
 
 [[package]]
@@ -307,6 +320,7 @@ dependencies = [
 name = "mfplat"
 version = "0.0.1"
 dependencies = [
+ "poly-com",
  "poly-win32-rt",
 ]
 
@@ -329,6 +343,14 @@ dependencies = [
 
 [[package]]
 name = "msvcp140"
+version = "0.0.1"
+dependencies = [
+ "poly-msvcp",
+ "poly-win32-rt",
+]
+
+[[package]]
+name = "msvcp140_1"
 version = "0.0.1"
 dependencies = [
  "poly-msvcp",
@@ -407,6 +429,10 @@ name = "poly-audio"
 version = "0.0.1"
 
 [[package]]
+name = "poly-backtrace"
+version = "0.0.1"
+
+[[package]]
 name = "poly-cmd"
 version = "0.0.1"
 
@@ -443,6 +469,13 @@ name = "poly-cxxeh"
 version = "0.0.1"
 dependencies = [
  "poly-seh",
+]
+
+[[package]]
+name = "poly-d2d"
+version = "0.0.1"
+dependencies = [
+ "poly-libm",
 ]
 
 [[package]]
@@ -576,6 +609,10 @@ version = "0.0.1"
 
 [[package]]
 name = "poly-taskschd"
+version = "0.0.1"
+
+[[package]]
+name = "poly-uxtheme"
 version = "0.0.1"
 
 [[package]]
@@ -801,6 +838,8 @@ dependencies = [
 name = "uxtheme"
 version = "0.0.1"
 dependencies = [
+ "poly-uxtheme",
+ "poly-win32-gui",
  "poly-win32-rt",
 ]
 

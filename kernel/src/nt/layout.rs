@@ -191,6 +191,7 @@ pub(super) fn prepare(sys: &mut NtSystem) {
         ("dbghelp.dll", super::DBGHELP),
         // ADR 0170.
         ("dwrite.dll", super::DWRITE),
+        ("d2d1.dll", super::D2D1),
         // ADR 0172.
         ("shcore.dll", super::SHCORE),
         ("dwmapi.dll", super::DWMAPI),
@@ -290,6 +291,7 @@ pub(super) fn prepare(sys: &mut NtSystem) {
         ("vcruntime140.dll", super::VCRUNTIME140),
         ("vcruntime140_1.dll", super::VCRUNTIME140_1),
         ("msvcp140.dll", super::MSVCP140),
+        ("msvcp140_1.dll", super::MSVCP140_1),
     ] {
         if bytes.is_empty() {
             continue;

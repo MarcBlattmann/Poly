@@ -1,0 +1,8 @@
+_APP_SANDBOX_READ
+_APP_SANDBOX_READ_WRITE
+_sandbox_check
+_sandbox_extension_consume
+_sandbox_extension_issue_file
+_sandbox_extension_release
+_sandbox_free_error
+_sandbox_init_with_parameters

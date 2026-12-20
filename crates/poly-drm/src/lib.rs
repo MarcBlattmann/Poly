@@ -286,6 +286,18 @@ pub struct Transfer {
     pub layer_stride: u32,
 }
 
+/// Hardware cursor state passed to [`Hardware::set_cursor`].
+#[derive(Debug)]
+pub struct CursorInfo<'a, B> {
+    pub buffer: &'a B,
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+    pub hot_x: i32,
+    pub hot_y: i32,
+}
+
 /// What the device needs from the hardware. Framebuffers are named by
 /// their DRM object ID; how the hardware calls them (virtio resource IDs)
 /// is its own business.
@@ -331,6 +343,13 @@ pub trait Hardware {
     fn take_display(&mut self);
     /// The device shows nothing any more: the console shows itself again.
     fn give_back_display(&mut self);
+    /// Set or hide the hardware cursor on output `index` (`MODE_CURSOR` /
+    /// `MODE_CURSOR2`). Default: accepted as a no-op when the backend has no
+    /// dedicated cursor plane.
+    fn set_cursor(&mut self, output: usize, cursor: Option<CursorInfo<'_, Self::Buffer>>) -> Result<(), HwError> {
+        let _ = (output, cursor);
+        Ok(())
+    }
 
     // --- 3D (virtio-gpu virgl / Venus, ADR 0119). Hardware without it
     // keeps the defaults: no 3D, and every 3D call fails.

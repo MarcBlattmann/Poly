@@ -17,6 +17,7 @@ _flsl
 _flsll
 _longjmp
 _os_unfair_lock_lock
+_os_unfair_lock_lock_with_options
 _os_unfair_lock_trylock
 _os_unfair_lock_unlock
 _setjmp

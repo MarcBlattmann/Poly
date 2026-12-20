@@ -282,7 +282,7 @@ fn submit_one(k: &mut dyn LinuxKernel, space: u64, id: u64, at: u64) -> Result<(
                 if !in_user_space(cb.buf, len) {
                     return Err(Errno::EFAULT);
                 }
-                (alloc::vec![Iovec { base: cb.buf, len }], len)
+                (crate::sys::io::SmallIovecs::single(Iovec { base: cb.buf, len }), len)
             };
             room(space, id)?;
             let how = How { at: Some(cb.offset as u64), append: None, nowait: cb.rw_flags & RWF_NOWAIT != 0 };

@@ -17,7 +17,7 @@
 //! are opened and closed.
 
 use crate::format;
-use crate::source::{IdMapFile, IpcFile, KernelName, MagicLink, NetFile, Owner, ProcSource, ProcessInfo};
+use crate::source::{IdMapFile, IpcFile, KernelName, MagicLink, NetFile, Owner, ProcSource, ProcessInfo, SystemInfo};
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -190,6 +190,8 @@ enum E {
     ClearRefs,
     /// `/proc/<pid>/net`: the files of the process's network namespace.
     NetDir,
+    /// `/proc/<pid>/cgroup`: the unified cgroup v2 path (`0::<path>\n`).
+    Cgroup,
 }
 
 /// The files of `/proc/<pid>/net`, in listing order.
@@ -295,6 +297,7 @@ const PID_ENTRIES: &[(&[u8], E, u16)] = &[
     (b"oom_score", E::OomScore, 0o444),
     (b"clear_refs", E::ClearRefs, 0o200),
     (b"net", E::NetDir, 0o555),
+    (b"cgroup", E::Cgroup, 0o444),
 ];
 
 /// The files of `/proc/<pid>/task/<tid>`, in listing order.
@@ -665,33 +668,80 @@ impl ProcFs {
                 G::Ipc(file) => src.ipc_file(file),
                 G::Dir | G::SelfLink | G::MountsLink | G::ThreadSelfLink | G::NetLink => return Err(Errno::EINVAL),
             },
-            Node::Entry(p, i) => {
-                let info = self.process(p)?;
-                match PID_ENTRIES[i].1 {
-                    E::Stat => format::stat(&info, &src.size_maps(p), &src.system()),
-                    E::Statm => format::statm(&info, &src.size_maps(p)),
-                    E::Status => format::status(&info, &src.size_maps(p)),
-                    E::Maps => format::maps(&src.maps(p)),
-                    E::Cmdline => src.cmdline(p),
-                    E::Environ => src.environ(p),
-                    E::Comm => format::line(format::comm(&info.comm)),
-                    E::Mounts => format::mounts(&src.mounts(p)),
-                    E::Mountinfo => format::mountinfo(&src.mounts(p)),
-                    E::UidMap => src.id_map(p, IdMapFile::Uid),
-                    E::GidMap => src.id_map(p, IdMapFile::Gid),
-                    E::Setgroups => src.id_map(p, IdMapFile::Setgroups),
-                    E::OomScoreAdj => format::line(alloc::format!("{}", src.oom_score_adj(p)).as_bytes()),
-                    // proc_pid_oom_score(5): the badness, 0..1000 with the
-                    // adjustment added. Poly does not kill for memory: only
-                    // the adjustment counts.
-                    E::OomScore => format::line(&decimal(src.oom_score_adj(p).clamp(0, 1000) as u64)),
-                    // Write-only (proc_pid_clear_refs(5)).
-                    E::ClearRefs => return Err(Errno::EINVAL),
-                    E::Exe | E::Cwd | E::Root | E::FdDir | E::FdinfoDir | E::NsDir | E::TaskDir | E::NetDir => {
-                        return Err(Errno::EINVAL);
-                    }
+            Node::Entry(p, i) => match PID_ENTRIES[i].1 {
+                E::Stat => {
+                    let info = self.process(p)?;
+                    format::stat(&info, &src.size_maps(p), &SystemInfo::default())
                 }
-            }
+                E::Statm => {
+                    let info = self.process(p)?;
+                    format::statm(&info, &src.size_maps(p))
+                }
+                E::Status => {
+                    let info = self.process(p)?;
+                    format::status(&info, &src.size_maps(p))
+                }
+                E::Comm => {
+                    let info = self.process(p)?;
+                    format::line(format::comm(&info.comm))
+                }
+                E::Maps => {
+                    self.owner(p)?;
+                    format::maps(&src.maps(p))
+                }
+                E::Cmdline => {
+                    self.owner(p)?;
+                    src.cmdline(p)
+                }
+                E::Environ => {
+                    self.owner(p)?;
+                    src.environ(p)
+                }
+                E::Mounts => {
+                    self.owner(p)?;
+                    format::mounts(&src.mounts(p))
+                }
+                E::Mountinfo => {
+                    self.owner(p)?;
+                    format::mountinfo(&src.mounts(p))
+                }
+                E::UidMap => {
+                    self.owner(p)?;
+                    src.id_map(p, IdMapFile::Uid)
+                }
+                E::GidMap => {
+                    self.owner(p)?;
+                    src.id_map(p, IdMapFile::Gid)
+                }
+                E::Setgroups => {
+                    self.owner(p)?;
+                    src.id_map(p, IdMapFile::Setgroups)
+                }
+                E::OomScoreAdj => {
+                    self.owner(p)?;
+                    format::line(alloc::format!("{}", src.oom_score_adj(p)).as_bytes())
+                }
+                // proc_pid_oom_score(5): the badness, 0..1000 with the
+                // adjustment added. Poly does not kill for memory: only
+                // the adjustment counts.
+                E::OomScore => {
+                    self.owner(p)?;
+                    format::line(&decimal(src.oom_score_adj(p).clamp(0, 1000) as u64))
+                }
+                E::Cgroup => {
+                    self.owner(p)?;
+                    format::cgroup(&src.cgroup(p))
+                }
+                // Write-only (proc_pid_clear_refs(5)).
+                E::ClearRefs => {
+                    self.owner(p)?;
+                    return Err(Errno::EINVAL);
+                }
+                E::Exe | E::Cwd | E::Root | E::FdDir | E::FdinfoDir | E::NsDir | E::TaskDir | E::NetDir => {
+                    self.owner(p)?;
+                    return Err(Errno::EINVAL);
+                }
+            },
             Node::FdInfo(p, fd) => format::fdinfo(&src.fd(p, fd).ok_or(Errno::ENOENT)?),
             Node::Net(p, i) => src.net_file(p, NET_ENTRIES[i].1).ok_or(Errno::ENOENT)?,
             Node::TaskComm(p, t) => {
@@ -707,7 +757,7 @@ impl ProcFs {
                     info.comm = comm;
                 }
                 match node {
-                    Node::TaskStat(..) => format::thread_stat(&info, t, &src.size_maps(p), &src.system()),
+                    Node::TaskStat(..) => format::thread_stat(&info, t, &src.size_maps(p), &SystemInfo::default()),
                     _ => format::thread_status(&info, t, &src.size_maps(p)),
                 }
             }
@@ -841,10 +891,13 @@ impl FileSystem for ProcFs {
             return Ok(Self::parent(dir).ino());
         }
         let found = match dir {
-            Node::Root => match GLOBALS.iter().position(|g| g.1 == TOP && g.0 == name) {
-                Some(i) => Some(Node::Global(i)),
-                None => parse_number(name).filter(|&p| p != 0 && self.src.owner(p).is_some()).map(Node::Pid),
-            },
+            Node::Root => {
+                if name.first().is_some_and(u8::is_ascii_digit) {
+                    parse_number(name).filter(|&p| p != 0 && self.src.owner(p).is_some()).map(Node::Pid)
+                } else {
+                    GLOBALS.iter().position(|g| g.1 == TOP && g.0 == name).map(Node::Global)
+                }
+            }
             Node::Global(d) => GLOBALS.iter().position(|g| g.1 == d && g.0 == name).map(Node::Global),
             Node::Pid(p) => PID_ENTRIES.iter().position(|e| e.0 == name).map(|i| Node::Entry(p, i)),
             Node::Entry(p, i) if PID_ENTRIES[i].1 == E::NsDir => {
@@ -894,9 +947,36 @@ impl FileSystem for ProcFs {
                 (info.uid, info.gid, time)
             }
         };
-        if !self.exists(node) {
-            return Err(Errno::ENOENT);
-        }
+        // `owner(p)` above already proved the process exists for Pid/Entry/Net;
+        // only check sub-object existence (Fd, FdInfo, Ns, NsFile, Task*).
+        let fd_info = match node {
+            Node::Root | Node::Global(_) | Node::Pid(_) | Node::Entry(..) | Node::Net(..) => None,
+            Node::Fd(p, fd) => Some(self.src.fd(p, fd).ok_or(Errno::ENOENT)?),
+            Node::FdInfo(p, fd) => {
+                if !self.has_fd(p, fd) {
+                    return Err(Errno::ENOENT);
+                }
+                None
+            }
+            Node::Ns(p, k) => {
+                if self.src.namespace(p, k).is_none() {
+                    return Err(Errno::ENOENT);
+                }
+                None
+            }
+            Node::NsFile(inum, k) => {
+                if !self.src.namespace_exists(inum, k) {
+                    return Err(Errno::ENOENT);
+                }
+                None
+            }
+            Node::Task(p, t) | Node::TaskComm(p, t) | Node::TaskStat(p, t) | Node::TaskStatus(p, t) => {
+                if !self.src.threads(p).contains(&t) {
+                    return Err(Errno::ENOENT);
+                }
+                None
+            }
+        };
         let kind = Self::kind(node);
         let perm = match node {
             Node::Root | Node::Pid(_) | Node::Task(..) => 0o555,
@@ -910,7 +990,7 @@ impl FileSystem for ProcFs {
                 _ => 0o444,
             },
             Node::Entry(_, i) => PID_ENTRIES[i].2,
-            Node::Fd(p, fd) => match self.src.fd(p, fd) {
+            Node::Fd(..) => match fd_info {
                 Some(f) => 0o500 | if f.read { 0o400 } else { 0 } | if f.write { 0o200 } else { 0 },
                 None => 0o700,
             },

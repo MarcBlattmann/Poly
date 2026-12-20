@@ -166,6 +166,22 @@ pub fn position(bound: (u32, i32), index: i32) -> Result<usize, u32> {
     if at < 0 || at >= i64::from(bound.0) { Err(DISP_E_BADINDEX) } else { Ok(at as usize) }
 }
 
+/// Linear element offset for 1D or multi-dimensional `SAFEARRAY` indices in column-major order
+/// (`oaidl.h` / Learn: the first dimension varies fastest).
+pub fn element_offset(bounds: &[(u32, i32)], indices: &[i32]) -> Result<usize, u32> {
+    if bounds.is_empty() || bounds.len() != indices.len() {
+        return Err(E_INVALIDARG);
+    }
+    let mut offset = 0usize;
+    let mut stride = 1usize;
+    for (&b, &idx) in bounds.iter().zip(indices) {
+        let pos = position(b, idx)?;
+        offset = offset.checked_add(pos.checked_mul(stride).ok_or(DISP_E_BADINDEX)?).ok_or(DISP_E_BADINDEX)?;
+        stride = stride.saturating_mul(b.0 as usize);
+    }
+    Ok(offset)
+}
+
 /// `VARCMP_LT`, `VARCMP_EQ`, `VARCMP_GT` (`oleauto.h`): what `VarBstrCmp` returns, which is the
 /// `CSTR_*` value of `CompareStringW` less one.
 pub const VARCMP_LT: u32 = 0;
@@ -241,6 +257,15 @@ mod tests {
         // The widest vector: indexes from i32::MIN, the last one is i32::MAX - 1.
         assert_eq!(position((u32::MAX, i32::MIN), i32::MAX - 1), Ok(u32::MAX as usize - 1));
         assert_eq!(position((u32::MAX, i32::MIN), i32::MAX), Err(DISP_E_BADINDEX));
+        // Multi-dimensional column-major offsets: [3 (lbound 1), 4 (lbound 0)].
+        let b2 = [(3, 1), (4, 0)];
+        assert_eq!(element_offset(&b2, &[1, 0]), Ok(0));
+        assert_eq!(element_offset(&b2, &[3, 0]), Ok(2));
+        assert_eq!(element_offset(&b2, &[1, 1]), Ok(3));
+        assert_eq!(element_offset(&b2, &[3, 3]), Ok(11));
+        assert_eq!(element_offset(&b2, &[0, 0]), Err(DISP_E_BADINDEX));
+        assert_eq!(element_offset(&b2, &[1, 4]), Err(DISP_E_BADINDEX));
+        assert_eq!(element_offset(&b2, &[1]), Err(E_INVALIDARG));
     }
 
     #[test]

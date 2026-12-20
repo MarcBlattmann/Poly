@@ -2008,3 +2008,122 @@ fn a_bitmap_remembers_the_rectangle_drawn_on_it() {
     assert!(g.bit_blt(dc, 15, 5, 5, 5, src, 0, 0, 0x00CC_0020).0);
     assert_eq!(g.take_drawn(bm), Some([15, 5, 20, 10]));
 }
+
+/// 32-bpp fast paths for `AlphaBlend` (premultiplied, constant alpha, opaque 255, alpha 0,
+/// stretched, and self-overlapping), `StretchBlt` (stretched, flipped, multi-rect clipped ROPs),
+/// and multi-rect self-scroll on both top-down and bottom-up bitmaps.
+#[test]
+fn fast_32bpp_alpha_stretch_and_multirect_scroll() {
+    use crate::alphablend::{blend_constant, blend_premultiplied, source_index};
+    use crate::region::{RGN_OR, Rect};
+
+    let mut g = Gdi::new();
+    let (src, mut sp) = dib32(&mut g, 6, 4);
+    let (dst, mut dp) = dib32(&mut g, 12, 8);
+    for (i, p) in sp.iter_mut().enumerate() {
+        let a = match i % 4 {
+            0 => 0u32,
+            1 => 255,
+            2 => 128,
+            _ => 64,
+        };
+        let r = ((i * 19) as u32 & 0xFF).min(a);
+        let gv = ((i * 37) as u32 & 0xFF).min(a);
+        let b = ((i * 53) as u32 & 0xFF).min(a);
+        *p = (a << 24) | (r << 16) | (gv << 8) | b;
+    }
+    let init_dst: Vec<u32> = (0..96)
+        .map(|i| {
+            0x8000_0000 | (((i * 23) as u32 & 0xFF) << 16) | (((i * 41) as u32 & 0xFF) << 8) | ((i * 71) as u32 & 0xFF)
+        })
+        .collect();
+
+    // Multi-rect clip: two disjoint bands.
+    let r1 = u64::from(g.create_rect_rgn(Rect::new(1, 1, 10, 3)).unwrap());
+    let r2 = u64::from(g.create_rect_rgn(Rect::new(2, 5, 11, 7)).unwrap());
+    let clip = u64::from(g.create_rect_rgn(Rect::new(0, 0, 0, 0)).unwrap());
+    g.combine_rgn(clip, r1, r2, RGN_OR);
+    g.select_clip_rgn(dst, clip);
+
+    // 1. Stretched premultiplied AlphaBlend matches per-pixel reference.
+    let bf = |alpha: u8, premul: bool| (u32::from(alpha) << 16) | (u32::from(premul) << 24);
+    dp.copy_from_slice(&init_dst);
+    assert!(g.alpha_blend(dst, (1, 1, 9, 6), src, (0, 0, 6, 4), bf(200, true)).0);
+    for y in 0..8i32 {
+        for x in 0..12i32 {
+            let idx = (y * 12 + x) as usize;
+            let in_clip =
+                ((1..10).contains(&x) && (1..3).contains(&y)) || ((2..11).contains(&x) && (5..7).contains(&y));
+            let want = if in_clip && x < 10 && y < 7 {
+                let sx = source_index((x - 1) as u32, 6, 9) as usize;
+                let sy = source_index((y - 1) as u32, 4, 6) as usize;
+                let sv = sp[sy * 6 + sx];
+                let dv = init_dst[idx];
+                let ([b, gv, r], a) = blend_premultiplied(
+                    [sv as u8, (sv >> 8) as u8, (sv >> 16) as u8],
+                    (sv >> 24) as u8,
+                    [dv as u8, (dv >> 8) as u8, (dv >> 16) as u8],
+                    (dv >> 24) as u8,
+                    200,
+                );
+                u32::from(b) | (u32::from(gv) << 8) | (u32::from(r) << 16) | (u32::from(a) << 24)
+            } else {
+                init_dst[idx]
+            };
+            assert_eq!(dp[idx], want, "premul ({x},{y})");
+        }
+    }
+
+    // 2. Constant-alpha AlphaBlend (alpha=0 no-op, alpha=128 blend, alpha=255 opaque copy).
+    dp.copy_from_slice(&init_dst);
+    assert!(g.alpha_blend(dst, (0, 0, 6, 4), src, (0, 0, 6, 4), bf(0, false)).0);
+    assert_eq!(dp, init_dst);
+    assert!(g.alpha_blend(dst, (1, 1, 6, 4), src, (0, 0, 6, 4), bf(128, false)).0);
+    for y in 1..3i32 {
+        for x in 1..7i32 {
+            let sv = sp[((y - 1) * 6 + (x - 1)) as usize];
+            let dv = init_dst[(y * 12 + x) as usize];
+            let mix = |s: u32, d: u32| u32::from(blend_constant(s as u8, d as u8, 128));
+            let want = mix(sv, dv)
+                | (mix(sv >> 8, dv >> 8) << 8)
+                | (mix(sv >> 16, dv >> 16) << 16)
+                | (mix(sv >> 24, dv >> 24) << 24);
+            assert_eq!(dp[(y * 12 + x) as usize], want, "const128 ({x},{y})");
+        }
+    }
+    dp.copy_from_slice(&init_dst);
+    assert!(g.alpha_blend(dst, (1, 1, 6, 4), src, (0, 0, 6, 4), bf(255, false)).0);
+    for y in 1..3i32 {
+        for x in 1..7i32 {
+            assert_eq!(dp[(y * 12 + x) as usize], sp[((y - 1) * 6 + (x - 1)) as usize]);
+        }
+    }
+
+    // 3. Flipped StretchBlt with SRCINVERT (0x0066_0046) across multi-rect clip.
+    dp.copy_from_slice(&init_dst);
+    assert!(g.stretch_blt(dst, (1, 1, 6, 6), src, (6, 4, -6, -4), 0x0066_0046).0);
+    assert_eq!(dp[13], sp[3 * 6 + 5] ^ init_dst[13]);
+
+    // 4. Multi-rect self-scroll on a bottom-up DIB (both down and up).
+    let mut bu = vec![0u32; 8 * 8];
+    for row in 0..8u32 {
+        for col in 0..8u32 {
+            bu[(row * 8 + col) as usize] = (row << 8) | col;
+        }
+    }
+    let dc_bu = u64::from(g.create_compatible_dc(0));
+    let bm_bu = g.create_dib(8, 8, 32, Vec::new(), bu.as_ptr() as u64, bu.len() * 4);
+    g.select_object(dc_bu, u64::from(bm_bu)).unwrap();
+    let c1 = u64::from(g.create_rect_rgn(Rect::new(0, 0, 8, 4)).unwrap());
+    let c2 = u64::from(g.create_rect_rgn(Rect::new(0, 4, 8, 8)).unwrap());
+    let c_all = u64::from(g.create_rect_rgn(Rect::new(0, 0, 0, 0)).unwrap());
+    g.combine_rgn(c_all, c1, c2, RGN_OR);
+    g.select_clip_rgn(dc_bu, c_all);
+    let before = bu.clone();
+    assert!(g.bit_blt(dc_bu, 0, 1, 8, 7, dc_bu, 0, 0, 0x00CC_0020).0);
+    // Bottom-up DIB: logical y=0 is memory row 7, logical y=7 is memory row 0.
+    // Shifting logical rows down by +1 moves logical y -> y+1, i.e. memory row r -> r-1.
+    for mem_r in 0..7usize {
+        assert_eq!(&bu[mem_r * 8..(mem_r + 1) * 8], &before[(mem_r + 1) * 8..(mem_r + 2) * 8], "mem row {mem_r}");
+    }
+}

@@ -211,20 +211,61 @@ fn write_once(k: &mut dyn LinuxKernel, fd: i32, buf: &[u8], how: How, done: u64)
     }
 }
 
+/// Inline-or-heap iovec list: avoids heap allocations for the common `<= 8` iovecs.
+pub(crate) enum SmallIovecs {
+    Inline([Iovec; 8], usize),
+    Heap(Vec<Iovec>),
+}
+
+impl SmallIovecs {
+    #[inline]
+    pub(crate) fn single(v: Iovec) -> Self {
+        let mut arr = [Iovec { base: 0, len: 0 }; 8];
+        arr[0] = v;
+        SmallIovecs::Inline(arr, 1)
+    }
+}
+
+impl core::ops::Deref for SmallIovecs {
+    type Target = [Iovec];
+    #[inline]
+    fn deref(&self) -> &[Iovec] {
+        match self {
+            SmallIovecs::Inline(arr, n) => &arr[..*n],
+            SmallIovecs::Heap(v) => v,
+        }
+    }
+}
+
 /// Read an iovec array from user memory and check it (readv(2)): `EINVAL`
 /// if `count` is negative or above `IOV_MAX`, or if the lengths, as
 /// `ssize_t`, are negative or add up past `SSIZE_MAX`; `EFAULT` if the
 /// array cannot be read. Returns the vectors and the byte total, capped at
 /// [`MAX_RW_COUNT`].
-pub(crate) fn load_iovecs(k: &mut dyn LinuxKernel, iov: UserPtr, count: i32) -> Result<(Vec<Iovec>, u64), Errno> {
+pub(crate) fn load_iovecs(k: &mut dyn LinuxKernel, iov: UserPtr, count: i32) -> Result<(SmallIovecs, u64), Errno> {
     if count < 0 || count as u32 > IOV_MAX {
         return Err(Errno::EINVAL);
     }
     let count = count as usize;
-    let mut raw = bounce(count * Iovec::SIZE)?;
-    if count > 0 {
-        k.copy_from_user(iov, &mut raw)?;
+    if count == 0 {
+        return Ok((SmallIovecs::Inline([Iovec { base: 0, len: 0 }; 8], 0), 0));
     }
+    if count <= 8 {
+        let mut raw = [0u8; 8 * Iovec::SIZE];
+        let slice = &mut raw[..count * Iovec::SIZE];
+        k.copy_from_user(iov, slice)?;
+        let mut arr = [Iovec { base: 0, len: 0 }; 8];
+        let mut total: i64 = 0;
+        for (dst, entry) in arr[..count].iter_mut().zip(slice.chunks_exact(Iovec::SIZE)) {
+            let v = Iovec::from_bytes(entry.try_into().expect("chunks_exact yields whole entries"));
+            let len = i64::try_from(v.len).map_err(|_| Errno::EINVAL)?;
+            total = total.checked_add(len).ok_or(Errno::EINVAL)?;
+            *dst = v;
+        }
+        return Ok((SmallIovecs::Inline(arr, count), (total as u64).min(MAX_RW_COUNT)));
+    }
+    let mut raw = bounce(count * Iovec::SIZE)?;
+    k.copy_from_user(iov, &mut raw)?;
     let mut iovs = Vec::new();
     iovs.try_reserve_exact(count).map_err(|_| Errno::ENOMEM)?;
     let mut total: i64 = 0;
@@ -234,7 +275,7 @@ pub(crate) fn load_iovecs(k: &mut dyn LinuxKernel, iov: UserPtr, count: i32) -> 
         total = total.checked_add(len).ok_or(Errno::EINVAL)?;
         iovs.push(v);
     }
-    Ok((iovs, (total as u64).min(MAX_RW_COUNT)))
+    Ok((SmallIovecs::Heap(iovs), (total as u64).min(MAX_RW_COUNT)))
 }
 
 /// Walks the bytes described by a list of iovecs, at most `total` of them.
@@ -285,8 +326,16 @@ fn write_from(k: &mut dyn LinuxKernel, fd: i32, iovs: &[Iovec], total: u64) -> S
 pub(crate) fn write_from_how(k: &mut dyn LinuxKernel, fd: i32, iovs: &[Iovec], total: u64, how: How) -> SysResult {
     // RLIMIT_FSIZE: the write may be cut short, or refused.
     let total = crate::sys::fsize::allowed_with(k, fd, how.at, total, how.append)?;
+    const STACK_IO: usize = 512;
+    let mut stack_buf = [0u8; STACK_IO];
+    let mut heap_buf: Vec<u8>;
     let piece = k.io_piece(fd).max(CHUNK) as u64;
-    let mut chunk = bounce(total.min(piece) as usize)?;
+    let chunk: &mut [u8] = if total <= STACK_IO as u64 {
+        &mut stack_buf[..total as usize]
+    } else {
+        heap_buf = bounce(total.min(piece) as usize)?;
+        &mut heap_buf
+    };
     let mut cursor = Cursor::new(iovs, total);
     let mut done: u64 = 0;
     while done < total {
@@ -341,8 +390,11 @@ fn read_into(k: &mut dyn LinuxKernel, fd: i32, iovs: &[Iovec], total: u64) -> Sy
 
 /// [`read_into`] for a transfer `how` (`total` not zero).
 pub(crate) fn read_into_how(k: &mut dyn LinuxKernel, fd: i32, iovs: &[Iovec], total: u64, how: How) -> SysResult {
+    const STACK_IO: usize = 512;
     let piece = k.read_piece(fd).max(CHUNK) as u64;
-    let mut buf = bounce(total.min(piece) as usize)?;
+    let mut stack_buf = [0u8; STACK_IO];
+    let mut heap_buf: Option<Vec<u8>> =
+        if total <= STACK_IO as u64 { None } else { Some(bounce(total.min(piece) as usize)?) };
     let mut cursor = Cursor::new(iovs, total);
     let mut done: u64 = 0;
     // Files whose reads never wait (regular files, the memory devices)
@@ -351,18 +403,23 @@ pub(crate) fn read_into_how(k: &mut dyn LinuxKernel, fd: i32, iovs: &[Iovec], to
     // terminal gets one read.
     let mut whole = None;
     loop {
-        let want = (total - done).min(buf.len() as u64) as usize;
+        let buf: &mut [u8] = match &mut heap_buf {
+            Some(v) => v.as_mut_slice(),
+            None => &mut stack_buf[..total as usize],
+        };
+        let buf_len = buf.len() as u64;
+        let want = (total - done).min(buf_len) as usize;
         let n = match read_once(k, fd, &mut buf[..want], how, done) {
             Ok(n) => n.min(want),
             // A message device whose message came while the read waited,
             // larger than the buffer but not than the caller's: again, with
             // room for it ([`LinuxKernel::read_piece`]).
-            Err(Errno::EINVAL) if done == 0 && (buf.len() as u64) < total => {
+            Err(Errno::EINVAL) if done == 0 && buf_len < total => {
                 let need = (k.read_piece(fd) as u64).min(total);
-                if need <= buf.len() as u64 {
+                if need <= buf_len {
                     return Err(Errno::EINVAL);
                 }
-                buf = bounce(need as usize)?;
+                heap_buf = Some(bounce(need as usize)?);
                 continue;
             }
             Err(e) if done == 0 => return Err(e),

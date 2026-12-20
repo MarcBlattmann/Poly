@@ -29,7 +29,7 @@ use crate::{Errno, Result};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// `EPOLLEXCLUSIVE` (UAPI `linux/eventpoll.h`).
 pub const EPOLLEXCLUSIVE: u32 = 1 << 28;
@@ -76,23 +76,45 @@ struct Item {
     key: Key,
     file: Weak<OpenFile>,
     set: Weak<Epoll>,
-    /// Events, flags and data, as the last `ADD` / `MOD` gave them.
-    event: SpinMutex<EpollEvent>,
+    /// Events & flags as the last `ADD` / `MOD` gave them (lock-free).
+    events: AtomicU32,
+    /// Caller's `u64` user data (lock-free).
+    data: AtomicU64,
     /// On the ready list.
     queued: AtomicBool,
     /// `EPOLLONESHOT` reported: no more events until `MOD`.
     disabled: AtomicBool,
+    /// Removed via `DEL` or replaced after close; any stale ready-list
+    /// reference is skipped in O(1) without scanning `ready`.
+    removed: AtomicBool,
 }
 
 impl Item {
+    #[inline]
     fn interest(&self) -> PollEvents {
-        PollEvents::from_bits(self.event.lock().events) & PollEvents::ALL
+        PollEvents::from_bits(self.events.load(Ordering::Acquire)) & PollEvents::ALL
+    }
+
+    #[inline]
+    fn load_event(&self) -> EpollEvent {
+        let events = self.events.load(Ordering::Acquire);
+        let data = self.data.load(Ordering::Acquire);
+        EpollEvent { events, data }
+    }
+
+    #[inline]
+    fn store_event(&self, ev: EpollEvent) {
+        self.data.store(ev.data, Ordering::Release);
+        self.events.store(ev.events, Ordering::Release);
     }
 }
 
 impl Waker for Item {
     fn wake(&self, events: PollEvents) {
-        if self.disabled.load(Ordering::Acquire) || !events.intersects(self.interest() | PollEvents::ALWAYS) {
+        if self.removed.load(Ordering::Acquire)
+            || self.disabled.load(Ordering::Acquire)
+            || !events.intersects(self.interest() | PollEvents::ALWAYS)
+        {
             return;
         }
         if let Some(set) = self.set.upgrade() {
@@ -111,7 +133,7 @@ struct Entry {
 #[derive(Default)]
 struct State {
     items: BTreeMap<Key, Entry>,
-    ready: VecDeque<Key>,
+    ready: VecDeque<Arc<Item>>,
 }
 
 /// An epoll set.
@@ -125,9 +147,9 @@ impl Epoll {
         Arc::new(Epoll { state: SpinMutex::new(State::default()), queue: Arc::new(WaitQueue::new()) })
     }
 
-    /// Entries in the interest list.
+    /// Entries in the interest list (pruning dead entries if any).
     pub fn len(&self) -> usize {
-        self.state.lock().items.len()
+        self.state.lock().items.values().filter(|e| e.item.file.strong_count() > 0).count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -144,21 +166,39 @@ impl Epoll {
 
     /// Put entry `key` on the ready list (once) and wake the waiters.
     fn mark_ready(&self, key: Key) {
-        {
+        let notify = {
             let mut s = self.state.lock();
             let Some(entry) = s.items.get(&key) else { return };
-            if entry.item.queued.swap(true, Ordering::AcqRel) {
-                return;
+            if entry.item.removed.load(Ordering::Acquire) || entry.item.queued.swap(true, Ordering::AcqRel) {
+                false
+            } else {
+                let item = entry.item.clone();
+                s.ready.push_back(item);
+                true
             }
-            s.ready.push_back(key);
+        };
+        if notify {
+            self.queue.notify(PollEvents::READABLE);
         }
-        self.queue.notify(PollEvents::READABLE);
     }
 
-    /// Drop entries whose open file description is gone.
-    fn prune(s: &mut State) -> Vec<Entry> {
-        let dead: Vec<Key> = s.items.iter().filter(|(_, e)| e.item.file.strong_count() == 0).map(|(k, _)| *k).collect();
-        dead.iter().filter_map(|k| s.items.remove(k)).collect()
+    /// Put a known `item` on the ready list (once) without a `BTreeMap` lookup.
+    fn mark_ready_item(&self, item: &Arc<Item>) {
+        if item.removed.load(Ordering::Acquire) {
+            return;
+        }
+        let notify = {
+            let mut s = self.state.lock();
+            if item.removed.load(Ordering::Acquire) || item.queued.swap(true, Ordering::AcqRel) {
+                false
+            } else {
+                s.ready.push_back(item.clone());
+                true
+            }
+        };
+        if notify {
+            self.queue.notify(PollEvents::READABLE);
+        }
     }
 
     /// The epoll sets in this one's interest list.
@@ -207,56 +247,102 @@ impl Epoll {
             }
         }
         let key = key_of(fd, file);
-        let mut dropped = Vec::new();
-        let mut unregistered = None;
-        {
+        let mut stale_entry: Option<Entry> = None;
+        let mut unregistered: Option<Registration> = None;
+        let mut added_item: Option<Arc<Item>> = None;
+        let res = {
             let mut s = self.state.lock();
-            dropped.extend(Self::prune(&mut s));
             match op {
                 EpollOp::Add => {
-                    if s.items.contains_key(&key) {
-                        return Err(Errno::EEXIST);
+                    if let Some(existing) = s.items.get(&key) {
+                        if existing.item.file.strong_count() > 0 {
+                            Err(Errno::EEXIST)
+                        } else {
+                            let old = s.items.remove(&key);
+                            if let Some(ref o) = old {
+                                o.item.removed.store(true, Ordering::Release);
+                            }
+                            stale_entry = old;
+                            let item = Arc::new(Item {
+                                key,
+                                file: Arc::downgrade(file),
+                                set: Arc::downgrade(self),
+                                events: AtomicU32::new(event.events),
+                                data: AtomicU64::new(event.data),
+                                queued: AtomicBool::new(false),
+                                disabled: AtomicBool::new(false),
+                                removed: AtomicBool::new(false),
+                            });
+                            let interest = item.interest();
+                            let registration = file.wait_queue().map(|q| q.register(interest, item.clone()));
+                            added_item = Some(item.clone());
+                            s.items.insert(key, Entry { item, registration });
+                            Ok(())
+                        }
+                    } else {
+                        let item = Arc::new(Item {
+                            key,
+                            file: Arc::downgrade(file),
+                            set: Arc::downgrade(self),
+                            events: AtomicU32::new(event.events),
+                            data: AtomicU64::new(event.data),
+                            queued: AtomicBool::new(false),
+                            disabled: AtomicBool::new(false),
+                            removed: AtomicBool::new(false),
+                        });
+                        let interest = item.interest();
+                        let registration = file.wait_queue().map(|q| q.register(interest, item.clone()));
+                        added_item = Some(item.clone());
+                        s.items.insert(key, Entry { item, registration });
+                        Ok(())
                     }
-                    let item = Arc::new(Item {
-                        key,
-                        file: Arc::downgrade(file),
-                        set: Arc::downgrade(self),
-                        event: SpinMutex::new(event),
-                        queued: AtomicBool::new(false),
-                        disabled: AtomicBool::new(false),
-                    });
-                    let interest = item.interest();
-                    let registration = file.wait_queue().map(|q| q.register(interest, item.clone()));
-                    s.items.insert(key, Entry { item, registration });
                 }
-                EpollOp::Mod => {
-                    let entry = s.items.get_mut(&key).ok_or(Errno::ENOENT)?;
-                    let old = *entry.item.event.lock();
-                    if exclusive || old.events & EPOLLEXCLUSIVE != 0 {
-                        return Err(Errno::EINVAL);
+                EpollOp::Mod => match s.items.get_mut(&key) {
+                    None => Err(Errno::ENOENT),
+                    Some(entry) if entry.item.file.strong_count() == 0 => {
+                        let old = s.items.remove(&key);
+                        if let Some(ref o) = old {
+                            o.item.removed.store(true, Ordering::Release);
+                        }
+                        stale_entry = old;
+                        Err(Errno::ENOENT)
                     }
-                    *entry.item.event.lock() = event;
-                    entry.item.disabled.store(false, Ordering::Release);
-                    let interest = entry.item.interest();
-                    let item = entry.item.clone();
-                    unregistered = entry.registration.take();
-                    entry.registration = file.wait_queue().map(|q| q.register(interest, item));
-                }
-                EpollOp::Del => {
-                    let entry = s.items.remove(&key).ok_or(Errno::ENOENT)?;
-                    s.ready.retain(|k| *k != key);
-                    dropped.push(entry);
-                }
+                    Some(entry) => {
+                        let old_events = entry.item.events.load(Ordering::Acquire);
+                        if exclusive || old_events & EPOLLEXCLUSIVE != 0 {
+                            Err(Errno::EINVAL)
+                        } else {
+                            entry.item.store_event(event);
+                            entry.item.disabled.store(false, Ordering::Release);
+                            let interest = entry.item.interest();
+                            let item = entry.item.clone();
+                            unregistered = entry.registration.take();
+                            entry.registration = file.wait_queue().map(|q| q.register(interest, item.clone()));
+                            added_item = Some(item);
+                            Ok(())
+                        }
+                    }
+                },
+                EpollOp::Del => match s.items.remove(&key) {
+                    None => Err(Errno::ENOENT),
+                    Some(entry) => {
+                        let alive = entry.item.file.strong_count() > 0;
+                        entry.item.removed.store(true, Ordering::Release);
+                        stale_entry = Some(entry);
+                        if alive { Ok(()) } else { Err(Errno::ENOENT) }
+                    }
+                },
             }
-        }
+        };
         // Old registrations go with no lock of the set held.
-        drop(dropped);
+        drop(stale_entry);
         drop(unregistered);
-        if op != EpollOp::Del {
+        res?;
+        if let Some(item) = added_item {
             // A file that is ready already is reported by the next wait.
             let interest = PollEvents::from_bits(event.events) & PollEvents::ALL;
             if file.poll().intersects(interest | PollEvents::ALWAYS) {
-                self.mark_ready(key);
+                self.mark_ready_item(&item);
             }
         }
         Ok(())
@@ -265,65 +351,104 @@ impl Epoll {
     /// Take up to `max` events off the ready list (see the module
     /// documentation for what goes back on it).
     fn collect(&self, max: usize) -> Vec<EpollEvent> {
-        let batch: Vec<Arc<Item>> = {
-            let mut s = self.state.lock();
-            let keys: Vec<Key> = s.ready.drain(..).collect();
-            keys.iter()
-                .filter_map(|k| s.items.get(k))
-                .map(|e| {
-                    e.item.queued.store(false, Ordering::Release);
-                    e.item.clone()
-                })
-                .collect()
-        };
         let mut out = Vec::new();
-        // The entries not looked at go back first, those reported (and
-        // still level-triggered) behind them: with a small `maxevents`
-        // every ready entry gets its turn (epoll_wait's spec sheet: round
-        // robin).
-        let mut again = Vec::new();
-        let mut reported = Vec::new();
-        let mut dead = false;
-        for item in batch {
-            if out.len() >= max {
-                again.push(item);
-                continue;
+        let mut reported: Vec<Arc<Item>> = Vec::new();
+        let mut dead_keys: Vec<(Key, Arc<Item>)> = Vec::new();
+        // Drain at most `max` items per pass from `s.ready` so we never
+        // over-drain and re-enqueue untouched ready entries. A second pass
+        // only runs if some popped entries turned out not ready / removed.
+        let mut budget = {
+            let s = self.state.lock();
+            if s.ready.is_empty() {
+                return out;
             }
-            if item.disabled.load(Ordering::Acquire) {
-                continue;
-            }
-            let Some(file) = item.file.upgrade() else {
-                dead = true;
-                continue;
-            };
-            let event = *item.event.lock();
-            let interest = PollEvents::from_bits(event.events) & PollEvents::ALL;
-            let events = file.poll() & (interest | PollEvents::ALWAYS);
-            if events.is_empty() {
-                continue;
-            }
-            out.push(EpollEvent { events: events.bits(), data: event.data });
-            if event.events & EPOLLONESHOT != 0 {
-                item.disabled.store(true, Ordering::Release);
-            } else if event.events & EPOLLET == 0 {
-                reported.push(item);
-            }
-        }
-        again.append(&mut reported);
-        let mut dropped = Vec::new();
-        {
-            let mut s = self.state.lock();
-            for item in again {
-                let current = s.items.get(&item.key).is_some_and(|e| Arc::ptr_eq(&e.item, &item));
-                if current && !item.queued.swap(true, Ordering::AcqRel) {
-                    s.ready.push_back(item.key);
+            s.ready.len()
+        };
+        let mut stack_batch: [Option<Arc<Item>>; 32] = [const { None }; 32];
+        let mut heap_batch: Vec<Arc<Item>> = Vec::new();
+        while out.len() < max && budget > 0 {
+            let want = (max - out.len()).min(budget);
+            let mut stack_len = 0usize;
+            heap_batch.clear();
+            {
+                let mut s = self.state.lock();
+                if s.ready.is_empty() {
+                    break;
+                }
+                let take_n = want.min(s.ready.len());
+                if take_n <= stack_batch.len() {
+                    for slot in &mut stack_batch[..take_n] {
+                        let item = s.ready.pop_front().unwrap();
+                        item.queued.store(false, Ordering::Release);
+                        *slot = Some(item);
+                    }
+                    stack_len = take_n;
+                } else {
+                    heap_batch.reserve(take_n);
+                    for _ in 0..take_n {
+                        let item = s.ready.pop_front().unwrap();
+                        item.queued.store(false, Ordering::Release);
+                        heap_batch.push(item);
+                    }
                 }
             }
-            if dead {
-                dropped = Self::prune(&mut s);
+            let taken = if stack_len > 0 { stack_len } else { heap_batch.len() };
+            budget = budget.saturating_sub(taken);
+
+            let mut process = |item: Arc<Item>| {
+                if item.removed.load(Ordering::Acquire) || item.disabled.load(Ordering::Acquire) {
+                    return;
+                }
+                let Some(file) = item.file.upgrade() else {
+                    dead_keys.push((item.key, item));
+                    return;
+                };
+                let event = item.load_event();
+                let interest = PollEvents::from_bits(event.events) & PollEvents::ALL;
+                let events = file.poll() & (interest | PollEvents::ALWAYS);
+                if events.is_empty() {
+                    return;
+                }
+                out.push(EpollEvent { events: events.bits(), data: event.data });
+                if event.events & EPOLLONESHOT != 0 {
+                    item.disabled.store(true, Ordering::Release);
+                } else if event.events & EPOLLET == 0 {
+                    reported.push(item);
+                }
+            };
+
+            if stack_len > 0 {
+                for slot in &mut stack_batch[..stack_len] {
+                    if let Some(item) = slot.take() {
+                        process(item);
+                    }
+                }
+            } else {
+                for item in heap_batch.drain(..) {
+                    process(item);
+                }
             }
         }
-        drop(dropped);
+        if !reported.is_empty() || !dead_keys.is_empty() {
+            let mut dropped = Vec::new();
+            {
+                let mut s = self.state.lock();
+                for item in reported {
+                    if !item.removed.load(Ordering::Acquire) && !item.queued.swap(true, Ordering::AcqRel) {
+                        s.ready.push_back(item);
+                    }
+                }
+                for (key, dead_item) in dead_keys {
+                    if s.items.get(&key).is_some_and(|e| Arc::ptr_eq(&e.item, &dead_item))
+                        && let Some(e) = s.items.remove(&key)
+                    {
+                        e.item.removed.store(true, Ordering::Release);
+                        dropped.push(e);
+                    }
+                }
+            }
+            drop(dropped);
+        }
         out
     }
 
@@ -381,10 +506,14 @@ impl FileObject for Epoll {
     fn poll(&self) -> PollEvents {
         let ready: Vec<Arc<Item>> = {
             let s = self.state.lock();
-            s.ready.iter().filter_map(|k| s.items.get(k)).map(|e| e.item.clone()).collect()
+            if s.ready.is_empty() {
+                return PollEvents::NONE;
+            }
+            s.ready.iter().cloned().collect()
         };
         let any = ready.iter().any(|item| {
-            !item.disabled.load(Ordering::Acquire)
+            !item.removed.load(Ordering::Acquire)
+                && !item.disabled.load(Ordering::Acquire)
                 && item.file.upgrade().is_some_and(|f| f.poll().intersects(item.interest() | PollEvents::ALWAYS))
         });
         if any { PollEvents::READABLE } else { PollEvents::NONE }

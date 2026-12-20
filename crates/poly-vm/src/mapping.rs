@@ -138,23 +138,48 @@ impl<F: Clone + PartialEq> VmMap<F> {
         if end > self.layout.max_addr {
             return Err(Error::NoMemory);
         }
+        let range = self.overlap_bounds(addr, end);
+        let slice = &self.vmas[range.clone()];
         let mut covered = addr;
         let mut allowed = true;
-        for v in self.regions_in(addr, end) {
+        let mut sealed = false;
+        let mut all_same = true;
+        for v in slice {
             if v.start > covered {
                 return Err(Error::NoMemory);
             }
             allowed &= v.max_prot.contains(prot);
+            sealed |= v.sealed;
+            all_same &= v.prot == prot;
             covered = v.end;
         }
         if covered < end {
             return Err(Error::NoMemory);
         }
-        if self.is_sealed(addr, end) {
+        if sealed {
             return Err(Error::Permission);
         }
         if !allowed {
             return Err(Error::Access);
+        }
+        if all_same {
+            return Ok(());
+        }
+        // Fast path: exact single-VMA re-protect that neither splits nor merges.
+        if range.len() == 1 {
+            let idx = range.start;
+            let v = &self.vmas[idx];
+            if v.start == addr && v.end == end {
+                let mut updated = v.clone();
+                updated.prot = prot;
+                let merges_left = idx > 0 && self.vmas[idx - 1].can_merge(&updated);
+                let merges_right = idx + 1 < self.vmas.len() && updated.can_merge(&self.vmas[idx + 1]);
+                if !merges_left && !merges_right {
+                    self.vmas[idx].prot = prot;
+                    *self.last_idx.get_mut() = idx;
+                    return Ok(());
+                }
+            }
         }
         self.rewrite(addr, end, Op::Protect(prot)).map(|_| ())
     }
@@ -209,33 +234,40 @@ impl<F: Clone + PartialEq> VmMap<F> {
         if vma.sealed {
             return Err(Error::Permission);
         }
-        // Work on a copy, so that an error half-way changes nothing.
+        // Fast path: in-place shrink or in-place grow uses a single atomic rewrite,
+        // avoiding cloning the entire address space.
+        if !matches!(how, RemapPlacement::Fixed(_)) {
+            if new_len == old_len {
+                return Ok(Remap { addr: old, moved: None, removed: Vec::new() });
+            }
+            if new_len < old_len {
+                let removed = self.rewrite(old + new_len, old_end, Op::Remove)?;
+                return Ok(Remap { addr: old, moved: None, removed });
+            }
+            if vma.end == old_end
+                && old.checked_add(new_len).is_some_and(|end| end <= self.layout.max_addr && self.is_free(old_end, end))
+            {
+                let grown = vma.clip(old, old_end);
+                let tail =
+                    Vma { start: old_end, end: old + new_len, backing: shifted(&grown.backing, old_len), ..grown };
+                self.rewrite(old_end, old + new_len, Op::Insert(tail))?;
+                return Ok(Remap { addr: old, moved: None, removed: Vec::new() });
+            }
+            if matches!(how, RemapPlacement::InPlace) {
+                return Err(Error::NoMemory);
+            }
+        }
+        // Moving remap: work on a copy so an error half-way changes nothing.
         let mut next = self.clone();
         let mut removed = Vec::new();
         let kept = old_len.min(new_len);
         if new_len < old_len {
             removed.extend(next.rewrite(old + new_len, old_end, Op::Remove)?);
         }
-        let grow_in_place = |m: &VmMap<F>| {
-            vma.end == old_end
-                && old.checked_add(new_len).is_some_and(|end| end <= m.layout.max_addr && m.is_free(old_end, end))
-        };
         let to = match how {
             RemapPlacement::Fixed(to) => to,
-            _ if new_len <= old_len => {
-                *self = next;
-                return Ok(Remap { addr: old, moved: None, removed });
-            }
-            _ if grow_in_place(&next) => {
-                let grown = vma.clip(old, old_end);
-                let tail =
-                    Vma { start: old_end, end: old + new_len, backing: shifted(&grown.backing, old_len), ..grown };
-                next.rewrite(old_end, old + new_len, Op::Insert(tail))?;
-                *self = next;
-                return Ok(Remap { addr: old, moved: None, removed });
-            }
-            RemapPlacement::InPlace => return Err(Error::NoMemory),
             RemapPlacement::MayMove => next.place(0, new_len).ok_or(Error::NoMemory)?,
+            RemapPlacement::InPlace => return Err(Error::NoMemory),
         };
         // Move: the kept part leaves its place (its pages move, nothing is
         // freed), the destination is cleared and gets the region.
@@ -254,14 +286,126 @@ impl<F: Clone + PartialEq> VmMap<F> {
     /// nothing, if the result would exceed the map count.
     pub(super) fn rewrite(&mut self, start: u64, end: u64, op: Op<F>) -> Result<Vec<Vma<F>>, Error> {
         debug_assert!(start < end && is_page_aligned(start) && is_page_aligned(end));
-        // Everything that overlaps the range, plus the neighbours touching it.
-        let left = self.vmas.range(..start).next_back().filter(|(_, v)| v.end >= start).map(|(&k, _)| k);
-        let keys: Vec<u64> = left.into_iter().chain(self.vmas.range(start..=end).map(|(&k, _)| k)).collect();
+        // Everything that overlaps `[start, end)`, plus neighbours touching it.
+        let first_ge = self.starts.partition_point(|&s| s < start);
+        let lo = if first_ge > 0 && self.vmas[first_ge - 1].end >= start { first_ge - 1 } else { first_ge };
+        let mut hi = first_ge;
+        while hi < self.starts.len() && self.starts[hi] <= end {
+            hi += 1;
+        }
 
-        let mut pieces = Vec::with_capacity(keys.len() + 2);
+        // Fast path 1: non-overlapping insert (common `mmap` / `brk` grow).
+        if let Op::Insert(ref vma) = op {
+            let has_overlap = self.vmas[lo..hi].iter().any(|v| v.end > start && v.start < end);
+            if !has_overlap {
+                let left_idx = (lo < hi && self.vmas[lo].end == start).then_some(lo);
+                let right_idx = (lo < hi && self.vmas[hi - 1].start == end).then(|| hi - 1);
+                let merges_left = left_idx.is_some_and(|i| self.vmas[i].can_merge(vma));
+                let merges_right = right_idx.is_some_and(|i| vma.can_merge(&self.vmas[i]));
+                if merges_left && merges_right {
+                    let li = left_idx.unwrap();
+                    let ri = right_idx.unwrap();
+                    self.vmas[li].end = self.vmas[ri].end;
+                    self.starts.remove(ri);
+                    self.vmas.remove(ri);
+                    *self.last_idx.get_mut() = li;
+                    return Ok(Vec::new());
+                }
+                if merges_left {
+                    let li = left_idx.unwrap();
+                    self.vmas[li].end = vma.end;
+                    *self.last_idx.get_mut() = li;
+                    return Ok(Vec::new());
+                }
+                if merges_right {
+                    let ri = right_idx.unwrap();
+                    let Op::Insert(vma) = op else { unreachable!() };
+                    self.starts[ri] = vma.start;
+                    self.vmas[ri].start = vma.start;
+                    self.vmas[ri].backing = vma.backing;
+                    *self.last_idx.get_mut() = ri;
+                    return Ok(Vec::new());
+                }
+                if self.vmas.len() + 1 > self.layout.max_map_count {
+                    return Err(Error::NoMemory);
+                }
+                let ins = if left_idx.is_some() { lo + 1 } else { lo };
+                let Op::Insert(vma) = op else { unreachable!() };
+                self.starts.insert(ins, vma.start);
+                self.vmas.insert(ins, vma);
+                *self.last_idx.get_mut() = ins;
+                return Ok(Vec::new());
+            }
+        }
+
+        // Fast path 2: removing an exact whole VMA (`munmap` of a mapped region).
+        if matches!(op, Op::Remove) {
+            let mut exact = None;
+            let mut overlap_count = 0usize;
+            for (offset, v) in self.vmas[lo..hi].iter().enumerate() {
+                if v.end > start && v.start < end {
+                    overlap_count += 1;
+                    if v.start == start && v.end == end {
+                        exact = Some(lo + offset);
+                    }
+                }
+            }
+            if overlap_count == 0 {
+                return Ok(Vec::new());
+            }
+            if overlap_count == 1
+                && let Some(idx) = exact
+            {
+                self.starts.remove(idx);
+                let removed = self.vmas.remove(idx);
+                *self.last_idx.get_mut() = idx.saturating_sub(1);
+                return Ok(alloc::vec![removed]);
+            }
+        }
+
+        // Fast path 3: `Op::Protect` splitting a single interior VMA or merging 3 back into 1.
+        if let Op::Protect(prot) = op {
+            let affected = hi - lo;
+            if affected == 1 {
+                let v = &self.vmas[lo];
+                if v.start < start && v.end > end && v.prot != prot {
+                    if self.vmas.len() + 2 > self.layout.max_map_count {
+                        return Err(Error::NoMemory);
+                    }
+                    let mid = Vma { prot, ..v.clip(start, end) };
+                    let right = v.clip(end, v.end);
+                    self.vmas[lo].end = start;
+                    self.starts.splice(lo + 1..lo + 1, [mid.start, right.start]);
+                    self.vmas.splice(lo + 1..lo + 1, [mid, right]);
+                    *self.last_idx.get_mut() = lo + 1;
+                    return Ok(Vec::new());
+                }
+            } else if affected == 3
+                && self.vmas[lo].end == start
+                && self.vmas[lo + 1].start == start
+                && self.vmas[lo + 1].end == end
+                && self.vmas[lo + 2].start == end
+            {
+                let mut mid = self.vmas[lo + 1].clone();
+                mid.prot = prot;
+                if self.vmas[lo].can_merge(&mid) {
+                    mid.start = self.vmas[lo].start;
+                    mid.backing = self.vmas[lo].backing.clone();
+                    if mid.can_merge(&self.vmas[lo + 2]) {
+                        self.vmas[lo].end = self.vmas[lo + 2].end;
+                        self.starts.drain(lo + 1..lo + 3);
+                        self.vmas.drain(lo + 1..lo + 3);
+                        *self.last_idx.get_mut() = lo;
+                        return Ok(Vec::new());
+                    }
+                }
+            }
+        }
+
+        let affected = hi - lo;
+        let mut pieces = Vec::with_capacity(affected + 2);
         let mut removed = Vec::new();
-        for k in &keys {
-            let v = &self.vmas[k];
+        for v in &self.vmas[lo..hi] {
             if v.end <= start || v.start >= end {
                 pieces.push(v.clone());
                 continue;
@@ -292,23 +436,34 @@ impl<F: Clone + PartialEq> VmMap<F> {
             pieces.insert(at, vma);
         }
 
-        let mut merged: Vec<Vma<F>> = Vec::with_capacity(pieces.len());
-        for p in pieces {
-            match merged.last_mut() {
-                Some(last) if last.can_merge(&p) => last.end = p.end,
-                _ => merged.push(p),
+        // Merge in-place inside `pieces`.
+        let mut write = 0usize;
+        for read in 0..pieces.len() {
+            if write > 0 && pieces[write - 1].can_merge(&pieces[read]) {
+                pieces[write - 1].end = pieces[read].end;
+            } else {
+                if write != read {
+                    pieces.swap(write, read);
+                }
+                write += 1;
             }
         }
+        pieces.truncate(write);
 
-        if self.vmas.len() - keys.len() + merged.len() > self.layout.max_map_count {
+        if self.vmas.len() - affected + pieces.len() > self.layout.max_map_count {
             return Err(Error::NoMemory);
         }
-        for k in &keys {
-            self.vmas.remove(k);
+
+        if pieces.len() == affected {
+            for (dst_s, (dst_v, src)) in self.starts[lo..hi].iter_mut().zip(self.vmas[lo..hi].iter_mut().zip(pieces)) {
+                *dst_s = src.start;
+                *dst_v = src;
+            }
+        } else {
+            self.starts.splice(lo..hi, pieces.iter().map(|v| v.start));
+            self.vmas.splice(lo..hi, pieces);
         }
-        for v in merged {
-            self.vmas.insert(v.start, v);
-        }
+        *self.last_idx.get_mut() = lo.min(self.vmas.len().saturating_sub(1));
         Ok(removed)
     }
 }

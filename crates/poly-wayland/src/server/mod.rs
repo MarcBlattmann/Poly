@@ -335,11 +335,79 @@ pub(crate) struct Object {
     pub data: Data,
 }
 
+/// Upper bound for direct-indexed client object IDs.
+const FAST_OBJECT_LIMIT: usize = 4096;
+
+/// Hybrid object table: O(1) dense array for client IDs `< 4096`, `BTreeMap` overflow for
+/// sparse client IDs and server-allocated IDs (`>= 0xff00_0000`).
+#[derive(Debug, Default)]
+pub(crate) struct ObjectTable {
+    fast: Vec<Option<Object>>,
+    overflow: BTreeMap<u32, Object>,
+}
+
+impl ObjectTable {
+    #[inline]
+    pub fn get(&self, id: &u32) -> Option<&Object> {
+        let idx = *id as usize;
+        if idx < FAST_OBJECT_LIMIT { self.fast.get(idx).and_then(|o| o.as_ref()) } else { self.overflow.get(id) }
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, id: &u32) -> Option<&mut Object> {
+        let idx = *id as usize;
+        if idx < FAST_OBJECT_LIMIT {
+            self.fast.get_mut(idx).and_then(|o| o.as_mut())
+        } else {
+            self.overflow.get_mut(id)
+        }
+    }
+
+    #[inline]
+    pub fn contains_key(&self, id: &u32) -> bool {
+        self.get(id).is_some()
+    }
+
+    pub fn insert(&mut self, id: u32, obj: Object) -> Option<Object> {
+        let idx = id as usize;
+        if idx < FAST_OBJECT_LIMIT {
+            if idx >= self.fast.len() {
+                self.fast.resize_with(idx + 1, || None);
+            }
+            self.fast[idx].replace(obj)
+        } else {
+            self.overflow.insert(id, obj)
+        }
+    }
+
+    pub fn remove(&mut self, id: &u32) -> Option<Object> {
+        let idx = *id as usize;
+        if idx < FAST_OBJECT_LIMIT { self.fast.get_mut(idx).and_then(Option::take) } else { self.overflow.remove(id) }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u32, &Object)> {
+        self.fast
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| o.as_ref().map(|o| (i as u32, o)))
+            .chain(self.overflow.iter().map(|(&id, o)| (id, o)))
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Object> {
+        self.fast.iter().filter_map(|o| o.as_ref()).chain(self.overflow.values())
+    }
+
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Object> {
+        self.fast.iter_mut().filter_map(|o| o.as_mut()).chain(self.overflow.values_mut())
+    }
+}
+
 /// A client's connection state.
 #[derive(Debug, Default)]
 pub(crate) struct Client {
-    pub objects: BTreeMap<u32, Object>,
+    pub objects: ObjectTable,
     input: Vec<u8>,
+    input_pos: usize,
     fds: VecDeque<Fd>,
     output: Vec<u8>,
     output_fds: Vec<Fd>,
@@ -348,6 +416,10 @@ pub(crate) struct Client {
     failed: Option<String>,
     /// It bound `org_kde_kwin_server_decoration_manager` (ADR 0183).
     kde_decoration: bool,
+    /// Cached device/output object lists to avoid full object-table scans on input/frame paths.
+    pointers: Vec<ObjectId>,
+    keyboards: Vec<ObjectId>,
+    outputs: Vec<ObjectId>,
 }
 
 impl Client {
@@ -365,21 +437,36 @@ impl Client {
     }
 
     pub fn insert(&mut self, id: ObjectId, interface: &'static Interface, version: u32, data: Data) {
+        if core::ptr::eq(interface, &wl_pointer::INTERFACE) {
+            if !self.pointers.contains(&id) {
+                self.pointers.push(id);
+            }
+        } else if core::ptr::eq(interface, &wl_keyboard::INTERFACE) {
+            if !self.keyboards.contains(&id) {
+                self.keyboards.push(id);
+            }
+        } else if core::ptr::eq(interface, &wl_output::INTERFACE) && !self.outputs.contains(&id) {
+            self.outputs.push(id);
+        }
         self.objects.insert(id.0, Object { interface, version, data });
     }
 
+    #[inline]
     pub fn get(&self, id: ObjectId) -> Option<&Object> {
         self.objects.get(&id.0)
     }
 
+    #[inline]
     pub fn data(&self, id: ObjectId) -> Option<&Data> {
         self.objects.get(&id.0).map(|o| &o.data)
     }
 
+    #[inline]
     pub fn data_mut(&mut self, id: ObjectId) -> Option<&mut Data> {
         self.objects.get_mut(&id.0).map(|o| &mut o.data)
     }
 
+    #[inline]
     pub fn version(&self, id: ObjectId) -> u32 {
         self.objects.get(&id.0).map_or(0, |o| o.version)
     }
@@ -387,6 +474,13 @@ impl Client {
     /// Remove an object; one the client made gets `wl_display.delete_id`.
     pub fn delete(&mut self, id: ObjectId) -> Option<Object> {
         let obj = self.objects.remove(&id.0)?;
+        if core::ptr::eq(obj.interface, &wl_pointer::INTERFACE) {
+            self.pointers.retain(|&o| o != id);
+        } else if core::ptr::eq(obj.interface, &wl_keyboard::INTERFACE) {
+            self.keyboards.retain(|&o| o != id);
+        } else if core::ptr::eq(obj.interface, &wl_output::INTERFACE) {
+            self.outputs.retain(|&o| o != id);
+        }
         if !id.is_server() {
             self.send(ObjectId::DISPLAY, wl_display::Event::DeleteId { id: id.0 });
         }
@@ -395,7 +489,13 @@ impl Client {
 
     /// Objects of one kind, by ID.
     pub fn ids_where(&self, f: impl Fn(&Data) -> bool) -> Vec<ObjectId> {
-        self.objects.iter().filter(|(_, o)| f(&o.data)).map(|(id, _)| ObjectId(*id)).collect()
+        self.objects.iter().filter(|(_, o)| f(&o.data)).map(|(id, _)| ObjectId(id)).collect()
+    }
+
+    /// Cached `wl_output` object IDs for this client.
+    #[inline]
+    pub fn output_ids(&self) -> &[ObjectId] {
+        &self.outputs
     }
 
     #[allow(dead_code)]
@@ -691,17 +791,45 @@ impl Server {
             }
             return;
         };
+        if client.input_pos == client.input.len() {
+            client.input.clear();
+            client.input_pos = 0;
+        }
         client.input.extend_from_slice(bytes);
         client.fds.extend(fds);
+        let mut stack_body = [0u8; 64];
+        let mut heap_body = Vec::new();
         while let Some(header) = self.next_message(c) {
             let Some(client) = self.clients.get_mut(&c) else { return };
             let size = usize::from(header.size);
-            let body: Vec<u8> = client.input[wire::HEADER_SIZE..size].to_vec();
-            client.input.drain(..size);
-            if let Err(e) = self.handle(c, header, &body) {
+            let start = client.input_pos;
+            let body_start = start + wire::HEADER_SIZE;
+            let body_end = start + size;
+            let body_len = body_end - body_start;
+            let res = if body_len <= stack_body.len() {
+                stack_body[..body_len].copy_from_slice(&client.input[body_start..body_end]);
+                client.input_pos = body_end;
+                self.handle(c, header, &stack_body[..body_len])
+            } else {
+                heap_body.clear();
+                heap_body.extend_from_slice(&client.input[body_start..body_end]);
+                client.input_pos = body_end;
+                self.handle(c, header, &heap_body)
+            };
+            if let Err(e) = res {
                 self.post_error(c, e);
                 return;
             }
+        }
+        if let Some(client) = self.clients.get_mut(&c)
+            && client.input_pos > 0
+        {
+            if client.input_pos >= client.input.len() {
+                client.input.clear();
+            } else {
+                client.input.drain(..client.input_pos);
+            }
+            client.input_pos = 0;
         }
         // A window mapped or unmapped: the keyboard follows the active one.
         self.sync_keyboard_focus();
@@ -714,14 +842,15 @@ impl Server {
         if client.failed.is_some() {
             return None;
         }
-        let header = Header::parse(&client.input)?;
+        let avail = &client.input[client.input_pos..];
+        let header = Header::parse(avail)?;
         let size = usize::from(header.size);
         if size < wire::HEADER_SIZE || size % 4 != 0 {
             let e = error(ObjectId::DISPLAY, wl_display::Error::INVALID_METHOD.0, format!("message size {size}"));
             self.post_error(c, e);
             return None;
         }
-        (client.input.len() >= size).then_some(header)
+        (avail.len() >= size).then_some(header)
     }
 
     /// Send `wl_display.error` and stop handling the client's requests.
@@ -764,6 +893,33 @@ impl Server {
         };
         if desc.since > version {
             return Err(invalid_method(format!("{}.{} needs version {}", interface.name, desc.name, desc.since)));
+        }
+        // Zero-allocation fast path for high-frequency scalar-only `wl_surface` requests
+        // (`damage`, `commit`, `set_buffer_transform`, `set_buffer_scale`, `damage_buffer`, `offset`).
+        if core::ptr::eq(interface, &wl_surface::INTERFACE) {
+            let i32_at = |off: usize| i32::from_ne_bytes([body[off], body[off + 1], body[off + 2], body[off + 3]]);
+            let fast = match (h.opcode, body.len()) {
+                (2, 16) => Some(wl_surface::Request::Damage {
+                    x: i32_at(0),
+                    y: i32_at(4),
+                    width: i32_at(8),
+                    height: i32_at(12),
+                }),
+                (6, 0) => Some(wl_surface::Request::Commit),
+                (7, 4) => Some(wl_surface::Request::SetBufferTransform { transform: i32_at(0) }),
+                (8, 4) => Some(wl_surface::Request::SetBufferScale { scale: i32_at(0) }),
+                (9, 16) => Some(wl_surface::Request::DamageBuffer {
+                    x: i32_at(0),
+                    y: i32_at(4),
+                    width: i32_at(8),
+                    height: i32_at(12),
+                }),
+                (10, 8) => Some(wl_surface::Request::Offset { x: i32_at(0), y: i32_at(4) }),
+                _ => None,
+            };
+            if let Some(req) = fast {
+                return self.surface_request(c, h.object, req);
+            }
         }
         let mut taken = Vec::new();
         let decoded = wire::decode_args(desc, body, &mut || {
@@ -976,32 +1132,34 @@ impl Server {
                     client.callback_done(cb, ms);
                 }
             }
-            let outputs = client.ids_where(|d| matches!(d, Data::Output));
-            for (f, shown) in flight.feedbacks {
-                if !matches!(client.data(f), Some(Data::Feedback)) {
-                    continue;
-                }
-                if shown {
-                    for o in &outputs {
-                        client.send(f, wp_presentation_feedback::Event::SyncOutput { output: *o });
+            if !flight.feedbacks.is_empty() {
+                let outputs: Vec<ObjectId> = client.output_ids().to_vec();
+                for (f, shown) in flight.feedbacks {
+                    if !matches!(client.data(f), Some(Data::Feedback)) {
+                        continue;
                     }
-                    let secs = time.monotonic_ns / 1_000_000_000;
-                    client.send(
-                        f,
-                        wp_presentation_feedback::Event::Presented {
-                            tv_sec_hi: (secs >> 32) as u32,
-                            tv_sec_lo: secs as u32,
-                            tv_nsec: (time.monotonic_ns % 1_000_000_000) as u32,
-                            refresh: refresh_ns as u32,
-                            seq_hi: (seq >> 32) as u32,
-                            seq_lo: seq as u32,
-                            flags,
-                        },
-                    );
-                } else {
-                    client.send(f, wp_presentation_feedback::Event::Discarded);
+                    if shown {
+                        for o in &outputs {
+                            client.send(f, wp_presentation_feedback::Event::SyncOutput { output: *o });
+                        }
+                        let secs = time.monotonic_ns / 1_000_000_000;
+                        client.send(
+                            f,
+                            wp_presentation_feedback::Event::Presented {
+                                tv_sec_hi: (secs >> 32) as u32,
+                                tv_sec_lo: secs as u32,
+                                tv_nsec: (time.monotonic_ns % 1_000_000_000) as u32,
+                                refresh: refresh_ns as u32,
+                                seq_hi: (seq >> 32) as u32,
+                                seq_lo: seq as u32,
+                                flags,
+                            },
+                        );
+                    } else {
+                        client.send(f, wp_presentation_feedback::Event::Discarded);
+                    }
+                    client.delete(f);
                 }
-                client.delete(f);
             }
         }
     }

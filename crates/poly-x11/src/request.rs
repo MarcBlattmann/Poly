@@ -316,12 +316,26 @@ impl Request<'_> {
                 w.u8(op).u8(if *insert { 0 } else { 1 }).u16(0).u32(*window);
             }
             Request::ConfigureWindow { window, values } => {
-                let mut sorted: Vec<(u16, u32)> = values.to_vec();
-                sorted.sort_by_key(|(bit, _)| *bit);
-                let mask = sorted.iter().fold(0, |m, (bit, _)| m | bit);
+                let mask = values.iter().fold(0u16, |m, &(bit, _)| m | bit);
                 w.u8(op).u8(0).u16(0).u32(*window).u16(mask).u16(0);
-                for (_, v) in sorted {
-                    w.u32(v);
+                if values.windows(2).all(|pair| pair[0].0 <= pair[1].0) {
+                    for &(_, v) in *values {
+                        w.u32(v);
+                    }
+                } else if values.len() <= 16 {
+                    let mut buf = [(0u16, 0u32); 16];
+                    let slice = &mut buf[..values.len()];
+                    slice.copy_from_slice(values);
+                    slice.sort_unstable_by_key(|&(bit, _)| bit);
+                    for &(_, v) in slice.iter() {
+                        w.u32(v);
+                    }
+                } else {
+                    let mut sorted: Vec<(u16, u32)> = values.to_vec();
+                    sorted.sort_by_key(|(bit, _)| *bit);
+                    for (_, v) in sorted {
+                        w.u32(v);
+                    }
                 }
             }
             Request::GetGeometry { drawable } => {
@@ -386,11 +400,25 @@ impl Request<'_> {
 
 /// A mask and its values, in the order of the bits.
 fn value_list32(w: &mut Writer<'_>, values: &[(u32, u32)]) {
-    let mut sorted: Vec<(u32, u32)> = values.to_vec();
-    sorted.sort_by_key(|(bit, _)| *bit);
-    w.u32(sorted.iter().fold(0, |m, (bit, _)| m | bit));
-    for (_, v) in sorted {
-        w.u32(v);
+    w.u32(values.iter().fold(0u32, |m, &(bit, _)| m | bit));
+    if values.windows(2).all(|pair| pair[0].0 <= pair[1].0) {
+        for &(_, v) in values {
+            w.u32(v);
+        }
+    } else if values.len() <= 16 {
+        let mut buf = [(0u32, 0u32); 16];
+        let slice = &mut buf[..values.len()];
+        slice.copy_from_slice(values);
+        slice.sort_unstable_by_key(|&(bit, _)| bit);
+        for &(_, v) in slice.iter() {
+            w.u32(v);
+        }
+    } else {
+        let mut sorted: Vec<(u32, u32)> = values.to_vec();
+        sorted.sort_by_key(|(bit, _)| *bit);
+        for (_, v) in sorted {
+            w.u32(v);
+        }
     }
 }
 
@@ -414,6 +442,23 @@ impl PropertyReply {
         let n = u32_at(reply, 16) as usize * unit;
         let value = reply.get(32..32 + n).map(<[u8]>::to_vec).unwrap_or_default();
         PropertyReply { format, ty: u32_at(reply, 8), bytes_after: u32_at(reply, 12), value }
+    }
+
+    /// Number of 32-bit items (when `format == 32`), else 0.
+    #[inline]
+    pub fn u32_len(&self) -> usize {
+        if self.format == 32 { self.value.len() / 4 } else { 0 }
+    }
+
+    /// Zero-allocation access to the `i`-th 32-bit item (when `format == 32`).
+    #[inline]
+    pub fn u32_at(&self, index: usize) -> Option<u32> {
+        if self.format != 32 {
+            return None;
+        }
+        let off = index.checked_mul(4)?;
+        let c = self.value.get(off..off + 4)?;
+        Some(u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
     }
 
     /// The value as 32-bit items (format 32), else empty.
@@ -608,5 +653,14 @@ mod tests {
         // A property that does not exist: format 0, type None, no value.
         let p = PropertyReply::parse(&encode_reply(0, 5, &[]));
         assert_eq!((p.format, p.ty, p.value.len()), (0, 0, 0));
+        assert_eq!((p.u32_len(), p.u32_at(0)), (0, None));
+        // Zero-alloc `u32_len` / `u32_at` matches `u32s()`.
+        let mut body = vec![0u8; 24];
+        body[0..4].copy_from_slice(&4u32.to_le_bytes());
+        body[8..12].copy_from_slice(&3u32.to_le_bytes());
+        body.extend_from_slice(&[11, 0, 0, 0, 22, 0, 0, 0, 33, 0, 0, 0]);
+        let p = PropertyReply::parse(&encode_reply(32, 6, &body));
+        assert_eq!(p.u32_len(), 3);
+        assert_eq!([p.u32_at(0), p.u32_at(1), p.u32_at(2), p.u32_at(3)], [Some(11), Some(22), Some(33), None]);
     }
 }

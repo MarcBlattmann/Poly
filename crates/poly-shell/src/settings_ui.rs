@@ -46,10 +46,20 @@ use poly_wayland::compose::paint::{self, Radii, Shadow};
 use poly_wayland::compose::{Framebuffer, Rect};
 
 mod builder;
+mod desktop;
 mod draw;
 mod input;
 
 use builder::{Builder, Control, DENSE, DESC};
+pub use desktop::{BrowserRow, DesktopRow, DesktopSettingsState};
+
+/// Browser package-set action triggered from Settings -> Default apps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrowserAction {
+    SetDefault(String),
+    Install(String),
+    Remove(String),
+}
 
 /// The pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,10 +75,12 @@ pub enum Page {
     Sound,
     DateTime,
     About,
+    Desktop,
+    DefaultApps,
 }
 
 impl Page {
-    pub const ALL: [Page; 11] = [
+    pub const ALL: [Page; 13] = [
         Page::Home,
         Page::Wallpaper,
         Page::Appearance,
@@ -80,6 +92,8 @@ impl Page {
         Page::Keyboard,
         Page::DateTime,
         Page::About,
+        Page::Desktop,
+        Page::DefaultApps,
     ];
 
     pub fn label(self) -> &'static str {
@@ -95,6 +109,8 @@ impl Page {
             Page::Sound => "Sound",
             Page::DateTime => "Date & time",
             Page::About => "About",
+            Page::Desktop => "Desktop",
+            Page::DefaultApps => "Default apps",
         }
     }
 
@@ -112,6 +128,8 @@ impl Page {
             Page::Sound => lucide::VOLUME_2,
             Page::DateTime => lucide::CALENDAR_CLOCK,
             Page::About => lucide::INFO,
+            Page::Desktop => lucide::APP_WINDOW,
+            Page::DefaultApps => lucide::APP_WINDOW,
         }
     }
 
@@ -129,6 +147,8 @@ impl Page {
             Page::Sound => &["volume", "mute", "audio", "speaker"],
             Page::DateTime => &["clock", "time zone", "timezone", "date"],
             Page::About => &["kernel", "processor", "cpu", "memory", "network", "version"],
+            Page::Desktop => &["session", "switch", "gnome", "kde", "plasma", "wayland", "login"],
+            Page::DefaultApps => &["browser", "chromium", "firefox", "chrome", "web", "http", "default"],
         }
     }
 
@@ -142,12 +162,11 @@ impl Page {
     }
 }
 
-/// Alpine's sections with Poly's pages (sections without pages are left
-/// out, as Alpine does: Poly has nothing in Desktop yet).
+/// Alpine's sections with Poly's pages.
 const SECTIONS: [(&str, &[Page]); 5] = [
     ("Home", &[Page::Home]),
     ("Personal", &[Page::Wallpaper, Page::Appearance]),
-    ("Desktop", &[Page::Search, Page::Tiling, Page::Shortcuts]),
+    ("Desktop", &[Page::Search, Page::Tiling, Page::Shortcuts, Page::Desktop, Page::DefaultApps]),
     ("Devices", &[Page::Display, Page::Sound, Page::Keyboard]),
     ("System", &[Page::DateTime, Page::About]),
 ];
@@ -171,6 +190,8 @@ pub struct SystemInfo {
     pub sound: Option<String>,
     pub network: String,
     pub session_bus: String,
+    /// Installed desktops, active session, and quick-switch status.
+    pub desktop: DesktopSettingsState,
 }
 
 /// The Search hotkey's description (Alpine's, less what Poly's launcher
@@ -201,6 +222,14 @@ pub enum Target {
     Record(Action),
     ResetShortcut(Action),
     ResetShortcuts,
+    /// Settings -> Desktop actions indexed into `cx.info.desktop.desktops`.
+    SwitchDesktop(usize),
+    InstallDesktop(usize),
+    RemoveDesktop(usize),
+    /// Settings -> Default apps browser actions indexed into `cx.info.desktop.browsers`.
+    SetDefaultBrowser(usize),
+    InstallBrowser(usize),
+    RemoveBrowser(usize),
 }
 
 /// One thing to draw.
@@ -305,6 +334,8 @@ pub struct SettingsWindow {
     /// Recording a shortcut, and the last refusal (the row says why).
     pub recorder: Recorder,
     refusal: Option<(Action, String)>,
+    /// Last browser action requested from Settings -> Default apps.
+    pub pending_browser_action: Option<BrowserAction>,
 }
 
 impl Default for SettingsWindow {
@@ -319,7 +350,15 @@ impl Default for SettingsWindow {
             searching: false,
             recorder: Recorder::default(),
             refusal: None,
+            pending_browser_action: None,
         }
+    }
+}
+
+impl SettingsWindow {
+    /// Take and clear the last action emitted by Settings -> Default apps.
+    pub fn take_browser_action(&mut self) -> Option<BrowserAction> {
+        self.pending_browser_action.take()
     }
 }
 
@@ -725,6 +764,103 @@ impl SettingsWindow {
                 .map(|(l, v)| (l.to_string(), None, Control::Value(v)))
                 .collect();
                 b.rows(rows);
+            }
+            Page::Desktop => {
+                use poly_session::catalog::DesktopState;
+                b.title("Desktop");
+                b.label("Installed desktops");
+                let rows: Vec<(String, Option<String>, Control)> = cx
+                    .info
+                    .desktop
+                    .desktops
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, d)| {
+                        let control = match (d.state, d.active) {
+                            (DesktopState::BuiltIn, true) => Control::Value("Active".into()),
+                            (DesktopState::BuiltIn, false) => {
+                                Control::Buttons(vec![("Switch now".into(), Target::SwitchDesktop(idx))])
+                            }
+                            (DesktopState::Installed, true) => {
+                                if d.removable {
+                                    Control::Buttons(vec![("Remove".into(), Target::RemoveDesktop(idx))])
+                                } else {
+                                    Control::Value("Active".into())
+                                }
+                            }
+                            (DesktopState::Installed, false) => {
+                                let mut btns = vec![("Switch now".into(), Target::SwitchDesktop(idx))];
+                                if d.removable {
+                                    btns.insert(0, ("Remove".into(), Target::RemoveDesktop(idx)));
+                                }
+                                Control::Buttons(btns)
+                            }
+                            (DesktopState::NotInstalled, _) => {
+                                Control::Buttons(vec![("Install".into(), Target::InstallDesktop(idx))])
+                            }
+                            (DesktopState::Broken, _) => {
+                                let mut btns = vec![("Install".into(), Target::InstallDesktop(idx))];
+                                if d.removable {
+                                    btns.insert(0, ("Remove".into(), Target::RemoveDesktop(idx)));
+                                }
+                                Control::Buttons(btns)
+                            }
+                        };
+                        (d.name.clone(), Some(d.subtitle()), control)
+                    })
+                    .collect();
+                b.rows(rows);
+                b.label("Quick switch");
+                b.rows(vec![(
+                    "Keep shared settings in sync".into(),
+                    Some("Keyboard, language, time zone and display scale follow you across desktops.".into()),
+                    Control::Value("On".into()),
+                )]);
+                if let Some(msg) = &cx.info.desktop.status_message {
+                    b.note(msg);
+                } else {
+                    b.note("Desktops stay installed side by side — switch without reinstalling.");
+                }
+            }
+            Page::DefaultApps => {
+                use poly_session::catalog::BrowserState;
+                b.title("Default apps");
+                b.label("Web browser");
+                let rows: Vec<(String, Option<String>, Control)> = cx
+                    .info
+                    .desktop
+                    .browsers
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, br)| {
+                        let control = match (br.state, br.is_default) {
+                            (BrowserState::Preinstalled, true) => Control::Value("Default".into()),
+                            (BrowserState::Preinstalled, false) => {
+                                Control::Buttons(vec![("Set default".into(), Target::SetDefaultBrowser(idx))])
+                            }
+                            (BrowserState::Installed, true) => {
+                                let mut btns = Vec::new();
+                                if br.removable {
+                                    btns.push(("Remove".into(), Target::RemoveBrowser(idx)));
+                                }
+                                if btns.is_empty() { Control::Value("Default".into()) } else { Control::Buttons(btns) }
+                            }
+                            (BrowserState::Installed, false) => {
+                                let mut btns = vec![("Set default".into(), Target::SetDefaultBrowser(idx))];
+                                if br.removable {
+                                    btns.insert(0, ("Remove".into(), Target::RemoveBrowser(idx)));
+                                }
+                                Control::Buttons(btns)
+                            }
+                            (BrowserState::NotInstalled, _) => {
+                                Control::Buttons(vec![("Install".into(), Target::InstallBrowser(idx))])
+                            }
+                        };
+                        (br.name.clone(), Some(br.subtitle()), control)
+                    })
+                    .collect();
+                b.rows(rows);
+                b.note("Chromium is preinstalled offline. Firefox and Google Chrome install from pinned package sets.");
             }
         }
         let _ = h;

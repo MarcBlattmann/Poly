@@ -1,0 +1,27 @@
+[workspace]
+
+[package]
+name = "uttype"
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "uttype"
+crate-type = ["staticlib"]
+
+[dependencies]
+poly-mac-syslibs = { path = "../../../../crates/poly-mac-syslibs" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+codegen-units = 1
+debug = false
+
+[profile.dev]
+panic = "abort"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

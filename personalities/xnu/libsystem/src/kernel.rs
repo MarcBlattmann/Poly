@@ -1,22 +1,10 @@
-//! libsystem_kernel: the system call wrappers (ADR 0258).
-//!
-//! Each BSD wrapper is a few instructions, as the spec sheets give the
-//! convention: `rax` = 0x2000000 | number, the fourth argument moved from
-//! `rcx` to `r10`, `syscall`; with the carry flag clear `rax` is the
-//! result, with it set `rax` is the errno, which goes to `errno` (a
-//! thread-local variable) and the wrapper returns -1. A Mach trap is
-//! 0x1000000 | number and returns its `kern_return_t`. Arguments past the
-//! sixth stay where the caller put them, on the stack.
-//!
-//! The wrappers cover the calls that have spec sheets (`specs/macos/bsd`,
-//! `specs/macos/mach`), under the names the SDK exports them by. The
-//! `$NOCANCEL` forms are the plain calls (no thread can be cancelled
-//! yet); the `$INODE64` forms are the 64-bit `stat` calls. The functions
-//! the SDK declares over a trap with the same arguments
-//! (`mach_port_allocate` …) are the trap itself; `semaphore_timedwait*`
-//! split their `mach_timespec_t`; `posix_spawn` maps its six C arguments
-//! to the call's five and returns the errno (`__posix_spawn` is the raw
-//! call).
+//! libsystem_kernel: BSD syscall wrappers, Mach trap wrappers, MIG/Mach
+//! helpers, `posix_spawnattr_*` / `posix_spawn_file_actions_*`, and VM page
+//! constants (ADR 0258).
+
+use core::ffi::{c_char, c_void};
+use poly_libsystem::mach_util::{self, NdrRecord, VM_PAGE_MASK, VM_PAGE_SHIFT, VM_PAGE_SIZE};
+use poly_libsystem::spawn::{FileActions, SpawnAttr};
 
 /// A BSD wrapper per (name, number), then the error tail.
 macro_rules! bsd {
@@ -63,13 +51,33 @@ bsd! {
     "open" = 5, "open$NOCANCEL" = 5, "__open_nocancel" = 5,
     "close" = 6, "close$NOCANCEL" = 6,
     "wait4" = 7,
+    "link" = 9,
+    "unlink" = 10,
     "chdir" = 12,
+    "chmod" = 15,
+    "chown" = 16,
     "getpid" = 20,
+    "getuid" = 24,
+    "geteuid" = 25,
+    "recvmsg" = 27,
+    "sendmsg" = 28,
+    "accept" = 30,
+    "getpeername" = 31,
+    "getsockname" = 32,
+    "access" = 33,
+    "chflags" = 34,
     "kill" = 37,
+    "getppid" = 39,
+    "dup" = 41,
+    "getegid" = 43,
+    "getgid" = 47,
     "sigprocmask" = 48,
     "sigpending" = 52,
     "ioctl" = 54,
+    "symlink" = 57,
+    "readlink" = 58,
     "execve" = 59,
+    "umask" = 60,
     "msync" = 65,
     "munmap" = 73,
     "mprotect" = 74,
@@ -77,16 +85,46 @@ bsd! {
     "mincore" = 78,
     "dup2" = 90,
     "fcntl" = 92,
+    "select$1050" = 93,
+    "fsync" = 95,
+    "socket" = 97,
+    "connect" = 98,
+    "getpriority" = 100,
+    "bind" = 104,
+    "setsockopt" = 105,
+    "listen" = 106,
     "sigsuspend" = 111,
+    "getsockopt" = 118,
+    "writev" = 121,
+    "fchown" = 123,
+    "fchmod" = 124,
     "rename" = 128,
+    "flock" = 131,
+    "sendto" = 133,
+    "shutdown" = 134,
+    "socketpair" = 135,
+    "mkdir" = 136,
+    "rmdir" = 137,
+    "utimes" = 138,
+    "futimes" = 139,
+    "gethostuuid" = 142,
+    "setsid" = 147,
+    "pread" = 153,
+    "pwrite" = 154,
     "csops" = 169,
     "waitid" = 173,
+    "pathconf" = 191,
+    "getrlimit" = 194,
+    "setrlimit" = 195,
     "mmap" = 197,
+    "lseek" = 199,
+    "ftruncate" = 201,
     "__sysctl" = 202,
     "mlock" = 203,
     "getattrlist" = 220,
     "setattrlist" = 221,
     "fgetattrlist" = 228,
+    "poll" = 230,
     "getxattr" = 234,
     "fgetxattr" = 235,
     "setxattr" = 236,
@@ -95,8 +133,17 @@ bsd! {
     "fremovexattr" = 239,
     "listxattr" = 240,
     "flistxattr" = 241,
+    "fsctl" = 242,
     "__posix_spawn" = 244,
     "minherit" = 250,
+    "shm_open" = 266,
+    "shm_unlink" = 267,
+    "sem_open" = 268,
+    "sem_close" = 269,
+    "sem_unlink" = 270,
+    "sem_wait" = 271,
+    "sem_trywait" = 272,
+    "sem_post" = 273,
     "__sysctlbyname" = 274,
     "__shared_region_check_np" = 294,
     "__psynch_mutexwait" = 301,
@@ -110,16 +157,26 @@ bsd! {
     "fstat$INODE64" = 339, "fstat64" = 339,
     "lstat$INODE64" = 340, "lstat64" = 340,
     "__getdirentries64" = 344,
+    "statfs$INODE64" = 345,
+    "fstatfs$INODE64" = 346,
     "__bsdthread_create" = 360,
     "kqueue" = 362,
     "kevent" = 363,
     "__bsdthread_register" = 366,
     "kevent64" = 369,
     "__thread_selfid" = 372,
+    "__mac_syscall" = 381,
+    "fileport_makeport" = 430,
+    "fileport_makefd" = 431,
+    "guarded_close_np" = 442,
+    "change_fdguard_np" = 444,
     "getattrlistbulk" = 461,
     "clonefileat" = 462,
+    "openat" = 463,
     "renameat" = 465,
     "fstatat$INODE64" = 470, "fstatat64" = 470,
+    "unlinkat" = 472,
+    "mkdirat" = 475,
     "renameatx_np" = 488,
     "getentropy" = 500,
     "__ulock_wait" = 515,
@@ -130,12 +187,16 @@ bsd! {
 
 mach! {
     10 => ["_kernelrpc_mach_vm_allocate_trap", "mach_vm_allocate", "vm_allocate"],
+    11 => ["mach_vm_purgable_control"],
     12 => ["_kernelrpc_mach_vm_deallocate_trap", "mach_vm_deallocate", "vm_deallocate"],
     14 => ["_kernelrpc_mach_vm_protect_trap", "mach_vm_protect", "vm_protect"],
+    15 => ["mach_vm_map", "vm_map"],
     16 => ["_kernelrpc_mach_port_allocate_trap", "mach_port_allocate"],
     18 => ["_kernelrpc_mach_port_deallocate_trap", "mach_port_deallocate"],
     19 => ["_kernelrpc_mach_port_mod_refs_trap", "mach_port_mod_refs"],
     21 => ["_kernelrpc_mach_port_insert_right_trap", "mach_port_insert_right"],
+    22 => ["mach_port_insert_member"],
+    24 => ["mach_port_construct"],
     26 => ["mach_reply_port"],
     27 => ["thread_self_trap", "mach_thread_self"],
     28 => ["task_self_trap", "mach_task_self"],
@@ -148,16 +209,15 @@ mach! {
     37 => ["semaphore_wait_signal_trap", "semaphore_wait_signal"],
     38 => ["semaphore_timedwait_trap"],
     39 => ["semaphore_timedwait_signal_trap"],
+    46 => ["pid_for_task"],
+    61 => ["thread_switch"],
     76 => ["_kernelrpc_mach_port_type_trap", "mach_port_type"],
+    77 => ["mach_port_request_notification"],
     89 => ["mach_timebase_info_trap", "mach_timebase_info"],
 }
 
 core::arch::global_asm!(
-    // posix_spawn(pid, path, file_actions, attrp, argv, envp): the C call
-    // has six arguments, BSD call 244 five (pid, path, descriptor, argv,
-    // envp; specs/macos/bsd/posix_spawn.yaml). The descriptor of file
-    // actions and attributes is 0: v0 has neither (a non-empty one is
-    // EINVAL). The result is the errno itself, as POSIX has it, not -1.
+    // posix_spawn(pid, path, file_actions, attrp, argv, envp)
     ".globl _posix_spawn",
     ".p2align 4",
     "_posix_spawn:",
@@ -199,8 +259,7 @@ core::arch::global_asm!(
     "    mov dword ptr [rdi + 4], edx",
     "    xor eax, eax",
     "    ret",
-    // semaphore_timedwait(sem, mach_timespec_t {sec, nsec}): the struct
-    // comes in one register; the trap takes (sem, sec, nsec).
+    // semaphore_timedwait(sem, mach_timespec_t {sec, nsec}).
     ".globl _semaphore_timedwait",
     ".p2align 4",
     "_semaphore_timedwait:",
@@ -223,9 +282,7 @@ core::arch::global_asm!(
     "    ret",
 );
 
-// errno: one `int` per thread, a Mach-O thread-local variable. dyld points
-// the descriptor's thunk at its own; `_poly_tlv_unbound` only fills the
-// word until then.
+// errno: one `int` per thread, a Mach-O thread-local variable.
 core::arch::global_asm!(
     ".section __DATA,__thread_vars,thread_local_variables",
     ".p2align 3",
@@ -248,28 +305,981 @@ core::arch::global_asm!(
 
 unsafe extern "C" {
     pub fn __error() -> *mut i32;
+    fn clonefileat(src_dirfd: i32, src: *const c_char, dst_dirfd: i32, dst: *const c_char, flags: u32) -> i32;
+    fn mach_reply_port() -> u32;
+    fn mach_msg(
+        msg: *mut c_void,
+        option: u32,
+        send_size: u32,
+        rcv_size: u32,
+        rcv_name: u32,
+        timeout: u32,
+        notify: u32,
+    ) -> i32;
+    fn task_self_trap() -> u32;
+    fn getpid() -> i32;
+    fn __proc_info(callnum: i32, pid: i32, flavor: i32, arg: u64, buffer: *mut c_void, buffersize: i32) -> i32;
 }
 
-/// The error tail of every BSD wrapper (the errno moved from `rax` to the
-/// first argument): `errno = errno`, return -1.
+const AT_FDCWD: i32 = -2;
+const KERN_SUCCESS: i32 = 0;
+const KERN_INVALID_ARGUMENT: i32 = 4;
+const KERN_FAILURE: i32 = 5;
+const KERN_NOT_SUPPORTED: i32 = 46;
+const MACH_SEND_MSG: u32 = 1;
+const MACH_PORT_RIGHT_RECEIVE: u32 = 1;
+
 #[unsafe(no_mangle)]
 extern "C" fn poly_cerror(errno: u64) -> i64 {
     crate::set_errno(errno as i32);
     -1
 }
 
-/// `mach_task_self_`: the task's own port name, read once at start.
+/// `mach_absolute_time`: monotonic ticks in nanoseconds (matching x86-64's
+/// 1/1 `mach_timebase_info`), derived from BSD `gettimeofday` (116) with a
+/// monotonic floor so it never returns 0 or goes backwards.
+static LAST_ABS_TIME: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+#[unsafe(no_mangle)]
+extern "C" fn mach_absolute_time() -> u64 {
+    let mut tv = [0u8; 16];
+    let sample = match crate::raw3(116, tv.as_mut_ptr() as u64, 0, 0) {
+        Ok(_) => {
+            let sec = u64::from_le_bytes([tv[0], tv[1], tv[2], tv[3], tv[4], tv[5], tv[6], tv[7]]);
+            let usec = u32::from_le_bytes([tv[8], tv[9], tv[10], tv[11]]) as u64;
+            sec.saturating_mul(1_000_000_000).saturating_add(usec.saturating_mul(1_000)).max(1)
+        }
+        Err(_) => 1,
+    };
+    let mut prev = LAST_ABS_TIME.load(core::sync::atomic::Ordering::Relaxed);
+    loop {
+        let next = sample.max(prev);
+        match LAST_ABS_TIME.compare_exchange_weak(
+            prev,
+            next,
+            core::sync::atomic::Ordering::Relaxed,
+            core::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(cur) => prev = cur,
+        }
+    }
+}
+
+// --------------------------------------------------- Mach data & helpers
 #[unsafe(no_mangle)]
 #[allow(non_upper_case_globals)]
 static mut mach_task_self_: u32 = 0;
 
-unsafe extern "C" {
-    fn task_self_trap() -> u32;
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+static mut bootstrap_port: u32 = 0;
+
+#[unsafe(no_mangle)]
+static NDR_record: NdrRecord = mach_util::NDR_RECORD;
+
+#[unsafe(no_mangle)]
+static vm_page_size: usize = VM_PAGE_SIZE;
+
+#[unsafe(no_mangle)]
+static vm_page_mask: usize = VM_PAGE_MASK;
+
+#[unsafe(no_mangle)]
+static vm_page_shift: i32 = VM_PAGE_SHIFT as i32;
+
+#[unsafe(no_mangle)]
+extern "C" fn mach_error_string(kr: i32) -> *const u8 {
+    mach_util::mach_error_string(kr)
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn mig_get_reply_port() -> u32 {
+    // SAFETY: Mach trap 26 without arguments.
+    unsafe { mach_reply_port() }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn mig_dealloc_reply_port(_port: u32) {}
+
+#[unsafe(no_mangle)]
+extern "C" fn mig_put_reply_port(_port: u32) {}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn mach_msg_send(msg: *mut u32) -> i32 {
+    if msg.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    // SAFETY: `msgh_size` is the second u32 in `mach_msg_header_t`.
+    let send_size = unsafe { *msg.add(1) };
+    // SAFETY: forwards to `mach_msg` with `MACH_SEND_MSG`.
+    unsafe { mach_msg(msg.cast(), MACH_SEND_MSG, send_size, 0, 0, 0, 0) }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn mach_msg_destroy(_msg: *mut c_void) {}
+
+#[unsafe(no_mangle)]
+extern "C" fn voucher_mach_msg_set(_msg: *mut c_void) -> bool {
+    false
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> i32 {
+    // SAFETY: delegates to `clonefileat(AT_FDCWD, src, AT_FDCWD, dst, flags)`.
+    unsafe { clonefileat(AT_FDCWD, src, AT_FDCWD, dst, flags) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn csr_get_active_config(config: *mut u32) -> i32 {
+    if !config.is_null() {
+        // SAFETY: caller provides output pointer.
+        unsafe { *config = 0 };
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn __darwin_check_fd_set_overflow(_fd: i32, _buf: *const c_void, _check_for_zero: i32) -> i32 {
+    1
+}
+
+// -------------------------------------------- Mach port/VM/host/task/thread
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn mach_port_extract_right(
+    _task: u32,
+    _name: u32,
+    _msgt_name: u32,
+    _poly: *mut u32,
+    _poly_poly: *mut u32,
+) -> i32 {
+    KERN_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn mach_port_peek(
+    _task: u32,
+    _name: u32,
+    _trailer_type: u32,
+    _request_seqnop: *mut u32,
+    _msg_sizep: *mut u32,
+    _msg_idp: *mut i32,
+    _trailer_infop: *mut u8,
+    _trailer_sizep: *mut u32,
+) -> i32 {
+    KERN_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn mach_port_set_attributes(
+    _task: u32,
+    _name: u32,
+    _flavor: i32,
+    _port_info: *const i32,
+    _count: u32,
+) -> i32 {
+    KERN_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn mach_make_memory_entry_64(
+    _target_task: u32,
+    _size: *mut u64,
+    _offset: u64,
+    _permission: i32,
+    _object_handle: *mut u32,
+    _parent_entry: u32,
+) -> i32 {
+    KERN_NOT_SUPPORTED
+}
+
+/// Raw result of `SYS_POLY_VM_REGION` (`0x5000_0002`).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PolyVmRegion {
+    start: u64,
+    len: u64,
+    prot: u32,
+    max_prot: u32,
+    shared: u32,
+    _pad: u32,
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn poly_vm_region_raw(addr: u64, out: &mut PolyVmRegion) -> i32 {
+    const SYS_POLY_VM_REGION: u64 = 0x5000_0002;
+    let ret: u64;
+    // SAFETY: Poly-private XNU syscall writing 32 bytes into `out`.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") SYS_POLY_VM_REGION => ret,
+            in("rdi") addr,
+            in("rsi") out as *mut PolyVmRegion,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    ret as i32
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn poly_vm_region_raw(_addr: u64, _out: &mut PolyVmRegion) -> i32 {
+    KERN_NOT_SUPPORTED
+}
+
+/// Fill Darwin `vm_region_basic_info_64` / `vm_region_extended_info` / submap info.
+/// `<mach/vm_region.h>`:
+/// - `VM_REGION_BASIC_INFO_64 = 9` (9 words = 36 bytes)
+/// - `VM_REGION_BASIC_INFO = 10` (8 words = 32 bytes)
+/// - `VM_REGION_EXTENDED_INFO = 13` (8 words = 32 bytes)
+unsafe fn write_vm_region_info(flavor: i32, reg: &PolyVmRegion, info: *mut i32, info_cnt: *mut u32) -> i32 {
+    if info.is_null() || info_cnt.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    // SAFETY: caller provides writable `info_cnt` and `info` of `*info_cnt` words.
+    unsafe {
+        let cap = *info_cnt as usize;
+        let inheritance: u32 = if reg.shared != 0 { 0 } else { 1 }; // VM_INHERIT_SHARE : VM_INHERIT_COPY
+        match flavor {
+            9 | 10 => {
+                // VM_REGION_BASIC_INFO_64 (9 words) / VM_REGION_BASIC_INFO (8 words).
+                let need = if flavor == 9 { 9 } else { 8 };
+                if cap < need {
+                    return KERN_INVALID_ARGUMENT;
+                }
+                core::ptr::write_bytes(info, 0, need);
+                let max_prot = if reg.prot & 4 == 0 { reg.max_prot & 3 } else { reg.max_prot };
+                *info.add(0) = reg.prot as i32;
+                *info.add(1) = max_prot as i32;
+                *info.add(2) = inheritance as i32;
+                *info.add(3) = reg.shared as i32;
+                *info_cnt = need as u32;
+                KERN_SUCCESS
+            }
+            13 => {
+                // VM_REGION_EXTENDED_INFO (8 words).
+                let need = 8usize;
+                if cap < need {
+                    return KERN_INVALID_ARGUMENT;
+                }
+                core::ptr::write_bytes(info, 0, need);
+                *info.add(0) = reg.prot as i32;
+                *info_cnt = need as u32;
+                KERN_SUCCESS
+            }
+            _ => {
+                let n = cap.min(12);
+                core::ptr::write_bytes(info, 0, n);
+                if n >= 1 {
+                    *info.add(0) = reg.prot as i32;
+                }
+                if n >= 2 {
+                    *info.add(1) = reg.max_prot as i32;
+                }
+                if n >= 3 {
+                    *info.add(2) = inheritance as i32;
+                }
+                *info_cnt = n as u32;
+                KERN_SUCCESS
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn mach_vm_read(
+    _target_task: u32,
+    address: u64,
+    size: u64,
+    data: *mut usize,
+    data_cnt: *mut u32,
+) -> i32 {
+    if data.is_null() || data_cnt.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    let mut dst: u64 = 0;
+    unsafe extern "C" {
+        fn mach_vm_allocate(task: u32, addr: *mut u64, size: u64, flags: i32) -> i32;
+    }
+    // SAFETY: allocate anonymous pages in self task via mach_vm_allocate (trap 10, VM_FLAGS_ANYWHERE=1).
+    let kr = unsafe {
+        let task = mach_task_self_;
+        mach_vm_allocate(task, &raw mut dst, size, 1)
+    };
+    if kr != KERN_SUCCESS {
+        return kr;
+    }
+    // SAFETY: caller requests reading `size` bytes from `address` in self task.
+    unsafe {
+        if size > 0 {
+            core::ptr::copy_nonoverlapping(address as *const u8, dst as *mut u8, size as usize);
+        }
+        *data = dst as usize;
+        *data_cnt = size as u32;
+    }
+    KERN_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn mach_vm_region(
+    _target_task: u32,
+    address: *mut u64,
+    size: *mut u64,
+    flavor: i32,
+    info: *mut i32,
+    info_cnt: *mut u32,
+    object_name: *mut u32,
+) -> i32 {
+    if address.is_null() || size.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    let mut reg = PolyVmRegion::default();
+    // SAFETY: `address` is non-null; `reg` is a valid stack struct.
+    let kr = unsafe { poly_vm_region_raw(*address, &mut reg) };
+    if kr != KERN_SUCCESS {
+        return kr;
+    }
+    // SAFETY: caller provides writable output pointers.
+    unsafe {
+        *address = reg.start;
+        *size = reg.len;
+        if !object_name.is_null() {
+            *object_name = 0;
+        }
+        write_vm_region_info(flavor, &reg, info, info_cnt)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn mach_vm_region_recurse(
+    _target_task: u32,
+    address: *mut u64,
+    size: *mut u64,
+    nesting_depth: *mut u32,
+    info: *mut i32,
+    info_cnt: *mut u32,
+) -> i32 {
+    if address.is_null() || size.is_null() || info.is_null() || info_cnt.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    let mut reg = PolyVmRegion::default();
+    // SAFETY: `address` is non-null; `reg` is a valid stack struct.
+    let kr = unsafe { poly_vm_region_raw(*address, &mut reg) };
+    if kr != KERN_SUCCESS {
+        return kr;
+    }
+    // SAFETY: caller provides writable output pointers.
+    unsafe {
+        *address = reg.start;
+        *size = reg.len;
+        if !nesting_depth.is_null() {
+            *nesting_depth = 0;
+        }
+        let n = (*info_cnt as usize).min(12);
+        core::ptr::write_bytes(info, 0, n);
+        let inheritance: i32 = if reg.shared != 0 { 0 } else { 1 };
+        if n >= 1 {
+            *info.add(0) = reg.prot as i32;
+        }
+        if n >= 2 {
+            *info.add(1) = reg.max_prot as i32;
+        }
+        if n >= 3 {
+            *info.add(2) = inheritance;
+        }
+        *info_cnt = n as u32;
+    }
+    KERN_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn mach_vm_remap(
+    _target_task: u32,
+    _target_address: *mut u64,
+    _size: u64,
+    _mask: u64,
+    _flags: i32,
+    _src_task: u32,
+    _src_address: u64,
+    _copy: i32,
+    _cur_protection: *mut i32,
+    _max_protection: *mut i32,
+    _inheritance: u32,
+) -> i32 {
+    KERN_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn vm_region_64(
+    target_task: u32,
+    address: *mut usize,
+    size: *mut usize,
+    flavor: i32,
+    info: *mut i32,
+    info_cnt: *mut u32,
+    object_name: *mut u32,
+) -> i32 {
+    if address.is_null() || size.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    // SAFETY: caller provides writable `address` and `size` pointers.
+    unsafe {
+        let mut a = *address as u64;
+        let mut s = *size as u64;
+        let kr = mach_vm_region(target_task, &raw mut a, &raw mut s, flavor, info, info_cnt, object_name);
+        if kr == KERN_SUCCESS {
+            *address = a as usize;
+            *size = s as usize;
+        }
+        kr
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn semaphore_create(task: u32, semaphore: *mut u32, policy: i32, value: i32) -> i32 {
+    if task == 0 || semaphore.is_null() || value < 0 || !(policy == 0 || policy == 2 || policy == 4) {
+        return KERN_INVALID_ARGUMENT;
+    }
+    KERN_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn semaphore_destroy(_task: u32, _semaphore: u32) -> i32 {
+    KERN_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn host_info(_host: u32, _flavor: i32, info: *mut i32, count: *mut u32) -> i32 {
+    if info.is_null() || count.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    // Zero-fill requested host_info words cleanly.
+    // SAFETY: caller provides `count` u32/i32 words.
+    unsafe { core::ptr::write_bytes(info, 0, *count as usize) };
+    KERN_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn host_statistics(_host: u32, _flavor: i32, info: *mut i32, count: *mut u32) -> i32 {
+    if info.is_null() || count.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    // SAFETY: caller provides `count` words.
+    unsafe { core::ptr::write_bytes(info, 0, *count as usize) };
+    KERN_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn host_statistics64(_host: u32, _flavor: i32, info: *mut i32, count: *mut u32) -> i32 {
+    if info.is_null() || count.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    // SAFETY: caller provides `count` words.
+    unsafe { core::ptr::write_bytes(info, 0, *count as usize) };
+    KERN_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn host_processor_info(
+    _host: u32,
+    _flavor: i32,
+    _out_processor_count: *mut u32,
+    _out_processor_info: *mut *mut i32,
+    _out_processor_info_cnt: *mut u32,
+) -> i32 {
+    KERN_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn host_get_clock_service(_host: u32, _clock_id: i32, _clock_serv: *mut u32) -> i32 {
+    KERN_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn clock_get_time(_clock_serv: u32, cur_time: *mut i32) -> i32 {
+    if cur_time.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    let mut tv = [0i64; 2];
+    if crate::raw3(116, (&raw mut tv) as u64, 0, 0).is_ok() {
+        // SAFETY: `mach_timespec_t { tv_sec: u32, tv_nsec: i32 }`.
+        unsafe {
+            *cur_time = tv[0] as i32;
+            *cur_time.add(1) = (tv[1] * 1000) as i32;
+        }
+        KERN_SUCCESS
+    } else {
+        KERN_FAILURE
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn host_get_exception_ports(
+    _host: u32,
+    _mask: u32,
+    _masks: *mut u32,
+    masks_cnt: *mut u32,
+    _ports: *mut u32,
+    _behaviors: *mut i32,
+    _flavors: *mut i32,
+) -> i32 {
+    if !masks_cnt.is_null() {
+        // SAFETY: caller provides count pointer.
+        unsafe { *masks_cnt = 0 };
+    }
+    KERN_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn host_set_exception_ports(_host: u32, _mask: u32, _port: u32, _behavior: i32, _flavor: i32) -> i32 {
+    KERN_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn host_swap_exception_ports(
+    _host: u32,
+    _mask: u32,
+    _port: u32,
+    _behavior: i32,
+    _flavor: i32,
+    _masks: *mut u32,
+    masks_cnt: *mut u32,
+    _ports: *mut u32,
+    _behaviors: *mut i32,
+    _flavors: *mut i32,
+) -> i32 {
+    if !masks_cnt.is_null() {
+        // SAFETY: caller provides count pointer.
+        unsafe { *masks_cnt = 0 };
+    }
+    KERN_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn task_create_identity_token(_task: u32, _token: *mut u32) -> i32 {
+    KERN_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn task_identity_token_get_task_port(_host: u32, _token: u32, _flavor: i32, _task_port: *mut u32) -> i32 {
+    KERN_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn task_info(_task: u32, _flavor: i32, info: *mut i32, count: *mut u32) -> i32 {
+    if info.is_null() || count.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    // SAFETY: caller provides `count` words.
+    unsafe { core::ptr::write_bytes(info, 0, *count as usize) };
+    KERN_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn task_policy_get(
+    _task: u32,
+    _flavor: u32,
+    _info: *mut i32,
+    _count: *mut u32,
+    _get_default: *mut i32,
+) -> i32 {
+    KERN_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn task_policy_set(_task: u32, _flavor: u32, _info: *const i32, _count: u32) -> i32 {
+    KERN_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn task_suspend(_task: u32) -> i32 {
+    KERN_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn task_resume(_task: u32) -> i32 {
+    KERN_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn task_threads(_task: u32, _act_list: *mut *mut u32, act_list_cnt: *mut u32) -> i32 {
+    if !act_list_cnt.is_null() {
+        // SAFETY: caller provides count pointer.
+        unsafe { *act_list_cnt = 0 };
+    }
+    KERN_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn task_get_exception_ports(
+    _task: u32,
+    _mask: u32,
+    _masks: *mut u32,
+    masks_cnt: *mut u32,
+    _ports: *mut u32,
+    _behaviors: *mut i32,
+    _flavors: *mut i32,
+) -> i32 {
+    if !masks_cnt.is_null() {
+        // SAFETY: caller provides count pointer.
+        unsafe { *masks_cnt = 0 };
+    }
+    KERN_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn task_set_exception_ports(_task: u32, _mask: u32, _port: u32, _behavior: i32, _flavor: i32) -> i32 {
+    KERN_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn task_swap_exception_ports(
+    _task: u32,
+    _mask: u32,
+    _port: u32,
+    _behavior: i32,
+    _flavor: i32,
+    _masks: *mut u32,
+    masks_cnt: *mut u32,
+    _ports: *mut u32,
+    _behaviors: *mut i32,
+    _flavors: *mut i32,
+) -> i32 {
+    if !masks_cnt.is_null() {
+        // SAFETY: caller provides count pointer.
+        unsafe { *masks_cnt = 0 };
+    }
+    KERN_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn thread_info(_thread: u32, _flavor: u32, info: *mut i32, count: *mut u32) -> i32 {
+    if info.is_null() || count.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    // SAFETY: caller provides `count` words.
+    unsafe { core::ptr::write_bytes(info, 0, *count as usize) };
+    KERN_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn thread_get_state(_thread: u32, _flavor: i32, _old_state: *mut u32, _old_state_cnt: *mut u32) -> i32 {
+    KERN_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn thread_policy_get(
+    _thread: u32,
+    _flavor: u32,
+    _info: *mut i32,
+    _count: *mut u32,
+    _get_default: *mut i32,
+) -> i32 {
+    KERN_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn thread_policy_set(_thread: u32, _flavor: u32, _info: *const i32, _count: u32) -> i32 {
+    KERN_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn thread_suspend(_thread: u32) -> i32 {
+    KERN_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn thread_resume(_thread: u32) -> i32 {
+    KERN_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn thread_get_exception_ports(
+    _thread: u32,
+    _mask: u32,
+    _masks: *mut u32,
+    masks_cnt: *mut u32,
+    _ports: *mut u32,
+    _behaviors: *mut i32,
+    _flavors: *mut i32,
+) -> i32 {
+    if !masks_cnt.is_null() {
+        // SAFETY: caller provides count pointer.
+        unsafe { *masks_cnt = 0 };
+    }
+    KERN_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn thread_set_exception_ports(_thread: u32, _mask: u32, _port: u32, _behavior: i32, _flavor: i32) -> i32 {
+    KERN_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn thread_swap_exception_ports(
+    _thread: u32,
+    _mask: u32,
+    _port: u32,
+    _behavior: i32,
+    _flavor: i32,
+    _masks: *mut u32,
+    masks_cnt: *mut u32,
+    _ports: *mut u32,
+    _behaviors: *mut i32,
+    _flavors: *mut i32,
+) -> i32 {
+    if !masks_cnt.is_null() {
+        // SAFETY: caller provides count pointer.
+        unsafe { *masks_cnt = 0 };
+    }
+    KERN_SUCCESS
+}
+
+// ------------------------------------------------------------ libproc
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut c_void, buffersize: i32) -> i32 {
+    // `PROC_INFO_CALL_PIDINFO = 2`.
+    // SAFETY: forwards to `__proc_info` (BSD 336).
+    unsafe { __proc_info(2, pid, flavor, arg, buffer, buffersize) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn proc_pidpath(pid: i32, buffer: *mut c_void, buffersize: u32) -> i32 {
+    // `PROC_PIDPATHINFO = 11`.
+    // SAFETY: forwards to `__proc_info` (BSD 336).
+    unsafe { __proc_info(2, pid, 11, 0, buffer, buffersize as i32) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn proc_get_wakemon_params(_pid: i32, rate_hz: *mut i32, flags: *mut i32) -> i32 {
+    // SAFETY: caller provides optional output pointers.
+    unsafe {
+        if !rate_hz.is_null() {
+            *rate_hz = 0;
+        }
+        if !flags.is_null() {
+            *flags = 0;
+        }
+    }
+    0
+}
+
+// --------------------------------------------- posix_spawn attr/actions
+
+const POOL: usize = 32;
+static ATTR_USED: crate::Global<[bool; POOL]> = crate::Global::new([false; POOL]);
+static ATTR_POOL: crate::Global<[SpawnAttr; POOL]> = crate::Global::new([SpawnAttr::new(); POOL]);
+static ACT_USED: crate::Global<[bool; POOL]> = crate::Global::new([false; POOL]);
+static ACT_POOL: crate::Global<[FileActions; POOL]> = crate::Global::new([FileActions::new(); POOL]);
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn posix_spawnattr_init(attr: *mut *mut SpawnAttr) -> i32 {
+    if attr.is_null() {
+        return poly_libsystem::sys::errno::EINVAL;
+    }
+    // SAFETY: single-threaded pool allocation (no malloc dep in libsystem_kernel).
+    unsafe {
+        let used = ATTR_USED.get();
+        let Some(i) = used.iter().position(|&u| !u) else {
+            return poly_libsystem::sys::errno::ENOMEM;
+        };
+        used[i] = true;
+        let slot = &mut ATTR_POOL.get()[i];
+        slot.init();
+        *attr = slot;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn posix_spawnattr_destroy(attr: *mut *mut SpawnAttr) -> i32 {
+    if attr.is_null() {
+        return poly_libsystem::sys::errno::EINVAL;
+    }
+    // SAFETY: return slot to pool.
+    unsafe {
+        let p = *attr;
+        if !p.is_null() {
+            let base = ATTR_POOL.get().as_mut_ptr();
+            let off = p.offset_from(base);
+            if off >= 0 && (off as usize) < POOL {
+                ATTR_POOL.get()[off as usize].destroy();
+                ATTR_USED.get()[off as usize] = false;
+            }
+            *attr = core::ptr::null_mut();
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn posix_spawnattr_setflags(attr: *mut *mut SpawnAttr, flags: i16) -> i32 {
+    if attr.is_null() {
+        return poly_libsystem::sys::errno::EINVAL;
+    }
+    // SAFETY: caller provides initialized attr handle.
+    unsafe {
+        let p = *attr;
+        if p.is_null() {
+            return poly_libsystem::sys::errno::EINVAL;
+        }
+        (*p).setflags(flags)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn posix_spawnattr_setpgroup(attr: *mut *mut SpawnAttr, pgroup: i32) -> i32 {
+    if attr.is_null() {
+        return poly_libsystem::sys::errno::EINVAL;
+    }
+    // SAFETY: caller provides initialized attr handle.
+    unsafe {
+        let p = *attr;
+        if p.is_null() {
+            return poly_libsystem::sys::errno::EINVAL;
+        }
+        (*p).setpgroup(pgroup)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn posix_spawnattr_set_csm_np(attr: *mut *mut SpawnAttr, flags: u32) -> i32 {
+    if attr.is_null() {
+        return poly_libsystem::sys::errno::EINVAL;
+    }
+    // SAFETY: caller provides initialized attr handle.
+    unsafe {
+        let p = *attr;
+        if p.is_null() {
+            return poly_libsystem::sys::errno::EINVAL;
+        }
+        (*p).set_csm_np(flags)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn posix_spawn_file_actions_init(actions: *mut *mut FileActions) -> i32 {
+    if actions.is_null() {
+        return poly_libsystem::sys::errno::EINVAL;
+    }
+    // SAFETY: single-threaded pool allocation.
+    unsafe {
+        let used = ACT_USED.get();
+        let Some(i) = used.iter().position(|&u| !u) else {
+            return poly_libsystem::sys::errno::ENOMEM;
+        };
+        used[i] = true;
+        let slot = &mut ACT_POOL.get()[i];
+        slot.init();
+        *actions = slot;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn posix_spawn_file_actions_destroy(actions: *mut *mut FileActions) -> i32 {
+    if actions.is_null() {
+        return poly_libsystem::sys::errno::EINVAL;
+    }
+    // SAFETY: return slot to pool.
+    unsafe {
+        let p = *actions;
+        if !p.is_null() {
+            let base = ACT_POOL.get().as_mut_ptr();
+            let off = p.offset_from(base);
+            if off >= 0 && (off as usize) < POOL {
+                ACT_POOL.get()[off as usize].destroy();
+                ACT_USED.get()[off as usize] = false;
+            }
+            *actions = core::ptr::null_mut();
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn posix_spawn_file_actions_adddup2(actions: *mut *mut FileActions, fd: i32, newfd: i32) -> i32 {
+    if actions.is_null() {
+        return poly_libsystem::sys::errno::EINVAL;
+    }
+    // SAFETY: caller provides initialized actions handle.
+    unsafe {
+        let p = *actions;
+        if p.is_null() {
+            return poly_libsystem::sys::errno::EINVAL;
+        }
+        (*p).adddup2(fd, newfd)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn posix_spawn_file_actions_addinherit_np(actions: *mut *mut FileActions, fd: i32) -> i32 {
+    if actions.is_null() {
+        return poly_libsystem::sys::errno::EINVAL;
+    }
+    // SAFETY: caller provides initialized actions handle.
+    unsafe {
+        let p = *actions;
+        if p.is_null() {
+            return poly_libsystem::sys::errno::EINVAL;
+        }
+        (*p).addinherit_np(fd)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn posix_spawn_file_actions_addopen(
+    actions: *mut *mut FileActions,
+    fd: i32,
+    path: *const c_char,
+    oflag: i32,
+    mode: u16,
+) -> i32 {
+    if actions.is_null() || path.is_null() {
+        return poly_libsystem::sys::errno::EINVAL;
+    }
+    // SAFETY: caller provides initialized actions handle and NUL-terminated path.
+    unsafe {
+        let p = *actions;
+        if p.is_null() {
+            return poly_libsystem::sys::errno::EINVAL;
+        }
+        let len = poly_libsystem::cstr::strlen(path as *const u8);
+        (*p).addopen(fd, core::slice::from_raw_parts(path as *const u8, len), oflag, mode)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn posix_spawn_file_actions_addchdir(actions: *mut *mut FileActions, path: *const c_char) -> i32 {
+    if actions.is_null() || path.is_null() {
+        return poly_libsystem::sys::errno::EINVAL;
+    }
+    // SAFETY: caller provides initialized actions handle and NUL-terminated path.
+    unsafe {
+        let p = *actions;
+        if p.is_null() {
+            return poly_libsystem::sys::errno::EINVAL;
+        }
+        let len = poly_libsystem::cstr::strlen(path as *const u8);
+        (*p).addchdir(core::slice::from_raw_parts(path as *const u8, len))
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn posix_spawn_file_actions_addchdir_np(actions: *mut *mut FileActions, path: *const c_char) -> i32 {
+    // SAFETY: identical semantics to `posix_spawn_file_actions_addchdir`.
+    unsafe { posix_spawn_file_actions_addchdir(actions, path) }
+}
+
+// Keep unused items silent if any.
+#[allow(dead_code)]
+const _: (unsafe extern "C" fn() -> i32, u32) = (getpid, MACH_PORT_RIGHT_RECEIVE);
+
 extern "C" fn init(_: i32, _: *const *const u8, _: *const *const u8, _: *const *const u8, _: *const u8) {
-    // SAFETY: a trap without arguments; initializers run before any thread
-    // other than the main one exists.
+    // SAFETY: a trap without arguments; initializers run before any other thread.
     unsafe { mach_task_self_ = task_self_trap() };
 }
 

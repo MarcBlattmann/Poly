@@ -59,18 +59,159 @@ fn glyph_data<'a>(font: &Font<'a>, glyph: GlyphId) -> Option<&'a [u8]> {
     glyf.get(start..end)
 }
 
+/// Stack limits for the zero-allocation simple-glyph fast path.
+const STACK_CONTOURS: usize = 32;
+const STACK_POINTS: usize = 256;
+
+/// Decode a simple TrueType glyph directly into a caller-supplied callback
+/// without heap allocations when it fits within stack limits.
+/// Returns `Ok(Some(()))` if handled, `Ok(None)` if empty/no contours, or
+/// `Err(())` if composite, malformed, or larger than stack limits (caller
+/// falls back to the general `outline` path).
+pub(crate) fn with_simple_points<R>(
+    font: &Font<'_>,
+    glyph: GlyphId,
+    f: impl FnOnce(&[(f32, f32, bool)], &[usize]) -> R,
+) -> core::result::Result<Option<R>, ()> {
+    let Some(data) = glyph_data(font, glyph) else { return Err(()) };
+    if data.is_empty() {
+        return Ok(None);
+    }
+    let mut r = Reader::new(data);
+    let Some(contours) = r.i16() else { return Err(()) };
+    if contours < 0 {
+        return Err(());
+    }
+    let contours = contours as usize;
+    if contours == 0 {
+        return Ok(None);
+    }
+    if contours > STACK_CONTOURS {
+        return Err(());
+    }
+    if r.skip(8).is_none() {
+        return Err(());
+    }
+    let mut ends = [0usize; STACK_CONTOURS];
+    let mut last: Option<usize> = None;
+    for end_slot in ends.iter_mut().take(contours) {
+        let Some(e) = r.u16().map(usize::from) else { return Err(()) };
+        if last.is_some_and(|l| e <= l) {
+            return Err(());
+        }
+        last = Some(e);
+        *end_slot = e;
+    }
+    let n = last.map_or(0, |l| l + 1);
+    if n == 0 || n > STACK_POINTS {
+        return Err(());
+    }
+    let Some(instructions) = r.u16().map(usize::from) else { return Err(()) };
+    if r.skip(instructions).is_none() {
+        return Err(());
+    }
+    let mut flags = [0u8; STACK_POINTS];
+    let mut fi = 0usize;
+    while fi < n {
+        let Some(fl) = r.u8() else { return Err(()) };
+        flags[fi] = fl;
+        fi += 1;
+        if fl & REPEAT != 0 {
+            let Some(count) = r.u8() else { return Err(()) };
+            let end_i = (fi + usize::from(count)).min(n);
+            flags[fi..end_i].fill(fl);
+            fi = end_i;
+        }
+    }
+    let mut xs = [0i32; STACK_POINTS];
+    let mut x = 0i32;
+    for i in 0..n {
+        let Some(dx) = coordinate(&mut r, flags[i], X_SHORT, X_SAME_OR_POSITIVE) else { return Err(()) };
+        x += dx;
+        xs[i] = x;
+    }
+    let mut pts = [(0.0f32, 0.0f32, false); STACK_POINTS];
+    let mut y = 0i32;
+    for i in 0..n {
+        let Some(dy) = coordinate(&mut r, flags[i], Y_SHORT, Y_SAME_OR_POSITIVE) else { return Err(()) };
+        y += dy;
+        pts[i] = (xs[i] as f32, y as f32, flags[i] & ON_CURVE != 0);
+    }
+    Ok(Some(f(&pts[..n], &ends[..contours])))
+}
+
+/// Stream decoded TrueType contour points directly into a rasterizer buffer
+/// with point mapping `to_pixels`, avoiding an intermediate `Path`.
+pub(crate) fn rasterize_contours(
+    pts: &[(f32, f32, bool)],
+    ends: &[usize],
+    rb: &mut crate::raster::RasterBuf<'_>,
+    to_pixels: impl Fn(Point) -> Point,
+) {
+    let mut start = 0;
+    for &end in ends {
+        if end < start || end >= pts.len() {
+            break;
+        }
+        let contour = &pts[start..=end];
+        start = end + 1;
+        let n = contour.len();
+        if n < 2 {
+            continue;
+        }
+        let pt = |i: usize| to_pixels(Point::new(contour[i].0, contour[i].1));
+        let on = |i: usize| contour[i].2;
+        let (first, skip) = if on(0) {
+            (pt(0), 1)
+        } else if on(n - 1) {
+            (pt(n - 1), 0)
+        } else {
+            (pt(n - 1).mid(pt(0)), 0)
+        };
+        let last = if !on(0) && on(n - 1) { n - 1 } else { n };
+        let mut cur = first;
+        let mut control: Option<Point> = None;
+        for i in skip..last {
+            let q = pt(i);
+            if on(i) {
+                match control.take() {
+                    Some(c) => rb.quad(cur, c, q),
+                    None => rb.line(cur, q),
+                }
+                cur = q;
+            } else {
+                if let Some(c) = control {
+                    let mid = c.mid(q);
+                    rb.quad(cur, c, mid);
+                    cur = mid;
+                }
+                control = Some(q);
+            }
+        }
+        match control {
+            Some(c) => rb.quad(cur, c, first),
+            None => rb.line(cur, first),
+        }
+    }
+}
+
+/// Maximum total component visits per glyph (stops exponential composite DAGs).
+const MAX_COMPONENTS: usize = 1024;
+
 /// A glyph's outline in font units.
 pub(crate) fn outline(font: &Font<'_>, glyph: GlyphId) -> Option<Path> {
     let mut pts = Points::default();
-    decode(font, glyph, 0, &mut pts)?;
+    let mut budget = MAX_COMPONENTS;
+    decode(font, glyph, 0, &mut budget, &mut pts)?;
     Some(to_path(&pts))
 }
 
 /// Append the points of `glyph` to `out`.
-fn decode(font: &Font<'_>, glyph: GlyphId, depth: u32, out: &mut Points) -> Option<()> {
-    if depth > MAX_DEPTH {
+fn decode(font: &Font<'_>, glyph: GlyphId, depth: u32, budget: &mut usize, out: &mut Points) -> Option<()> {
+    if depth > MAX_DEPTH || *budget == 0 {
         return None;
     }
+    *budget -= 1;
     let data = glyph_data(font, glyph)?;
     if data.is_empty() {
         return Some(());
@@ -78,7 +219,7 @@ fn decode(font: &Font<'_>, glyph: GlyphId, depth: u32, out: &mut Points) -> Opti
     let mut r = Reader::new(data);
     let contours = r.i16()?;
     r.skip(8)?; // the glyph's box
-    if contours >= 0 { simple(r, contours as usize, out) } else { composite(font, r, depth, out) }
+    if contours >= 0 { simple(r, contours as usize, out) } else { composite(font, r, depth, budget, out) }
 }
 
 fn simple(mut r: Reader<'_>, contours: usize, out: &mut Points) -> Option<()> {
@@ -142,7 +283,7 @@ fn coordinate(r: &mut Reader<'_>, flag: u8, short: u8, same_or_positive: u8) -> 
     })
 }
 
-fn composite(font: &Font<'_>, mut r: Reader<'_>, depth: u32, out: &mut Points) -> Option<()> {
+fn composite(font: &Font<'_>, mut r: Reader<'_>, depth: u32, budget: &mut usize, out: &mut Points) -> Option<()> {
     loop {
         let flags = r.u16()?;
         let glyph = GlyphId(r.u16()?);
@@ -172,7 +313,7 @@ fn composite(font: &Font<'_>, mut r: Reader<'_>, depth: u32, out: &mut Points) -
             d = r.f2dot14()?;
         }
         let mut part = Points::default();
-        decode(font, glyph, depth + 1, &mut part)?;
+        decode(font, glyph, depth + 1, budget, &mut part)?;
         if out.pts.len() + part.pts.len() > MAX_POINTS {
             return None;
         }
@@ -210,7 +351,7 @@ fn composite(font: &Font<'_>, mut r: Reader<'_>, depth: u32, out: &mut Points) -
 /// on-curve point (its first, else its last, else the implied point
 /// between the last and the first).
 pub(crate) fn to_path(p: &Points) -> Path {
-    let mut path = Path::new();
+    let mut path = Path { segments: Vec::with_capacity(p.pts.len() + p.ends.len() * 2) };
     let mut start = 0;
     for &end in &p.ends {
         if end < start || end >= p.pts.len() {

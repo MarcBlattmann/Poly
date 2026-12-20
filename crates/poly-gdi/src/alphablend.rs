@@ -30,15 +30,79 @@ impl BlendFunction {
     }
 }
 
+/// Exact `(v + 127) / 255` for `v <= 65025` (`255 * 255`) using shift-add without division.
+#[inline(always)]
+pub(crate) fn div255(v: u32) -> u32 {
+    let t = v + 128;
+    (t + (t >> 8)) >> 8
+}
+
 /// `(x * y + 127) / 255` for bytes.
+#[inline(always)]
 fn mul(x: u32, y: u32) -> u32 {
-    (x * y + 127) / 255
+    div255(x * y)
 }
 
 /// `constant_alpha`: byte `s` over byte `d` at constant alpha `a`.
+#[inline(always)]
 pub fn blend_constant(s: u8, d: u8, a: u8) -> u8 {
     let (s, d, a) = (u32::from(s), u32::from(d), u32::from(a));
-    ((s * a + d * (255 - a) + 127) / 255) as u8
+    div255(s * a + d * (255 - a)) as u8
+}
+
+/// Packed 32-bit BGRA constant-alpha blend (`s` over `d` at constant alpha `a` in `0..=255`).
+/// Bit-exact to applying [`blend_constant`] to all four bytes.
+#[inline(always)]
+pub(crate) fn blend_const32(src: u32, dst: u32, a: u32) -> u32 {
+    let inv = 255 - a;
+    let rb = (src & 0x00FF_00FF) * a + (dst & 0x00FF_00FF) * inv + 0x0080_0080;
+    let rb = ((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let ga = ((src >> 8) & 0x00FF_00FF) * a + ((dst >> 8) & 0x00FF_00FF) * inv + 0x0080_0080;
+    let ga = (ga + ((ga >> 8) & 0x00FF_00FF)) & 0xFF00_FF00;
+    rb | ga
+}
+
+/// Packed 32-bit BGRA premultiplied blend at `SourceConstantAlpha == 255`.
+/// Bit-exact to [`blend_premultiplied`] including the 32-bit carry rule for non-premultiplied pixels.
+#[inline(always)]
+pub(crate) fn blend_premul32_opaque_a(src: u32, dst: u32) -> u32 {
+    let sa = src >> 24;
+    if sa == 0 {
+        return dst;
+    }
+    if sa == 255 {
+        return src;
+    }
+    let inv = 255 - sa;
+    let rb = (dst & 0x00FF_00FF) * inv + 0x0080_0080;
+    let rb = ((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let ga = ((dst >> 8) & 0x00FF_00FF) * inv + 0x0080_0080;
+    let ga = (ga + ((ga >> 8) & 0x00FF_00FF)) & 0xFF00_FF00;
+    src.wrapping_add(rb | ga)
+}
+
+/// Packed 32-bit BGRA premultiplied blend at constant alpha `a` (`0..=255`).
+/// Bit-exact to [`blend_premultiplied`] including the 32-bit carry rule for non-premultiplied pixels.
+#[inline(always)]
+pub(crate) fn blend_premul32(src: u32, dst: u32, a: u32) -> u32 {
+    let sa = src >> 24;
+    if sa == 0 {
+        return dst;
+    }
+    if sa == 255 {
+        return blend_const32(src, dst, a);
+    }
+    let a2 = div255(sa * a);
+    let inv = 255 - a2;
+    let srb = (src & 0x00FF_00FF) * a + 0x0080_0080;
+    let srb = ((srb + ((srb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let sg = div255(((src >> 8) & 0xFF) * a) << 8;
+    let src_scaled = srb | sg | (a2 << 24);
+    let drb = (dst & 0x00FF_00FF) * inv + 0x0080_0080;
+    let drb = ((drb + ((drb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let dga = ((dst >> 8) & 0x00FF_00FF) * inv + 0x0080_0080;
+    let dga = (dga + ((dga >> 8) & 0x00FF_00FF)) & 0xFF00_FF00;
+    src_scaled.wrapping_add(drb | dga)
 }
 
 /// `premultiplied`: the colour bytes `s` (with the source alpha byte `sa`) over the destination's
@@ -142,5 +206,41 @@ mod tests {
         assert!(!BlendFunction::from_u32(0x0080_0001).valid());
         assert!(!BlendFunction::from_u32(0x0280_0000).valid());
         assert!(!BlendFunction::from_u32(0x0080_0200).valid());
+    }
+
+    #[test]
+    fn div255_and_packed32_match_reference_bit_for_bit() {
+        for v in 0..=65025u32 {
+            assert_eq!(div255(v), (v + 127) / 255, "div255({v})");
+        }
+        let samples: &[u8] = &[0, 1, 2, 17, 64, 127, 128, 200, 254, 255];
+        for &a in &[0u8, 1, 64, 127, 128, 200, 254, 255] {
+            for &sa in samples {
+                for &sb in &[0u8, 1, 128, 255] {
+                    for &db in &[0u8, 100, 255] {
+                        let s = [sb, sb.wrapping_add(37), sb.wrapping_mul(3)];
+                        let d = [db, db.wrapping_add(19), 255 - db];
+                        let da = sa.wrapping_mul(5);
+                        let spx = u32::from_le_bytes([s[0], s[1], s[2], sa]);
+                        let dpx = u32::from_le_bytes([d[0], d[1], d[2], da]);
+
+                        let (pc, pa) = blend_premultiplied(s, sa, d, da, a);
+                        let expected_premul = u32::from_le_bytes([pc[0], pc[1], pc[2], pa]);
+                        assert_eq!(blend_premul32(spx, dpx, u32::from(a)), expected_premul);
+                        if a == 255 {
+                            assert_eq!(blend_premul32_opaque_a(spx, dpx), expected_premul);
+                        }
+
+                        let expected_const = u32::from_le_bytes([
+                            blend_constant(s[0], d[0], a),
+                            blend_constant(s[1], d[1], a),
+                            blend_constant(s[2], d[2], a),
+                            blend_constant(sa, da, a),
+                        ]);
+                        assert_eq!(blend_const32(spx, dpx, u32::from(a)), expected_const);
+                    }
+                }
+            }
+        }
     }
 }

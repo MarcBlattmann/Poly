@@ -161,7 +161,7 @@ pub struct RecvMsg {
 }
 
 /// A socket option to set, decoded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SockOpt {
     ReuseAddr(bool),
     /// Accepted and reported; the stack does not share ports among such
@@ -197,6 +197,10 @@ pub enum SockOpt {
     Ipv6RecvErr(bool),
     NetlinkAddMembership(u32),
     NetlinkDropMembership(u32),
+    /// `SO_ATTACH_FILTER` (`linux/filter.h`): validated classic BPF packet filter.
+    AttachFilter(poly_bpf::SocketFilter),
+    /// `SO_DETACH_FILTER` (`linux/filter.h`).
+    DetachFilter,
     /// An int option of [`ipopt`] that is stored and reported back, its
     /// value checked and reduced by [`StoredOpt::normalize`].
     Stored(StoredOpt, i32),

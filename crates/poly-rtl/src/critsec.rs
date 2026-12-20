@@ -206,7 +206,9 @@ impl CriticalSection {
         let me = w.current_thread() as usize;
         if self.owning_thread.load(Ordering::Relaxed) == me {
             self.lock_count.fetch_sub(1, Ordering::Relaxed);
-            self.recursion_count.fetch_add(1, Ordering::Relaxed);
+            // Owner-only field: plain load + store avoids an extra LOCK XADD.
+            let r = self.recursion_count.load(Ordering::Relaxed);
+            self.recursion_count.store(r + 1, Ordering::Relaxed);
             return;
         }
         for _ in 0..=self.spins().max(MIN_SPINS) {
@@ -231,7 +233,8 @@ impl CriticalSection {
         let me = w.current_thread() as usize;
         if self.owning_thread.load(Ordering::Relaxed) == me {
             self.lock_count.fetch_sub(1, Ordering::Relaxed);
-            self.recursion_count.fetch_add(1, Ordering::Relaxed);
+            let r = self.recursion_count.load(Ordering::Relaxed);
+            self.recursion_count.store(r + 1, Ordering::Relaxed);
             return true;
         }
         if self.grab(me) {
@@ -248,10 +251,14 @@ impl CriticalSection {
         if self.owning_thread.load(Ordering::Relaxed) != w.current_thread() as usize {
             return;
         }
-        if self.recursion_count.fetch_sub(1, Ordering::Relaxed) > 1 {
+        // `recursion_count` is only touched by the owning thread while `owning_thread == me`.
+        let r = self.recursion_count.load(Ordering::Relaxed);
+        if r > 1 {
+            self.recursion_count.store(r - 1, Ordering::Relaxed);
             self.lock_count.fetch_add(1, Ordering::Release);
             return;
         }
+        self.recursion_count.store(0, Ordering::Relaxed);
         // Free it first, then look whether others are counted: one of them is woken and takes it
         // (unless a running thread is faster), so nobody waits for a sleeper to be scheduled.
         self.owning_thread.store(0, Ordering::SeqCst);
@@ -350,7 +357,8 @@ impl HeapLock {
     pub fn enter(&self, w: &dyn Waiter) {
         let me = w.current_thread() as usize;
         if self.owner.load(Ordering::Relaxed) == me {
-            self.recursion.fetch_add(1, Ordering::Relaxed);
+            let r = self.recursion.load(Ordering::Relaxed);
+            self.recursion.store(r + 1, Ordering::Relaxed);
             return;
         }
         for _ in 0..HEAP_SPINS {
@@ -374,9 +382,12 @@ impl HeapLock {
         if self.owner.load(Ordering::Relaxed) != w.current_thread() as usize {
             return;
         }
-        if self.recursion.fetch_sub(1, Ordering::Relaxed) > 1 {
+        let r = self.recursion.load(Ordering::Relaxed);
+        if r > 1 {
+            self.recursion.store(r - 1, Ordering::Relaxed);
             return;
         }
+        self.recursion.store(0, Ordering::Relaxed);
         self.owner.store(0, Ordering::Relaxed);
         if self.state.swap(UNLOCKED, Ordering::Release) == CONTENDED {
             w.set(self.event(w));

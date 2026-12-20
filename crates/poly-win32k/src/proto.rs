@@ -10,11 +10,12 @@
 //! are opaque 64-bit values the kernel only stores and returns.
 
 use crate::frame::Rect;
-use crate::wire::{Reader, Wire};
+use crate::wire::{Reader, SmallBuf, Wire};
 use alloc::vec::Vec;
 
 impl Wire for Rect {
-    fn put(&self, out: &mut Vec<u8>) {
+    #[inline]
+    fn put(&self, out: &mut SmallBuf) {
         self.left.put(out);
         self.top.put(out);
         self.right.put(out);
@@ -430,6 +431,9 @@ crate::wire_enum! {
         /// The frame of window `hwnd` is measured at its DPI again (`DefWindowProc`'s
         /// `WM_DPICHANGED`): an `Ok`.
         122 => DpiFrame { hwnd: u32 },
+        /// `shell32::DragAcceptFiles(hwnd, accept)`: record whether `hwnd` accepts `WM_DROPFILES`
+        /// drops from the desktop link (in addition to `WS_EX_ACCEPTFILES`).
+        128 => AcceptFiles { hwnd: u32, accept: bool },
     }
 }
 
@@ -538,6 +542,7 @@ mod tests {
             Request::WindowRgn { hwnd: 1, set: true, rects: vec![1, 2, 3, 4] },
             Request::LayeredContent { hwnd: 1, width: 1, height: 1, pixels: vec![1, 2, 3, 4] },
             Request::SurfaceAlpha { hwnd: 0x10018, premultiplied: true },
+            Request::AcceptFiles { hwnd: 0x10018, accept: true },
         ] {
             assert_eq!(decode::<Request>(&encode(&r)), Some(r));
         }

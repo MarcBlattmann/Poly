@@ -79,6 +79,7 @@ fn embed_win32() {
         "b35test.exe",
         // ADR 0170.
         "dwrite.dll",
+        "d2d1.dll",
         // ADR 0172.
         "shcore.dll",
         "dwmapi.dll",
@@ -118,6 +119,7 @@ fn embed_win32() {
         "vcruntime140.dll",
         "vcruntime140_1.dll",
         "msvcp140.dll",
+        "msvcp140_1.dll",
         // ADR 0221.
         "services.exe",
         // ADR 0222.

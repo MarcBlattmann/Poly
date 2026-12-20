@@ -69,6 +69,11 @@ struct Entry {
 
 static ENTRIES: SetOnce<Vec<&'static Entry>> = SetOnce::new();
 
+/// PCI bus/device/function of the virtio-input device backing `/dev/input/event<dev>`, if any.
+pub fn bdf_for_dev(dev: usize) -> Option<Bdf> {
+    ENTRIES.get()?.iter().find(|e| e.dev == dev).map(|e| e.bdf)
+}
+
 fn map_region(dev: &Device, r: Region) -> Result<MmioRegion, Error> {
     let bar = dev.map_bar(r.bar as usize).map_err(Error::Bar)?;
     bar.subregion(r.offset as usize, r.length as usize).ok_or(Error::Transport(TransportError::OutsideBar))

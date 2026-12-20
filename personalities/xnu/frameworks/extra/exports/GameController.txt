@@ -1,0 +1,12 @@
+_GCControllerDidConnectNotification
+_GCControllerDidDisconnectNotification
+_GCHapticDurationInfinite
+_GCHapticsLocalityDefault
+_GCHapticsLocalityLeftHandle
+_GCHapticsLocalityLeftTrigger
+_GCHapticsLocalityRightHandle
+_GCHapticsLocalityRightTrigger
+_OBJC_CLASS_$_GCController
+_OBJC_CLASS_$_GCDualSenseGamepad
+_OBJC_CLASS_$_GCDualShockGamepad
+_OBJC_CLASS_$_GCXboxGamepad

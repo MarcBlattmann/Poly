@@ -62,6 +62,13 @@ name = "poly-bpf"
 version = "0.0.1"
 
 [[package]]
+name = "poly-cgroup"
+version = "0.0.1"
+dependencies = [
+ "poly-vfs",
+]
+
+[[package]]
 name = "poly-com"
 version = "0.0.1"
 
@@ -163,6 +170,8 @@ dependencies = [
  "poly-binfmt",
  "poly-block",
  "poly-bochs-vbe",
+ "poly-bpf",
+ "poly-cgroup",
  "poly-com",
  "poly-cpio",
  "poly-drm",
@@ -204,6 +213,7 @@ dependencies = [
  "poly-term",
  "poly-timeline",
  "poly-tty",
+ "poly-udev",
  "poly-unix",
  "poly-vdso",
  "poly-vfs",
@@ -441,6 +451,16 @@ version = "0.0.1"
 name = "poly-tty"
 version = "0.0.1"
 dependencies = [
+ "poly-vfs",
+]
+
+[[package]]
+name = "poly-udev"
+version = "0.0.1"
+dependencies = [
+ "poly-bpf",
+ "poly-input",
+ "poly-procfs",
  "poly-vfs",
 ]
 

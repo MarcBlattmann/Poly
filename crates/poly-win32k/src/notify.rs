@@ -129,6 +129,17 @@ impl Registry {
         self.pointer.push(hwnd);
         true
     }
+
+    /// Discard pending notifications and pointer registrations for a destroyed window.
+    pub fn window_gone(&mut self, hwnd: u64) {
+        self.pointer.retain(|&w| w != hwnd);
+        self.pending.retain(|p| p.hwnd != hwnd);
+    }
+
+    /// Discard pending notifications queued for an exiting thread.
+    pub fn thread_gone(&mut self, tid: u32) {
+        self.pending.retain(|p| p.tid != tid);
+    }
 }
 
 /// A GUID in its memory layout (`GUID`: Data1, Data2, Data3 little-endian, Data4 as is).

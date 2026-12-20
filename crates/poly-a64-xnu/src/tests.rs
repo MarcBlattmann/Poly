@@ -35,7 +35,9 @@ const DYLD: &str = "crates/poly-dyld/tests/data";
 struct Disk(BTreeMap<String, Vec<u8>>);
 
 impl poly_dyld::FileSystem for Disk {
-    fn read(&mut self, path: &str) -> Option<Vec<u8>> {
+    type File = Vec<u8>;
+
+    fn open(&mut self, path: &str) -> Option<Vec<u8>> {
         self.0.get(path).cloned()
     }
 }

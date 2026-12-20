@@ -94,6 +94,12 @@ pub enum Change {
     /// A shortcut back to its default, or all of them.
     ResetShortcut(Action),
     ResetShortcuts,
+    /// Quick-switch immediately to another installed desktop session.
+    SwitchDesktop(String),
+    /// Install a desktop package set side-by-side (`gnome`, `plasma`).
+    InstallDesktop(String),
+    /// Remove a desktop package set (`gnome`, `plasma`), keeping Poly intact.
+    RemoveDesktop(String),
 }
 
 impl Settings {

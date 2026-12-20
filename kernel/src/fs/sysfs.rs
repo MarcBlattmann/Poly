@@ -53,17 +53,24 @@ pub fn build() -> Arc<StaticFs> {
         ("mem", "urandom", URANDOM),
         ("tty", "tty", TTY),
         ("tty", "console", CONSOLE),
+        ("tty", "tty0", poly_tty::device::virtual_console(0)),
+        ("tty", "tty1", poly_tty::device::virtual_console(1)),
+        ("tty", "tty2", poly_tty::device::virtual_console(2)),
+        ("tty", "tty3", poly_tty::device::virtual_console(3)),
+        ("tty", "tty4", poly_tty::device::virtual_console(4)),
+        ("tty", "tty5", poly_tty::device::virtual_console(5)),
+        ("tty", "tty6", poly_tty::device::virtual_console(6)),
     ];
     for (class, name, id) in devices {
-        let dir = format!("devices/virtual/{class}/{name}");
-        b.text(&format!("{dir}/dev"), &format!("{}:{}\n", id.major, id.minor));
-        b.link(&format!("dev/char/{}:{}", id.major, id.minor), &format!("../../{dir}"));
-        b.link(&format!("class/{class}/{name}"), &format!("../../{dir}"));
+        poly_udev::populate_virtual_char(&mut b, class, name, id.major, id.minor, crate::linux::net::trigger_uevent);
     }
+    crate::input::sysfs(&mut b);
     crate::drm::sysfs(&mut b);
     b.dir("dev/block");
     for dir in ["block", "bus", "firmware", "fs", "kernel", "module", "power"] {
         b.dir(dir);
     }
+    // Mount point for the unified cgroup v2 hierarchy (`/sys/fs/cgroup`).
+    b.dir("fs/cgroup");
     b.build()
 }

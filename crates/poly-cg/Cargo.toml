@@ -1,0 +1,15 @@
+[package]
+name = "poly-cg"
+description = "The logic of Poly's CoreGraphics.framework: 2D geometry, affine transforms, colour spaces, bitmap formats, paths, gradients, images, and an exact-coverage software rasterizer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+poly-iosurface = { path = "../poly-iosurface" }
+poly-libm = { path = "../poly-libm" }
+
+[lints]
+workspace = true

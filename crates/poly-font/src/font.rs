@@ -218,7 +218,8 @@ impl<'a> Font<'a> {
                 if index >= count {
                     return Err(Error::NoSuchFont);
                 }
-                u32_at(data, 12 + 4 * index as usize).ok_or(Error::Truncated)? as usize
+                let at = (index as usize).checked_mul(4).and_then(|o| o.checked_add(12)).ok_or(Error::Truncated)?;
+                u32_at(data, at).ok_or(Error::Truncated)? as usize
             }
             SFNT_TRUETYPE | SFNT_TRUE | SFNT_OTTO if index == 0 => 0,
             SFNT_TRUETYPE | SFNT_TRUE | SFNT_OTTO => return Err(Error::NoSuchFont),
@@ -229,8 +230,8 @@ impl<'a> Font<'a> {
             Some(_) => return Err(Error::UnknownFormat),
             None => return Err(Error::Truncated),
         }
-        let num_tables = u16_at(data, offset + 4).ok_or(Error::Truncated)?;
-        let mut r = Reader::at(data, offset + 12).ok_or(Error::Truncated)?;
+        let num_tables = u16_at(data, offset.checked_add(4).ok_or(Error::Truncated)?).ok_or(Error::Truncated)?;
+        let mut r = Reader::at(data, offset.checked_add(12).ok_or(Error::Truncated)?).ok_or(Error::Truncated)?;
         let mut head = None;
         let mut hhea = None;
         let mut maxp = None;
@@ -677,10 +678,10 @@ impl<'a> Cmap<'a> {
                 u16_at(d, 10 + 2 * i as usize)
             }
             12 => {
-                let groups = u32_at(d, 12)? as usize;
+                let groups = (u32_at(d, 12)? as usize).min(d.len().saturating_sub(16) / 12);
                 let (mut lo, mut hi) = (0usize, groups);
                 while lo < hi {
-                    let mid = (lo + hi) / 2;
+                    let mid = lo + (hi - lo) / 2;
                     let at = 16 + 12 * mid;
                     let (start, end) = (u32_at(d, at)?, u32_at(d, at + 4)?);
                     if c < start {

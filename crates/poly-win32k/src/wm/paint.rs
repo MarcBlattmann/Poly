@@ -61,6 +61,13 @@ pub(super) struct Paint {
     pub erased_once: bool,
 }
 
+impl Paint {
+    #[inline]
+    pub(super) fn is_dirty(&self) -> bool {
+        !self.upd.is_empty() || self.internal
+    }
+}
+
 impl Default for Paint {
     fn default() -> Self {
         Paint {
@@ -85,15 +92,17 @@ impl Wm {
         // A layered window nobody gave attributes paints nothing.
         self.visible(h)
             && self.get(u64::from(h)).is_some_and(|w| {
-                (w.ex_style & crate::guic::WS_EX_LAYERED == 0 || w.lay.attrs || w.lay.update)
-                    && (!w.paint.upd.is_empty() || w.paint.internal)
+                (w.ex_style & crate::guic::WS_EX_LAYERED == 0 || w.lay.attrs || w.lay.update) && w.paint.is_dirty()
             })
     }
 
     fn thread_needs_paint(&self, key: Key) -> bool {
+        if self.dirty_paint == 0 {
+            return false;
+        }
         (1..self.slots.len()).any(|i| {
             let h = (u32::from(self.gens[i]) << 16) | i as u32;
-            self.slots[i].as_ref().is_some_and(|w| w.thread == key) && self.needs_paint(h)
+            self.slots[i].as_ref().is_some_and(|w| w.thread == key && w.paint.is_dirty()) && self.needs_paint(h)
         })
     }
 
@@ -118,47 +127,52 @@ impl Wm {
         let minimized = w.minimized;
         let clip_children = w.style & WS_CLIPCHILDREN != 0;
         let no_redirect = w.ex_style & WS_EX_NOREDIRECTIONBITMAP != 0;
-        let w = self.get_mut(u64::from(h)).expect("found");
-        let p = &mut w.paint;
-        if flags & RDW_INVALIDATE != 0 {
-            p.upd = p.upd.union(&area);
-            if flags & RDW_ERASE != 0
-                && (!area.is_empty() || minimized)
-                && !(no_redirect && p.erased_once && flags & RDW_USER != 0)
-            {
-                p.erase = true;
-            }
-            if flags & RDW_FRAME != 0 {
-                p.frame = true;
-                p.frame_whole = true;
-            }
-            if minimized {
-                // A minimized window has no client area, yet it gets a
-                // WM_PAINT (GetUpdateRect.yaml `minimized`).
-                p.internal = true;
-            }
-        } else if flags & RDW_VALIDATE != 0 {
-            p.upd = if whole { Rgn::new() } else { p.upd.subtract(&area) };
-            if p.upd.is_empty() {
-                p.erase = false;
-                p.frame = false;
-                if whole {
-                    p.internal = false;
+        let (before, after) = {
+            let w = self.get_mut(u64::from(h)).expect("found");
+            let p = &mut w.paint;
+            let before = p.is_dirty();
+            if flags & RDW_INVALIDATE != 0 {
+                p.upd = p.upd.union(&area);
+                if flags & RDW_ERASE != 0
+                    && (!area.is_empty() || minimized)
+                    && !(no_redirect && p.erased_once && flags & RDW_USER != 0)
+                {
+                    p.erase = true;
+                }
+                if flags & RDW_FRAME != 0 {
+                    p.frame = true;
+                    p.frame_whole = true;
+                }
+                if minimized {
+                    // A minimized window has no client area, yet it gets a
+                    // WM_PAINT (GetUpdateRect.yaml `minimized`).
+                    p.internal = true;
+                }
+            } else if flags & RDW_VALIDATE != 0 {
+                p.upd = if whole { Rgn::new() } else { p.upd.subtract(&area) };
+                if p.upd.is_empty() {
+                    p.erase = false;
+                    p.frame = false;
+                    if whole {
+                        p.internal = false;
+                    }
+                }
+                if flags & RDW_NOERASE != 0 {
+                    p.erase = false;
+                }
+                if flags & RDW_NOFRAME != 0 {
+                    p.frame = false;
                 }
             }
-            if flags & RDW_NOERASE != 0 {
-                p.erase = false;
+            if flags & RDW_INTERNALPAINT != 0 {
+                p.internal = true;
             }
-            if flags & RDW_NOFRAME != 0 {
-                p.frame = false;
+            if flags & RDW_NOINTERNALPAINT != 0 {
+                p.internal = false;
             }
-        }
-        if flags & RDW_INTERNALPAINT != 0 {
-            p.internal = true;
-        }
-        if flags & RDW_NOINTERNALPAINT != 0 {
-            p.internal = false;
-        }
+            (before, p.is_dirty())
+        };
+        self.adjust_dirty_paint(before, after);
         let children = flags & RDW_ALLCHILDREN != 0 || (flags & RDW_NOCHILDREN == 0 && !clip_children);
         if children && flags & (RDW_INVALIDATE | RDW_VALIDATE) != 0 {
             let kids = self.get(u64::from(h)).map(|w| w.children.clone()).unwrap_or_default();
@@ -201,14 +215,16 @@ impl Wm {
     /// A window hidden (or one of its ancestors): nothing of it or below
     /// stays invalid.
     pub(super) fn clear_paint_tree(&mut self, h: u32) {
-        let kids = match self.get_mut(u64::from(h)) {
+        let (before, kids) = match self.get_mut(u64::from(h)) {
             Some(w) => {
+                let before = w.paint.is_dirty();
                 let (ferase, erased_once) = (w.paint.ferase, w.paint.erased_once);
                 w.paint = Paint { ferase, erased_once, ..Paint::default() };
-                w.children.clone()
+                (before, w.children.clone())
             }
             None => return,
         };
+        self.adjust_dirty_paint(before, false);
         for c in kids {
             self.clear_paint_tree(c);
         }
@@ -222,28 +238,36 @@ impl Wm {
         if !self.display.interactive {
             return;
         }
-        let Some(w) = self.get_mut(u64::from(h)) else { return };
-        let p = &mut w.paint;
-        p.internal = p.internal || !p.upd.is_empty();
-        p.upd = Rgn::new();
-        p.frame = true;
-        p.frame_whole = true;
-        let kids = w.children.clone();
+        let (before, after, kids) = {
+            let Some(w) = self.get_mut(u64::from(h)) else { return };
+            let p = &mut w.paint;
+            let before = p.is_dirty();
+            p.internal = p.internal || !p.upd.is_empty();
+            p.upd = Rgn::new();
+            p.frame = true;
+            p.frame_whole = true;
+            (before, p.is_dirty(), w.children.clone())
+        };
+        self.adjust_dirty_paint(before, after);
         for c in kids {
             self.clear_updates_below_minimized(c);
         }
     }
 
     fn clear_updates_below_minimized(&mut self, h: u32) {
-        let Some(w) = self.get_mut(u64::from(h)) else { return };
-        let p = &mut w.paint;
-        p.upd = Rgn::new();
-        p.erase = false;
-        p.internal = false;
-        if p.frame {
-            p.frame_whole = true;
-        }
-        let kids = w.children.clone();
+        let (before, kids) = {
+            let Some(w) = self.get_mut(u64::from(h)) else { return };
+            let p = &mut w.paint;
+            let before = p.is_dirty();
+            p.upd = Rgn::new();
+            p.erase = false;
+            p.internal = false;
+            if p.frame {
+                p.frame_whole = true;
+            }
+            (before, w.children.clone())
+        };
+        self.adjust_dirty_paint(before, false);
         for c in kids {
             self.clear_updates_below_minimized(c);
         }
@@ -297,29 +321,34 @@ impl Wm {
 
     /// What `user32` did for `h`: sent the erase or the frame, validated.
     pub(super) fn painted(&mut self, h: u32, what: u32, ferase: u8) {
-        let Some(w) = self.get_mut(u64::from(h)) else { return };
-        let p = &mut w.paint;
-        if what & PAINTED_ERASE != 0 {
-            p.erase = false;
-            p.erased_once = true;
-        }
-        if what & PAINTED_FRAME != 0 {
-            p.frame = false;
-        }
-        if what & PAINTED_FRAME_PARTIAL != 0 {
-            p.frame_whole = false;
-        }
-        if what & PAINTED_VALIDATE != 0 {
-            p.upd = Rgn::new();
-            p.erase = false;
-            p.frame = false;
-            p.internal = false;
-        }
-        match ferase {
-            1 => p.ferase = true,
-            2 => p.ferase = false,
-            _ => {}
-        }
+        let (before, after) = {
+            let Some(w) = self.get_mut(u64::from(h)) else { return };
+            let p = &mut w.paint;
+            let before = p.is_dirty();
+            if what & PAINTED_ERASE != 0 {
+                p.erase = false;
+                p.erased_once = true;
+            }
+            if what & PAINTED_FRAME != 0 {
+                p.frame = false;
+            }
+            if what & PAINTED_FRAME_PARTIAL != 0 {
+                p.frame_whole = false;
+            }
+            if what & PAINTED_VALIDATE != 0 {
+                p.upd = Rgn::new();
+                p.erase = false;
+                p.frame = false;
+                p.internal = false;
+            }
+            match ferase {
+                1 => p.ferase = true,
+                2 => p.ferase = false,
+                _ => {}
+            }
+            (before, p.is_dirty())
+        };
+        self.adjust_dirty_paint(before, after);
     }
 
     /// The windows of thread `key` to paint, in the order WM_PAINT comes
@@ -357,6 +386,9 @@ impl Wm {
         if (updating || w.thread == key) && self.needs_paint(h) {
             out.push(h);
         }
+        if w.children.is_empty() {
+            return;
+        }
         let mut kids: Vec<(u64, u32)> =
             w.children.iter().filter_map(|&c| self.get(u64::from(c)).map(|cw| (cw.seq, c))).collect();
         if !updating {
@@ -370,7 +402,7 @@ impl Wm {
     /// The `WM_PAINT` the queue yields now (it stays while the window is
     /// invalid: PM_REMOVE does not validate).
     pub(super) fn paint_message(&self, ctx: Ctx, filter: u64, thread_only: bool) -> Option<Msg> {
-        if thread_only {
+        if thread_only || self.dirty_paint == 0 || !self.thread_needs_paint(ctx.key()) {
             return None;
         }
         let h = self.paint_order(ctx.key(), None).into_iter().find(|&h| filter == 0 || u64::from(h) == filter)?;

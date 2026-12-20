@@ -1,6 +1,6 @@
 [package]
 name = "mfplat"
-description = "Our mfplat.dll (ADR 0155, step 9): MFStartup and MFShutdown of a system without Media Foundation"
+description = "Our mfplat.dll (ADR 0155, step 9): Media Foundation platform initialization, IMFAttributes, IMFMediaType, IMFMediaBuffer, IMFSample, and MFTEnumEx"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,6 +12,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 poly-win32-rt = { path = "../rt" }
+poly-com = { path = "../../../../crates/poly-com" }
 
 [lints]
 workspace = true

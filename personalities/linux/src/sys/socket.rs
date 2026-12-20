@@ -139,7 +139,11 @@ pub fn check_kind(domain: i32, ty: u32, protocol: i32) -> Result<(Kind, NewFd), 
             return Err(Errno::ESOCKTNOSUPPORT);
         }
         (Family::Inet | Family::Inet6, _) => return Err(Errno::EPROTONOSUPPORT),
-        (Family::Netlink, SockType::Raw | SockType::Datagram) if protocol == abi::NETLINK_ROUTE => protocol,
+        (Family::Netlink, SockType::Raw | SockType::Datagram)
+            if protocol == abi::NETLINK_ROUTE || protocol == abi::NETLINK_KOBJECT_UEVENT =>
+        {
+            protocol
+        }
         (Family::Netlink, SockType::Raw | SockType::Datagram) => return Err(Errno::EPROTONOSUPPORT),
         (Family::Netlink, _) => return Err(Errno::ESOCKTNOSUPPORT),
         // packet(7): SOCK_RAW or SOCK_DGRAM; the protocol is an Ethernet
@@ -201,9 +205,10 @@ fn read_addr(k: &mut dyn LinuxKernel, ptr: UserPtr, len: i32) -> Result<SockAddr
     if len < 0 || len as usize > abi::SOCKADDR_MAX {
         return Err(Errno::EINVAL);
     }
-    let mut b = vec![0u8; len as usize];
-    k.copy_from_user(ptr, &mut b)?;
-    SockAddr::decode(&b)
+    let len = len as usize;
+    let mut b = [0u8; abi::SOCKADDR_MAX];
+    k.copy_from_user(ptr, &mut b[..len])?;
+    SockAddr::decode(&b[..len])
 }
 
 /// Store `addr` at `ptr` (at most the `*len_ptr` bytes the caller has
@@ -666,8 +671,17 @@ fn recv_data(
         RecvKind { unix: false, datagram: false }
     };
     let req = recv_req(flags, max_rights, kind)?;
-    let mut buf = bounce((total as usize).min(MAX_MESSAGE))?;
-    let r = net(k)?.recv(fd, &mut buf, &req);
+    const STACK_RECV: usize = 512;
+    let cap = (total as usize).min(MAX_MESSAGE);
+    let mut stack_buf = [0u8; STACK_RECV];
+    let mut heap_buf: Vec<u8>;
+    let buf: &mut [u8] = if cap <= STACK_RECV {
+        &mut stack_buf[..cap]
+    } else {
+        heap_buf = bounce(cap)?;
+        &mut heap_buf
+    };
+    let r = net(k)?.recv(fd, buf, &req);
     let got = r.map_err(|e| interrupted(k, fd, false, e))?;
     let stream = got.from.is_none() && got.full_len == got.len;
     // MSG_TRUNC on a stream discards the data (tcp(7)); on a datagram it
@@ -739,8 +753,11 @@ fn recvmsg_one(k: &mut dyn LinuxKernel, fd: i32, msg_ptr: UserPtr, flags: u32) -
     let controllen = if m.control == 0 { 0 } else { m.controllen };
     let (mut got, ret) = recv_data(k, fd, &iovs, total, flags, rights_room(controllen))?;
     // The sender's id as the receiver's pid namespace sees it (0 if it
-    // sees none), unix(7) / pid_namespaces(7).
-    if let Some(c) = got.creds.as_mut() {
+    // sees none), unix(7) / pid_namespaces(7). Kernel-originated uevents
+    // carry pid 0, which stays 0 in every namespace.
+    if let Some(c) = got.creds.as_mut()
+        && c.pid != 0
+    {
         c.pid = crate::ns::pid::view(k, c.pid);
     }
     let (control, ctrunc) = build_control(&got, controllen as usize);
@@ -924,6 +941,24 @@ fn decode_opt(k: &mut dyn LinuxKernel, level: i32, name: i32, val: UserPtr, len:
         }
         (abi::SOL_SOCKET, abi::SO_RCVTIMEO) => SockOpt::RcvTimeout(read_timeval(k, val, len)?),
         (abi::SOL_SOCKET, abi::SO_SNDTIMEO) => SockOpt::SndTimeout(read_timeval(k, val, len)?),
+        (abi::SOL_SOCKET, abi::SO_ATTACH_FILTER) => {
+            if (len as usize) < abi::SOCK_FPROG_SIZE {
+                return Err(Errno::EINVAL);
+            }
+            let mut hdr = [0u8; abi::SOCK_FPROG_SIZE];
+            k.copy_from_user(val, &mut hdr)?;
+            let count = usize::from(u16::from_le_bytes([hdr[0], hdr[1]]));
+            let ptr = u64::from_le_bytes(hdr[8..16].try_into().expect("8 bytes"));
+            if count == 0 || count > poly_bpf::MAXINSNS {
+                return Err(Errno::EINVAL);
+            }
+            let mut raw = alloc::vec![0u8; count * poly_bpf::Insn::SIZE];
+            k.copy_from_user(UserPtr(ptr), &mut raw)?;
+            let insns = poly_bpf::Insn::parse(&raw);
+            let filter = poly_bpf::SocketFilter::new(&insns).map_err(|_| Errno::EINVAL)?;
+            SockOpt::AttachFilter(filter)
+        }
+        (abi::SOL_SOCKET, abi::SO_DETACH_FILTER) => SockOpt::DetachFilter,
         (abi::SOL_SOCKET, abi::SO_LINGER) => {
             if (len as usize) < abi::LINGER_SIZE {
                 return Err(Errno::EINVAL);

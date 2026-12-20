@@ -212,7 +212,7 @@ pub fn process_madvise(k: &mut dyn LinuxKernel, a: &Args) -> SysResult {
     }
     let remote = remote.map(|f| f.pid);
     let mut done = 0u64;
-    for v in iovs {
+    for &v in &*iovs {
         if let Err(e) = advise(k, remote, v.base, v.len, advice) {
             return if done > 0 { Ok(done) } else { Err(e) };
         }

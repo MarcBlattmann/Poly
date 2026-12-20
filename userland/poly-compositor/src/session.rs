@@ -124,3 +124,307 @@ impl Drop for SessionBus {
         let _ = fs::remove_file(&self.path);
     }
 }
+
+/// Argument passed to Linux `EVIOCGRAB` to release an exclusive input grab.
+#[allow(dead_code)]
+pub const EVIOCGRAB_RELEASE: u64 = 0;
+/// Argument passed to Linux `EVIOCGRAB` to acquire an exclusive input grab.
+#[allow(dead_code)]
+pub const EVIOCGRAB_ACQUIRE: u64 = 1;
+
+/// Current phase of [`SessionHandoff`].
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HandoffState {
+    /// Poly (`poly-compositor` or `poly-greeter`) holds DRM master and input grabs.
+    Active,
+    /// DRM master and input grabs were released for a running foreign session.
+    HandedOff { target_desktop: String, bridge_active: bool },
+    /// A hand-off or reclaim step failed and left the session needing recovery.
+    Failed { reason: String },
+}
+
+/// Error returned by [`SessionHandoff`] transitions.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HandoffError {
+    /// The requested transition is invalid from the current [`HandoffState`].
+    InvalidState(String),
+    /// Releasing evdev grabs (`EVIOCGRAB(0)`) failed.
+    InputUngrab(String),
+    /// Reacquiring evdev grabs (`EVIOCGRAB(1)`) failed.
+    InputRegrab(String),
+    /// Dropping DRM master (`DRM_IOCTL_DROP_MASTER`) failed.
+    DrmMasterDrop(String),
+    /// Reacquiring DRM master (`DRM_IOCTL_SET_MASTER`) failed.
+    DrmMasterAcquire(String),
+    /// Restoring the CRTC mode/framebuffer after reacquiring master failed.
+    DisplayRestore(String),
+}
+
+/// Device hooks invoked by [`SessionHandoff`] when switching between Poly and a
+/// foreign Wayland session (GNOME / KDE Plasma) without rebooting.
+///
+/// Production callers implement `drop_drm_master` / `acquire_drm_master` /
+/// `restore_display` via [`crate::kms::Kms`] and `ungrab_input` / `regrab_input`
+/// via `EVIOCGRAB` (`0` to release, `1` to acquire) on open evdev handles.
+#[allow(dead_code)]
+pub trait HandoffHooks {
+    /// Release exclusive evdev grabs (`EVIOCGRAB` with value `0`).
+    fn ungrab_input(&mut self) -> io::Result<()>;
+    /// Reacquire exclusive evdev grabs (`EVIOCGRAB` with value `1`).
+    fn regrab_input(&mut self) -> io::Result<()>;
+    /// Drop DRM master (`DRM_IOCTL_DROP_MASTER`).
+    fn drop_drm_master(&mut self) -> io::Result<()>;
+    /// Reacquire DRM master (`DRM_IOCTL_SET_MASTER`).
+    fn acquire_drm_master(&mut self) -> io::Result<()>;
+    /// Restore scanout mode and front framebuffer after reacquiring master.
+    fn restore_display(&mut self) -> io::Result<()>;
+}
+
+/// Observable step emitted by [`SessionHandoff`], useful for diagnostics and tests.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HandoffStep {
+    InputUngrabbed,
+    DrmMasterDropped,
+    HandedOff { target_desktop: String, bridge_active: bool },
+    DrmMasterAcquired,
+    DisplayRestored,
+    InputRegrabbed,
+    ReturnedToActive,
+}
+
+/// Clean DRM-master and input-grab hand-off state machine used when switching
+/// from Poly Desktop / `poly-greeter` to a foreign desktop (GNOME, KDE Plasma)
+/// and back on logout without rebooting.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct SessionHandoff {
+    state: HandoffState,
+    drm_master_held: bool,
+    input_grabbed: bool,
+    history: Vec<HandoffStep>,
+}
+
+impl Default for SessionHandoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(dead_code)]
+impl SessionHandoff {
+    /// Start in [`HandoffState::Active`] with DRM master and input grabs held.
+    pub fn new() -> Self {
+        Self { state: HandoffState::Active, drm_master_held: true, input_grabbed: true, history: Vec::new() }
+    }
+
+    pub fn state(&self) -> &HandoffState {
+        &self.state
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(self.state, HandoffState::Active)
+    }
+
+    pub fn is_handed_off(&self) -> bool {
+        matches!(self.state, HandoffState::HandedOff { .. })
+    }
+
+    pub fn drm_master_held(&self) -> bool {
+        self.drm_master_held
+    }
+
+    pub fn input_grabbed(&self) -> bool {
+        self.input_grabbed
+    }
+
+    pub fn history(&self) -> &[HandoffStep] {
+        &self.history
+    }
+
+    /// Hand off input and DRM master to `target_desktop`.
+    ///
+    /// Order: ungrab input (`EVIOCGRAB(0)`) -> drop DRM master
+    /// (`DRM_IOCTL_DROP_MASTER`). If dropping DRM master fails, input grabs are
+    /// best-effort restored so the active session does not lose keyboard/mouse.
+    pub fn begin_handoff(
+        &mut self,
+        hooks: &mut dyn HandoffHooks,
+        target_desktop: &str,
+        bridge_active: bool,
+    ) -> Result<(), HandoffError> {
+        if !matches!(self.state, HandoffState::Active) {
+            return Err(HandoffError::InvalidState(alloc::format!("cannot hand off from {:?}", self.state)));
+        }
+        hooks.ungrab_input().map_err(|e| HandoffError::InputUngrab(e.to_string()))?;
+        self.input_grabbed = false;
+        self.history.push(HandoffStep::InputUngrabbed);
+
+        if let Err(err) = hooks.drop_drm_master() {
+            // Roll back input grab so the current desktop stays usable.
+            if hooks.regrab_input().is_ok() {
+                self.input_grabbed = true;
+                self.history.push(HandoffStep::InputRegrabbed);
+            }
+            return Err(HandoffError::DrmMasterDrop(err.to_string()));
+        }
+        self.drm_master_held = false;
+        self.history.push(HandoffStep::DrmMasterDropped);
+
+        let target = String::from(target_desktop);
+        self.state = HandoffState::HandedOff { target_desktop: target.clone(), bridge_active };
+        self.history.push(HandoffStep::HandedOff { target_desktop: target, bridge_active });
+        Ok(())
+    }
+
+    /// Reclaim DRM master, restore scanout, and regrab input after a foreign
+    /// session exits back to `poly-greeter`.
+    ///
+    /// Order: acquire DRM master (`DRM_IOCTL_SET_MASTER`) -> restore display ->
+    /// regrab input (`EVIOCGRAB(1)`).
+    pub fn complete_foreign_session(&mut self, hooks: &mut dyn HandoffHooks) -> Result<(), HandoffError> {
+        if !matches!(self.state, HandoffState::HandedOff { .. } | HandoffState::Failed { .. }) {
+            return Err(HandoffError::InvalidState(alloc::format!("cannot reclaim from {:?}", self.state)));
+        }
+        if !self.drm_master_held {
+            if let Err(err) = hooks.acquire_drm_master() {
+                let reason = alloc::format!("acquire DRM master failed: {err}");
+                self.state = HandoffState::Failed { reason: reason.clone() };
+                return Err(HandoffError::DrmMasterAcquire(reason));
+            }
+            self.drm_master_held = true;
+            self.history.push(HandoffStep::DrmMasterAcquired);
+        }
+
+        if let Err(err) = hooks.restore_display() {
+            let reason = alloc::format!("restore display failed: {err}");
+            self.state = HandoffState::Failed { reason: reason.clone() };
+            return Err(HandoffError::DisplayRestore(reason));
+        }
+        self.history.push(HandoffStep::DisplayRestored);
+
+        if !self.input_grabbed {
+            if let Err(err) = hooks.regrab_input() {
+                let reason = alloc::format!("regrab input failed: {err}");
+                self.state = HandoffState::Failed { reason: reason.clone() };
+                return Err(HandoffError::InputRegrab(reason));
+            }
+            self.input_grabbed = true;
+            self.history.push(HandoffStep::InputRegrabbed);
+        }
+
+        self.state = HandoffState::Active;
+        self.history.push(HandoffStep::ReturnedToActive);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FakeHooks {
+        ops: Vec<&'static str>,
+        fail_drop_master: bool,
+        fail_acquire_master: bool,
+    }
+
+    impl FakeHooks {
+        fn new() -> Self {
+            Self { ops: Vec::new(), fail_drop_master: false, fail_acquire_master: false }
+        }
+    }
+
+    impl HandoffHooks for FakeHooks {
+        fn ungrab_input(&mut self) -> io::Result<()> {
+            self.ops.push("ungrab_input");
+            Ok(())
+        }
+
+        fn regrab_input(&mut self) -> io::Result<()> {
+            self.ops.push("regrab_input");
+            Ok(())
+        }
+
+        fn drop_drm_master(&mut self) -> io::Result<()> {
+            if self.fail_drop_master {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "flip pending"));
+            }
+            self.ops.push("drop_drm_master");
+            Ok(())
+        }
+
+        fn acquire_drm_master(&mut self) -> io::Result<()> {
+            if self.fail_acquire_master {
+                return Err(io::Error::new(io::ErrorKind::Busy, "busy"));
+            }
+            self.ops.push("acquire_drm_master");
+            Ok(())
+        }
+
+        fn restore_display(&mut self) -> io::Result<()> {
+            self.ops.push("restore_display");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn handoff_round_trips_poly_to_gnome_and_back() {
+        let mut handoff = SessionHandoff::new();
+        let mut hooks = FakeHooks::new();
+
+        assert!(handoff.is_active());
+        assert!(handoff.drm_master_held());
+        assert!(handoff.input_grabbed());
+
+        handoff.begin_handoff(&mut hooks, "gnome", true).expect("handoff to gnome");
+        assert!(handoff.is_handed_off());
+        assert!(!handoff.drm_master_held());
+        assert!(!handoff.input_grabbed());
+        assert_eq!(
+            handoff.state(),
+            &HandoffState::HandedOff { target_desktop: String::from("gnome"), bridge_active: true }
+        );
+        assert!(handoff.begin_handoff(&mut hooks, "plasma", true).is_err());
+
+        handoff.complete_foreign_session(&mut hooks).expect("reclaim on logout");
+        assert!(handoff.is_active());
+        assert!(handoff.drm_master_held());
+        assert!(handoff.input_grabbed());
+        assert_eq!(
+            hooks.ops,
+            ["ungrab_input", "drop_drm_master", "acquire_drm_master", "restore_display", "regrab_input"]
+        );
+    }
+
+    #[test]
+    fn failed_drop_rolls_back_input_grab_and_failed_acquire_retries_cleanly() {
+        let mut handoff = SessionHandoff::new();
+        let mut hooks = FakeHooks::new();
+        hooks.fail_drop_master = true;
+
+        let err = handoff.begin_handoff(&mut hooks, "plasma", true).unwrap_err();
+        assert!(matches!(err, HandoffError::DrmMasterDrop(_)));
+        assert!(handoff.is_active());
+        assert!(handoff.drm_master_held());
+        assert!(handoff.input_grabbed());
+        assert_eq!(hooks.ops, ["ungrab_input", "regrab_input"]);
+
+        // Now allow drop, fail acquire once, then recover.
+        hooks.ops.clear();
+        hooks.fail_drop_master = false;
+        hooks.fail_acquire_master = true;
+        handoff.begin_handoff(&mut hooks, "plasma", true).unwrap();
+        assert!(matches!(handoff.complete_foreign_session(&mut hooks), Err(HandoffError::DrmMasterAcquire(_))));
+        assert!(matches!(handoff.state(), HandoffState::Failed { .. }));
+        assert!(!handoff.drm_master_held());
+
+        hooks.fail_acquire_master = false;
+        handoff.complete_foreign_session(&mut hooks).expect("retry reclaim succeeds");
+        assert!(handoff.is_active());
+        assert!(handoff.drm_master_held());
+        assert!(handoff.input_grabbed());
+    }
+}

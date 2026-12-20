@@ -240,7 +240,8 @@ fn socket_checks_domain_type_and_protocol() {
     assert_eq!(ok(1, 1, 6), Err(Errno::EPROTONOSUPPORT));
     assert_eq!(ok(1, 3, 0), Err(Errno::ESOCKTNOSUPPORT));
     assert_eq!(ok(16, 3, 0).map(|k| k.family), Ok(Family::Netlink));
-    assert_eq!(ok(16, 3, 15), Err(Errno::EPROTONOSUPPORT));
+    assert_eq!(ok(16, 3, 15), Ok(Kind { family: Family::Netlink, ty: SockType::Raw, protocol: 15 }));
+    assert_eq!(ok(16, 3, 99), Err(Errno::EPROTONOSUPPORT));
     assert_eq!(ok(16, 1, 0), Err(Errno::ESOCKTNOSUPPORT));
     assert_eq!(ok(99, 1, 0), Err(Errno::EAFNOSUPPORT));
     assert_eq!(ok(2, 9, 0), Err(Errno::EINVAL));
@@ -827,7 +828,7 @@ fn get_opt(k: &mut FakeKernel, fd: u64, level: i32, name: i32, room: i32) -> Res
 }
 
 fn last_opt(k: &mut FakeKernel, fd: u64) -> SockOpt {
-    *net(k).socks[&(fd as i32)].opts.last().expect("an option was set")
+    net(k).socks[&(fd as i32)].opts.last().expect("an option was set").clone()
 }
 
 #[test]
@@ -1106,4 +1107,69 @@ fn recvmsg_returns_the_ip_control_messages_the_socket_asked_for() {
     assert_eq!(sys(&mut k, nr::RECVMSG, &[fd, S, 0]), Ok(1));
     let m = MsgHdr::from_bytes(&k.peek(S, MsgHdr::SIZE).try_into().unwrap());
     assert_eq!((m.controllen, m.flags), (0, 0));
+}
+
+#[test]
+fn netlink_kobject_uevent_socket_bpf_filter_and_kernel_ucred() {
+    use poly_bpf::{Insn, SocketFilter, code};
+
+    let mut k = kernel();
+    let fd = sys(
+        &mut k,
+        nr::SOCKET,
+        &[abi::AF_NETLINK as u64, (abi::SOCK_RAW | abi::SOCK_CLOEXEC) as u64, abi::NETLINK_KOBJECT_UEVENT as u64],
+    )
+    .unwrap();
+    assert_eq!(net(&mut k).socks[&(fd as i32)].kind.protocol, abi::NETLINK_KOBJECT_UEVENT);
+
+    // Unknown netlink protocol still fails with EPROTONOSUPPORT.
+    assert_eq!(
+        sys(&mut k, nr::SOCKET, &[abi::AF_NETLINK as u64, abi::SOCK_RAW as u64, 99]),
+        Err(Errno::EPROTONOSUPPORT)
+    );
+
+    // Attach a BPF filter (RET K 0xffffffff) via SO_ATTACH_FILTER.
+    let insn = Insn::stmt(code::RET | code::K, 0xffff_ffff);
+    let mut insn_bytes = [0u8; 8];
+    insn_bytes[0..2].copy_from_slice(&insn.code.to_le_bytes());
+    insn_bytes[2] = insn.jt;
+    insn_bytes[3] = insn.jf;
+    insn_bytes[4..8].copy_from_slice(&insn.k.to_le_bytes());
+    k.poke(S + 0x200, &insn_bytes);
+
+    let mut fprog = [0u8; abi::SOCK_FPROG_SIZE];
+    fprog[0..2].copy_from_slice(&1u16.to_le_bytes());
+    fprog[8..16].copy_from_slice(&(S + 0x200).to_le_bytes());
+    set_opt(&mut k, fd, abi::SOL_SOCKET, abi::SO_ATTACH_FILTER, &fprog).unwrap();
+    assert_eq!(last_opt(&mut k, fd), SockOpt::AttachFilter(SocketFilter::new(&[insn]).unwrap()));
+
+    // Invalid empty BPF program is rejected with EINVAL.
+    fprog[0..2].copy_from_slice(&0u16.to_le_bytes());
+    assert_eq!(set_opt(&mut k, fd, abi::SOL_SOCKET, abi::SO_ATTACH_FILTER, &fprog), Err(Errno::EINVAL));
+
+    // Detach filter.
+    set_opt(&mut k, fd, abi::SOL_SOCKET, abi::SO_DETACH_FILTER, &0i32.to_le_bytes()).unwrap();
+    assert_eq!(last_opt(&mut k, fd), SockOpt::DetachFilter);
+
+    // Kernel-originated uevent preserves ucred { pid: 0, uid: 0, gid: 0 } and sockaddr_nl { pid: 0, groups: 1 }.
+    let msg = b"add@/devices/test\0ACTION=add\0".to_vec();
+    net(&mut k).recvs.push_back(Ok((
+        msg.clone(),
+        RecvMsg {
+            from: Some(SockAddr::Netlink { pid: 0, groups: 1 }),
+            creds: Some(Ucred { pid: 0, uid: 0, gid: 0 }),
+            ..RecvMsg::default()
+        },
+    )));
+    let iovs = [Iovec { base: S + 0x800, len: 64 }];
+    msghdr(&mut k, S, &iovs, (S + 0xa00, abi::SOCKADDR_NL_SIZE as u32), (S + 0xb00, 64));
+    assert_eq!(sys(&mut k, nr::RECVMSG, &[fd, S, 0]), Ok(msg.len() as u64));
+    let m = MsgHdr::from_bytes(&k.peek(S, MsgHdr::SIZE).try_into().unwrap());
+    assert_eq!(m.namelen as usize, abi::SOCKADDR_NL_SIZE);
+    let from = SockAddr::decode(&k.peek(S + 0xa00, abi::SOCKADDR_NL_SIZE)).unwrap();
+    assert_eq!(from, SockAddr::Netlink { pid: 0, groups: 1 });
+    let cmsgs = abi::parse_cmsgs(&k.peek(S + 0xb00, m.controllen as usize)).unwrap();
+    assert_eq!(cmsgs.len(), 1);
+    assert_eq!((cmsgs[0].level, cmsgs[0].ty), (abi::SOL_SOCKET, abi::SCM_CREDENTIALS));
+    assert_eq!(Ucred::from_bytes(&cmsgs[0].data[..12]), Ucred { pid: 0, uid: 0, gid: 0 });
 }

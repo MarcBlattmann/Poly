@@ -115,7 +115,7 @@ pub fn fs_control_file<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtS
         if in_len > super::services::MAX_CAPTURED_WRITE {
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
-        data = alloc::vec![0u8; in_len];
+        data = super::services::capture_buffer(in_len)?;
         abi::read(k, input, &mut data)?;
     }
     let caller = k.caller();
@@ -163,14 +163,17 @@ pub fn fs_control_file<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtS
                 if pipe.data.is_empty() && pipe.writers == 0 && pipe.had_writer {
                     return Err(STATUS_PIPE_BROKEN);
                 }
-                let max = out_len - super::npfs::PEEK_HEADER;
+                let max = (out_len - super::npfs::PEEK_HEADER).min(super::npfs::PIECE);
                 let available = pipe.data.len();
-                let mut data = Vec::with_capacity(super::npfs::PEEK_HEADER + max.min(available));
+                let copy_len = max.min(available);
+                let mut data = Vec::new();
+                data.try_reserve_exact(super::npfs::PEEK_HEADER + copy_len)
+                    .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
                 for v in [FILE_PIPE_CONNECTED_STATE, available as u32, 0, 0] {
                     data.extend_from_slice(&v.to_le_bytes());
                 }
-                data.extend(pipe.data.iter().take(max).copied());
-                let status = if available > max { STATUS_BUFFER_OVERFLOW } else { STATUS_SUCCESS };
+                data.extend(pipe.data.iter().take(copy_len).copied());
+                let status = if available > copy_len { STATUS_BUFFER_OVERFLOW } else { STATUS_SUCCESS };
                 Ok(Out::Done { status, data })
             }
             Target::NamedPipe(_) if code == FSCTL_PIPE_IMPERSONATE => {
@@ -214,7 +217,7 @@ pub fn fs_control_file<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtS
                         if out_len < super::npfs::PEEK_HEADER {
                             return refuse(sys, irp, STATUS_INVALID_PARAMETER);
                         }
-                        let max = out_len - super::npfs::PEEK_HEADER;
+                        let max = (out_len - super::npfs::PEEK_HEADER).min(super::npfs::PIECE);
                         return match sys.io.np_peek(file.1, max) {
                             Ok((bytes, truncated)) => {
                                 let status = if truncated { STATUS_BUFFER_OVERFLOW } else { STATUS_SUCCESS };

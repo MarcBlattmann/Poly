@@ -10,17 +10,51 @@ use core::net::{Ipv4Addr, Ipv6Addr};
 pub struct Sum(u64);
 
 impl Sum {
-    /// Add `data` as big-endian 16-bit words. `data` must start on an even
-    /// offset of the checksummed region, which holds for every use here
-    /// (headers have even lengths), except for the final odd byte.
+    /// Add `data` as big-endian 16-bit words using a 64-bit word-folded SWAR loop.
+    /// `data` must start on an even offset of the checksummed region, which holds for
+    /// every use here (headers have even lengths), except for the final odd byte.
+    #[inline]
     pub fn add_bytes(mut self, data: &[u8]) -> Sum {
-        let mut chunks = data.chunks_exact(2);
-        for c in &mut chunks {
-            self.0 += u64::from(u16::from_be_bytes([c[0], c[1]]));
+        // Ones' complement addition is associative and byte-swap commutes with it
+        // (multiplying by 256 mod 65535 is a ring automorphism). Summing native-endian
+        // u64 words in u128 accumulators avoids per-word byte swaps and folds once.
+        let mut acc0 = 0u128;
+        let mut acc1 = 0u128;
+        let mut chunks32 = data.chunks_exact(32);
+        for c in &mut chunks32 {
+            let w0 = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            let w1 = u64::from_ne_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
+            let w2 = u64::from_ne_bytes([c[16], c[17], c[18], c[19], c[20], c[21], c[22], c[23]]);
+            let w3 = u64::from_ne_bytes([c[24], c[25], c[26], c[27], c[28], c[29], c[30], c[31]]);
+            acc0 += u128::from(w0) + u128::from(w1);
+            acc1 += u128::from(w2) + u128::from(w3);
         }
-        if let [last] = chunks.remainder() {
-            self.0 += u64::from(*last) << 8;
+        let mut acc = acc0 + acc1;
+        let mut chunks8 = chunks32.remainder().chunks_exact(8);
+        for c in &mut chunks8 {
+            let w = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            acc += u128::from(w);
         }
+        let mut chunks2 = chunks8.remainder().chunks_exact(2);
+        for c in &mut chunks2 {
+            acc += u128::from(u16::from_ne_bytes([c[0], c[1]]));
+        }
+        if let [last] = chunks2.remainder() {
+            #[cfg(target_endian = "little")]
+            {
+                acc += u128::from(*last);
+            }
+            #[cfg(target_endian = "big")]
+            {
+                acc += u128::from(*last) << 8;
+            }
+        }
+        // Fold 128 → 64 → 32 → 16 bits in native byte order, then convert to big-endian word.
+        let mut s = (acc & 0xFFFF_FFFF_FFFF_FFFF) + (acc >> 64);
+        s = (s & 0xFFFF_FFFF) + (s >> 32);
+        s = (s & 0xFFFF) + (s >> 16);
+        let folded = ((s & 0xFFFF) + (s >> 16)) as u16;
+        self.0 += u64::from(u16::from_be(folded));
         self
     }
 
@@ -101,5 +135,37 @@ mod tests {
     fn large_inputs_do_not_overflow() {
         let data = [0xffu8; 200_000];
         assert_eq!(Sum::default().add_bytes(&data).fold(), 0xffff);
+    }
+
+    #[test]
+    fn swar_matches_reference_across_all_lengths_and_alignments() {
+        let mut buf = [0u8; 256];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = ((i * 73 + 19) & 0xff) as u8;
+        }
+        let ref_fold = |data: &[u8]| -> u16 {
+            let mut s = 0u64;
+            let mut chunks = data.chunks_exact(2);
+            for c in &mut chunks {
+                s += u64::from(u16::from_be_bytes([c[0], c[1]]));
+            }
+            if let [last] = chunks.remainder() {
+                s += u64::from(*last) << 8;
+            }
+            while s > 0xffff {
+                s = (s & 0xffff) + (s >> 16);
+            }
+            s as u16
+        };
+        for start in 0..8 {
+            for len in 0..=130 {
+                let slice = &buf[start..start + len];
+                assert_eq!(
+                    Sum::default().add_bytes(slice).fold(),
+                    ref_fold(slice),
+                    "mismatch at start={start}, len={len}"
+                );
+            }
+        }
     }
 }

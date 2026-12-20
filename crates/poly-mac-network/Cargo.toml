@@ -1,0 +1,11 @@
+[package]
+name = "poly-mac-network"
+description = "Clean-room host-testable logic for Poly's Network.framework: path monitor, online path status, interfaces, Bonjour browser, and reference-counted nw_object state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

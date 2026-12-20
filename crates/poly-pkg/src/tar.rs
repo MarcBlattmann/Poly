@@ -26,13 +26,16 @@ fn text(field: &[u8]) -> String {
 pub fn files(data: &[u8]) -> Result<Vec<(String, &[u8])>, Error> {
     let mut out = Vec::new();
     let mut at = 0usize;
-    while let Some(h) = data.get(at..at + BLOCK) {
+    while let Some(h) = at.checked_add(BLOCK).and_then(|e| data.get(at..e)) {
         if h.iter().all(|&b| b == 0) {
             break;
         }
         let size = octal(&h[124..136]).and_then(|s| usize::try_from(s).ok()).ok_or(Error::Corrupt)?;
-        let body = data.get(at + BLOCK..at + BLOCK + size).ok_or(Error::Truncated)?;
-        at += BLOCK + size.div_ceil(BLOCK) * BLOCK;
+        let body_start = at.checked_add(BLOCK).ok_or(Error::Truncated)?;
+        let body_end = body_start.checked_add(size).ok_or(Error::Truncated)?;
+        let body = data.get(body_start..body_end).ok_or(Error::Truncated)?;
+        let padded = size.checked_next_multiple_of(BLOCK).ok_or(Error::Truncated)?;
+        at = body_start.checked_add(padded).ok_or(Error::Truncated)?;
         if !matches!(h[156], b'0' | 0 | b'7') {
             continue;
         }

@@ -28,6 +28,8 @@ pub enum Error {
     Unsupported { path: String, why: &'static str },
     /// More images than [`MAX_IMAGES`](crate::MAX_IMAGES).
     TooManyImages,
+    /// Reading a required byte range from `path` failed.
+    Io { path: String },
 }
 
 impl fmt::Display for Error {
@@ -44,6 +46,7 @@ impl fmt::Display for Error {
             Error::BadLayout { path, why } => write!(f, "{path}: {why}"),
             Error::Unsupported { path, why } => write!(f, "{path}: {why}"),
             Error::TooManyImages => f.write_str("too many images"),
+            Error::Io { path } => write!(f, "{path}: I/O error reading Mach-O file"),
         }
     }
 }

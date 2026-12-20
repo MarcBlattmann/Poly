@@ -48,11 +48,13 @@ pub mod pty;
 pub mod rx;
 pub mod termios;
 mod tty;
+pub mod vt;
 
 #[cfg(test)]
 mod tests;
 
 pub use tty::{Caller, Driver, Host, Tty, TtyFile, Ttys};
+pub use vt::{NUM_VTS, VtManager, VtMode};
 
 /// The signals terminals send (`asm-generic/signal.h`, which x86-64 uses).
 pub mod sig {

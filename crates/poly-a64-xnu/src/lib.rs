@@ -51,19 +51,25 @@ pub use handoff::{EngineKind, Handoff, Region};
 pub use layout::Layout;
 pub use poly_macho::CpuKind;
 
-use poly_macho::{Fat, FileKind, MachO};
+use poly_macho::{Fat, FileKind, Header};
 
 /// The CPU Poly runs a Mach-O file as: x86-64 natively when the file has
 /// an x86-64 image (thin, or a slice of a universal file), else arm64
 /// through the translator; `None` for anything else (32-bit, arm64e only,
 /// not a Mach-O file).
 pub fn runnable_cpu(data: &[u8]) -> Option<CpuKind> {
-    match FileKind::detect(data).ok()? {
+    runnable_cpu_prefix(data, data.len() as u64)
+}
+
+/// [`runnable_cpu`] from a file prefix (at most
+/// `poly_macho::MAX_FAT_HEADER_SIZE` bytes needed) and the file's full length.
+pub fn runnable_cpu_prefix(prefix: &[u8], file_len: u64) -> Option<CpuKind> {
+    match FileKind::detect(prefix).ok()? {
         FileKind::Fat | FileKind::Fat64 => {
-            let fat = Fat::parse(data).ok()?;
+            let fat = Fat::parse_prefix(prefix, file_len).ok()?;
             [CpuKind::X86_64, CpuKind::Arm64].into_iter().find(|&k| fat.find_kind(k).is_some())
         }
-        FileKind::Thin64 => match MachO::parse(data).ok()?.cpu().kind() {
+        FileKind::Thin64 => match Header::parse(prefix).ok()?.cpu.kind() {
             k @ (CpuKind::X86_64 | CpuKind::Arm64) => Some(k),
             _ => None,
         },

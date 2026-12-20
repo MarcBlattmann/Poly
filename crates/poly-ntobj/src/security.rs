@@ -102,10 +102,34 @@ fn sddl(s: &str) -> Vec<u8> {
 /// (which volume or hive), then the components of `path` (a UTF-16 string
 /// with backslashes) upper-cased, joined by backslashes.
 pub fn path_key(prefix: &str, path: &[u16]) -> String {
-    let mut out = String::from(prefix);
-    for comp in String::from_utf16_lossy(path).split('\\').filter(|c| !c.is_empty()) {
+    let mut out = String::with_capacity(prefix.len() + path.len() + 1);
+    out.push_str(prefix);
+    let mut i = 0;
+    while i < path.len() {
+        while i < path.len() && path[i] == b'\\' as u16 {
+            i += 1;
+        }
+        if i >= path.len() {
+            break;
+        }
         out.push('\\');
-        out.push_str(&comp.to_uppercase());
+        let start = i;
+        while i < path.len() && path[i] != b'\\' as u16 {
+            i += 1;
+        }
+        let comp = &path[start..i];
+        if comp.iter().all(|&u| u < 0x80) {
+            for &u in comp {
+                out.push((u as u8).to_ascii_uppercase() as char);
+            }
+        } else {
+            for ch in char::decode_utf16(comp.iter().copied()) {
+                let c = ch.unwrap_or(char::REPLACEMENT_CHARACTER);
+                for up in c.to_uppercase() {
+                    out.push(up);
+                }
+            }
+        }
     }
     out
 }
@@ -196,6 +220,34 @@ impl ObjectSecurity {
     /// Tokens held.
     pub fn token_count(&self) -> usize {
         self.tokens.len()
+    }
+
+    /// Security descriptors held for live objects.
+    pub fn sd_count(&self) -> usize {
+        self.sds.len()
+    }
+
+    /// Object-to-path security entries held.
+    pub fn object_path_count(&self) -> usize {
+        self.object_path.len()
+    }
+
+    /// Process primary token bindings held.
+    pub fn process_token_count(&self) -> usize {
+        self.process.len()
+    }
+
+    /// Thread impersonation token bindings held.
+    pub fn thread_token_count(&self) -> usize {
+        self.thread.len()
+    }
+
+    pub(crate) fn on_object_deleted(&mut self, id: ObjectId, kind: ObjectType, cookie: u64) {
+        self.sds.remove(&id);
+        self.object_path.remove(&id);
+        if kind == ObjectType::Token {
+            self.tokens.remove(&cookie);
+        }
     }
 }
 

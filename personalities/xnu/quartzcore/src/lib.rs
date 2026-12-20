@@ -1,0 +1,1154 @@
+//! Poly's own `QuartzCore.framework`: a thin Mach-O dylib shim built for
+//! `x86_64-apple-darwin` and linked via `rust-lld -flavor darwin` against
+//! Poly's `libSystem`, `libobjc`, and `CoreFoundation`.
+//!
+//! Exports all 21 symbols Chrome for macOS imports from
+//! `/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore`
+//! (`docs/macos/chrome-mac-imports.md`). Core layer tree, `CATransaction`,
+//! `CAMetalLayer` swapchain ring, and premultiplied BGRA8 compositor logic
+//! live in `poly_cg::ca_layer` and `poly_iosurface`.
+
+#![no_std]
+
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use core::ffi::c_void;
+use core::sync::atomic::{AtomicBool, Ordering};
+use poly_appkit::geometry::Transform3D;
+use poly_appkit::quartzcore::{
+    CA_DYNAMIC_RANGE_HIGH, CA_DYNAMIC_RANGE_STANDARD, CA_FILTER_LINEAR, CA_FILTER_NEAREST, CA_GRAVITY_TOP_LEFT,
+    CA_TRANSACTION_DISABLE_ACTIONS,
+};
+use poly_cg::ca_layer::{LayerId, LayerTree};
+use poly_cg::geom::{Point, Rect, Size};
+use poly_iosurface::SurfaceStore;
+
+unsafe extern "C" {
+    fn malloc(n: usize) -> *mut c_void;
+    fn realloc(p: *mut c_void, n: usize) -> *mut c_void;
+    fn free(p: *mut c_void);
+    fn write(fd: i32, buf: *const c_void, n: usize) -> isize;
+    fn abort() -> !;
+    fn CFAbsoluteTimeGetCurrent() -> f64;
+    static __CFConstantStringClassReference: u8;
+    #[link_name = "OBJC_CLASS_$_NSObject"]
+    static OBJC_CLASS_NSOBJECT: ClassObj;
+    #[link_name = "OBJC_METACLASS_$_NSObject"]
+    static OBJC_METACLASS_NSOBJECT: ClassObj;
+    #[link_name = "_objc_empty_cache"]
+    static OBJC_EMPTY_CACHE: u64;
+}
+
+struct Malloc;
+
+// SAFETY: malloc/realloc/free are the libSystem C allocator (16-byte aligned).
+unsafe impl core::alloc::GlobalAlloc for Malloc {
+    unsafe fn alloc(&self, l: core::alloc::Layout) -> *mut u8 {
+        if l.align() > 16 {
+            return core::ptr::null_mut();
+        }
+        // SAFETY: plain C allocation.
+        unsafe { malloc(l.size().max(1)).cast() }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, _l: core::alloc::Layout) {
+        // SAFETY: `p` came from malloc/realloc.
+        unsafe { free(p.cast()) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: core::alloc::Layout, n: usize) -> *mut u8 {
+        if l.align() > 16 {
+            return core::ptr::null_mut();
+        }
+        // SAFETY: `p` came from malloc/realloc.
+        unsafe { realloc(p.cast(), n.max(1)).cast() }
+    }
+}
+
+#[global_allocator]
+static ALLOC: Malloc = Malloc;
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+    let msg = b"quartzcore[poly]: internal error\n";
+    // SAFETY: valid static buffer write to stderr followed by abort.
+    unsafe {
+        write(2, msg.as_ptr().cast(), msg.len());
+        abort();
+    }
+}
+
+/// Compiler ABI class object layout (`poly_objc::abi`).
+#[repr(C)]
+pub struct ClassObj {
+    isa: *const ClassObj,
+    superclass: *const ClassObj,
+    cache: *const u64,
+    vtable: usize,
+    data: *const Ro,
+}
+
+#[repr(C)]
+pub struct Ro {
+    flags: u32,
+    instance_start: u32,
+    instance_size: u32,
+    reserved: u32,
+    ivar_layout: usize,
+    name: *const u8,
+    methods: *const u8,
+    protocols: usize,
+    ivars: usize,
+    weak_ivar_layout: usize,
+    properties: usize,
+}
+
+#[repr(C)]
+struct Entry {
+    name: *const u8,
+    types: *const u8,
+    imp: *const (),
+}
+
+#[repr(C)]
+struct List<const N: usize> {
+    entsize: u32,
+    count: u32,
+    entries: [Entry; N],
+}
+
+#[repr(transparent)]
+pub struct Shared<T>(pub T);
+// SAFETY: read-only static metadata initialized by linker/dyld.
+unsafe impl<T> Sync for Shared<T> {}
+
+/// CoreFoundation constant string object layout.
+#[repr(C)]
+pub struct CFConstStr {
+    isa: *const u8,
+    info: u64,
+    data: *const u8,
+    len: usize,
+}
+// SAFETY: immutable constant string object.
+unsafe impl Sync for CFConstStr {}
+
+macro_rules! cfstr_export {
+    ($sym:ident, $data_sym:ident, $val:expr) => {
+        static $data_sym: CFConstStr = CFConstStr {
+            isa: &raw const __CFConstantStringClassReference,
+            info: 0x07C8,
+            data: $val.as_ptr(),
+            len: $val.len(),
+        };
+        #[unsafe(no_mangle)]
+        pub static $sym: Shared<*const CFConstStr> = Shared(&raw const $data_sym);
+    };
+}
+
+cfstr_export!(kCAFilterLinear, DATA_FILTER_LINEAR, CA_FILTER_LINEAR);
+cfstr_export!(kCAFilterNearest, DATA_FILTER_NEAREST, CA_FILTER_NEAREST);
+cfstr_export!(kCAGravityTopLeft, DATA_GRAVITY_TOP_LEFT, CA_GRAVITY_TOP_LEFT);
+cfstr_export!(kCATransactionDisableActions, DATA_TX_DISABLE_ACTIONS, CA_TRANSACTION_DISABLE_ACTIONS);
+cfstr_export!(CADynamicRangeStandard, DATA_DR_STANDARD, CA_DYNAMIC_RANGE_STANDARD);
+cfstr_export!(CADynamicRangeHigh, DATA_DR_HIGH, CA_DYNAMIC_RANGE_HIGH);
+
+/// `_CATransform3DIdentity`.
+#[unsafe(no_mangle)]
+pub static CATransform3DIdentity: Transform3D = Transform3D::IDENTITY;
+
+/// `_CATransform3DMakeTranslation`.
+#[unsafe(no_mangle)]
+pub extern "C" fn CATransform3DMakeTranslation(tx: f64, ty: f64, tz: f64) -> Transform3D {
+    Transform3D::make_translation(tx, ty, tz)
+}
+
+/// `_CACurrentMediaTime`.
+#[unsafe(no_mangle)]
+pub extern "C" fn CACurrentMediaTime() -> f64 {
+    // SAFETY: plain C call into CoreFoundation.
+    unsafe { CFAbsoluteTimeGetCurrent() }
+}
+
+// ---------------------------------------------------------------------------
+// Global state for CALayer, CAMetalLayer, CAContext, DisplayLink, Transaction
+// ---------------------------------------------------------------------------
+
+/// Internal Objective-C object returned by `[CAMetalLayer nextDrawable]` so
+/// `objc_msgSend` calls such as `[drawable present]` dispatch safely.
+#[repr(C)]
+struct DrawableObj {
+    isa: *const ClassObj,
+    layer_obj: u64,
+    layer_id: LayerId,
+    surface_id: u32,
+}
+// SAFETY: guarded by `LOCKED` when mutated; `isa` points to immutable class object.
+unsafe impl Send for DrawableObj {}
+
+struct DisplayLinkState {
+    preferred_fps: isize,
+    paused: bool,
+    invalidated: bool,
+    timestamp: f64,
+}
+
+struct ContextState {
+    context_id: u32,
+    layer_obj: u64,
+    invalidated: bool,
+}
+
+struct CaState {
+    layers: LayerTree,
+    surfaces: SurfaceStore,
+    obj_to_layer: BTreeMap<u64, LayerId>,
+    layer_to_obj: BTreeMap<LayerId, u64>,
+    contents_handles: BTreeMap<LayerId, u64>,
+    bg_color_handles: BTreeMap<LayerId, u64>,
+    metal_devices: BTreeMap<LayerId, u64>,
+    drawable_objs: BTreeMap<(LayerId, u32), Box<DrawableObj>>,
+    contexts: BTreeMap<u64, ContextState>,
+    next_context_id: u32,
+    display_links: BTreeMap<u64, DisplayLinkState>,
+}
+
+static LOCKED: AtomicBool = AtomicBool::new(false);
+struct StateCell(core::cell::UnsafeCell<Option<CaState>>);
+// SAFETY: guarded by `LOCKED`.
+unsafe impl Sync for StateCell {}
+static STATE: StateCell = StateCell(core::cell::UnsafeCell::new(None));
+
+struct Guard;
+impl core::ops::Deref for Guard {
+    type Target = CaState;
+    fn deref(&self) -> &CaState {
+        // SAFETY: lock held and initialized in `lock()`.
+        unsafe { (*STATE.0.get()).as_ref().unwrap_unchecked() }
+    }
+}
+impl core::ops::DerefMut for Guard {
+    fn deref_mut(&mut self) -> &mut CaState {
+        // SAFETY: lock held and exclusively owned.
+        unsafe { (*STATE.0.get()).as_mut().unwrap_unchecked() }
+    }
+}
+impl Drop for Guard {
+    fn drop(&mut self) {
+        LOCKED.store(false, Ordering::Release);
+    }
+}
+
+fn lock() -> Guard {
+    while LOCKED.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+    // SAFETY: lock is held.
+    unsafe {
+        let s = &mut *STATE.0.get();
+        if s.is_none() {
+            *s = Some(CaState {
+                layers: LayerTree::new(),
+                surfaces: SurfaceStore::new(),
+                obj_to_layer: BTreeMap::new(),
+                layer_to_obj: BTreeMap::new(),
+                contents_handles: BTreeMap::new(),
+                bg_color_handles: BTreeMap::new(),
+                metal_devices: BTreeMap::new(),
+                drawable_objs: BTreeMap::new(),
+                contexts: BTreeMap::new(),
+                next_context_id: 1,
+                display_links: BTreeMap::new(),
+            });
+        }
+    }
+    Guard
+}
+
+fn ensure_layer(st: &mut CaState, obj: u64) -> LayerId {
+    if let Some(&id) = st.obj_to_layer.get(&obj) {
+        return id;
+    }
+    let id = st.layers.create_layer();
+    st.obj_to_layer.insert(obj, id);
+    st.layer_to_obj.insert(id, obj);
+    id
+}
+
+fn ensure_context(st: &mut CaState, obj: u64) -> &mut ContextState {
+    if !st.contexts.contains_key(&obj) {
+        let cid = st.next_context_id;
+        st.next_context_id = st.next_context_id.wrapping_add(1).max(1);
+        st.contexts.insert(obj, ContextState { context_id: cid, layer_obj: 0, invalidated: false });
+    }
+    st.contexts.get_mut(&obj).expect("inserted")
+}
+
+fn ensure_display_link(st: &mut CaState, obj: u64) -> &mut DisplayLinkState {
+    st.display_links.entry(obj).or_insert_with(|| DisplayLinkState {
+        preferred_fps: 60,
+        paused: false,
+        invalidated: false,
+        timestamp: CACurrentMediaTime(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Objective-C method implementations
+// ---------------------------------------------------------------------------
+
+extern "C" fn ca_layer_init(this: u64, _cmd: u64) -> u64 {
+    if this != 0 {
+        let mut st = lock();
+        ensure_layer(&mut st, this);
+    }
+    this
+}
+
+extern "C" fn ca_layer_frame(this: u64, _cmd: u64) -> Rect {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.get(id).map_or(Rect::ZERO, |l| l.frame())
+}
+
+extern "C" fn ca_layer_set_frame(this: u64, _cmd: u64, frame: Rect) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.set_frame(id, frame);
+}
+
+extern "C" fn ca_layer_bounds(this: u64, _cmd: u64) -> Rect {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.get(id).map_or(Rect::ZERO, |l| l.bounds)
+}
+
+extern "C" fn ca_layer_set_bounds(this: u64, _cmd: u64, bounds: Rect) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    if let Some(l) = st.layers.get_mut(id) {
+        l.bounds = bounds;
+    }
+    st.layers.mark_dirty(id);
+}
+
+extern "C" fn ca_layer_position(this: u64, _cmd: u64) -> Point {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.get(id).map_or(Point::ZERO, |l| l.position)
+}
+
+extern "C" fn ca_layer_set_position(this: u64, _cmd: u64, position: Point) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    if let Some(l) = st.layers.get_mut(id) {
+        l.position = position;
+    }
+    st.layers.mark_dirty(id);
+}
+
+extern "C" fn ca_layer_anchor_point(this: u64, _cmd: u64) -> Point {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.get(id).map_or(Point::new(0.5, 0.5), |l| l.anchor_point)
+}
+
+extern "C" fn ca_layer_set_anchor_point(this: u64, _cmd: u64, anchor: Point) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    if let Some(l) = st.layers.get_mut(id) {
+        l.anchor_point = anchor;
+    }
+    st.layers.mark_dirty(id);
+}
+
+extern "C" fn ca_layer_z_position(this: u64, _cmd: u64) -> f64 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.get(id).map_or(0.0, |l| l.z_position)
+}
+
+extern "C" fn ca_layer_set_z_position(this: u64, _cmd: u64, z: f64) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.set_z_position(id, z);
+}
+
+extern "C" fn ca_layer_contents(this: u64, _cmd: u64) -> u64 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.contents_handles.get(&id).copied().unwrap_or(0)
+}
+
+extern "C" fn ca_layer_set_contents(this: u64, _cmd: u64, contents: u64) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.contents_handles.insert(id, contents);
+    st.layers.mark_dirty(id);
+}
+
+extern "C" fn ca_layer_background_color(this: u64, _cmd: u64) -> u64 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.bg_color_handles.get(&id).copied().unwrap_or(0)
+}
+
+extern "C" fn ca_layer_set_background_color(this: u64, _cmd: u64, color: u64) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.bg_color_handles.insert(id, color);
+    st.layers.mark_dirty(id);
+}
+
+extern "C" fn ca_layer_is_hidden(this: u64, _cmd: u64) -> i8 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    i8::from(st.layers.get(id).is_some_and(|l| l.hidden))
+}
+
+extern "C" fn ca_layer_set_hidden(this: u64, _cmd: u64, hidden: i8) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.set_hidden(id, hidden != 0);
+}
+
+extern "C" fn ca_layer_opacity(this: u64, _cmd: u64) -> f32 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.get(id).map_or(1.0, |l| l.opacity)
+}
+
+extern "C" fn ca_layer_set_opacity(this: u64, _cmd: u64, opacity: f32) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.set_opacity(id, opacity);
+}
+
+extern "C" fn ca_layer_is_opaque(this: u64, _cmd: u64) -> i8 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    i8::from(st.layers.get(id).is_some_and(|l| l.opaque))
+}
+
+extern "C" fn ca_layer_set_opaque(this: u64, _cmd: u64, opaque: i8) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    if let Some(l) = st.layers.get_mut(id) {
+        l.opaque = opaque != 0;
+    }
+    st.layers.mark_dirty(id);
+}
+
+extern "C" fn ca_layer_contents_scale(this: u64, _cmd: u64) -> f64 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.get(id).map_or(1.0, |l| l.contents_scale)
+}
+
+extern "C" fn ca_layer_set_contents_scale(this: u64, _cmd: u64, scale: f64) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.set_contents_scale(id, scale);
+}
+
+extern "C" fn ca_layer_corner_radius(this: u64, _cmd: u64) -> f64 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.get(id).map_or(0.0, |l| l.corner_radius)
+}
+
+extern "C" fn ca_layer_set_corner_radius(this: u64, _cmd: u64, r: f64) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.set_corner_radius(id, r);
+}
+
+extern "C" fn ca_layer_border_width(this: u64, _cmd: u64) -> f64 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.get(id).map_or(0.0, |l| l.border_width)
+}
+
+extern "C" fn ca_layer_set_border_width(this: u64, _cmd: u64, w: f64) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    if let Some(l) = st.layers.get_mut(id) {
+        l.border_width = w;
+    }
+    st.layers.mark_dirty(id);
+}
+
+extern "C" fn ca_layer_masks_to_bounds(this: u64, _cmd: u64) -> i8 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    i8::from(st.layers.get(id).is_some_and(|l| l.masks_to_bounds))
+}
+
+extern "C" fn ca_layer_set_masks_to_bounds(this: u64, _cmd: u64, m: i8) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.set_masks_to_bounds(id, m != 0);
+}
+
+extern "C" fn ca_layer_set_needs_display(this: u64, _cmd: u64) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    if let Some(l) = st.layers.get_mut(id) {
+        l.set_needs_display();
+    }
+    st.layers.transactions.mark_dirty(id);
+}
+
+extern "C" fn ca_layer_display_if_needed(this: u64, _cmd: u64) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    if let Some(l) = st.layers.get_mut(id) {
+        let _ = l.display_if_needed();
+    }
+}
+
+extern "C" fn ca_layer_superlayer(this: u64, _cmd: u64) -> u64 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    let sup = st.layers.get(id).and_then(|l| l.superlayer);
+    sup.and_then(|s| st.layer_to_obj.get(&s).copied()).unwrap_or(0)
+}
+
+extern "C" fn ca_layer_add_sublayer(this: u64, _cmd: u64, child: u64) {
+    if child == 0 {
+        return;
+    }
+    let mut st = lock();
+    let p = ensure_layer(&mut st, this);
+    let c = ensure_layer(&mut st, child);
+    st.layers.add_sublayer(p, c);
+}
+
+extern "C" fn ca_layer_remove_from_superlayer(this: u64, _cmd: u64) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.remove_from_superlayer(id);
+}
+
+extern "C" fn ca_layer_new_cls(this: u64, _cmd: u64) -> u64 {
+    // Minimal alloc+init helper handled via libobjc's NSObject alloc/init path.
+    this
+}
+
+// --- CAMetalLayer methods ---
+
+extern "C" fn ca_metal_init(this: u64, _cmd: u64) -> u64 {
+    if this != 0 {
+        let mut st = lock();
+        let id = ensure_layer(&mut st, this);
+        st.layers.ensure_metal_layer(id);
+    }
+    this
+}
+
+extern "C" fn ca_metal_drawable_size(this: u64, _cmd: u64) -> Size {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.ensure_metal_layer(id);
+    st.layers.metal_state(id).map_or(Size::ZERO, |m| Size::new(m.drawable_size.0 as f64, m.drawable_size.1 as f64))
+}
+
+extern "C" fn ca_metal_set_drawable_size(this: u64, _cmd: u64, size: Size) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    let w = size.width.max(0.0) as usize;
+    let h = size.height.max(0.0) as usize;
+    // Drop cached DrawableObjs whose IOSurfaces are being replaced.
+    let stale: Vec<(LayerId, u32)> = st.drawable_objs.keys().copied().filter(|(lid, _)| *lid == id).collect();
+    for key in stale {
+        st.drawable_objs.remove(&key);
+    }
+    let st_ref = &mut *st;
+    st_ref.layers.configure_metal_layer(id, w, h, &mut st_ref.surfaces);
+}
+
+extern "C" fn ca_metal_max_drawables(this: u64, _cmd: u64) -> usize {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.ensure_metal_layer(id);
+    st.layers.metal_state(id).map_or(3, |m| m.max_drawables)
+}
+
+extern "C" fn ca_metal_set_max_drawables(this: u64, _cmd: u64, count: usize) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.ensure_metal_layer(id);
+    if let Some(m) = st.layers.metal_state_mut(id) {
+        m.max_drawables = count.clamp(2, 3);
+    }
+}
+
+extern "C" fn ca_metal_pixel_format(this: u64, _cmd: u64) -> u64 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.ensure_metal_layer(id);
+    st.layers.metal_state(id).map_or(80, |m| u64::from(m.pixel_format))
+}
+
+extern "C" fn ca_metal_set_pixel_format(this: u64, _cmd: u64, fmt: u64) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.ensure_metal_layer(id);
+    if let Some(m) = st.layers.metal_state_mut(id) {
+        m.pixel_format = fmt as u32;
+    }
+}
+
+extern "C" fn ca_metal_framebuffer_only(this: u64, _cmd: u64) -> i8 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.ensure_metal_layer(id);
+    i8::from(st.layers.metal_state(id).is_some_and(|m| m.framebuffer_only))
+}
+
+extern "C" fn ca_metal_set_framebuffer_only(this: u64, _cmd: u64, v: i8) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.ensure_metal_layer(id);
+    if let Some(m) = st.layers.metal_state_mut(id) {
+        m.framebuffer_only = v != 0;
+    }
+}
+
+extern "C" fn ca_metal_presents_with_tx(this: u64, _cmd: u64) -> i8 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.ensure_metal_layer(id);
+    i8::from(st.layers.metal_state(id).is_some_and(|m| m.presents_with_transaction))
+}
+
+extern "C" fn ca_metal_set_presents_with_tx(this: u64, _cmd: u64, v: i8) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.layers.ensure_metal_layer(id);
+    if let Some(m) = st.layers.metal_state_mut(id) {
+        m.presents_with_transaction = v != 0;
+    }
+}
+
+extern "C" fn ca_metal_device(this: u64, _cmd: u64) -> u64 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.metal_devices.get(&id).copied().unwrap_or(0)
+}
+
+extern "C" fn ca_metal_set_device(this: u64, _cmd: u64, dev: u64) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.metal_devices.insert(id, dev);
+}
+
+extern "C" fn ca_metal_next_drawable(this: u64, _cmd: u64) -> u64 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    let st_ref = &mut *st;
+    let Some(drawable) = st_ref.layers.next_drawable(id, &mut st_ref.surfaces) else {
+        return 0;
+    };
+    let entry = st_ref.drawable_objs.entry((id, drawable.surface_id)).or_insert_with(|| {
+        Box::new(DrawableObj {
+            isa: &raw const CAMETALDRAWABLE_CLASS.0,
+            layer_obj: this,
+            layer_id: id,
+            surface_id: drawable.surface_id,
+        })
+    });
+    entry.layer_obj = this;
+    entry.as_ref() as *const DrawableObj as u64
+}
+
+// --- Private CAMetalDrawable methods ---
+
+extern "C" fn ca_drawable_present(this: u64, _cmd: u64) {
+    if this == 0 {
+        return;
+    }
+    // SAFETY: `this` is a `DrawableObj` allocated by `ca_metal_next_drawable`.
+    let (layer_id, surface_id) = unsafe {
+        let d = &*(this as *const DrawableObj);
+        (d.layer_id, d.surface_id)
+    };
+    let mut st = lock();
+    let _ = st.layers.present_drawable(layer_id, surface_id);
+}
+
+extern "C" fn ca_drawable_present_at_time(this: u64, cmd: u64, _time: f64) {
+    ca_drawable_present(this, cmd);
+}
+
+extern "C" fn ca_drawable_layer(this: u64, _cmd: u64) -> u64 {
+    if this == 0 {
+        return 0;
+    }
+    // SAFETY: `this` is a `DrawableObj` allocated by `ca_metal_next_drawable`.
+    unsafe { (*(this as *const DrawableObj)).layer_obj }
+}
+
+extern "C" fn ca_drawable_texture(_this: u64, _cmd: u64) -> u64 {
+    0
+}
+
+// --- CAContext methods ---
+
+extern "C" fn ca_context_layer(this: u64, _cmd: u64) -> u64 {
+    let mut st = lock();
+    ensure_context(&mut st, this).layer_obj
+}
+
+extern "C" fn ca_context_set_layer(this: u64, _cmd: u64, layer: u64) {
+    let mut st = lock();
+    ensure_context(&mut st, this).layer_obj = layer;
+}
+
+extern "C" fn ca_context_id(this: u64, _cmd: u64) -> u32 {
+    let mut st = lock();
+    ensure_context(&mut st, this).context_id
+}
+
+extern "C" fn ca_context_invalidate(this: u64, _cmd: u64) {
+    let mut st = lock();
+    ensure_context(&mut st, this).invalidated = true;
+}
+
+// --- CAMetalDisplayLink methods ---
+
+extern "C" fn ca_dlink_preferred_fps(this: u64, _cmd: u64) -> isize {
+    let mut st = lock();
+    ensure_display_link(&mut st, this).preferred_fps
+}
+
+extern "C" fn ca_dlink_set_preferred_fps(this: u64, _cmd: u64, fps: isize) {
+    let mut st = lock();
+    ensure_display_link(&mut st, this).preferred_fps = fps.max(1);
+}
+
+extern "C" fn ca_dlink_is_paused(this: u64, _cmd: u64) -> i8 {
+    let mut st = lock();
+    i8::from(ensure_display_link(&mut st, this).paused)
+}
+
+extern "C" fn ca_dlink_set_paused(this: u64, _cmd: u64, paused: i8) {
+    let mut st = lock();
+    ensure_display_link(&mut st, this).paused = paused != 0;
+}
+
+extern "C" fn ca_dlink_invalidate(this: u64, _cmd: u64) {
+    let mut st = lock();
+    ensure_display_link(&mut st, this).invalidated = true;
+}
+
+extern "C" fn ca_dlink_timestamp(this: u64, _cmd: u64) -> f64 {
+    let mut st = lock();
+    ensure_display_link(&mut st, this).timestamp
+}
+
+extern "C" fn ca_dlink_target_timestamp(this: u64, _cmd: u64) -> f64 {
+    let mut st = lock();
+    let dl = ensure_display_link(&mut st, this);
+    dl.timestamp + 1.0 / (dl.preferred_fps.max(1) as f64)
+}
+
+// --- CATransaction class methods ---
+
+extern "C" fn ca_tx_begin(_cls: u64, _cmd: u64) {
+    lock().layers.begin_transaction();
+}
+extern "C" fn ca_tx_commit(_cls: u64, _cmd: u64) {
+    let _ = lock().layers.commit_transaction();
+}
+extern "C" fn ca_tx_flush(_cls: u64, _cmd: u64) {
+    let _ = lock().layers.flush_transactions();
+}
+extern "C" fn ca_tx_lock(_cls: u64, _cmd: u64) {
+    lock().layers.transactions.lock();
+}
+extern "C" fn ca_tx_unlock(_cls: u64, _cmd: u64) {
+    lock().layers.transactions.unlock();
+}
+extern "C" fn ca_tx_anim_duration(_cls: u64, _cmd: u64) -> f64 {
+    lock().layers.transactions.animation_duration()
+}
+extern "C" fn ca_tx_set_anim_duration(_cls: u64, _cmd: u64, d: f64) {
+    lock().layers.transactions.set_animation_duration(d);
+}
+extern "C" fn ca_tx_disable_actions(_cls: u64, _cmd: u64) -> i8 {
+    i8::from(lock().layers.transactions.disable_actions())
+}
+extern "C" fn ca_tx_set_disable_actions(_cls: u64, _cmd: u64, d: i8) {
+    lock().layers.transactions.set_disable_actions(d != 0);
+}
+
+macro_rules! m {
+    ($name:literal, $types:literal, $f:expr) => {
+        Entry { name: concat!($name, "\0").as_ptr(), types: concat!($types, "\0").as_ptr(), imp: $f as *const () }
+    };
+}
+
+static CALAYER_INSTANCE_METHODS: Shared<List<34>> = Shared(List {
+    entsize: 24,
+    count: 34,
+    entries: [
+        m!("init", "@16@0:8", ca_layer_init),
+        m!("frame", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", ca_layer_frame),
+        m!("setFrame:", "v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16", ca_layer_set_frame),
+        m!("bounds", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", ca_layer_bounds),
+        m!("setBounds:", "v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16", ca_layer_set_bounds),
+        m!("position", "{CGPoint=dd}16@0:8", ca_layer_position),
+        m!("setPosition:", "v32@0:8{CGPoint=dd}16", ca_layer_set_position),
+        m!("anchorPoint", "{CGPoint=dd}16@0:8", ca_layer_anchor_point),
+        m!("setAnchorPoint:", "v32@0:8{CGPoint=dd}16", ca_layer_set_anchor_point),
+        m!("zPosition", "d16@0:8", ca_layer_z_position),
+        m!("setZPosition:", "v24@0:8d16", ca_layer_set_z_position),
+        m!("contents", "@16@0:8", ca_layer_contents),
+        m!("setContents:", "v24@0:8@16", ca_layer_set_contents),
+        m!("backgroundColor", "^{CGColor=}16@0:8", ca_layer_background_color),
+        m!("setBackgroundColor:", "v24@0:8^{CGColor=}16", ca_layer_set_background_color),
+        m!("isHidden", "c16@0:8", ca_layer_is_hidden),
+        m!("setHidden:", "v20@0:8c16", ca_layer_set_hidden),
+        m!("opacity", "f16@0:8", ca_layer_opacity),
+        m!("setOpacity:", "v20@0:8f16", ca_layer_set_opacity),
+        m!("isOpaque", "c16@0:8", ca_layer_is_opaque),
+        m!("setOpaque:", "v20@0:8c16", ca_layer_set_opaque),
+        m!("contentsScale", "d16@0:8", ca_layer_contents_scale),
+        m!("setContentsScale:", "v24@0:8d16", ca_layer_set_contents_scale),
+        m!("cornerRadius", "d16@0:8", ca_layer_corner_radius),
+        m!("setCornerRadius:", "v24@0:8d16", ca_layer_set_corner_radius),
+        m!("borderWidth", "d16@0:8", ca_layer_border_width),
+        m!("setBorderWidth:", "v24@0:8d16", ca_layer_set_border_width),
+        m!("masksToBounds", "c16@0:8", ca_layer_masks_to_bounds),
+        m!("setMasksToBounds:", "v20@0:8c16", ca_layer_set_masks_to_bounds),
+        m!("setNeedsDisplay", "v16@0:8", ca_layer_set_needs_display),
+        m!("displayIfNeeded", "v16@0:8", ca_layer_display_if_needed),
+        m!("superlayer", "@16@0:8", ca_layer_superlayer),
+        m!("addSublayer:", "v24@0:8@16", ca_layer_add_sublayer),
+        m!("removeFromSuperlayer", "v16@0:8", ca_layer_remove_from_superlayer),
+    ],
+});
+
+static CAMETALLAYER_INSTANCE_METHODS: Shared<List<14>> = Shared(List {
+    entsize: 24,
+    count: 14,
+    entries: [
+        m!("init", "@16@0:8", ca_metal_init),
+        m!("drawableSize", "{CGSize=dd}16@0:8", ca_metal_drawable_size),
+        m!("setDrawableSize:", "v32@0:8{CGSize=dd}16", ca_metal_set_drawable_size),
+        m!("maximumDrawableCount", "Q16@0:8", ca_metal_max_drawables),
+        m!("setMaximumDrawableCount:", "v24@0:8Q16", ca_metal_set_max_drawables),
+        m!("pixelFormat", "Q16@0:8", ca_metal_pixel_format),
+        m!("setPixelFormat:", "v24@0:8Q16", ca_metal_set_pixel_format),
+        m!("framebufferOnly", "c16@0:8", ca_metal_framebuffer_only),
+        m!("setFramebufferOnly:", "v20@0:8c16", ca_metal_set_framebuffer_only),
+        m!("presentsWithTransaction", "c16@0:8", ca_metal_presents_with_tx),
+        m!("setPresentsWithTransaction:", "v20@0:8c16", ca_metal_set_presents_with_tx),
+        m!("device", "@16@0:8", ca_metal_device),
+        m!("setDevice:", "v24@0:8@16", ca_metal_set_device),
+        m!("nextDrawable", "@16@0:8", ca_metal_next_drawable),
+    ],
+});
+
+static CAMETALDRAWABLE_INSTANCE_METHODS: Shared<List<4>> = Shared(List {
+    entsize: 24,
+    count: 4,
+    entries: [
+        m!("present", "v16@0:8", ca_drawable_present),
+        m!("presentAtTime:", "v24@0:8d16", ca_drawable_present_at_time),
+        m!("layer", "@16@0:8", ca_drawable_layer),
+        m!("texture", "@16@0:8", ca_drawable_texture),
+    ],
+});
+
+static CACONTEXT_INSTANCE_METHODS: Shared<List<4>> = Shared(List {
+    entsize: 24,
+    count: 4,
+    entries: [
+        m!("layer", "@16@0:8", ca_context_layer),
+        m!("setLayer:", "v24@0:8@16", ca_context_set_layer),
+        m!("contextId", "I16@0:8", ca_context_id),
+        m!("invalidate", "v16@0:8", ca_context_invalidate),
+    ],
+});
+
+static CAMETALDISPLAYLINK_INSTANCE_METHODS: Shared<List<7>> = Shared(List {
+    entsize: 24,
+    count: 7,
+    entries: [
+        m!("preferredFramesPerSecond", "q16@0:8", ca_dlink_preferred_fps),
+        m!("setPreferredFramesPerSecond:", "v24@0:8q16", ca_dlink_set_preferred_fps),
+        m!("isPaused", "c16@0:8", ca_dlink_is_paused),
+        m!("setPaused:", "v20@0:8c16", ca_dlink_set_paused),
+        m!("invalidate", "v16@0:8", ca_dlink_invalidate),
+        m!("timestamp", "d16@0:8", ca_dlink_timestamp),
+        m!("targetTimestamp", "d16@0:8", ca_dlink_target_timestamp),
+    ],
+});
+
+static CALAYER_CLASS_METHODS: Shared<List<1>> =
+    Shared(List { entsize: 24, count: 1, entries: [m!("layer", "@16@0:8", ca_layer_new_cls)] });
+
+static CATX_CLASS_METHODS: Shared<List<9>> = Shared(List {
+    entsize: 24,
+    count: 9,
+    entries: [
+        m!("begin", "v16@0:8", ca_tx_begin),
+        m!("commit", "v16@0:8", ca_tx_commit),
+        m!("flush", "v16@0:8", ca_tx_flush),
+        m!("lock", "v16@0:8", ca_tx_lock),
+        m!("unlock", "v16@0:8", ca_tx_unlock),
+        m!("animationDuration", "d16@0:8", ca_tx_anim_duration),
+        m!("setAnimationDuration:", "v24@0:8d16", ca_tx_set_anim_duration),
+        m!("disableActions", "c16@0:8", ca_tx_disable_actions),
+        m!("setDisableActions:", "v20@0:8c16", ca_tx_set_disable_actions),
+    ],
+});
+
+macro_rules! define_class {
+    ($name:literal, $cls_sym:ident, $meta_sym:ident, $cls_export:literal, $meta_export:literal,
+     $cls_ro:ident, $meta_ro:ident, $super_cls:expr, $super_meta:expr, $inst_methods:expr, $cls_methods:expr) => {
+        static $cls_ro: Shared<Ro> = Shared(Ro {
+            flags: 0,
+            instance_start: 8,
+            instance_size: 8,
+            reserved: 0,
+            ivar_layout: 0,
+            name: concat!($name, "\0").as_ptr(),
+            methods: $inst_methods,
+            protocols: 0,
+            ivars: 0,
+            weak_ivar_layout: 0,
+            properties: 0,
+        });
+        static $meta_ro: Shared<Ro> = Shared(Ro {
+            flags: 1,
+            instance_start: 40,
+            instance_size: 40,
+            reserved: 0,
+            ivar_layout: 0,
+            name: concat!($name, "\0").as_ptr(),
+            methods: $cls_methods,
+            protocols: 0,
+            ivars: 0,
+            weak_ivar_layout: 0,
+            properties: 0,
+        });
+        #[unsafe(export_name = $meta_export)]
+        pub static $meta_sym: Shared<ClassObj> = Shared(ClassObj {
+            isa: &raw const OBJC_METACLASS_NSOBJECT,
+            superclass: $super_meta,
+            cache: &raw const OBJC_EMPTY_CACHE,
+            vtable: 0,
+            data: &raw const $meta_ro.0,
+        });
+        #[unsafe(export_name = $cls_export)]
+        pub static $cls_sym: Shared<ClassObj> = Shared(ClassObj {
+            isa: &raw const $meta_sym.0,
+            superclass: $super_cls,
+            cache: &raw const OBJC_EMPTY_CACHE,
+            vtable: 0,
+            data: &raw const $cls_ro.0,
+        });
+    };
+}
+
+define_class!(
+    "CALayer",
+    CALAYER_CLASS,
+    CALAYER_META,
+    "OBJC_CLASS_$_CALayer",
+    "OBJC_METACLASS_$_CALayer",
+    CALAYER_RO,
+    CALAYER_META_RO,
+    &raw const OBJC_CLASS_NSOBJECT,
+    &raw const OBJC_METACLASS_NSOBJECT,
+    &raw const CALAYER_INSTANCE_METHODS.0 as *const u8,
+    &raw const CALAYER_CLASS_METHODS.0 as *const u8
+);
+
+define_class!(
+    "CALayerHost",
+    CALAYERHOST_CLASS,
+    CALAYERHOST_META,
+    "OBJC_CLASS_$_CALayerHost",
+    "OBJC_METACLASS_$_CALayerHost",
+    CALAYERHOST_RO,
+    CALAYERHOST_META_RO,
+    &raw const CALAYER_CLASS.0,
+    &raw const CALAYER_META.0,
+    core::ptr::null(),
+    core::ptr::null()
+);
+
+define_class!(
+    "CAMetalLayer",
+    CAMETALLAYER_CLASS,
+    CAMETALLAYER_META,
+    "OBJC_CLASS_$_CAMetalLayer",
+    "OBJC_METACLASS_$_CAMetalLayer",
+    CAMETALLAYER_RO,
+    CAMETALLAYER_META_RO,
+    &raw const CALAYER_CLASS.0,
+    &raw const CALAYER_META.0,
+    &raw const CAMETALLAYER_INSTANCE_METHODS.0 as *const u8,
+    core::ptr::null()
+);
+
+// Private internal drawable class (not exported in QuartzCore.txt).
+static CAMETALDRAWABLE_RO: Shared<Ro> = Shared(Ro {
+    flags: 0,
+    instance_start: 8,
+    instance_size: 32,
+    reserved: 0,
+    ivar_layout: 0,
+    name: c"CAMetalDrawable".as_ptr().cast::<u8>(),
+    methods: &raw const CAMETALDRAWABLE_INSTANCE_METHODS.0 as *const u8,
+    protocols: 0,
+    ivars: 0,
+    weak_ivar_layout: 0,
+    properties: 0,
+});
+static CAMETALDRAWABLE_META_RO: Shared<Ro> = Shared(Ro {
+    flags: 1,
+    instance_start: 40,
+    instance_size: 40,
+    reserved: 0,
+    ivar_layout: 0,
+    name: c"CAMetalDrawable".as_ptr().cast::<u8>(),
+    methods: core::ptr::null(),
+    protocols: 0,
+    ivars: 0,
+    weak_ivar_layout: 0,
+    properties: 0,
+});
+static CAMETALDRAWABLE_META: Shared<ClassObj> = Shared(ClassObj {
+    isa: &raw const OBJC_METACLASS_NSOBJECT,
+    superclass: &raw const OBJC_METACLASS_NSOBJECT,
+    cache: &raw const OBJC_EMPTY_CACHE,
+    vtable: 0,
+    data: &raw const CAMETALDRAWABLE_META_RO.0,
+});
+static CAMETALDRAWABLE_CLASS: Shared<ClassObj> = Shared(ClassObj {
+    isa: &raw const CAMETALDRAWABLE_META.0,
+    superclass: &raw const OBJC_CLASS_NSOBJECT,
+    cache: &raw const OBJC_EMPTY_CACHE,
+    vtable: 0,
+    data: &raw const CAMETALDRAWABLE_RO.0,
+});
+
+define_class!(
+    "CAOpenGLLayer",
+    CAOPENGLLAYER_CLASS,
+    CAOPENGLLAYER_META,
+    "OBJC_CLASS_$_CAOpenGLLayer",
+    "OBJC_METACLASS_$_CAOpenGLLayer",
+    CAOPENGLLAYER_RO,
+    CAOPENGLLAYER_META_RO,
+    &raw const CALAYER_CLASS.0,
+    &raw const CALAYER_META.0,
+    core::ptr::null(),
+    core::ptr::null()
+);
+
+define_class!(
+    "CAShapeLayer",
+    CASHAPELAYER_CLASS,
+    CASHAPELAYER_META,
+    "OBJC_CLASS_$_CAShapeLayer",
+    "OBJC_METACLASS_$_CAShapeLayer",
+    CASHAPELAYER_RO,
+    CASHAPELAYER_META_RO,
+    &raw const CALAYER_CLASS.0,
+    &raw const CALAYER_META.0,
+    core::ptr::null(),
+    core::ptr::null()
+);
+
+define_class!(
+    "CATransformLayer",
+    CATRANSFORMLAYER_CLASS,
+    CATRANSFORMLAYER_META,
+    "OBJC_CLASS_$_CATransformLayer",
+    "OBJC_METACLASS_$_CATransformLayer",
+    CATRANSFORMLAYER_RO,
+    CATRANSFORMLAYER_META_RO,
+    &raw const CALAYER_CLASS.0,
+    &raw const CALAYER_META.0,
+    core::ptr::null(),
+    core::ptr::null()
+);
+
+define_class!(
+    "CATransaction",
+    CATRANSACTION_CLASS,
+    CATRANSACTION_META,
+    "OBJC_CLASS_$_CATransaction",
+    "OBJC_METACLASS_$_CATransaction",
+    CATRANSACTION_RO,
+    CATRANSACTION_META_RO,
+    &raw const OBJC_CLASS_NSOBJECT,
+    &raw const OBJC_METACLASS_NSOBJECT,
+    core::ptr::null(),
+    &raw const CATX_CLASS_METHODS.0 as *const u8
+);
+
+define_class!(
+    "CAContext",
+    CACONTEXT_CLASS,
+    CACONTEXT_META,
+    "OBJC_CLASS_$_CAContext",
+    "OBJC_METACLASS_$_CAContext",
+    CACONTEXT_RO,
+    CACONTEXT_META_RO,
+    &raw const OBJC_CLASS_NSOBJECT,
+    &raw const OBJC_METACLASS_NSOBJECT,
+    &raw const CACONTEXT_INSTANCE_METHODS.0 as *const u8,
+    core::ptr::null()
+);
+
+define_class!(
+    "CAEDRMetadata",
+    CAEDRMETADATA_CLASS,
+    CAEDRMETADATA_META,
+    "OBJC_CLASS_$_CAEDRMetadata",
+    "OBJC_METACLASS_$_CAEDRMetadata",
+    CAEDRMETADATA_RO,
+    CAEDRMETADATA_META_RO,
+    &raw const OBJC_CLASS_NSOBJECT,
+    &raw const OBJC_METACLASS_NSOBJECT,
+    core::ptr::null(),
+    core::ptr::null()
+);
+
+define_class!(
+    "CAMetalDisplayLink",
+    CAMETALDISPLAYLINK_CLASS,
+    CAMETALDISPLAYLINK_META,
+    "OBJC_CLASS_$_CAMetalDisplayLink",
+    "OBJC_METACLASS_$_CAMetalDisplayLink",
+    CAMETALDISPLAYLINK_RO,
+    CAMETALDISPLAYLINK_META_RO,
+    &raw const OBJC_CLASS_NSOBJECT,
+    &raw const OBJC_METACLASS_NSOBJECT,
+    &raw const CAMETALDISPLAYLINK_INSTANCE_METHODS.0 as *const u8,
+    core::ptr::null()
+);
+
+#[used]
+#[unsafe(link_section = "__DATA,__objc_classlist,regular,no_dead_strip")]
+static CLASS_LIST: Shared<[*const ClassObj; 11]> = Shared([
+    &raw const CALAYER_CLASS.0,
+    &raw const CALAYERHOST_CLASS.0,
+    &raw const CAMETALLAYER_CLASS.0,
+    &raw const CAMETALDRAWABLE_CLASS.0,
+    &raw const CAOPENGLLAYER_CLASS.0,
+    &raw const CASHAPELAYER_CLASS.0,
+    &raw const CATRANSFORMLAYER_CLASS.0,
+    &raw const CATRANSACTION_CLASS.0,
+    &raw const CACONTEXT_CLASS.0,
+    &raw const CAEDRMETADATA_CLASS.0,
+    &raw const CAMETALDISPLAYLINK_CLASS.0,
+]);

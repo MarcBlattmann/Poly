@@ -608,3 +608,41 @@ kernel_test! {
         Ok(())
     }
 }
+
+kernel_test! {
+    fn tty0_and_virtual_consoles_support_vt_switching() -> TestResult {
+        use poly_tty::ioctl::{K_OFF, K_UNICODE, KD_GRAPHICS, KD_TEXT, KDGKBMODE, KDGETMODE, KDSKBMODE, KDSETMODE, VT_ACTIVATE, VT_GETSTATE, VT_WAITACTIVE};
+
+        let f = crate::fs::Files::new();
+        for n in 0..=poly_tty::NUM_VTS {
+            let path = format!("/dev/tty{n}");
+            let st = f.stat(path.as_bytes()).map_err(|_| "missing /dev/ttyN node")?;
+            if st.rdev != poly_tty::device::virtual_console(u32::from(n)) {
+                return Err("wrong device number for /dev/ttyN");
+            }
+        }
+        let checks: Callback = |p, _| {
+            let Ok(fd) = p.files.open(b"/dev/tty0", OpenFlags::RDWR | OpenFlags::NOCTTY, 0) else { return 1 };
+            check!(2, ioctl(p, fd as u64, VT_GETSTATE, DATA) == Ok(0));
+            let active = (peek_u32(DATA) & 0xffff) as u16;
+            check!(3, active == 1);
+            check!(4, ioctl(p, fd as u64, VT_ACTIVATE, 2) == Ok(0));
+            check!(5, ioctl(p, fd as u64, VT_WAITACTIVE, 2) == Ok(0));
+            check!(6, ioctl(p, fd as u64, KDSETMODE, u64::from(KD_GRAPHICS)) == Ok(0));
+            check!(7, ioctl(p, fd as u64, KDGETMODE, DATA) == Ok(0) && peek_u32(DATA) == KD_GRAPHICS);
+            check!(8, ioctl(p, fd as u64, KDSKBMODE, u64::from(K_OFF)) == Ok(0));
+            check!(9, ioctl(p, fd as u64, KDGKBMODE, DATA) == Ok(0) && peek_u32(DATA) == K_OFF);
+            // Restore tty2 to text/unicode and switch back to tty1.
+            check!(10, ioctl(p, fd as u64, KDSKBMODE, u64::from(K_UNICODE)) == Ok(0));
+            check!(11, ioctl(p, fd as u64, KDSETMODE, u64::from(KD_TEXT)) == Ok(0));
+            check!(12, ioctl(p, fd as u64, VT_ACTIVATE, 1) == Ok(0));
+            check!(13, ioctl(p, fd as u64, VT_WAITACTIVE, 1) == Ok(0));
+            let _ = p.files.close(fd);
+            0
+        };
+        let (process, memory) = setup([Some(checks), None, None, None])?;
+        start(&process, &memory, &raw const tty_t_callback, [0, 0, 0], 0)?;
+        wait(&process)?;
+        passed("tty0 VT switching", 0)
+    }
+}

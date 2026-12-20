@@ -11,13 +11,8 @@ poly_win32_rt::fail_exports!(
         PSEnumeratePropertyDescriptions,
         PSFormatForDisplayAlloc,
         PSGetPropertyDescription,
-        PropVariantToBoolean,
         PropVariantToDouble,
         PropVariantToInt16,
-        PropVariantToString,
-        PropVariantToStringAlloc,
-        PropVariantToStringWithDefault,
-        PropVariantToUInt32,
         VariantToString,
     ]
 );

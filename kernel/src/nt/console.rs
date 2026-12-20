@@ -226,6 +226,9 @@ fn send(tty: &Tty, bytes: &[u8]) {
 /// Send the consoles' output to their terminals and act on their events.
 #[inline(never)]
 pub(super) fn drive() {
+    if !super::has_pending(super::PENDING_CONSOLE) {
+        return;
+    }
     let (outputs, events) = with(|s| (s.sys.io.take_console_output(), s.sys.io.take_console_events()));
     if outputs.is_empty() && events.is_empty() {
         return;

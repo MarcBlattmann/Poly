@@ -193,7 +193,11 @@ pub struct NameAnswer {
 /// `header` is the caller's `UNICODE_STRING` size ([`abi::caller_unicode_size`]).
 pub fn file_name_answer(device: &[u16], path: Option<&[u16]>, length: usize, buf: u64, header: usize) -> NameAnswer {
     let string = |chars: usize, text: &[u8]| {
-        let s = UnicodeString { length: chars as u16, maximum_length: chars as u16 + 2, buffer: buf + header as u64 };
+        let s = UnicodeString {
+            length: chars as u16,
+            maximum_length: chars as u16 + 2,
+            buffer: buf.wrapping_add(header as u64),
+        };
         let mut out = s.to_bytes_in(header);
         out.extend_from_slice(text);
         out
@@ -248,7 +252,7 @@ fn string_info(buf: u64, header: usize, us: usize, text: &[u16]) -> Vec<u8> {
         UnicodeString {
             length: bytes.len() as u16,
             maximum_length: bytes.len() as u16 + 2,
-            buffer: buf + header as u64,
+            buffer: buf.wrapping_add(header as u64),
         }
     };
     out[..us].copy_from_slice(&s.to_bytes_in(us));
@@ -389,7 +393,7 @@ pub fn query_directory<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtS
     for (i, (name, ty)) in rest[..n].iter().enumerate() {
         let ty: Vec<u16> = ty.encode_utf16().collect();
         for (j, text) in [name.as_slice(), ty.as_slice()].into_iter().enumerate() {
-            let at = buf + out.len() as u64;
+            let at = buf.checked_add(out.len() as u64).ok_or(STATUS_ACCESS_VIOLATION)?;
             let s = UnicodeString {
                 length: (text.len() * 2) as u16,
                 maximum_length: (text.len() * 2 + 2) as u16,

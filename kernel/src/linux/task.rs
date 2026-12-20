@@ -374,6 +374,7 @@ pub fn clone_task(k: &mut Thread<'_>, req: &CloneRequest) -> Result<i32, Errno> 
                 None => None,
             };
             crate::fs::proc::record_fork(k.process.pid, pid, &memory);
+            crate::fs::cgroup::on_fork(k.process.pid, pid);
             linux.with(|p| p.thread_mut(pid as i32).clear_child_tid = clear_child_tid);
             let traced_run = k.process.traced && !untraced;
             let child = Process::new_linux_child(pid, k.process.pid, k.process.format, traced_run, files, linux);
@@ -507,6 +508,7 @@ pub fn process_exit(process: &Process, status: ExitStatus) {
     ZOMBIES.lock().insert(pid, me);
     // Terminals: hangups and orphaned process groups (ADR 0046).
     let jobs = crate::tty::before_exit(pid);
+    crate::fs::cgroup::on_exit(pid);
     if let Some(mut k) = Thread::current(process) {
         poly_personality_linux::task::process_exited(&mut k, termination(status));
         crate::tty::after_exit(&mut k, pid, jobs);

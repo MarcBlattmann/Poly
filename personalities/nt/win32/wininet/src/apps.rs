@@ -6,23 +6,4 @@
 
 poly_win32_rt::fail_exports!("wininet", value(120), [InternetAttemptConnect, InternetErrorDlg,]);
 
-poly_win32_rt::fail_exports!(
-    "wininet",
-    win32,
-    [
-        HttpOpenRequestA,
-        HttpQueryInfoA,
-        HttpSendRequestA,
-        InternetConnectA,
-        InternetCrackUrlA,
-        InternetGetConnectedStateExW,
-        InternetGetLastResponseInfoA,
-        InternetGetLastResponseInfoW,
-        InternetOpenA,
-        InternetOpenUrlA,
-        InternetQueryOptionW,
-        InternetSetOptionA,
-        InternetSetOptionW,
-        InternetSetStatusCallbackW,
-    ]
-);
+poly_win32_rt::fail_exports!("wininet", win32, [InternetSetStatusCallbackW,]);

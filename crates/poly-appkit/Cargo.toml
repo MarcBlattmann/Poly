@@ -1,0 +1,16 @@
+[package]
+name = "poly-appkit"
+description = "Host-testable clean-room logic for Poly's AppKit, QuartzCore, and Carbon constants/models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+poly-bridge.workspace = true
+poly-cg = { path = "../poly-cg" }
+poly-ct = { path = "../poly-ct" }
+
+[lints]
+workspace = true

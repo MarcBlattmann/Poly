@@ -43,6 +43,11 @@ impl Head {
     pub fn status_line(&self) -> String {
         alloc::format!("{} {} {}", self.version(), self.status, self.reason)
     }
+
+    /// The response's `Content-Encoding` coding.
+    pub fn content_encoding(&self) -> crate::compress::ContentEncoding {
+        crate::compress::detect_encoding(self.field("Content-Encoding", 0))
+    }
 }
 
 /// The response was not HTTP.
@@ -69,6 +74,8 @@ enum Body {
 pub struct Parser {
     head_request: bool,
     buf: Vec<u8>,
+    buf_pos: usize,
+    trailer_bytes: usize,
     head: Option<Head>,
     body: Body,
     out: VecDeque<u8>,
@@ -124,7 +131,31 @@ impl Parser {
     /// A parser for the response to a request (`head_request`: the verb
     /// was `HEAD`).
     pub fn new(head_request: bool) -> Parser {
-        Parser { head_request, buf: Vec::new(), head: None, body: Body::None, out: VecDeque::new(), done: false }
+        Parser {
+            head_request,
+            buf: Vec::new(),
+            buf_pos: 0,
+            trailer_bytes: 0,
+            head: None,
+            body: Body::None,
+            out: VecDeque::new(),
+            done: false,
+        }
+    }
+
+    fn unread(&self) -> &[u8] {
+        &self.buf[self.buf_pos..]
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.buf_pos += n;
+        if self.buf_pos >= self.buf.len() {
+            self.buf.clear();
+            self.buf_pos = 0;
+        } else if self.buf_pos >= 4096 && self.buf_pos * 2 >= self.buf.len() {
+            self.buf.drain(..self.buf_pos);
+            self.buf_pos = 0;
+        }
     }
 
     pub fn head(&self) -> Option<&Head> {
@@ -153,7 +184,13 @@ impl Parser {
     /// The `Content-Length` of the head, if it frames the body.
     pub fn content_length(&self) -> Option<u64> {
         match (self.head.as_ref(), self.body) {
-            (Some(h), Body::Length(_)) => h.field("Content-Length", 0).and_then(|v| v.parse().ok()),
+            (Some(h), Body::Length(_)) => h
+                .fields
+                .iter()
+                .filter(|(n, _)| n.eq_ignore_ascii_case("Content-Length"))
+                .flat_map(|(_, v)| v.split(','))
+                .next()
+                .and_then(|v| v.trim().parse().ok()),
             _ => None,
         }
     }
@@ -163,14 +200,18 @@ impl Parser {
         self.buf.extend_from_slice(data);
         loop {
             if self.head.is_none() {
-                let Some(end) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-                    if self.buf.len() > MAX_HEAD {
+                let unread = self.unread();
+                let Some(end) = unread.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    if unread.len() > MAX_HEAD {
                         return Err(BadResponse);
                     }
                     return Ok(());
                 };
-                let head = parse_head(&self.buf[..end])?;
-                self.buf.drain(..end + 4);
+                if end > MAX_HEAD {
+                    return Err(BadResponse);
+                }
+                let head = parse_head(&unread[..end])?;
+                self.consume(end + 4);
                 if (100..200).contains(&head.status) {
                     // An interim response: the real one follows.
                     continue;
@@ -183,6 +224,7 @@ impl Parser {
             }
             if self.done {
                 self.buf.clear();
+                self.buf_pos = 0;
                 return Ok(());
             }
             if !self.step()? {
@@ -195,8 +237,16 @@ impl Parser {
         if self.head_request || head.status == 204 || head.status == 304 {
             return Ok(Body::None);
         }
-        if let Some(te) = head.field("Transfer-Encoding", 0) {
-            let last = te.rsplit(',').next().unwrap_or("").trim();
+        let mut last_te: Option<&str> = None;
+        for (_, v) in head.fields.iter().filter(|(n, _)| n.eq_ignore_ascii_case("Transfer-Encoding")) {
+            for part in v.split(',') {
+                let t = part.trim();
+                if !t.is_empty() {
+                    last_te = Some(t);
+                }
+            }
+        }
+        if let Some(last) = last_te {
             if last.eq_ignore_ascii_case("chunked") {
                 return Ok(Body::Chunked(Chunk::Size));
             }
@@ -224,12 +274,15 @@ impl Parser {
                 Ok(false)
             }
             Body::UntilClose => {
-                self.out.extend(self.buf.drain(..));
+                self.out.extend(&self.buf[self.buf_pos..]);
+                self.buf.clear();
+                self.buf_pos = 0;
                 Ok(false)
             }
             Body::Length(left) => {
-                let n = (left as usize).min(self.buf.len());
-                self.out.extend(self.buf.drain(..n));
+                let n = usize::try_from(left).unwrap_or(usize::MAX).min(self.unread().len());
+                self.out.extend(&self.buf[self.buf_pos..self.buf_pos + n]);
+                self.consume(n);
                 let left = left - n as u64;
                 self.body = Body::Length(left);
                 if left == 0 {
@@ -244,43 +297,63 @@ impl Parser {
     fn chunk(&mut self, state: Chunk) -> Result<bool, BadResponse> {
         match state {
             Chunk::Size => {
-                let Some(end) = find_crlf(&self.buf) else {
-                    if self.buf.len() > 1024 {
+                let unread = self.unread();
+                let Some(end) = find_crlf(unread) else {
+                    if unread.len() > 1024 {
                         return Err(BadResponse);
                     }
                     return Ok(false);
                 };
-                let line = core::str::from_utf8(&self.buf[..end]).map_err(|_| BadResponse)?;
+                if end > 1024 {
+                    return Err(BadResponse);
+                }
+                let line = core::str::from_utf8(&unread[..end]).map_err(|_| BadResponse)?;
                 let size = line.split(';').next().unwrap_or("").trim();
+                if size.is_empty() || !size.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(BadResponse);
+                }
                 let size = u64::from_str_radix(size, 16).map_err(|_| BadResponse)?;
-                self.buf.drain(..end + 2);
+                self.consume(end + 2);
                 self.body = Body::Chunked(if size == 0 { Chunk::Trailer } else { Chunk::Data(size) });
                 Ok(true)
             }
             Chunk::Data(left) => {
-                if self.buf.is_empty() {
+                let avail = self.unread().len();
+                if avail == 0 {
                     return Ok(false);
                 }
-                let n = (left as usize).min(self.buf.len());
-                self.out.extend(self.buf.drain(..n));
+                let n = usize::try_from(left).unwrap_or(usize::MAX).min(avail);
+                self.out.extend(&self.buf[self.buf_pos..self.buf_pos + n]);
+                self.consume(n);
                 let left = left - n as u64;
                 self.body = Body::Chunked(if left == 0 { Chunk::DataEnd } else { Chunk::Data(left) });
                 Ok(left == 0)
             }
             Chunk::DataEnd => {
-                if self.buf.len() < 2 {
+                let unread = self.unread();
+                if unread.len() < 2 {
                     return Ok(false);
                 }
-                if &self.buf[..2] != b"\r\n" {
+                if &unread[..2] != b"\r\n" {
                     return Err(BadResponse);
                 }
-                self.buf.drain(..2);
+                self.consume(2);
                 self.body = Body::Chunked(Chunk::Size);
                 Ok(true)
             }
             Chunk::Trailer => {
-                let Some(end) = find_crlf(&self.buf) else { return Ok(false) };
-                self.buf.drain(..end + 2);
+                let unread = self.unread();
+                let Some(end) = find_crlf(unread) else {
+                    if self.trailer_bytes.saturating_add(unread.len()) > MAX_HEAD {
+                        return Err(BadResponse);
+                    }
+                    return Ok(false);
+                };
+                self.trailer_bytes = self.trailer_bytes.saturating_add(end + 2);
+                if self.trailer_bytes > MAX_HEAD {
+                    return Err(BadResponse);
+                }
+                self.consume(end + 2);
                 if end == 0 {
                     self.done = true;
                     return Ok(false);
@@ -389,5 +462,23 @@ mod tests {
         assert_eq!(h.field("set-cookie", 1), Some("b=2"));
         assert_eq!(h.field("x", 0), Some("one two"));
         assert_eq!(h.status_line(), "HTTP/1.1 302 Found");
+    }
+
+    #[test]
+    fn split_transfer_encoding_and_strict_chunk_hex() {
+        let r = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhey\r\n0\r\n\r\n";
+        let mut p = Parser::new(false);
+        p.feed(r).unwrap();
+        assert!(p.is_done());
+        assert_eq!(all(&mut p), b"hey");
+        assert_eq!(p.head().unwrap().content_encoding(), crate::compress::ContentEncoding::Gzip);
+
+        let mut p = Parser::new(false);
+        assert_eq!(p.feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+4\r\nabcd\r\n"), Err(BadResponse));
+
+        let mut p = Parser::new(false);
+        p.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\nhello").unwrap();
+        assert_eq!(p.content_length(), Some(5));
+        assert_eq!(all(&mut p), b"hello");
     }
 }

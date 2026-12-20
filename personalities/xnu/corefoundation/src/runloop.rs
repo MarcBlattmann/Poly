@@ -37,6 +37,10 @@ static COMMON_MODES: ConstStr = cfstr!("kCFRunLoopCommonModes");
 pub static kCFRunLoopDefaultMode: Shared<ConstStr> = Shared(&DEFAULT_MODE);
 #[unsafe(no_mangle)]
 pub static kCFRunLoopCommonModes: Shared<ConstStr> = Shared(&COMMON_MODES);
+#[unsafe(no_mangle)]
+pub static NSDefaultRunLoopMode: Shared<ConstStr> = Shared(&DEFAULT_MODE);
+#[unsafe(no_mangle)]
+pub static NSRunLoopCommonModes: Shared<ConstStr> = Shared(&COMMON_MODES);
 
 fn default_mode() -> Ref {
     string::constant(&DEFAULT_MODE)
@@ -118,6 +122,8 @@ struct Mode {
     sources: Vec<Ref>,
     timers: Vec<Ref>,
     observers: Vec<Ref>,
+    /// Blocks queued via `CFRunLoopPerformBlock` (copied via `_Block_copy`).
+    blocks: Vec<*mut c_void>,
     /// The loop keeps something of its own here (the main loop's default
     /// mode), so the mode is never empty.
     own_source: bool,
@@ -187,6 +193,7 @@ fn main_loop() -> Ref {
                     sources: Vec::new(),
                     timers: Vec::new(),
                     observers: Vec::new(),
+                    blocks: Vec::new(),
                     own_source: true,
                 }],
                 common: alloc::vec![mode_name],
@@ -217,12 +224,19 @@ fn mode_index(rl: Ref, name: Ref, create: bool) -> Option<usize> {
         return None;
     }
     let n = string::CFStringCreateCopy(core::ptr::null(), name);
-    l.modes.push(Mode { name: n, sources: Vec::new(), timers: Vec::new(), observers: Vec::new(), own_source: false });
+    l.modes.push(Mode {
+        name: n,
+        sources: Vec::new(),
+        timers: Vec::new(),
+        observers: Vec::new(),
+        blocks: Vec::new(),
+        own_source: false,
+    });
     Some(l.modes.len() - 1)
 }
 
 fn is_empty(m: &Mode) -> bool {
-    !m.own_source && m.sources.is_empty() && m.timers.is_empty() && m.observers.is_empty()
+    !m.own_source && m.sources.is_empty() && m.timers.is_empty() && m.observers.is_empty() && m.blocks.is_empty()
 }
 
 /// The mode names an add or remove for `name` applies to.
@@ -468,7 +482,8 @@ fn run(name: Ref, seconds: f64, return_after: bool) -> i32 {
     let result = loop {
         notify(rl, mode, BEFORE_TIMERS);
         notify(rl, mode, BEFORE_SOURCES);
-        let handled = do_sources(rl, mode, return_after);
+        let ran_blocks = do_blocks(rl, mode);
+        let handled = do_sources(rl, mode, return_after) || ran_blocks;
         if handled && return_after {
             break RUN_HANDLED_SOURCE;
         }
@@ -902,4 +917,58 @@ pub extern "C" fn CFRunLoopObserverInvalidate(o: Ref) {
     observer(o).valid = false;
     remove_everywhere(o, Kind::Observer);
     base::release(o);
+}
+
+// ----- CFRunLoopPerformBlock -----
+
+/// Minimal Clang Block ABI header (`void (^)(void)`).
+#[repr(C)]
+struct BlockLiteral {
+    isa: *const c_void,
+    flags: i32,
+    reserved: i32,
+    invoke: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+unsafe extern "C" {
+    fn _Block_copy(a_block: *const c_void) -> *mut c_void;
+    fn _Block_release(a_block: *const c_void);
+}
+
+fn do_blocks(rl: Ref, mode: usize) -> bool {
+    let blocks: Vec<*mut c_void> = core::mem::take(&mut rl_mut(rl).modes[mode].blocks);
+    if blocks.is_empty() {
+        return false;
+    }
+    for blk in blocks {
+        if !blk.is_null() {
+            // SAFETY: `blk` was copied via `_Block_copy` and conforms to the
+            // Clang Block ABI header layout.
+            let invoke = unsafe { (*(blk as *const BlockLiteral)).invoke };
+            if let Some(f) = invoke {
+                // SAFETY: invoking a valid `void (^)(void)` block.
+                unsafe { f(blk) };
+            }
+            // SAFETY: matches `_Block_copy` in `CFRunLoopPerformBlock`.
+            unsafe { _Block_release(blk) };
+        }
+    }
+    true
+}
+
+/// # Safety
+/// `block` must be null or a valid Objective-C/Clang `void (^)(void)` block pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CFRunLoopPerformBlock(rl: Ref, mode: Ref, block: *const c_void) {
+    if block.is_null() || mode.is_null() {
+        return;
+    }
+    for n in targets(rl, mode) {
+        let Some(i) = mode_index(rl, n, true) else { continue };
+        // SAFETY: caller guarantees `block` is a valid block pointer.
+        let copied = unsafe { _Block_copy(block) };
+        if !copied.is_null() {
+            rl_mut(rl).modes[i].blocks.push(copied);
+        }
+    }
 }

@@ -47,8 +47,8 @@ impl PageSource for PageSourceOfState {
 
 struct State {
     source: Arc<PageSourceOfState>,
-    /// The generation, in the page, through the direct map.
-    generation: &'static AtomicU64,
+    /// Split generations in the shared page: `[window, key, desktop]` at byte offsets 0, 8, 16.
+    generations: &'static [AtomicU64; 3],
 }
 
 static STATE: SetOnce<State> = SetOnce::new();
@@ -80,19 +80,29 @@ pub(super) fn ensure() {
         }
     };
     let Some(virt) = crate::arch::phys_to_virt(page.frame().phys()) else { return };
-    // SAFETY: the frame is a whole page of RAM that the page cache keeps for as long as this
-    // module holds the page (forever); its first eight bytes are only ever used as this atomic,
-    // and user mappings of it are read-only.
-    let generation = unsafe { &*(virt as *const AtomicU64) };
-    generation.store(1, Ordering::SeqCst);
-    let _ = STATE.set(State { source: Arc::new(PageSourceOfState { page }), generation });
+    // SAFETY: the frame is a whole 4 KiB page of RAM that the page cache keeps forever while
+    // this module holds the page; its first 24 bytes are 8-byte aligned and used only as these
+    // three atomics, and user mappings of it are read-only.
+    let generations = unsafe { &*(virt as *const [AtomicU64; 3]) };
+    for g in generations {
+        g.store(1, Ordering::SeqCst);
+    }
+    let _ = STATE.set(State { source: Arc::new(PageSourceOfState { page }), generations });
 }
 
-/// The window manager is about to change: raise the generation (the hook of
-/// `poly_personality_nt::wmgen::Tracked`).
-pub(super) fn changed() {
+/// The window manager is about to change the domains in `mask` (`wmgen::GEN_*`): raise the
+/// corresponding generations (the hook of `poly_personality_nt::wmgen::Tracked`).
+pub(super) fn changed(mask: u8) {
     if let Some(s) = STATE.get() {
-        s.generation.fetch_add(1, Ordering::SeqCst);
+        if mask & poly_personality_nt::wmgen::GEN_WINDOW != 0 {
+            s.generations[0].fetch_add(1, Ordering::SeqCst);
+        }
+        if mask & poly_personality_nt::wmgen::GEN_KEY != 0 {
+            s.generations[1].fetch_add(1, Ordering::SeqCst);
+        }
+        if mask & poly_personality_nt::wmgen::GEN_DESKTOP != 0 {
+            s.generations[2].fetch_add(1, Ordering::SeqCst);
+        }
     }
 }
 

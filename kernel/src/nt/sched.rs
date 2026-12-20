@@ -108,6 +108,9 @@ fn find(pid: ProcessId) -> Option<Arc<Process>> {
 /// satisfied, and wake the waiting threads (their flags were stored when
 /// they blocked). Called after each NT system call.
 pub fn drain_wakes() {
+    if !super::has_pending(super::PENDING_WAKES) {
+        return;
+    }
     let to_wake: Vec<Arc<crate::process::ThreadFlags>> = with(|s| {
         let mut v = Vec::new();
         while let Some(w) = s.sys.objects.pop_wake() {

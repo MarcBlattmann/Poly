@@ -268,7 +268,7 @@
 {"symbol":"objc:CLIdentifiableClientConnectionManager","src":["macos-sdk"]},
 {"symbol":"objc:CLLocationCoordinate","src":["macos-sdk"]},
 {"symbol":"objc:CLLocationExtendedTimestamps","src":["macos-sdk"]},
-{"symbol":"objc:CLLocationManager","src":["macos-sdk","macos-objc-api"]},
+{"symbol":"objc:CLLocationManager","status":"stub","src":["macos-sdk","macos-objc-api"]},
 {"symbol":"objc:CLLocationManager+authorizationStatus","src":["macos-objc-api"]},
 {"symbol":"objc:CLLocationManager+deferredLocationUpdatesAvailable","src":["macos-objc-api"]},
 {"symbol":"objc:CLLocationManager+headingAvailable","src":["macos-objc-api"]},

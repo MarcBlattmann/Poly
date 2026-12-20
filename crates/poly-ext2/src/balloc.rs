@@ -101,6 +101,8 @@ impl<D: BlockIo> Ctx<'_, D> {
     /// fresh ones durable first (rule 2). With a journal: into the running
     /// transaction.
     pub fn write_meta(&mut self, block: u64, data: &[u8]) -> Result<()> {
+        self.st.meta_cache.update_if_present(block, data);
+        self.st.ext_cache.invalidate(block);
         if self.st.journal.is_some() {
             self.journal_put(block, data.to_vec());
             return Ok(());
@@ -114,6 +116,8 @@ impl<D: BlockIo> Ctx<'_, D> {
 
     /// Writes a newly allocated metadata block nothing on disk points to yet.
     pub fn write_fresh(&mut self, block: u64, data: &[u8]) -> Result<()> {
+        self.st.meta_cache.update_if_present(block, data);
+        self.st.ext_cache.invalidate(block);
         if self.st.journal.is_some() {
             self.journal_put(block, data.to_vec());
             return Ok(());
@@ -350,6 +354,8 @@ impl<D: BlockIo> Ctx<'_, D> {
                 self.corrupt();
                 continue;
             }
+            self.st.meta_cache.invalidate(b);
+            self.st.ext_cache.invalidate(b);
             self.journal_forget(b);
             let g = self.geo.group_of_block(b);
             self.load_bitmap(g, false)?;

@@ -8,13 +8,32 @@
 //! an element outside the array. It is not stable (C11 leaves the order of
 //! equal elements unspecified).
 
-/// Swap two distinct `size`-byte elements.
+/// Swap two distinct `size`-byte elements, specialized for 4- and 8-byte elements.
 ///
 /// # Safety
 /// `a` and `b` are valid for `size` bytes and do not overlap.
+#[inline(always)]
 unsafe fn swap(a: *mut u8, b: *mut u8, size: usize) {
     // SAFETY: the caller's contract.
-    unsafe { core::ptr::swap_nonoverlapping(a, b, size) }
+    unsafe {
+        match size {
+            4 => {
+                let pa = a as *mut u32;
+                let pb = b as *mut u32;
+                let tmp = pa.read_unaligned();
+                pa.write_unaligned(pb.read_unaligned());
+                pb.write_unaligned(tmp);
+            }
+            8 => {
+                let pa = a as *mut u64;
+                let pb = b as *mut u64;
+                let tmp = pa.read_unaligned();
+                pa.write_unaligned(pb.read_unaligned());
+                pb.write_unaligned(tmp);
+            }
+            _ => core::ptr::swap_nonoverlapping(a, b, size),
+        }
+    }
 }
 
 /// Sort `n` elements of `size` bytes at `base` with `cmp` (negative, zero,
@@ -27,8 +46,132 @@ pub unsafe fn qsort(base: *mut u8, n: usize, size: usize, cmp: &mut dyn FnMut(*c
         return;
     }
     let depth = 2 * (usize::BITS - n.leading_zeros()) as usize;
-    // SAFETY: the caller's contract.
-    unsafe { intro(base, n, size, cmp, depth) }
+    match size {
+        // SAFETY: the caller's contract; compile-time specialized stride removes runtime multiplies and generic swaps.
+        4 => unsafe { intro_const::<4>(base, n, cmp, depth) },
+        // SAFETY: the caller's contract; compile-time specialized stride removes runtime multiplies and generic swaps.
+        8 => unsafe { intro_const::<8>(base, n, cmp, depth) },
+        // SAFETY: the caller's contract.
+        _ => unsafe { intro(base, n, size, cmp, depth) },
+    }
+}
+
+/// Specialized introsort for fixed element size `SIZE` (4 or 8 bytes).
+///
+/// # Safety
+/// `base` holds `n × SIZE` writable bytes.
+unsafe fn intro_const<const SIZE: usize>(
+    mut base: *mut u8,
+    mut n: usize,
+    cmp: &mut dyn FnMut(*const u8, *const u8) -> i32,
+    mut depth: usize,
+) {
+    loop {
+        if n <= 16 {
+            // SAFETY: the caller's contract.
+            unsafe { insertion_const::<SIZE>(base, n, cmp) };
+            return;
+        }
+        if depth == 0 {
+            // SAFETY: as above.
+            unsafe { heapsort(base, n, SIZE, cmp) };
+            return;
+        }
+        depth -= 1;
+        // SAFETY: every index below is < n.
+        let at = |i: usize| unsafe { base.add(i * SIZE) };
+        let (a, b, c) = (0, n / 2, n - 1);
+        // SAFETY: distinct in-range elements.
+        unsafe {
+            if cmp(at(b), at(a)) < 0 {
+                swap(at(a), at(b), SIZE);
+            }
+            if cmp(at(c), at(b)) < 0 {
+                swap(at(b), at(c), SIZE);
+                if cmp(at(b), at(a)) < 0 {
+                    swap(at(a), at(b), SIZE);
+                }
+            }
+            swap(at(0), at(b), SIZE);
+        }
+        let pivot = base as *const u8;
+        let (mut i, mut j) = (0usize, n);
+        loop {
+            loop {
+                i += 1;
+                // SAFETY: i < n (median-of-three sentinel at n - 1).
+                if i >= n || cmp(at(i), pivot) >= 0 {
+                    break;
+                }
+            }
+            loop {
+                j -= 1;
+                // SAFETY: j >= 0, pivot at 0 stops scan.
+                if j == 0 || cmp(at(j), pivot) <= 0 {
+                    break;
+                }
+            }
+            if i >= j {
+                break;
+            }
+            // SAFETY: distinct in-range elements.
+            unsafe { swap(at(i), at(j), SIZE) };
+        }
+        if j != 0 {
+            // SAFETY: distinct in-range elements.
+            unsafe { swap(at(0), at(j), SIZE) };
+        }
+        let (left_n, right_start) = (j, j + 1);
+        let right_n = n - right_start;
+        if left_n < right_n {
+            // SAFETY: sub-range of array.
+            unsafe { intro_const::<SIZE>(base, left_n, cmp, depth) };
+            base = at(right_start);
+            n = right_n;
+        } else {
+            // SAFETY: as above.
+            unsafe { intro_const::<SIZE>(at(right_start), right_n, cmp, depth) };
+            n = left_n;
+        }
+    }
+}
+
+/// Shift-based insertion sort for fixed element size `SIZE`.
+///
+/// # Safety
+/// `base` holds `n × SIZE` writable bytes.
+unsafe fn insertion_const<const SIZE: usize>(
+    base: *mut u8,
+    n: usize,
+    cmp: &mut dyn FnMut(*const u8, *const u8) -> i32,
+) {
+    let mut key = [0u8; SIZE];
+    for i in 1..n {
+        // SAFETY: `i < n`.
+        let cur = unsafe { base.add(i * SIZE) };
+        // SAFETY: `i - 1 < n`.
+        let prev = unsafe { base.add((i - 1) * SIZE) };
+        if cmp(cur, prev) >= 0 {
+            continue;
+        }
+        // SAFETY: `cur` is valid for `SIZE` bytes; `key` is a distinct stack buffer.
+        unsafe { core::ptr::copy_nonoverlapping(cur, key.as_mut_ptr(), SIZE) };
+        // SAFETY: `prev` and `cur` are valid non-overlapping `SIZE`-byte slots.
+        unsafe { core::ptr::copy_nonoverlapping(prev, cur, SIZE) };
+        let mut j = i - 1;
+        while j > 0 {
+            // SAFETY: `j - 1 < n`.
+            let p = unsafe { base.add((j - 1) * SIZE) };
+            if cmp(key.as_ptr(), p) >= 0 {
+                break;
+            }
+            // SAFETY: non-overlapping adjacent `SIZE`-byte slots.
+            unsafe { core::ptr::copy_nonoverlapping(p, base.add(j * SIZE), SIZE) };
+            j -= 1;
+        }
+        // SAFETY: `j < n` and `key` does not overlap `base`.
+        unsafe { core::ptr::copy_nonoverlapping(key.as_ptr(), base.add(j * SIZE), SIZE) };
+    }
 }
 
 /// # Safety

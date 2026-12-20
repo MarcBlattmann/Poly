@@ -30,8 +30,12 @@
 
 use crate::os;
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use poly_bridge::clipboard::{ClipboardError, ClipboardFormat, ClipboardHub, ClipboardPayload};
+use poly_bridge::dnd::{DndOffer, DndSession};
+use poly_bridge::home::{HomeConfig, World};
 use poly_wayland::compose::{Content, Rect, Scene, WindowId};
 use poly_win32k::frame::FrameMetrics;
 use poly_win32k::link::{
@@ -61,6 +65,52 @@ struct Layer {
     place: Option<(i32, i32, Rect)>,
     /// The buffer it shows.
     current: Option<BufferId>,
+}
+
+/// Cross-world drag-and-drop payload translated into Windows conventions
+/// (`WM_DROPFILES` / `CF_HDROP`, `DROPEFFECT_*`, `CF_UNICODETEXT`, `CF_HTML`,
+/// and Windows pixel coordinates).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Win32DropPayload {
+    pub surface: SurfaceId,
+    pub window: WindowId,
+    /// Pointer position relative to the surface in Windows pixels.
+    pub x: i32,
+    /// Pointer position relative to the surface in Windows pixels.
+    pub y: i32,
+    /// Negotiated `DROPEFFECT_*` bitmask (`oleidl.h`).
+    pub drop_effect: u32,
+    /// Encoded `CF_HDROP` (`DROPFILES` + double-NUL UTF-16LE paths), when files are dragged.
+    pub hdrop: Option<Vec<u8>>,
+    /// Translated native Windows paths (`C:\Users\<user>\...`, `Z:\tmp\...`).
+    pub files: Vec<String>,
+    /// Encoded `CF_UNICODETEXT` (UTF-16LE, CRLF, NUL-terminated), when text is dragged.
+    pub unicode_text: Option<Vec<u8>>,
+    /// Encoded `CF_HTML` (`HTML Format` Version:0.9), when HTML is dragged.
+    pub html: Option<Vec<u8>>,
+}
+
+/// Build a canonical [`DndOffer`] from a Windows `CF_HDROP` or other Win32
+/// drag payload using `home` for path translation.
+pub fn win32_drag_offer(
+    native_drop_effect: u32,
+    format: ClipboardFormat,
+    bytes: &[u8],
+    home: &HomeConfig,
+) -> Result<DndOffer, ClipboardError> {
+    DndOffer::from_native(World::Windows, u64::from(native_drop_effect), format, bytes, home)
+}
+
+/// Decode a Windows clipboard format (`CF_UNICODETEXT`, `CF_TEXT`, `CF_HTML`,
+/// `CF_DIB`, `CF_DIBV5`, `CF_HDROP`) into a canonical [`ClipboardPayload`].
+pub fn decode_win32_clipboard(
+    format: ClipboardFormat,
+    bytes: &[u8],
+    home: &HomeConfig,
+) -> Result<ClipboardPayload, ClipboardError> {
+    let mut payload = ClipboardPayload::default();
+    payload.insert_format(format, bytes, home)?;
+    Ok(payload)
 }
 
 /// What the compositor's loop must do besides the scene.
@@ -200,10 +250,10 @@ impl WindowsSurfaces {
             .into_iter()
             .map(|(surface, (x, y, width, height))| FromCompositor::Configure {
                 surface,
-                x: x * u,
-                y: y * u,
-                width: width * u as u32,
-                height: height * u as u32,
+                x: x.saturating_mul(u),
+                y: y.saturating_mul(u),
+                width: width.saturating_mul(u.max(0) as u32),
+                height: height.saturating_mul(u.max(0) as u32),
             })
             .collect()
     }
@@ -236,12 +286,40 @@ impl WindowsSurfaces {
 
     /// The size of layer buffer `id` in bytes (`stride` x `height`), if one of the layers has it.
     pub fn layer_buffer_len(&self, id: BufferId) -> Option<usize> {
-        self.layers.values().find_map(|l| l.buffers.get(&id)).map(|&(_, h, stride)| stride as usize * h as usize)
+        self.layers
+            .values()
+            .find_map(|l| l.buffers.get(&id))
+            .and_then(|&(_, h, stride)| (stride as usize).checked_mul(h as usize))
     }
 
     /// Whether window `window`'s content is known to be opaque (ADR 0232).
     pub fn is_opaque(&self, window: WindowId) -> bool {
         self.translucent.borrow().get(&window) == Some(&0)
+    }
+
+    /// Translate an active cross-world [`DndSession`] into a [`Win32DropPayload`]
+    /// targeting a Windows scene window (`WM_DROPFILES` / `CF_HDROP`,
+    /// `CF_UNICODETEXT`, `CF_HTML`, `DROPEFFECT_*`, Windows pixel coordinates).
+    /// Returns `None` if `window` is not a Windows surface.
+    pub fn prepare_drop(&self, window: WindowId, session: &DndSession) -> Option<Win32DropPayload> {
+        let surface = self.surface_of(window)?;
+        let (lx, ly) = session.position();
+        let u = self.units;
+        let files = session.translated_files(World::Windows).unwrap_or_default();
+        let hdrop = session.request_payload(ClipboardFormat::WinHdrop).ok();
+        let unicode_text = session.request_payload(ClipboardFormat::WinUnicodeText).ok();
+        let html = session.request_payload(ClipboardFormat::WinHtml).ok();
+        Some(Win32DropPayload {
+            surface,
+            window,
+            x: lx * u,
+            y: ly * u,
+            drop_effect: session.negotiated_action().to_win32(),
+            hdrop,
+            files,
+            unicode_text,
+            html,
+        })
     }
 
     /// Surface `surface`'s layers go (with it): their buffers are dropped.
@@ -291,13 +369,18 @@ impl WindowsSurfaces {
             let (Some((x, y, clip)), Some(b)) = (l.place, l.current) else { continue };
             let Some(&(lw, lh, stride)) = l.buffers.get(&b) else { continue };
             let Some(src) = buffers.pixels(b) else { continue };
+            let (Ok(lw_i), Ok(lh_i)) = (i32::try_from(lw), i32::try_from(lh)) else { continue };
             // The part of `r` the layer covers, in surface pixels, then in the layer's.
-            let shown = r.intersect(&clip).intersect(&Rect::new(x, y, lw as i32, lh as i32));
+            let shown = r.intersect(&clip).intersect(&Rect::new(x, y, lw_i, lh_i));
             if shown.is_empty() {
                 continue;
             }
-            let from = ((shown.x - x) as u32, (shown.y - y) as u32);
-            blit(scene, window, src, stride, from, shown, opaque, &self.translucent);
+            let (Ok(fx), Ok(fy)) =
+                (u32::try_from(i64::from(shown.x) - i64::from(x)), u32::try_from(i64::from(shown.y) - i64::from(y)))
+            else {
+                continue;
+            };
+            blit(scene, window, src, stride, (fx, fy), shown, opaque, &self.translucent);
         }
     }
 
@@ -383,7 +466,20 @@ impl WindowsSurfaces {
                 }
             }
             ToCompositor::Buffer { surface, buffer, width, height, stride, format } => {
-                if let Some(s) = self.surfaces.get_mut(&surface) {
+                const MAX_SURFACE_BYTES: usize = 64 * 1024 * 1024;
+                let valid_dims = width > 0
+                    && height > 0
+                    && width <= 16_384
+                    && height <= 16_384
+                    && (width as usize)
+                        .checked_mul(height as usize)
+                        .and_then(|p| p.checked_mul(4))
+                        .is_some_and(|b| b <= MAX_SURFACE_BYTES)
+                    && (stride as usize) >= (width as usize) * 4;
+                if !valid_dims {
+                    actions.push(Action::DropBuffer(buffer));
+                    actions.push(Action::Send(FromCompositor::Released { buffer }));
+                } else if let Some(s) = self.surfaces.get_mut(&surface) {
                     if let Some((old, ..)) = s.buffer.replace((buffer, width, height, stride, format)) {
                         actions.push(Action::DropBuffer(old));
                         actions.push(Action::Send(FromCompositor::Released { buffer: old }));
@@ -415,7 +511,11 @@ impl WindowsSurfaces {
                 {
                     copy(scene, window, &self.translucent, src, (bw, bh, stride, format), (x, y, width, height));
                     // Its layers stay over it.
-                    let r = Rect::new(x as i32, y as i32, width.min(bw) as i32, height.min(bh) as i32);
+                    let rx = i32::try_from(x).unwrap_or(i32::MAX);
+                    let ry = i32::try_from(y).unwrap_or(i32::MAX);
+                    let rw = i32::try_from(width.min(bw)).unwrap_or(i32::MAX);
+                    let rh = i32::try_from(height.min(bh)).unwrap_or(i32::MAX);
+                    let r = Rect::new(rx, ry, rw, rh);
                     self.overlay(scene, surface, r, buffers, None);
                 }
             }
@@ -427,7 +527,12 @@ impl WindowsSurfaces {
                 }
             }
             ToCompositor::LayerPlace { surface, layer, x, y, clip } => {
-                let clip = Rect::new(clip.0 as i32, clip.1 as i32, clip.2 as i32, clip.3 as i32);
+                let clip = Rect::new(
+                    i32::try_from(clip.0).unwrap_or(i32::MAX),
+                    i32::try_from(clip.1).unwrap_or(i32::MAX),
+                    i32::try_from(clip.2).unwrap_or(i32::MAX),
+                    i32::try_from(clip.3).unwrap_or(i32::MAX),
+                );
                 let Some(l) = self.layers.get_mut(&(surface, layer)) else { return actions };
                 let old = l.place.replace((x, y, clip));
                 if old != Some((x, y, clip)) {
@@ -445,7 +550,11 @@ impl WindowsSurfaces {
                 }
                 l.current = Some(buffer);
                 let Some((lx, ly, _)) = l.place else { return actions };
-                let r = Rect::new(lx + x as i32, ly + y as i32, width as i32, height as i32);
+                let rx = lx.saturating_add(i32::try_from(x).unwrap_or(i32::MAX));
+                let ry = ly.saturating_add(i32::try_from(y).unwrap_or(i32::MAX));
+                let rw = i32::try_from(width).unwrap_or(i32::MAX);
+                let rh = i32::try_from(height).unwrap_or(i32::MAX);
+                let r = Rect::new(rx, ry, rw, rh);
                 self.overlay(scene, surface, r, buffers, Some(layer));
             }
             ToCompositor::LayerDrop { surface, layer, buffer } => {
@@ -580,31 +689,47 @@ fn blit(
     let mut gone = 0u64;
     let mut came = 0u64;
     let Some(content) = scene.content_mut(window) else { return };
-    let cw = content.width as i32;
-    let d = dst.intersect(&Rect::new(0, 0, cw, content.height as i32));
+    let (Ok(cw), Ok(ch)) = (i32::try_from(content.width), i32::try_from(content.height)) else { return };
+    let d = dst.intersect(&Rect::new(0, 0, cw, ch));
     if d.is_empty() {
         return;
     }
-    // The source moves with the clipped destination.
-    let (sx, sy) = (sx as usize + (d.x - dst.x) as usize, sy as usize + (d.y - dst.y) as usize);
+    // The source moves with the clipped destination (checked in i64 to avoid i32 underflow/overflow).
+    let (Ok(dx), Ok(dy)) =
+        (usize::try_from(i64::from(d.x) - i64::from(dst.x)), usize::try_from(i64::from(d.y) - i64::from(dst.y)))
+    else {
+        return;
+    };
+    let (Some(sx), Some(sy)) = ((sx as usize).checked_add(dx), (sy as usize).checked_add(dy)) else { return };
     let n = d.width as usize;
+    let Some(row_bytes) = n.checked_mul(4) else { return };
+    let Some(sx_bytes) = sx.checked_mul(4) else { return };
     let (ptr, len) = src;
     let mut done = 0;
     for row in 0..d.height as usize {
-        let at = (sy + row) * stride as usize + sx * 4;
-        if at + n * 4 > len {
+        let Some(at) =
+            sy.checked_add(row).and_then(|r| r.checked_mul(stride as usize)).and_then(|o| o.checked_add(sx_bytes))
+        else {
+            break;
+        };
+        if at.checked_add(row_bytes).is_none_or(|end| end > len) {
             break;
         }
-        let start = (d.y as usize + row) * cw as usize + d.x as usize;
-        let out = &mut content.pixels[start..start + n];
+        let Some(start) = (d.y as usize)
+            .checked_add(row)
+            .and_then(|r| r.checked_mul(cw as usize))
+            .and_then(|o| o.checked_add(d.x as usize))
+        else {
+            break;
+        };
+        let Some(out) = content.pixels.get_mut(start..start + n) else { break };
         if counting {
             gone += not_opaque(out);
         }
-        // SAFETY: `at .. at + 4n` is inside the `len` bytes at `ptr` (checked above), which stay
-        // mapped (or allocated) during this call; `out` is `n` pixels of 4 bytes in the scene's
-        // own memory, so they do not overlap. The bytes land as little-endian words, as the
-        // per-pixel copy read them.
-        unsafe { core::ptr::copy_nonoverlapping(ptr.add(at), out.as_mut_ptr() as *mut u8, n * 4) };
+        // SAFETY: `at .. at + row_bytes` is checked inside the `len` bytes at `ptr` using checked
+        // arithmetic above; `out` is `n` pixels (`row_bytes` bytes) in the scene's own memory, so
+        // they do not overlap.
+        unsafe { core::ptr::copy_nonoverlapping(ptr.add(at), out.as_mut_ptr() as *mut u8, row_bytes) };
         if opaque != 0 {
             for p in out.iter_mut() {
                 *p |= opaque;
@@ -678,6 +803,8 @@ pub struct Link {
     clip_in: ClipAssembly,
     /// Completed Windows clipboard updates waiting for the clipboard bridge.
     clip_ready: Vec<ClipPayload>,
+    /// Cross-world drag drops prepared for Windows surfaces (`WM_DROPFILES`).
+    pending_drops: Vec<Win32DropPayload>,
     /// What [`Link::pump`] reads the device into. Kept: a native program's allocation of more
     /// than 2 KiB is a `map` and an `unmap` of its own, and taking this one for every read
     /// unmapped 16 KiB in every frame a Windows app drew (0.5 ms each with Chrome scrolling).
@@ -739,6 +866,7 @@ impl Link {
         }
         if let Err(e) = os::write(fd, &out) {
             println!("poly-compositor: {DEVICE}: {e}");
+            os::close(fd);
             return None;
         }
         println!("poly-compositor: desktop link to Windows apps on {DEVICE} ({units} Windows pixels a logical pixel)");
@@ -758,6 +886,7 @@ impl Link {
             consents: Vec::new(),
             clip_in: ClipAssembly::new(),
             clip_ready: Vec::new(),
+            pending_drops: Vec::new(),
             read: vec![0u8; 16 * 1024],
         })
     }
@@ -935,6 +1064,27 @@ impl Link {
         self.write_all(&bytes);
     }
 
+    /// Encode canonical contents from `hub` (UTF-8 text and lazily converted
+    /// `CF_DIB`) and send them to win32k over `/dev/win32k`.
+    pub fn send_clipboard_from_hub(&mut self, seq: u32, hub: &ClipboardHub) {
+        let text = hub.get_format(ClipboardFormat::LinuxUtf8Text).ok();
+        let dib = hub.get_format(ClipboardFormat::WinDib).ok();
+        self.send_clipboard(seq, text.as_deref(), dib.as_deref());
+    }
+
+    /// Queue a translated cross-world drag-and-drop payload targeting a Windows
+    /// surface (`WM_DROPFILES` / `CF_HDROP` / `CF_UNICODETEXT` / `CF_HTML`).
+    pub fn deliver_drop(&mut self, window: WindowId, session: &DndSession) -> Option<Win32DropPayload> {
+        let drop = self.surfaces.prepare_drop(window, session)?;
+        self.pending_drops.push(drop.clone());
+        Some(drop)
+    }
+
+    /// Drain queued translated drops targeting Windows surfaces.
+    pub fn take_drops(&mut self) -> Vec<Win32DropPayload> {
+        core::mem::take(&mut self.pending_drops)
+    }
+
     fn send(&mut self, record: FromCompositor) {
         let mut bytes = Vec::new();
         record.encode(&mut bytes);
@@ -973,17 +1123,24 @@ impl Link {
             match r {
                 ToCompositor::Welcome { .. } => self.clip_in.reset(),
                 ToCompositor::Buffer { buffer, height, stride, .. } => {
-                    self.copies.0.insert(buffer, vec![0u8; stride as usize * height as usize]);
+                    const MAX_BUF_BYTES: usize = 64 << 20;
+                    if let Some(len) = (stride as usize).checked_mul(height as usize).filter(|&l| l <= MAX_BUF_BYTES) {
+                        self.copies.0.insert(buffer, vec![0u8; len]);
+                    }
                 }
                 ToCompositor::Damage { surface, y, height, .. } => self.fetch(surface, y, height),
                 // A layer's buffer: the app's section, mapped from the device (ADR 0224).
                 ToCompositor::LayerBuffer { buffer, height, stride, .. } => {
-                    let len = stride as usize * height as usize;
-                    match os::DeviceView::map(self.fd, layer_buffer_offset(buffer), len) {
-                        Ok(v) => {
-                            self.views.insert(buffer, v);
+                    const MAX_BUF_BYTES: usize = 64 << 20;
+                    if let Some(len) =
+                        (stride as usize).checked_mul(height as usize).filter(|&l| l > 0 && l <= MAX_BUF_BYTES)
+                    {
+                        match os::DeviceView::map(self.fd, layer_buffer_offset(buffer), len) {
+                            Ok(v) => {
+                                self.views.insert(buffer, v);
+                            }
+                            Err(e) => eprintln!("poly-compositor: layer buffer {buffer}: {e}"),
                         }
-                        Err(e) => eprintln!("poly-compositor: layer buffer {buffer}: {e}"),
                     }
                 }
                 ToCompositor::Shell { show, ref path } => self.shell.push((show, path.clone())),
@@ -1033,8 +1190,9 @@ impl Link {
         let mut row = y;
         while row < end {
             let n = per.min(end - row);
-            let at = row as usize * stride as usize;
-            if copy.len() < at + n as usize * stride as usize {
+            let Some(at) = (row as usize).checked_mul(stride as usize) else { return };
+            let Some(chunk_bytes) = (n as usize).checked_mul(stride as usize) else { return };
+            if at.checked_add(chunk_bytes).is_none_or(|e| e > copy.len()) {
                 return;
             }
             let arg = ReadBuffer { buffer: b, row, rows: n, dst: copy[at..].as_mut_ptr() as u64 }.to_bytes();
@@ -1046,6 +1204,12 @@ impl Link {
             }
             row += n;
         }
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        os::close(self.fd);
     }
 }
 
@@ -1489,5 +1653,194 @@ mod tests {
         d.set_visible(s, false);
         pump(&mut d, &mut ws, &mut scene, &mem);
         assert!(ws.shell_requests(&scene).is_empty());
+    }
+
+    #[test]
+    fn cross_world_drag_delivers_translated_hdrop_text_and_html_to_windows_surface() {
+        use poly_bridge::clipboard::{decode_cf_hdrop, decode_cf_html, decode_cf_unicodetext};
+        use poly_bridge::dnd::{DROPEFFECT_COPY, DROPEFFECT_MOVE, DndAction, DndOffer, DndSession, WL_DND_ACTION_COPY};
+
+        let home = HomeConfig::new("alice");
+        let mut scene = Scene::new(1600, 1200, 2);
+        let mut ws = WindowsSurfaces::new();
+        ws.set_units(2);
+        let mut d = Desktop::new();
+        let mem = Memory(BTreeMap::new());
+        let g = greeting(800, 600, 2, 2);
+        d.receive(&encode_all(&g));
+        let s = d.create(SurfaceKind::TopLevel, 0, true);
+        d.set_visible(s, true);
+        pump(&mut d, &mut ws, &mut scene, &mem);
+        let win_id = ws.window(s).unwrap();
+
+        // macOS file URLs dragged onto a HiDPI Windows surface.
+        let offer = DndOffer::from_native(
+            World::MacOs,
+            poly_bridge::dnd::NS_DRAG_OPERATION_COPY | poly_bridge::dnd::NS_DRAG_OPERATION_MOVE,
+            ClipboardFormat::MacFileUrl,
+            b"file:///Users/alice/Desktop/pic.png\nfile:///private/tmp/doc.txt",
+            &home,
+        )
+        .unwrap();
+        let mut session = DndSession::begin(home.clone(), offer);
+        session.enter_target(World::Windows, 25, 35, DndAction::from_win32(DROPEFFECT_COPY | DROPEFFECT_MOVE));
+        let drop = ws.prepare_drop(win_id, &session).unwrap();
+        assert_eq!(drop.surface, s);
+        assert_eq!((drop.x, drop.y), (50, 70), "logical coords scaled to Windows pixels");
+        assert_eq!(drop.drop_effect, DROPEFFECT_COPY);
+        assert_eq!(drop.files, vec![r"C:\Users\alice\Desktop\pic.png", r"Z:\tmp\doc.txt"]);
+        let hdrop = drop.hdrop.unwrap();
+        assert_eq!(decode_cf_hdrop(&hdrop, &home).unwrap(), vec!["/home/alice/Desktop/pic.png", "/tmp/doc.txt"]);
+
+        // Re-wrap CF_HDROP as a Windows drag offer back to Linux.
+        let back_offer = win32_drag_offer(DROPEFFECT_COPY, ClipboardFormat::WinHdrop, &hdrop, &home).unwrap();
+        assert_eq!(back_offer.payload.files.unwrap(), vec!["/home/alice/Desktop/pic.png", "/tmp/doc.txt"]);
+
+        // Linux text + HTML drag payload delivered as CF_UNICODETEXT + CF_HTML.
+        let mut text_offer = DndOffer::from_native(
+            World::Linux,
+            u64::from(WL_DND_ACTION_COPY),
+            ClipboardFormat::LinuxUtf8Text,
+            b"hello\nwin32",
+            &home,
+        )
+        .unwrap();
+        text_offer.payload.insert_format(ClipboardFormat::LinuxHtml, b"<i>hi</i>", &home).unwrap();
+        let mut ts = DndSession::begin(home.clone(), text_offer);
+        ts.enter_target(World::Windows, 1, 2, DndAction::from_win32(DROPEFFECT_COPY));
+        let tdrop = ws.prepare_drop(win_id, &ts).unwrap();
+        assert_eq!(decode_cf_unicodetext(&tdrop.unicode_text.unwrap()).unwrap(), "hello\nwin32");
+        assert_eq!(decode_cf_html(&tdrop.html.unwrap()).unwrap(), "<i>hi</i>");
+
+        // Unknown window returns None.
+        assert!(ws.prepare_drop(WindowId(999), &ts).is_none());
+
+        // decode_win32_clipboard helper decodes CF_HDROP cleanly.
+        let decoded = decode_win32_clipboard(ClipboardFormat::WinHdrop, &hdrop, &home).unwrap();
+        assert_eq!(decoded.files.unwrap(), vec!["/home/alice/Desktop/pic.png", "/tmp/doc.txt"]);
+    }
+
+    #[test]
+    fn disconnect_reclamation_stress_zero_leaks() {
+        let mut scene = Scene::new(1280, 800, 1);
+        let mut ws = WindowsSurfaces::new();
+
+        for cycle in 0..200u32 {
+            let mut d = Desktop::new();
+            let mut mem = Memory(BTreeMap::new());
+            d.receive(&encode_all(&greeting(1280, 800, 1, 1)));
+            let s = d.create(SurfaceKind::TopLevel, 0, true);
+            d.set_visible(s, true);
+            d.set_geometry(s, 10 + (cycle % 20) as i32, 20, 64, 48);
+            let buf_id = d.attach_buffer(s, 64, 48, 64 * 4, PixelFormat::Argb8888).unwrap();
+            mem.0.insert(buf_id, vec![0xaa; 64 * 48 * 4]);
+            d.damage(s, 0, 0, 64, 48);
+            // Attach a child layer too.
+            let layer_buf = d.layer_buffer(s, 1, 16, 16, 16 * 4).unwrap();
+            mem.0.insert(layer_buf, vec![0x55; 16 * 16 * 4]);
+            pump(&mut d, &mut ws, &mut scene, &mem);
+            ws.apply(
+                &mut scene,
+                &ToCompositor::LayerPlace { surface: s, layer: 1, x: 4, y: 4, clip: (0, 0, 16, 16) },
+                &mem,
+            );
+            ws.apply(
+                &mut scene,
+                &ToCompositor::LayerDamage {
+                    surface: s,
+                    layer: 1,
+                    buffer: layer_buf,
+                    x: 0,
+                    y: 0,
+                    width: 16,
+                    height: 16,
+                },
+                &mem,
+            );
+            assert!(ws.window(s).is_some());
+
+            // Simulate abrupt disconnect / reset of the Windows desktop link.
+            ws.clear(&mut scene);
+            assert!(ws.window(s).is_none());
+            assert_eq!(scene.windows().len(), 0);
+        }
+    }
+
+    #[test]
+    fn blit_and_damage_overflow_inputs_do_not_panic() {
+        let mut scene = Scene::new(640, 480, 1);
+        let mut ws = WindowsSurfaces::new();
+        let mut mem = Memory(BTreeMap::new());
+        let b: BufferId = 1;
+        mem.0.insert(b, vec![0x77; 16]); // 2x2 RGBA
+
+        // Create a valid 2x2 window first so blit hits the live window path.
+        let sid: SurfaceId = 1;
+        ws.apply(
+            &mut scene,
+            &ToCompositor::Create { surface: sid, kind: SurfaceKind::TopLevel, owner: 0, framed: true },
+            &mem,
+        );
+        ws.apply(
+            &mut scene,
+            &ToCompositor::Buffer {
+                surface: sid,
+                buffer: b,
+                width: 2,
+                height: 2,
+                stride: 8,
+                format: PixelFormat::Argb8888,
+            },
+            &mem,
+        );
+        let win = ws.window(sid).unwrap();
+        let translucent = core::cell::RefCell::new(BTreeMap::new());
+
+        // Adversarial blit with extreme signed coords, u32::MAX stride, and huge src offsets.
+        let src = (mem.0[&b].as_ptr(), mem.0[&b].len());
+        blit(
+            &mut scene,
+            win,
+            src,
+            u32::MAX,
+            (0, 0),
+            Rect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX),
+            0,
+            &translucent,
+        );
+        blit(&mut scene, win, src, 8, (u32::MAX, u32::MAX), Rect::new(0, 0, 2, 2), 0, &translucent);
+        blit(&mut scene, win, src, 8, (0, 0), Rect::new(i32::MAX, i32::MAX, 2, 2), 0, &translucent);
+        blit(&mut scene, win, src, 8, (0, 0), Rect::new(0, 0, 0, 0), 0, &translucent);
+
+        // Adversarial huge surface / layer buffer dimensions must be ignored without OOM or panic.
+        ws.apply(
+            &mut scene,
+            &ToCompositor::Buffer {
+                surface: sid,
+                buffer: b,
+                width: u32::MAX,
+                height: u32::MAX,
+                stride: u32::MAX,
+                format: PixelFormat::Argb8888,
+            },
+            &mem,
+        );
+        ws.apply(
+            &mut scene,
+            &ToCompositor::Damage { surface: sid, x: u32::MAX, y: u32::MAX, width: u32::MAX, height: u32::MAX },
+            &mem,
+        );
+        ws.apply(
+            &mut scene,
+            &ToCompositor::LayerPlace {
+                surface: sid,
+                layer: 1,
+                x: i32::MAX,
+                y: i32::MAX,
+                clip: (u32::MAX, u32::MAX, u32::MAX, u32::MAX),
+            },
+            &mem,
+        );
+        ws.clear(&mut scene);
     }
 }

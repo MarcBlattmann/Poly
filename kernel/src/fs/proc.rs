@@ -801,6 +801,13 @@ impl ProcSource for KernelProc {
         };
         written.map_err(|e| poly_vfs::Errno::from_code(i32::from(e.get())).unwrap_or(poly_vfs::Errno::EIO))
     }
+
+    fn cgroup(&self, pid: u32) -> String {
+        match self.global(pid) {
+            Some(g) => super::cgroup::path_of(g),
+            None => String::from("/"),
+        }
+    }
 }
 
 /// The IPC namespace of the running process (`None`: the initial one):
@@ -945,9 +952,10 @@ pub fn mount_all(vfs: &Vfs, ctx: &FsContext) {
     made.set_umask(0);
     let clock = super::clock;
     let tmpfs = || -> Arc<dyn poly_vfs::FileSystem> { super::memfs::cached(super::memfs::new_tmpfs(clock())) };
-    let mounts: [BootMount; 6] = [
+    let mounts: [BootMount; 7] = [
         (b"/proc", new_procfs(), 0o555, true),
         (b"/sys", super::sysfs::build(), 0o555, true),
+        (b"/sys/fs/cgroup", super::cgroup::shared(), 0o755, true),
         (b"/dev/shm", tmpfs(), 0o1777, false),
         (b"/dev/mqueue", super::mqueuefs::new(None), 0o1777, true),
         (b"/run", tmpfs(), 0o755, false),
@@ -967,5 +975,7 @@ pub fn mount_all(vfs: &Vfs, ctx: &FsContext) {
             Err(e) => kprintln!("fs: mounting on {}: {}", String::from_utf8_lossy(path), e.name()),
         }
     }
-    kprintln!("fs: proc, sysfs, tmpfs on /dev/shm, /run, /run/lock, mqueue on /dev/mqueue; {ok} of {total} mounted");
+    kprintln!(
+        "fs: proc, sysfs, cgroup2 on /sys/fs/cgroup, tmpfs on /dev/shm, /run, /run/lock, mqueue on /dev/mqueue; {ok} of {total} mounted"
+    );
 }

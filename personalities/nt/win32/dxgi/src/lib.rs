@@ -30,6 +30,8 @@ const E_INVALIDARG: HRESULT = 0x8007_0057u32 as i32;
 const DXGI_ERROR_NOT_FOUND: HRESULT = 0x887A_0002u32 as i32;
 const DXGI_ERROR_UNSUPPORTED: HRESULT = 0x887A_0004u32 as i32;
 const DXGI_ERROR_INVALID_CALL: HRESULT = 0x887A_0001u32 as i32;
+const DXGI_ERROR_ALREADY_EXISTS: HRESULT = 0x887A_0036u32 as i32;
+const HRESULT_INVALID_HANDLE: HRESULT = 0x8007_0006u32 as i32;
 /// The software adapter's locally unique id (non-zero, high part 0: IDXGIAdapter1.GetDesc1.yaml).
 const ADAPTER_LUID: u64 = 0x0000_0000_0000_1414;
 // dxgi.h
@@ -66,6 +68,7 @@ const IID_IDXGIFACTORY7: Guid = guid(0xa4966eed, 0x76db, 0x44da, [0x84, 0xc1, 0x
 const IID_IDXGIADAPTER2: Guid = guid(0x0aa1ae0a, 0xfa0e, 0x4b84, [0x86, 0x44, 0xe0, 0x5f, 0xf8, 0xe5, 0xac, 0xb5]);
 const IID_IDXGIADAPTER3: Guid = guid(0x645967a4, 0x1392, 0x4310, [0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd]);
 const IID_IDXGIADAPTER4: Guid = guid(0x3c8d99d1, 0x4fbf, 0x4181, [0xa8, 0x2c, 0xaf, 0x66, 0xbf, 0x7b, 0xd2, 0x4e]);
+const IID_IDXGIFACTORYMEDIA: Guid = guid(0x41e7d1f2, 0xa591, 0x4f7b, [0xa2, 0xe5, 0xfa, 0x9c, 0x84, 0x3e, 0x1c, 0x12]);
 const IID_IDXGIOUTPUT: Guid = guid(0xae02eedb, 0xc735, 0x4690, [0x8d, 0x52, 0x5a, 0x8d, 0xc2, 0x02, 0x13, 0xaa]);
 
 #[cfg_attr(target_arch = "x86", link(name = "user32", kind = "raw-dylib", import_name_type = "undecorated"))]
@@ -80,7 +83,28 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn Sleep(ms: u32);
     fn LoadLibraryW(name: *const u16) -> usize;
+    fn GetModuleHandleW(name: *const u16) -> usize;
     fn GetProcAddress(module: usize, name: *const u8) -> usize;
+    fn GetHandleInformation(h: usize, flags: *mut u32) -> i32;
+}
+
+/// `dcomp.dll`'s private export `PolyDCompIsSurfaceHandle`, if `dcomp.dll` is already loaded.
+fn dcomp_is_surface_handle(handle: usize) -> Option<bool> {
+    let dll: [u16; 10] = [100, 99, 111, 109, 112, 46, 100, 108, 108, 0];
+    // SAFETY: NUL-terminated names.
+    let f = unsafe {
+        let m = GetModuleHandleW(dll.as_ptr());
+        if m == 0 {
+            return None;
+        }
+        GetProcAddress(m, c"PolyDCompIsSurfaceHandle".as_ptr() as *const u8)
+    };
+    if f == 0 {
+        return None;
+    }
+    type Check = unsafe extern "system" fn(usize) -> i32;
+    // SAFETY: dcomp.dll's export of that signature.
+    Some(unsafe { core::mem::transmute::<usize, Check>(f)(handle) != 0 })
 }
 
 /// `d3d11.dll`'s private export `name` (its swap chains present its textures): loaded when a
@@ -151,6 +175,171 @@ fn new_obj_with(vtbl: *const c_void, iids: &'static [Guid], parent: *mut c_void,
     Box::into_raw(Box::new(Obj { vtbl, refs: AtomicU32::new(1), iids, parent, extra, private })) as *mut c_void
 }
 
+/// `IDXGIFactoryMedia` tear-off part embedded inside a `FactoryObj`.
+#[repr(C)]
+struct MediaPart {
+    vtbl: *const c_void,
+    owner: *mut c_void,
+}
+
+#[repr(C)]
+struct FactoryObj {
+    obj: Obj,
+    media: MediaPart,
+}
+
+#[repr(C)]
+struct FactoryMediaVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    create_swap_chain_for_composition_surface_handle: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        usize,
+        *const c_void,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> HRESULT,
+    create_decode_swap_chain_for_composition_surface_handle: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        usize,
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> HRESULT,
+}
+
+static FACTORY_MEDIA_VTBL: FactoryMediaVtbl = FactoryMediaVtbl {
+    query_interface: media_query_interface,
+    add_ref: media_add_ref,
+    release: media_release,
+    create_swap_chain_for_composition_surface_handle,
+    create_decode_swap_chain_for_composition_surface_handle,
+};
+
+unsafe extern "system" fn media_query_interface(
+    this: *mut c_void,
+    riid: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: a `MediaPart` embedded in a live `FactoryObj`.
+    unsafe { query_interface((*(this as *const MediaPart)).owner, riid, out) }
+}
+
+unsafe extern "system" fn media_add_ref(this: *mut c_void) -> u32 {
+    // SAFETY: a `MediaPart` embedded in a live `FactoryObj`.
+    unsafe { add_ref((*(this as *const MediaPart)).owner) }
+}
+
+unsafe extern "system" fn media_release(this: *mut c_void) -> u32 {
+    // SAFETY: a `MediaPart` embedded in a live `FactoryObj`.
+    unsafe { release((*(this as *const MediaPart)).owner) }
+}
+
+struct UsedHandles {
+    busy: core::sync::atomic::AtomicBool,
+    list: core::cell::UnsafeCell<alloc::vec::Vec<usize>>,
+}
+// SAFETY: `list` is accessed only while `busy` is held.
+unsafe impl Sync for UsedHandles {}
+static USED_SURFACE_HANDLES: UsedHandles = UsedHandles {
+    busy: core::sync::atomic::AtomicBool::new(false),
+    list: core::cell::UnsafeCell::new(alloc::vec::Vec::new()),
+};
+
+fn with_used_handles<R>(f: impl FnOnce(&mut alloc::vec::Vec<usize>) -> R) -> R {
+    while USED_SURFACE_HANDLES.busy.swap(true, Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    // SAFETY: lock held.
+    let r = f(unsafe { &mut *USED_SURFACE_HANDLES.list.get() });
+    USED_SURFACE_HANDLES.busy.store(false, Ordering::Release);
+    r
+}
+
+fn handle_is_open(h: usize) -> bool {
+    let mut flags = 0u32;
+    // SAFETY: any handle value is valid to probe; `flags` is ours.
+    unsafe { GetHandleInformation(h, &mut flags) != 0 }
+}
+
+unsafe extern "system" fn create_swap_chain_for_composition_surface_handle(
+    this: *mut c_void,
+    device: *mut c_void,
+    handle: usize,
+    desc: *const c_void,
+    _restrict: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: the caller's output pointer.
+        unsafe { *out = core::ptr::null_mut() };
+    }
+    if handle != 0 {
+        if handle == usize::MAX || !handle_is_open(handle) {
+            return HRESULT_INVALID_HANDLE;
+        }
+        if let Some(false) = dcomp_is_surface_handle(handle) {
+            return HRESULT_INVALID_HANDLE;
+        }
+        let already = with_used_handles(|v| {
+            v.retain(|&h| handle_is_open(h));
+            v.contains(&handle)
+        });
+        if already {
+            return DXGI_ERROR_ALREADY_EXISTS;
+        }
+    }
+    // SAFETY: delegate to d3d11.dll's composition swap chain creation.
+    let owner = unsafe { (*(this as *const MediaPart)).owner };
+    // SAFETY: as `create_swap_chain_for_composition`.
+    let hr = unsafe { create_swap_chain_for_composition(owner, device, desc, core::ptr::null_mut(), out) };
+    if hr == S_OK && handle != 0 {
+        with_used_handles(|v| v.push(handle));
+    }
+    hr
+}
+
+unsafe extern "system" fn create_decode_swap_chain_for_composition_surface_handle(
+    _: *mut c_void,
+    _: *mut c_void,
+    _: usize,
+    _: *const c_void,
+    _: *const c_void,
+    _: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: the caller's output pointer.
+        unsafe { *out = core::ptr::null_mut() };
+    }
+    DXGI_ERROR_UNSUPPORTED
+}
+
+fn new_factory_obj(iids: &'static [Guid], flags: u32) -> *mut c_void {
+    let private = core::cell::UnsafeCell::new(poly_d3d::privdata::Store::new());
+    let f = Box::into_raw(Box::new(FactoryObj {
+        obj: Obj {
+            vtbl: &FACTORY_VTBL as *const FactoryVtbl as *const c_void,
+            refs: AtomicU32::new(1),
+            iids,
+            parent: core::ptr::null_mut(),
+            extra: flags,
+            private,
+        },
+        media: MediaPart {
+            vtbl: &FACTORY_MEDIA_VTBL as *const FactoryMediaVtbl as *const c_void,
+            owner: core::ptr::null_mut(),
+        },
+    }));
+    // SAFETY: newly allocated `FactoryObj`.
+    unsafe { (*f).media.owner = f as *mut c_void };
+    f as *mut c_void
+}
+
 fn obj<'a>(p: *mut c_void) -> &'a Obj {
     // SAFETY: every object of this DLL starts with an `Obj`.
     unsafe { &*(p as *const Obj) }
@@ -173,8 +362,14 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             // SAFETY: a reference `SetPrivateDataInterface` took.
             unsafe { com_release(p as *mut c_void) };
         }
-        // SAFETY: the last reference is gone; the object was made by `new_obj`.
-        drop(unsafe { Box::from_raw(this as *mut Obj) });
+        // SAFETY: the last reference is gone; factories are `FactoryObj`, others are `Obj`.
+        if o.vtbl == &FACTORY_VTBL as *const FactoryVtbl as *const c_void {
+            // SAFETY: made by `new_factory_obj`.
+            drop(unsafe { Box::from_raw(this as *mut FactoryObj) });
+        } else {
+            // SAFETY: made by `new_obj`.
+            drop(unsafe { Box::from_raw(this as *mut Obj) });
+        }
         if !parent.is_null() {
             // SAFETY: the reference `new_obj` took.
             unsafe { release(parent) };
@@ -194,6 +389,15 @@ unsafe extern "system" fn query_interface(this: *mut c_void, riid: *const Guid, 
     }
     // SAFETY: the caller passes a GUID; every object starts with an `Obj`.
     let (iid, o) = unsafe { (*riid, &*(this as *const Obj)) };
+    if iid == IID_IDXGIFACTORYMEDIA && o.vtbl == &FACTORY_VTBL as *const FactoryVtbl as *const c_void {
+        // SAFETY: factories are `FactoryObj`, and `this` is live.
+        unsafe {
+            add_ref(this);
+            let f = this as *mut FactoryObj;
+            *out = core::ptr::addr_of_mut!((*f).media) as *mut c_void;
+        }
+        return S_OK;
+    }
     if iid == IID_IUNKNOWN || iid == IID_IDXGIOBJECT || o.iids.contains(&iid) {
         // SAFETY: `this` is live, `out` writable.
         unsafe {
@@ -397,6 +601,18 @@ struct FactoryVtbl {
 static FACTORY_IIDS: [Guid; 8] = [
     IID_IDXGIFACTORY,
     IID_IDXGIFACTORY1,
+    IID_IDXGIFACTORY2,
+    IID_IDXGIFACTORY3,
+    IID_IDXGIFACTORY4,
+    IID_IDXGIFACTORY5,
+    IID_IDXGIFACTORY6,
+    IID_IDXGIFACTORY7,
+];
+
+/// `CreateDXGIFactory` (legacy): answers `IDXGIFactory` and `IDXGIFactory2`..`7`, NOT
+/// `IDXGIFactory1` (`CreateDXGIFactory1.yaml` `legacy_factory`).
+static FACTORY_LEGACY_IIDS: [Guid; 7] = [
+    IID_IDXGIFACTORY,
     IID_IDXGIFACTORY2,
     IID_IDXGIFACTORY3,
     IID_IDXGIFACTORY4,
@@ -1027,18 +1243,11 @@ unsafe extern "system" fn output_desc(_: *mut c_void, desc: *mut u8) -> HRESULT 
 
 // ----- the exports
 
-/// A new factory for `riid` (`IDXGIFactory` or `IDXGIFactory1`; later versions: `E_NOINTERFACE`).
-unsafe fn create_factory(riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
-    // SAFETY: as `create_factory_with`.
-    unsafe { create_factory_with(riid, out, 0) }
-}
-
-unsafe fn create_factory_with(riid: *const Guid, out: *mut *mut c_void, flags: u32) -> HRESULT {
+unsafe fn create_factory_with(riid: *const Guid, out: *mut *mut c_void, flags: u32, iids: &'static [Guid]) -> HRESULT {
     if out.is_null() {
         return E_POINTER;
     }
-    let f =
-        new_obj_with(&FACTORY_VTBL as *const FactoryVtbl as *const c_void, &FACTORY_IIDS, core::ptr::null_mut(), flags);
+    let f = new_factory_obj(iids, flags);
     // SAFETY: a new object; the caller's output pointer.
     let hr = unsafe { query_interface(f, riid, out) };
     // SAFETY: the creation reference.
@@ -1050,14 +1259,14 @@ unsafe fn create_factory_with(riid: *const Guid, out: *mut *mut c_void, flags: u
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn CreateDXGIFactory(riid: *const c_void, out: *mut *mut c_void) -> HRESULT {
     // SAFETY: the caller's GUID and output pointer.
-    unsafe { create_factory(riid as *const Guid, out) }
+    unsafe { create_factory_with(riid as *const Guid, out, 0, &FACTORY_LEGACY_IIDS) }
 }
 
 /// `CreateDXGIFactory1(riid, ppFactory)`.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn CreateDXGIFactory1(riid: *const c_void, out: *mut *mut c_void) -> HRESULT {
     // SAFETY: the caller's GUID and output pointer.
-    unsafe { create_factory(riid as *const Guid, out) }
+    unsafe { create_factory_with(riid as *const Guid, out, 0, &FACTORY_IIDS) }
 }
 
 /// `CreateDXGIFactory2(Flags, riid, ppFactory)`: the flags (`DXGI_CREATE_FACTORY_DEBUG`) change nothing.
@@ -1073,7 +1282,7 @@ pub unsafe extern "system" fn CreateDXGIFactory2(flags: u32, riid: *const c_void
         return DXGI_ERROR_INVALID_CALL;
     }
     // SAFETY: the caller's GUID and output pointer.
-    unsafe { create_factory_with(riid as *const Guid, out, flags & !1) }
+    unsafe { create_factory_with(riid as *const Guid, out, flags & !1, &FACTORY_IIDS) }
 }
 
 poly_win32_rt::fail_exports!(

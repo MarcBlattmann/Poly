@@ -20,7 +20,11 @@
 extern crate alloc;
 
 pub mod classes;
+pub mod ctype;
 pub mod errc;
 pub mod exports;
+pub mod ios;
 pub mod mutex;
+pub mod numfmt;
+pub mod pmr;
 pub mod time;

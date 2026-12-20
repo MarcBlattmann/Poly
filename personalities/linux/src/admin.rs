@@ -150,6 +150,8 @@ pub enum FsType {
     /// The message queue file system (mq_overview(7)): the POSIX message
     /// queues of the mounter's IPC namespace.
     Mqueue,
+    /// The unified cgroup v2 file system (`cgroup2`).
+    Cgroup2,
 }
 
 impl FsType {
@@ -164,6 +166,7 @@ impl FsType {
             b"squashfs" => FsType::Squashfs,
             b"overlay" => FsType::Overlay,
             b"mqueue" => FsType::Mqueue,
+            b"cgroup2" => FsType::Cgroup2,
             n if n.starts_with(b"fuse.") => FsType::Fuse,
             b"fuse" => FsType::Fuse,
             _ => return Err(Errno::ENODEV),
@@ -269,7 +272,10 @@ pub fn mount_options(fs: FsType, data: &[u8]) -> Result<RootOptions, Errno> {
                 number(value, 8)?;
             }
             (FsType::Devpts, b"newinstance") if value.is_none() => {}
-            (FsType::Ext2 | FsType::Squashfs | FsType::Overlay | FsType::Fuse | FsType::Mqueue, _) => {}
+            (
+                FsType::Ext2 | FsType::Squashfs | FsType::Overlay | FsType::Fuse | FsType::Mqueue | FsType::Cgroup2,
+                _,
+            ) => {}
             _ => return Err(Errno::EINVAL),
         }
     }

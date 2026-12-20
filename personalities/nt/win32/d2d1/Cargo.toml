@@ -1,0 +1,19 @@
+[package]
+name = "d2d1"
+description = "Our d2d1.dll: Direct2D factory, geometries, stroke styles, brushes, bitmaps, and BGRA8 CPU software render targets wired to DirectWrite over poly-d2d"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "d2d1"
+crate-type = ["cdylib"]
+
+[dependencies]
+poly-win32-rt = { path = "../rt" }
+poly-win32-gui = { path = "../gui" }
+poly-d2d = { path = "../../../../crates/poly-d2d" }
+
+[lints]
+workspace = true

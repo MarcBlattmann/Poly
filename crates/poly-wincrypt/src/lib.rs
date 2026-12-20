@@ -64,6 +64,8 @@ pub const BCRYPT_EXPORTS: &[&str] = &[
     "BCryptSecretAgreement",
     "BCryptDeriveKey",
     "BCryptDestroySecret",
+    "BCryptKeyDerivation",
+    "BCryptFreeBuffer",
 ];
 
 /// The functions our `crypt32.dll` exports (checked by `cargo xtask win32`).

@@ -252,7 +252,11 @@ fn emsa_pss_encode(alg: HashAlg, m_hash: &[u8], salt: &[u8], em_bits: usize) -> 
 fn emsa_pss_verify(alg: HashAlg, m_hash: &[u8], em: &[u8], em_bits: usize, salt_len: usize) -> bool {
     let h_len = alg.output_len();
     let em_len = em_bits.div_ceil(8);
-    if m_hash.len() != h_len || em.len() != em_len || em_len < h_len + salt_len + 2 || em[em_len - 1] != 0xbc {
+    let need = match h_len.checked_add(salt_len).and_then(|v| v.checked_add(2)) {
+        Some(n) => n,
+        None => return false,
+    };
+    if m_hash.len() != h_len || em.len() != em_len || em_len < need || em[em_len - 1] != 0xbc {
         return false;
     }
     let db_len = em_len - h_len - 1;

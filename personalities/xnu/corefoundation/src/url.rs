@@ -240,3 +240,87 @@ pub extern "C" fn CFURLCreateCopyDeletingPathExtension(alloc: Ref, u: Ref) -> Re
     }
     make(alloc, &out, core::ptr::null())
 }
+
+// ----- resource property keys & plist representation -----
+
+static URL_LOCALIZED_NAME_KEY: string::ConstStr = string::cfstr!("NSURLLocalizedNameKey");
+static URL_CONTENT_TYPE_KEY: string::ConstStr = string::cfstr!("NSURLContentTypeKey");
+static URL_EFFECTIVE_ICON_KEY: string::ConstStr = string::cfstr!("NSURLEffectiveIconKey");
+static URL_FILE_SIZE_KEY: string::ConstStr = string::cfstr!("NSURLFileSizeKey");
+static URL_HAS_HIDDEN_EXT_KEY: string::ConstStr = string::cfstr!("NSURLHasHiddenExtensionKey");
+static URL_EXCLUDED_BACKUP_KEY: string::ConstStr = string::cfstr!("NSURLIsExcludedFromBackupKey");
+static URL_QUARANTINE_KEY: string::ConstStr = string::cfstr!("NSURLQuarantinePropertiesKey");
+static URL_TAG_NAMES_KEY: string::ConstStr = string::cfstr!("NSURLTagNamesKey");
+
+#[unsafe(no_mangle)]
+pub static kCFURLLocalizedNameKey: base::Shared<string::ConstStr> = base::Shared(&URL_LOCALIZED_NAME_KEY);
+#[unsafe(no_mangle)]
+pub static NSURLLocalizedNameKey: base::Shared<string::ConstStr> = base::Shared(&URL_LOCALIZED_NAME_KEY);
+#[unsafe(no_mangle)]
+pub static NSURLContentTypeKey: base::Shared<string::ConstStr> = base::Shared(&URL_CONTENT_TYPE_KEY);
+#[unsafe(no_mangle)]
+pub static NSURLEffectiveIconKey: base::Shared<string::ConstStr> = base::Shared(&URL_EFFECTIVE_ICON_KEY);
+#[unsafe(no_mangle)]
+pub static NSURLFileSizeKey: base::Shared<string::ConstStr> = base::Shared(&URL_FILE_SIZE_KEY);
+#[unsafe(no_mangle)]
+pub static NSURLHasHiddenExtensionKey: base::Shared<string::ConstStr> = base::Shared(&URL_HAS_HIDDEN_EXT_KEY);
+#[unsafe(no_mangle)]
+pub static NSURLIsExcludedFromBackupKey: base::Shared<string::ConstStr> = base::Shared(&URL_EXCLUDED_BACKUP_KEY);
+#[unsafe(no_mangle)]
+pub static NSURLQuarantinePropertiesKey: base::Shared<string::ConstStr> = base::Shared(&URL_QUARANTINE_KEY);
+#[unsafe(no_mangle)]
+pub static NSURLTagNamesKey: base::Shared<string::ConstStr> = base::Shared(&URL_TAG_NAMES_KEY);
+
+/// # Safety
+/// `property_value_type_ref_ptr` and `error` are null or writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CFURLCopyResourcePropertyForKey(
+    url: Ref,
+    key: Ref,
+    property_value_type_ref_ptr: *mut Ref,
+    error: *mut Ref,
+) -> Boolean {
+    if !error.is_null() {
+        // SAFETY: caller guarantees `error` is writable.
+        unsafe { *error = core::ptr::null() };
+    }
+    if !property_value_type_ref_ptr.is_null() {
+        // SAFETY: caller guarantees `property_value_type_ref_ptr` is writable.
+        unsafe { *property_value_type_ref_ptr = core::ptr::null() };
+    }
+    if url.is_null() || key.is_null() {
+        return 0;
+    }
+    if base::equal(key, string::constant(&URL_LOCALIZED_NAME_KEY)) {
+        if !property_value_type_ref_ptr.is_null() {
+            let name = CFURLCopyLastPathComponent(url);
+            // SAFETY: caller guarantees `property_value_type_ref_ptr` is writable.
+            unsafe { *property_value_type_ref_ptr = name };
+        }
+        return 1;
+    }
+    if base::equal(key, string::constant(&URL_HAS_HIDDEN_EXT_KEY))
+        || base::equal(key, string::constant(&URL_EXCLUDED_BACKUP_KEY))
+    {
+        if !property_value_type_ref_ptr.is_null() {
+            // SAFETY: caller guarantees `property_value_type_ref_ptr` is writable.
+            unsafe { *property_value_type_ref_ptr = crate::number::boolean(false) };
+        }
+        return 1;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _CFURLCopyPropertyListRepresentation(url: Ref) -> Ref {
+    let abs = absolute_text(url);
+    string::from_str(&abs)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _CFURLCreateFromPropertyListRepresentation(alloc: Ref, plist: Ref) -> Ref {
+    if plist.is_null() || base::type_of(plist) != id::STRING {
+        return core::ptr::null();
+    }
+    CFURLCreateWithString(alloc, plist, core::ptr::null())
+}

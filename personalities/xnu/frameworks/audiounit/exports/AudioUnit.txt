@@ -1,0 +1,12 @@
+_AudioComponentFindNext
+_AudioComponentInstanceDispose
+_AudioComponentInstanceNew
+_AudioOutputUnitStart
+_AudioOutputUnitStop
+_AudioUnitGetProperty
+_AudioUnitGetPropertyInfo
+_AudioUnitInitialize
+_AudioUnitRender
+_AudioUnitReset
+_AudioUnitSetProperty
+_AudioUnitUninitialize

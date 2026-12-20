@@ -1,11 +1,13 @@
-//! `AF_NETLINK` sockets (ADR 0048): [`NetlinkFile`] is the open file of
-//! a `NETLINK_ROUTE` socket. The protocol (parsing requests, building the
-//! link, address and route dumps, deciding what a change does) is the
-//! personality's (`poly_personality_linux::net::netlink`); this file gives
-//! it the devices of the socket's network namespace ([`interfaces_of`],
-//! [`set_link_up`]; ADR 0178), port ids (netlink(7): the first socket of a
-//! process gets its pid, later ones unique numbers) and a wait queue that
-//! is notified when replies are queued.
+//! `AF_NETLINK` sockets (ADR 0048): [`NetlinkFile`] backs both
+//! `NETLINK_ROUTE` and `NETLINK_KOBJECT_UEVENT` sockets.
+//!
+//! - `NETLINK_ROUTE` delegates request/reply handling to
+//!   `poly_personality_linux::net::netlink`, giving it the devices of the
+//!   socket's network namespace ([`interfaces_of`], [`set_link_up`]; ADR 0178).
+//! - `NETLINK_KOBJECT_UEVENT` subscribes to the kernel-wide [`UEVENT_BUS`]
+//!   (`poly_udev::UeventBus`), receiving kernel/sysfs synthetic uevents on
+//!   multicast group 1 and `systemd-udevd` broadcasts on group 2, with
+//!   `SO_PASSCRED` / `SCM_CREDENTIALS` and `SO_ATTACH_FILTER` cBPF support.
 
 use super::{NO_CREDS, bool_opt, generic_get, generic_set};
 use crate::net;
@@ -16,39 +18,64 @@ use core::net::IpAddr;
 use core::sync::atomic::{AtomicU32, Ordering};
 use poly_net::NetDevice;
 use poly_personality_linux::errno::Errno;
+use poly_personality_linux::net::abi;
 use poly_personality_linux::net::dev::LO_INDEX;
 use poly_personality_linux::net::netlink::{IfAddr, Interfaces, Link, LinkEnv, LinkStats, NetlinkSocket};
-use poly_personality_linux::net::{OptName, OptValue, SockAddr, SockOpt, SockType};
+use poly_personality_linux::net::{OptName, OptValue, SockAddr, SockOpt, SockType, Ucred};
 use poly_personality_linux::ns::{self, NetNs};
+use poly_udev::{BindError, SendError, SubId, UeventBus, UeventDevice};
 use poly_unix::{DEFAULT_BUFFER, SocketOptions};
 use poly_vfs::{FileObject, PollEvents, WaitQueue};
 
-/// Port ids in use.
+/// Port ids in use by `NETLINK_ROUTE` sockets.
 static PORTS: SpinLock<BTreeSet<u32>> = SpinLock::new(BTreeSet::new());
 /// The next port id handed out when a process's pid is taken.
 static NEXT_PORT: AtomicU32 = AtomicU32::new(0xffff_f000);
+/// Global broker for `NETLINK_KOBJECT_UEVENT` sockets and synthetic uevents.
+static UEVENT_BUS: SpinLock<UeventBus> = SpinLock::new(UeventBus::new());
 
 /// Interface index of `eth0` (the loopback device is 1 in every network
 /// namespace).
 pub const ETH_INDEX: u32 = 2;
 
+/// Handle a write to a sysfs `/sys/.../uevent` file by broadcasting a
+/// synthetic kernel uevent to all subscribed `NETLINK_KOBJECT_UEVENT` sockets.
+pub fn trigger_uevent(dev: &UeventDevice, buf: &[u8]) -> poly_vfs::Result<usize> {
+    let (written, wake) = {
+        let mut bus = UEVENT_BUS.lock();
+        bus.trigger(dev, buf).map_err(|_| poly_vfs::Errno::EINVAL)?
+    };
+    for q in wake {
+        q.notify(PollEvents::READABLE);
+    }
+    Ok(written)
+}
+
 #[derive(Debug)]
 struct Options {
     generic: SocketOptions,
+    passcred: bool,
     rcv_timeout: u64,
     snd_timeout: u64,
     sndbuf: usize,
     rcvbuf: usize,
 }
 
-/// A `NETLINK_ROUTE` socket.
+#[derive(Debug)]
+enum Proto {
+    Route(SpinLock<NetlinkSocket>),
+    Uevent(SubId),
+}
+
+/// An `AF_NETLINK` socket (`NETLINK_ROUTE` or `NETLINK_KOBJECT_UEVENT`).
 #[derive(Debug)]
 pub struct NetlinkFile {
     ty: SockType,
+    protocol: i32,
     owner: u32,
     /// The network namespace it was made in (`None`: the initial one).
     ns: Option<Arc<NetNs>>,
-    proto: SpinLock<NetlinkSocket>,
+    proto: Proto,
     options: SpinLock<Options>,
     queue: Arc<WaitQueue>,
 }
@@ -175,20 +202,28 @@ impl LinkEnv for Env<'_> {
 
 impl NetlinkFile {
     /// A new socket of process `owner`, made in network namespace `ns`.
-    pub fn new(ty: SockType, owner: u32, ns: Option<Arc<NetNs>>) -> Arc<NetlinkFile> {
+    pub fn new(ty: SockType, protocol: i32, owner: u32, ns: Option<Arc<NetNs>>) -> Arc<NetlinkFile> {
+        let queue = Arc::new(WaitQueue::new());
+        let proto = if protocol == abi::NETLINK_KOBJECT_UEVENT {
+            Proto::Uevent(UEVENT_BUS.lock().register(Arc::clone(&queue)))
+        } else {
+            Proto::Route(SpinLock::new(NetlinkSocket::new()))
+        };
         Arc::new(NetlinkFile {
             ty,
+            protocol,
             owner,
             ns,
-            proto: SpinLock::new(NetlinkSocket::new()),
+            proto,
             options: SpinLock::new(Options {
                 generic: SocketOptions { rcv_lowat: 1, ..SocketOptions::default() },
+                passcred: false,
                 rcv_timeout: 0,
                 snd_timeout: 0,
                 sndbuf: DEFAULT_BUFFER,
                 rcvbuf: DEFAULT_BUFFER,
             }),
-            queue: Arc::new(WaitQueue::new()),
+            queue,
         })
     }
 
@@ -209,7 +244,7 @@ impl NetlinkFile {
 
     /// A port id for this socket: the owner's pid if free, else a fresh
     /// one. Called with the protocol state locked.
-    fn autobind(&self, nl: &mut NetlinkSocket) {
+    fn autobind_route(&self, nl: &mut NetlinkSocket) {
         if nl.port != 0 {
             return;
         }
@@ -231,62 +266,158 @@ impl NetlinkFile {
     /// bind(2): `pid` 0 lets the kernel choose; a taken pid is
     /// `EADDRINUSE`, rebinding to another pid `EINVAL`.
     pub fn bind(&self, pid: u32, groups: u32) -> Result<(), Errno> {
-        let mut nl = self.proto.lock();
-        if pid == 0 {
-            self.autobind(&mut nl);
-        } else if nl.port != pid {
-            if nl.port != 0 {
-                return Err(Errno::EINVAL);
+        match &self.proto {
+            Proto::Route(lock) => {
+                let mut nl = lock.lock();
+                if pid == 0 {
+                    self.autobind_route(&mut nl);
+                } else if nl.port != pid {
+                    if nl.port != 0 {
+                        return Err(Errno::EINVAL);
+                    }
+                    let mut ports = PORTS.lock();
+                    if !ports.insert(pid) {
+                        return Err(Errno::EADDRINUSE);
+                    }
+                    nl.port = pid;
+                }
+                nl.groups = groups;
+                Ok(())
             }
-            let mut ports = PORTS.lock();
-            if !ports.insert(pid) {
-                return Err(Errno::EADDRINUSE);
+            Proto::Uevent(id) => {
+                UEVENT_BUS.lock().bind(*id, pid, groups, self.owner).map(|_| ()).map_err(|e| match e {
+                    BindError::AddrInUse => Errno::EADDRINUSE,
+                    BindError::Invalid => Errno::EINVAL,
+                })
             }
-            nl.port = pid;
         }
-        nl.groups = groups;
-        Ok(())
     }
 
     /// getsockname(2): the port id (0 until bound) and groups.
     pub fn local(&self) -> SockAddr {
-        let nl = self.proto.lock();
-        SockAddr::Netlink { pid: nl.port, groups: nl.groups }
+        match &self.proto {
+            Proto::Route(lock) => {
+                let nl = lock.lock();
+                SockAddr::Netlink { pid: nl.port, groups: nl.groups }
+            }
+            Proto::Uevent(id) => {
+                let (pid, groups) = UEVENT_BUS.lock().local(*id);
+                SockAddr::Netlink { pid, groups }
+            }
+        }
     }
 
-    /// A datagram to the kernel from the running thread: answer it (a
-    /// change needs the thread's `CAP_NET_ADMIN`) and wake readers.
-    pub fn request(&self, data: &[u8]) {
-        let port = {
-            let mut nl = self.proto.lock();
-            self.autobind(&mut nl);
-            nl.port
-        };
-        // Answered on a copy, with the socket unlocked: the devices sit
-        // behind a sleeping mutex.
-        let mut env = Env { ns: &self.ns, admin: super::net_admin(&self.ns) };
-        let mut answering = NetlinkSocket::new();
-        answering.port = port;
-        answering.request(data, &mut env);
-        self.proto.lock().take_replies(&mut answering);
-        self.queue.notify(PollEvents::READABLE);
+    /// Send a datagram to `(dst_pid, dst_groups)`.
+    pub fn send(
+        &self,
+        dst_pid: u32,
+        dst_groups: u32,
+        data: &[u8],
+        creds: Ucred,
+        privileged: bool,
+    ) -> Result<(), Errno> {
+        match &self.proto {
+            Proto::Route(lock) => {
+                if dst_pid != 0 {
+                    return Err(Errno::ECONNREFUSED);
+                }
+                let port = {
+                    let mut nl = lock.lock();
+                    self.autobind_route(&mut nl);
+                    nl.port
+                };
+                // Answered on a copy, with the socket unlocked: the devices sit
+                // behind a sleeping mutex.
+                let mut env = Env { ns: &self.ns, admin: super::net_admin(&self.ns) };
+                let mut answering = NetlinkSocket::new();
+                answering.port = port;
+                answering.request(data, &mut env);
+                lock.lock().take_replies(&mut answering);
+                self.queue.notify(PollEvents::READABLE);
+                Ok(())
+            }
+            Proto::Uevent(id) => {
+                let ucred = poly_udev::Ucred { pid: creds.pid, uid: creds.uid, gid: creds.gid };
+                let wake = {
+                    let mut bus = UEVENT_BUS.lock();
+                    bus.send_userspace(*id, self.owner, ucred, privileged, dst_pid, dst_groups, data).map_err(|e| {
+                        match e {
+                            SendError::Permission => Errno::EPERM,
+                            SendError::ConnRefused => Errno::ECONNREFUSED,
+                        }
+                    })?
+                };
+                for q in wake {
+                    q.notify(PollEvents::READABLE);
+                }
+                Ok(())
+            }
+        }
     }
 
-    /// One reply datagram: `(copied, its length)`; `EAGAIN` when none.
-    pub fn read(&self, buf: &mut [u8], peek: bool) -> Result<(usize, usize), poly_vfs::Errno> {
-        self.proto.lock().read(buf, peek).map_err(|_| poly_vfs::Errno::EAGAIN)
+    /// Receive one datagram: `(copied, full_len, from, optional_creds)`; `EAGAIN` when none.
+    pub fn recv_packet(
+        &self,
+        buf: &mut [u8],
+        peek: bool,
+    ) -> Result<(usize, usize, SockAddr, Option<Ucred>), poly_vfs::Errno> {
+        let passcred = self.options.lock().passcred;
+        match &self.proto {
+            Proto::Route(lock) => {
+                let (len, full_len) = lock.lock().read(buf, peek).map_err(|_| poly_vfs::Errno::EAGAIN)?;
+                let creds = passcred.then_some(Ucred { pid: 0, uid: 0, gid: 0 });
+                Ok((len, full_len, SockAddr::Netlink { pid: 0, groups: 0 }, creds))
+            }
+            Proto::Uevent(id) => {
+                let pkt = UEVENT_BUS.lock().recv(*id, buf, peek).ok_or(poly_vfs::Errno::EAGAIN)?;
+                let from = SockAddr::Netlink { pid: pkt.from_pid, groups: pkt.from_groups };
+                let creds = passcred.then_some(Ucred { pid: pkt.creds.pid, uid: pkt.creds.uid, gid: pkt.creds.gid });
+                Ok((pkt.len, pkt.full_len, from, creds))
+            }
+        }
+    }
+
+    fn next_len(&self) -> Option<usize> {
+        match &self.proto {
+            Proto::Route(lock) => lock.lock().next_len(),
+            Proto::Uevent(id) => UEVENT_BUS.lock().next_len(*id),
+        }
     }
 
     pub fn setsockopt(&self, opt: SockOpt) -> Result<(), Errno> {
         let bit = |g: u32| if (1..=32).contains(&g) { Ok(1u32 << (g - 1)) } else { Err(Errno::EINVAL) };
         match opt {
-            SockOpt::NetlinkAddMembership(g) => self.proto.lock().groups |= bit(g)?,
-            SockOpt::NetlinkDropMembership(g) => self.proto.lock().groups &= !bit(g)?,
+            SockOpt::NetlinkAddMembership(g) => match &self.proto {
+                Proto::Route(lock) => lock.lock().groups |= bit(g)?,
+                Proto::Uevent(id) => {
+                    if !UEVENT_BUS.lock().add_membership(*id, g) {
+                        return Err(Errno::EINVAL);
+                    }
+                }
+            },
+            SockOpt::NetlinkDropMembership(g) => match &self.proto {
+                Proto::Route(lock) => lock.lock().groups &= !bit(g)?,
+                Proto::Uevent(id) => {
+                    if !UEVENT_BUS.lock().drop_membership(*id, g) {
+                        return Err(Errno::EINVAL);
+                    }
+                }
+            },
+            SockOpt::AttachFilter(filter) => {
+                if let Proto::Uevent(id) = &self.proto {
+                    UEVENT_BUS.lock().set_filter(*id, Some(filter));
+                }
+            }
+            SockOpt::DetachFilter => {
+                if let Proto::Uevent(id) = &self.proto {
+                    UEVENT_BUS.lock().set_filter(*id, None);
+                }
+            }
             SockOpt::RcvTimeout(t) => self.options.lock().rcv_timeout = t,
             SockOpt::SndTimeout(t) => self.options.lock().snd_timeout = t,
             SockOpt::SndBuf(v) => self.options.lock().sndbuf = v,
             SockOpt::RcvBuf(v) => self.options.lock().rcvbuf = v,
-            SockOpt::PassCred(_) => {}
+            SockOpt::PassCred(v) => self.options.lock().passcred = v,
             o => {
                 if !generic_set(&mut self.options.lock().generic, o) {
                     return Err(Errno::ENOPROTOOPT);
@@ -301,10 +432,10 @@ impl NetlinkFile {
         Ok(match name {
             OptName::Type => OptValue::Int(self.ty.to_linux() as i32),
             OptName::Domain => OptValue::Int(16),
-            OptName::Protocol => OptValue::Int(0),
+            OptName::Protocol => OptValue::Int(self.protocol),
             OptName::Error | OptName::AcceptConn => OptValue::Int(0),
             OptName::PeerCred => OptValue::Ucred(NO_CREDS),
-            OptName::PassCred => bool_opt(false),
+            OptName::PassCred => bool_opt(o.passcred),
             OptName::SndBuf => OptValue::Int(o.sndbuf as i32),
             OptName::RcvBuf => OptValue::Int(o.rcvbuf as i32),
             OptName::RcvTimeout => OptValue::Timeval(o.rcv_timeout),
@@ -316,25 +447,31 @@ impl NetlinkFile {
 
 impl Drop for NetlinkFile {
     fn drop(&mut self) {
-        let port = self.proto.lock().port;
-        if port != 0 {
-            PORTS.lock().remove(&port);
+        match &self.proto {
+            Proto::Route(lock) => {
+                let port = lock.lock().port;
+                if port != 0 {
+                    PORTS.lock().remove(&port);
+                }
+            }
+            Proto::Uevent(id) => UEVENT_BUS.lock().unregister(*id),
         }
     }
 }
 
 impl FileObject for NetlinkFile {
     fn read(&self, buf: &mut [u8]) -> Result<usize, poly_vfs::Errno> {
-        NetlinkFile::read(self, buf, false).map(|(n, _)| n)
+        NetlinkFile::recv_packet(self, buf, false).map(|(n, _, _, _)| n)
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize, poly_vfs::Errno> {
-        self.request(buf);
+        let creds = Ucred { pid: self.owner as i32, uid: 0, gid: 0 };
+        self.send(0, 0, buf, creds, false).map_err(|_| poly_vfs::Errno::ECONNREFUSED)?;
         Ok(buf.len())
     }
 
     fn poll(&self) -> PollEvents {
-        let ready = self.proto.lock().next_len().is_some();
+        let ready = self.next_len().is_some();
         if ready { PollEvents::READABLE | PollEvents::WRITABLE } else { PollEvents::WRITABLE }
     }
 
@@ -343,7 +480,7 @@ impl FileObject for NetlinkFile {
     }
 
     fn bytes_readable(&self) -> Option<usize> {
-        Some(self.proto.lock().next_len().unwrap_or(0))
+        Some(self.next_len().unwrap_or(0))
     }
 
     fn timeouts(&self) -> (Option<u64>, Option<u64>) {

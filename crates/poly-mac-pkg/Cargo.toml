@@ -1,0 +1,19 @@
+[package]
+name = "poly-mac-pkg"
+description = "Clean-room pure-Rust macOS .pkg (XAR, PackageInfo/Distribution, cpio/PBZX Payload) and .dmg (UDIF koly/blkx/mish, read-only HFS+) app inspector, extractor, installer, and uninstaller; no_std + alloc, forbid(unsafe_code)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+poly-cf.workspace = true
+poly-compress.workspace = true
+poly-cpio.workspace = true
+poly-crypto.workspace = true
+poly-png.workspace = true
+poly-vfs.workspace = true
+
+[lints]
+workspace = true

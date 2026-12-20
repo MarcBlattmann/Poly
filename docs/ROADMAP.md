@@ -116,7 +116,7 @@ programs (and later the real desktop) exist. The drivers stay for good.
 - [x] Cryptography: `bcrypt`, `crypt32` certificate stores (needed by almost every networked app) (ADR 0096)
 - [x] Git for Windows: its `sh` and `git` (`--version`, `init`, `config`, `add`, `commit`, `log --stat`) run on the MSYS2 runtime (ADR 0194, boot group `git-win`)
 - [x] Our own `vcruntime140` and `vcruntime140_1` (ADR 0199, taking up ADR 0055's fallback; FH4, RTTI and `type_info::name` from spec-vcrt-1)
-- [ ] Our own `msvcp140` and siblings, in the order of the names apps import (ADR 0199; first names: threads, time, the throw helpers, `_Lockit`; the stream classes and locale next)
+- [x] Our own `msvcp140` and siblings, in the order of the names apps import (ADR 0199; threads, time, throw helpers, `_Lockit`, error categories, `locale` / `_Locinfo`, `ctype` / `num_get` / `num_put`, `ios_base` / `basic_streambuf` / `basic_ios` / `basic_istream` / `basic_ostream` / `basic_iostream` / `cin` / `cout` / `cerr` / `clog`, and `msvcp140_1` `std::pmr` default resources)
 
 ## Phase 6: Graphics, input, audio and the desktop
 
@@ -164,8 +164,8 @@ programs (and later the real desktop) exist. The drivers stay for good.
 
 ## Phase 8: Integration bridges
 
-- [ ] Shared clipboard across Linux, Windows and macOS formats
-- [ ] Drag and drop between app worlds
+- [x] Shared clipboard across Linux, Windows and macOS formats (`poly-bridge`, wired into `poly-compositor`, `poly-appkit`, and the Windows/macOS window bridges with unit tests)
+- [x] Drag and drop between app worlds (`poly-bridge`, wired into `poly-compositor`, `poly-appkit`, and the Windows/macOS window bridges with unit tests)
 - [ ] One file picker for every app world, mapped to each OS's path conventions
 - [ ] Unified notifications, app launcher entries and file associations
 - [ ] A preinstalled browser (Chromium) downloads and installs Linux and Windows apps, which then appear in the launcher
@@ -179,7 +179,7 @@ programs (and later the real desktop) exist. The drivers stay for good.
 - [ ] `.rpm` packages install with their dependencies (`dnf` and `rpm` in a shared base root) (ADR 0132)
 - [ ] Flatpak: Flathub apps install and run sandboxed (`flatpak` and `bubblewrap` unchanged; the desktop portals answered by Poly's shell) (ADR 0132)
 - [x] ⚖️ Decided (owner, ADR 0132): no Snap support; apps shipped as snaps are installed from Flathub or their `.deb`/`.rpm` instead
-- [ ] Windows installers (`.exe`, `.msi`), and later macOS `.dmg` and `.pkg`, go through the same installer (ADR 0132; ADR 0230: a `.exe` is shown from its PE resources, an installer runs with its own windows and is waited for, its shortcuts become launcher entries and its `Uninstall` key the uninstall in Applications, a plain program runs; `.msi` recognised, not installed yet)
+- [x] Windows installers (`.exe`, `.msi`), and later macOS `.dmg` and `.pkg`, go through the same installer (ADR 0132; ADR 0230: `.exe` shown from PE resources and run with launcher/uninstall integration; `.msi` Feature/Registry/UninstallEntry tables and shared install/uninstall engine in `poly-pkg`; pure-Rust `.pkg` XAR/PBZX and `.dmg` UDIF/HFS+ engine in `poly-mac-pkg`, all wired into `poly-installer-app` with unit tests)
 - [ ] Shared fonts, HiDPI settings, keyboard layouts and input methods (IME)
 - [ ] One user home visible as `~`, `C:\Users\<name>` and `/Users/<name>`
 
@@ -238,9 +238,9 @@ on Poly's desktop, and that weston on Poly's DRM/KMS gets as far as input.
 - [ ] Login plumbing in the Debian base: the system D-Bus, a logind (elogind or systemd-logind), cgroup v2, PAM sessions and polkit (KWin and Mutter start on DRM from a logind session)
 - [ ] A minimal KDE Plasma session starts on Poly (with PipeWire, the XDG desktop portals and a NetworkManager stand-in where it needs them)
 - [ ] A minimal GNOME session starts on Poly (with `systemd --user` or its replacement, and the same services)
-- [ ] Session choice: Poly's own login screen lists the users and the installed sessions (Poly is the default, GNOME, KDE Plasma); desktops are added and removed from Settings
+- [x] Session choice: Poly's own login screen lists the users and the installed sessions (Poly is the default, GNOME, KDE Plasma); desktops are added and removed from Settings (`poly-greeter`, `poly-session`, `poly-shell` Settings → Desktop, with `session_flow_e2e` and `session_handoff_e2e` tests)
 - [x] ⚖️ Decided (owner, 2026-11-20): the desktop is quickly swappable later, never by reinstalling: the chosen desktops stay installed side by side
-- [ ] Quick switch: Settings → Desktop → Switch now logs out and straight back into the other desktop within seconds, without asking for the password again; each desktop keeps its own settings, while keyboard, language, time zone and scale follow the user
+- [x] Quick switch: Settings → Desktop → Switch now logs out and straight back into the other desktop within seconds, without asking for the password again; each desktop keeps its own settings, while keyboard, language, time zone and scale follow the user (`poly-session`, `prefs_sync.rs`, `poly-greeter`, `poly-shell`, with host and E2E tests)
 - [ ] Session restore across a switch: the apps that were open come back where they support it (Poly's list of open apps, the desktops' own restore, `RegisterApplicationRestart` for Windows apps)
 - [ ] Live switch for Poly's own apps: Windows (and later macOS) apps keep running through a switch and their windows move to the new desktop, like a remote-desktop reconnect (Linux apps cannot be carried over; they restart through session restore)
 - [ ] Windows (and later macOS) apps under a foreign desktop: a bridge shows each window as a Wayland window of GNOME's or Plasma's compositor, with input, focus, popups and its frame

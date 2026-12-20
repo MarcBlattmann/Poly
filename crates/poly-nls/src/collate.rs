@@ -117,8 +117,66 @@ fn levels(s: &[u16], ignore_case: bool) -> (Vec<u32>, Vec<u8>, Vec<u8>) {
     (p, sec, ter)
 }
 
+/// Precomputed primary collation weights for ASCII U+0000..=U+007F.
+const ASCII_PRIMARY: [u32; 128] = {
+    let mut t = [0u32; 128];
+    let mut c = 0usize;
+    while c < 128 {
+        t[c] = match c as u8 {
+            b'a'..=b'z' => 0x13_0000 + (c as u32 - b'a' as u32),
+            b'A'..=b'Z' => 0x13_0000 + (c as u32 - b'A' as u32),
+            b'0'..=b'9' => 0x12_0000 + (c as u32 - b'0' as u32),
+            _ => 0x100 + c as u32,
+        };
+        c += 1;
+    }
+    t
+};
+
+/// Precomputed tertiary (case) weights for ASCII U+0000..=U+007F (1 for uppercase, 0 otherwise).
+const ASCII_TERTIARY: [u8; 128] = {
+    let mut t = [0u8; 128];
+    let mut c = 0usize;
+    while c < 128 {
+        t[c] = if c >= b'A' as usize && c <= b'Z' as usize { 1 } else { 0 };
+        c += 1;
+    }
+    t
+};
+
 /// Compare two strings in Poly's collation.
 pub fn compare(a: &[u16], b: &[u16], ignore_case: bool) -> Ordering {
+    // Fast zero-allocation single-pass ASCII path:
+    // Every ASCII char has `count == 1` and `secondary == 0`.
+    let min_len = a.len().min(b.len());
+    let mut first_ter = Ordering::Equal;
+    let mut i = 0;
+    let mut non_ascii = false;
+    while i < min_len {
+        let ca = a[i];
+        let cb = b[i];
+        if ca >= 0x80 || cb >= 0x80 {
+            non_ascii = true;
+            break;
+        }
+        if ca != cb {
+            let pa = ASCII_PRIMARY[usize::from(ca)];
+            let pb = ASCII_PRIMARY[usize::from(cb)];
+            if pa != pb {
+                return pa.cmp(&pb);
+            }
+            if !ignore_case && first_ter == Ordering::Equal {
+                first_ter = ASCII_TERTIARY[usize::from(ca)].cmp(&ASCII_TERTIARY[usize::from(cb)]);
+            }
+        }
+        i += 1;
+    }
+    if !non_ascii {
+        if a.len() != b.len() {
+            return a.len().cmp(&b.len());
+        }
+        return if ignore_case { Ordering::Equal } else { first_ter };
+    }
     let (pa, sa, ta) = levels(a, ignore_case);
     let (pb, sb, tb) = levels(b, ignore_case);
     pa.cmp(&pb).then_with(|| sa.cmp(&sb)).then_with(|| ta.cmp(&tb)).then_with(|| {

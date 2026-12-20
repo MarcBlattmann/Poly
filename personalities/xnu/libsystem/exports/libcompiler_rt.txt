@@ -1,0 +1,2 @@
+___atomic_load
+___atomic_store

@@ -49,14 +49,24 @@ impl FbFramebuffer {
         let var = VarScreenInfo::from_bytes(&var);
         let line = u32::from_le_bytes([fix[48], fix[49], fix[50], fix[51]]) as usize;
         let smem_len = u32::from_le_bytes([fix[24], fix[25], fix[26], fix[27]]) as usize;
-        if var.bits_per_pixel != 32 || var.red.offset != 16 || var.blue.offset != 0 || !line.is_multiple_of(4) {
+        let min_line = (var.xres as usize).checked_mul(4);
+        let needed = line.checked_mul(var.yres as usize);
+        if var.bits_per_pixel != 32
+            || var.red.offset != 16
+            || var.blue.offset != 0
+            || var.xres == 0
+            || var.yres == 0
+            || !line.is_multiple_of(4)
+            || min_line.is_none_or(|m| line < m)
+            || needed.is_none()
+        {
             os::close(fd);
             return Err(io::Error::other(format!(
-                "{path}: not a 32-bit XRGB8888 frame buffer ({} bits per pixel)",
-                var.bits_per_pixel
+                "{path}: not a valid 32-bit XRGB8888 frame buffer ({}x{}, {} bpp, line {})",
+                var.xres, var.yres, var.bits_per_pixel, line
             )));
         }
-        let len = smem_len.max(line * var.yres as usize);
+        let len = smem_len.max(needed.expect("checked"));
         // A new shared mapping of the device chosen by the kernel; nothing
         // else refers to that range.
         let ptr = os::map_shared(fd, 0, len).map_err(fail)?;
@@ -100,13 +110,18 @@ impl Framebuffer for FbFramebuffer {
 
     fn present(&mut self, damage: &[Rect]) {
         if self.damage_ok {
+            let screen = Rect::new(
+                0,
+                0,
+                i32::try_from(self.width).unwrap_or(i32::MAX),
+                i32::try_from(self.height).unwrap_or(i32::MAX),
+            );
             for r in damage {
-                let rect = FbRect {
-                    x: r.x.max(0) as u32,
-                    y: r.y.max(0) as u32,
-                    width: r.width as u32,
-                    height: r.height as u32,
-                };
+                let r = r.intersect(&screen);
+                if r.is_empty() {
+                    continue;
+                }
+                let rect = FbRect { x: r.x as u32, y: r.y as u32, width: r.width as u32, height: r.height as u32 };
                 let mut arg = rect.to_damage();
                 if ioctl(self.fd, FBIO_POLY_DAMAGE, arg.as_mut_ptr()).is_err() {
                     // Not Poly: show everything from now on.

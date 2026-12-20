@@ -21,8 +21,11 @@
 
 use crate::appimage::Image;
 use crate::apt::{self, Progress};
-use crate::deb::{self, Info};
+use crate::deb::{self, DebBase, Info};
+use crate::flatpak::{self, FlatpakInfo, FlatpakKind};
 use crate::format::{self, Format};
+use crate::macos::MacPackageInfo;
+use crate::rpm::{self, RpmInfo};
 use crate::windows::msi::MsiInfo;
 use crate::windows::program::Program;
 use alloc::string::{String, ToString};
@@ -59,9 +62,11 @@ pub enum Step {
     Configure,
     /// `apt-get update`.
     Update,
-    /// `apt-get install <file>`.
+    /// `flatpak remote-add --if-not-exists ...` (Flathub or RuntimeRepo setup).
+    RemoteAdd,
+    /// `apt-get install <file>`, `dnf install -y -- <file>`, or `flatpak install -y ...`.
     Install,
-    /// `apt-get remove <package>`.
+    /// `apt-get remove <package>`, `rpm -e -- <package>`, or `flatpak uninstall -y <app-id>`.
     Remove,
     /// `apt-get autoremove`: the packages that only the removed one needed.
     Autoremove,
@@ -88,6 +93,12 @@ pub enum Task {
     Windows,
     /// Install a Windows Installer package (`.msi`).
     Msi,
+    /// Install a macOS package (`.pkg`) or disk image (`.dmg`).
+    Mac,
+    /// Install an RPM package (`.rpm`) into the Fedora base.
+    Rpm,
+    /// Install a Flatpak app (`.flatpakref`, `.flatpak`) or remote (`.flatpakrepo`).
+    Flatpak,
 }
 
 /// Where the installer is.
@@ -138,6 +149,13 @@ pub enum Removal {
     /// A Windows Installer package (`.msi`) unpacked by Poly's installer: its
     /// manifest slug, metadata, and installed size in bytes.
     Msi { slug: String, publisher: String, version: String, size: u64 },
+    /// A macOS `.pkg` or `.dmg` app installed into `/Applications` with a
+    /// `poly-mac-pkg` receipt.
+    Mac { package_id: String, kind: crate::macos::MacKind, version: String, size: u64 },
+    /// An RPM package installed into Poly's Fedora base via `dnf`/`rpm`.
+    Rpm { name: String, version: String, base_root: String },
+    /// A Flatpak app installed via `flatpak`.
+    Flatpak { app_id: String, remote: String, branch: String },
 }
 
 /// What the program found out about an app to uninstall.
@@ -170,6 +188,12 @@ pub struct Installer {
     pub program: Option<Program>,
     /// For a Windows Installer package (`.msi`): what was read from it.
     pub msi: Option<MsiInfo>,
+    /// For a macOS package (`.pkg` or `.dmg`): what was read from it.
+    pub mac: Option<MacPackageInfo>,
+    /// For an RPM package (`.rpm`): what was read from its headers.
+    pub rpm: Option<RpmInfo>,
+    /// For a Flatpak descriptor or bundle: what was read from it.
+    pub flatpak: Option<FlatpakInfo>,
     /// While a Windows program runs: `Some(n)` once it has ended and `n`
     /// programs it started still run.
     pub waiting: Option<usize>,
@@ -215,6 +239,9 @@ impl Installer {
             image: None,
             program: None,
             msi: None,
+            mac: None,
+            rpm: None,
+            flatpak: None,
             waiting: None,
             package: None,
             installed: None,
@@ -304,6 +331,65 @@ impl Installer {
         it
     }
 
+    /// The window for the macOS `.pkg` or `.dmg` at `path`: what was read
+    /// from its `Info.plist` / metadata, or why it cannot be installed.
+    pub fn for_mac(path: &str, mac: Result<MacPackageInfo, crate::Error>) -> Installer {
+        let mut it = Installer::new(path, Err("nothing to read"), None);
+        it.task = Task::Mac;
+        it.phase = Phase::Ready;
+        it.have_lists = true;
+        match mac {
+            Ok(mac) => it.mac = Some(mac),
+            Err(e) => it.phase = Phase::Refused(e.describe().to_string()),
+        }
+        it
+    }
+
+    /// The window for the RPM package (`.rpm`) at `path`: what was read from
+    /// its binary headers, or why it cannot be installed.
+    pub fn for_rpm(path: &str, rpm: Result<RpmInfo, crate::Error>) -> Installer {
+        let mut it = Installer::new(path, Err("nothing to read"), None);
+        it.task = Task::Rpm;
+        it.phase = Phase::Ready;
+        it.have_lists = true;
+        match rpm {
+            Ok(rpm) => it.rpm = Some(rpm),
+            Err(e) => it.phase = Phase::Refused(e.describe().to_string()),
+        }
+        it
+    }
+
+    /// The window for the Flatpak descriptor (`.flatpakref` / `.flatpakrepo`)
+    /// or single-file bundle (`.flatpak`) at `path`.
+    pub fn for_flatpak(path: &str, flatpak: Result<FlatpakInfo, crate::Error>) -> Installer {
+        let mut it = Installer::new(path, Err("nothing to read"), None);
+        it.task = Task::Flatpak;
+        it.phase = Phase::Ready;
+        it.have_lists = true;
+        match flatpak {
+            Ok(flatpak) => it.flatpak = Some(flatpak),
+            Err(e) => it.phase = Phase::Refused(e.describe().to_string()),
+        }
+        it
+    }
+
+    /// Target base or sandbox badge shown in the confirmation header.
+    pub fn base_badge(&self) -> Option<&'static str> {
+        if let Some(p) = &self.package {
+            return Some(p.base().badge());
+        }
+        if self.rpm.is_some() || matches!(self.removal, Some(Removal::Rpm { .. })) {
+            return Some("Fedora base");
+        }
+        if let Some(fp) = &self.flatpak {
+            return Some(fp.kind.badge());
+        }
+        if matches!(self.removal, Some(Removal::Flatpak { .. })) {
+            return Some("Flatpak sandbox");
+        }
+        None
+    }
+
     /// Whether the Windows program installs something (**Install**), not
     /// just runs (**Run**).
     pub fn windows_installer(&self) -> bool {
@@ -365,6 +451,15 @@ impl Installer {
         if let Some(msi) = &self.msi {
             return &msi.name;
         }
+        if let Some(mac) = &self.mac {
+            return &mac.name;
+        }
+        if let Some(rpm) = &self.rpm {
+            return &rpm.name;
+        }
+        if let Some(fp) = &self.flatpak {
+            return fp.display_name();
+        }
         self.package.as_ref().map_or_else(|| file_name(&self.path), |p| p.name.as_str())
     }
 
@@ -375,6 +470,15 @@ impl Installer {
         }
         if let Some(m) = &self.msi {
             return if !m.summary.is_empty() && m.summary != m.name { &m.summary } else { &m.manufacturer };
+        }
+        if let Some(mac) = &self.mac {
+            return &mac.summary;
+        }
+        if let Some(rpm) = &self.rpm {
+            return &rpm.summary;
+        }
+        if let Some(fp) = &self.flatpak {
+            return fp.summary();
         }
         match &self.image {
             Some(image) => image.summary.as_str(),
@@ -427,6 +531,84 @@ impl Installer {
             out.push(("Kind", m.kind()));
             return out;
         }
+        if let Some(mac) = &self.mac {
+            let mut out = Vec::new();
+            if !mac.version.is_empty() {
+                out.push(("Version", mac.version.clone()));
+            }
+            let size = if mac.installed_size > 0 { mac.installed_size } else { mac.size };
+            out.push(("Size", deb::human_kib(size.div_ceil(1024))));
+            if !mac.bundle_id.is_empty() {
+                out.push(("Bundle ID", mac.bundle_id.clone()));
+            }
+            out.push(("Kind", mac.kind_label().to_string()));
+            return out;
+        }
+        if let Some(rpm) = &self.rpm {
+            let mut out = Vec::new();
+            let ver = rpm.full_version();
+            if !ver.is_empty() {
+                out.push(("Version", ver));
+            }
+            let size = rpm.size_bytes.unwrap_or(rpm.archive_size);
+            if size > 0 {
+                out.push(("Size", deb::human_kib(size.div_ceil(1024))));
+            }
+            if !rpm.publisher().is_empty() {
+                out.push(("From", rpm.publisher().to_string()));
+            }
+            let kind = if rpm.arch.is_empty() {
+                alloc::format!("Linux app, {}", Format::Rpm.name())
+            } else {
+                alloc::format!("Linux app, {} ({})", Format::Rpm.name(), rpm.arch)
+            };
+            out.push(("Kind", kind));
+            out.push(("Base", alloc::format!("Fedora ({})", rpm::FEDORA_BASE_ROOT)));
+            if !rpm.requires.is_empty() {
+                out.push(("Needs", needs(&rpm.requires)));
+            }
+            return out;
+        }
+        if let Some(fp) = &self.flatpak {
+            let mut out = Vec::new();
+            if !fp.app_id.is_empty() {
+                out.push(("App ID", fp.app_id.clone()));
+            }
+            if !fp.branch.is_empty() {
+                out.push(("Branch", fp.branch.clone()));
+            }
+            if !fp.remote_name.is_empty() {
+                out.push(("Remote", fp.remote_name.clone()));
+            }
+            out.push(("Kind", fp.kind_label().to_string()));
+            if fp.kind != FlatpakKind::Repo {
+                out.push(("Sandbox", fp.permissions.summary()));
+            }
+            return out;
+        }
+        if let Some(Removal::Rpm { version, base_root, .. }) = &self.removal {
+            let mut out = Vec::new();
+            if !version.is_empty() {
+                out.push(("Version", version.clone()));
+            }
+            out.push(("Base", alloc::format!("Fedora ({base_root})")));
+            out.push(("Kind", alloc::format!("Linux app, {}", Format::Rpm.name())));
+            return out;
+        }
+        if let Some(Removal::Flatpak { app_id, remote, branch }) = &self.removal {
+            let mut out = Vec::new();
+            if !app_id.is_empty() {
+                out.push(("App ID", app_id.clone()));
+            }
+            if !branch.is_empty() {
+                out.push(("Branch", branch.clone()));
+            }
+            if !remote.is_empty() {
+                out.push(("Remote", remote.clone()));
+            }
+            out.push(("Kind", alloc::format!("Linux app, {}", Format::Flatpak.name())));
+            return out;
+        }
         if let Some(Removal::Windows { publisher, version, .. }) = &self.removal {
             let mut out = Vec::new();
             if !version.is_empty() {
@@ -452,6 +634,20 @@ impl Installer {
             out.push(("Kind", "Windows app (MSI)".to_string()));
             return out;
         }
+        if let Some(Removal::Mac { package_id, kind, version, size }) = &self.removal {
+            let mut out = Vec::new();
+            if !version.is_empty() {
+                out.push(("Version", version.clone()));
+            }
+            if *size > 0 {
+                out.push(("Size", deb::human_kib(size.div_ceil(1024))));
+            }
+            if !package_id.is_empty() {
+                out.push(("Bundle ID", package_id.clone()));
+            }
+            out.push(("Kind", kind.installed_label().to_string()));
+            return out;
+        }
         if let Some(Removal::Image { size, .. }) = &self.removal {
             return alloc::vec![
                 ("Size", deb::human_kib(size.div_ceil(1024))),
@@ -471,6 +667,9 @@ impl Installer {
             out.push(("From", p.publisher().to_string()));
         }
         out.push(("Kind", alloc::format!("Linux app, {} ({})", Format::Deb.name(), p.architecture)));
+        if p.base() == DebBase::UbuntuLts && !self.uninstalling() {
+            out.push(("Base", alloc::format!("Ubuntu LTS ({})", p.base_root())));
+        }
         if !p.depends.is_empty() && !self.uninstalling() {
             out.push(("Needs", needs(&p.depends)));
         }
@@ -498,6 +697,29 @@ impl Installer {
                 "Install unpacks this Windows Installer package into C: and adds its apps to the launcher and to Applications."
                     .to_string()
             }
+            Phase::Ready if self.mac.is_some() => {
+                "Install copies this macOS app into /Applications and adds it to the launcher and to Applications."
+                    .to_string()
+            }
+            Phase::Ready if self.rpm.is_some() => {
+                alloc::format!(
+                    "Installing adds the app and what it needs into Poly's Fedora base ({}) using dnf.",
+                    rpm::FEDORA_BASE_ROOT
+                )
+            }
+            Phase::Ready if self.flatpak.as_ref().is_some_and(|fp| fp.kind == FlatpakKind::Repo) => {
+                "Installing adds this Flatpak software repository to Poly.".to_string()
+            }
+            Phase::Ready if self.flatpak.is_some() => {
+                "Installing sets up Flathub if needed, installs this sandboxed Flatpak app, and adds it to the launcher."
+                    .to_string()
+            }
+            Phase::Ready if self.package.as_ref().is_some_and(|p| p.base() == DebBase::UbuntuLts) => {
+                alloc::format!(
+                    "Installing adds the app and what it needs into Poly's Ubuntu LTS base ({}).",
+                    deb::UBUNTU_LTS_BASE_ROOT
+                )
+            }
             Phase::Ready => {
                 "Installing adds the app and what it needs from Debian's archive to this computer.".to_string()
             }
@@ -513,6 +735,7 @@ impl Installer {
             }
             Phase::Working(Step::Configure) => alloc::format!("Preparing this computer (once): {}", self.activity),
             Phase::Working(Step::Update) => "Getting the list of Debian's packages\u{2026}".to_string(),
+            Phase::Working(Step::RemoteAdd) => "Setting up the Flatpak remote\u{2026}".to_string(),
             Phase::Working(Step::Install) if self.activity.is_empty() => "Installing\u{2026}".to_string(),
             Phase::Working(Step::Place) => "Installing\u{2026}".to_string(),
             // The steps of an uninstall ([`Installer::removal_message`]).
@@ -538,6 +761,15 @@ impl Installer {
                 Some(Removal::Msi { .. }) => alloc::format!(
                     "Uninstalling removes {app} and the files its Windows Installer package installed. Your own files stay."
                 ),
+                Some(Removal::Mac { .. }) => alloc::format!(
+                    "Uninstalling removes {app} from /Applications and deletes its receipt and launcher entry. Your own files stay."
+                ),
+                Some(Removal::Rpm { .. }) => {
+                    alloc::format!("Uninstalling removes {app} from Poly's Fedora base using rpm. Your own files stay.")
+                }
+                Some(Removal::Flatpak { .. }) => {
+                    alloc::format!("Uninstalling removes the sandboxed Flatpak app {app}. Your own files stay.")
+                }
                 Some(Removal::Image { .. }) => alloc::format!(
                     "Uninstalling removes {app} and its files from your user folder. Your own files stay."
                 ),
@@ -576,7 +808,13 @@ impl Installer {
             Phase::Ready if self.image.is_some() => {
                 alloc::vec![("Cancel", Action::Close), ("Run", Action::Run), ("Install", Action::Install)]
             }
-            Phase::Ready if self.windows_installer() || self.msi.is_some() => {
+            Phase::Ready
+                if self.windows_installer()
+                    || self.msi.is_some()
+                    || self.mac.is_some()
+                    || self.rpm.is_some()
+                    || self.flatpak.is_some() =>
+            {
                 alloc::vec![("Cancel", Action::Close), ("Install", Action::Install)]
             }
             Phase::Ready if self.program.is_some() => alloc::vec![("Cancel", Action::Close), ("Run", Action::Run)],
@@ -601,6 +839,32 @@ impl Installer {
     }
 
     fn command(&self, step: Step) -> Vec<String> {
+        if let Some(fp) = &self.flatpak {
+            let plan = flatpak::plan_install(&self.path, fp);
+            return match step {
+                Step::RemoteAdd => plan.remote_add_cmd,
+                Step::Install => plan.install_cmd,
+                _ => Vec::new(),
+            };
+        }
+        if self.rpm.is_some() {
+            return match step {
+                Step::Install => rpm::install_command(&self.path),
+                _ => Vec::new(),
+            };
+        }
+        if let Some(Removal::Rpm { name, .. }) = &self.removal {
+            return match step {
+                Step::Remove => rpm::uninstall_command(name),
+                _ => Vec::new(),
+            };
+        }
+        if let Some(Removal::Flatpak { app_id, .. }) = &self.removal {
+            return match step {
+                Step::Remove => flatpak::uninstall_command(app_id),
+                _ => Vec::new(),
+            };
+        }
         match step {
             Step::Configure => apt::configure(),
             Step::Update => apt::update(self.status_fd),
@@ -608,14 +872,25 @@ impl Installer {
             Step::Remove => apt::remove(self.package.as_ref().map_or("", |p| p.name.as_str()), self.status_fd),
             Step::Autoremove => apt::autoremove(self.status_fd),
             // The program does it.
-            Step::Delete | Step::Place | Step::Program => Vec::new(),
+            Step::RemoteAdd | Step::Delete | Step::Place | Step::Program => Vec::new(),
         }
     }
 
     /// The step after `done` (`None`: the first), if one is left.
     fn next_step(&self, done: Option<Step>) -> Option<Step> {
         let all: Vec<(Step, bool)> = match &self.removal {
-            None if self.image.is_some() || self.msi.is_some() => alloc::vec![(Step::Place, true)],
+            None if self.image.is_some() || self.msi.is_some() || self.mac.is_some() => {
+                alloc::vec![(Step::Place, true)]
+            }
+            None if self.rpm.is_some() => alloc::vec![(Step::Install, true)],
+            None if self.flatpak.is_some() => {
+                let fp = self.flatpak.as_ref().expect("checked");
+                let plan = flatpak::plan_install(&self.path, fp);
+                alloc::vec![
+                    (Step::RemoteAdd, plan.needs_remote_setup && fp.kind != FlatpakKind::Repo),
+                    (Step::Install, true)
+                ]
+            }
             None if self.program.is_some() => alloc::vec![(Step::Program, self.windows_installer())],
             None => alloc::vec![
                 (Step::Configure, self.unconfigured > 0),
@@ -623,7 +898,10 @@ impl Installer {
                 (Step::Install, true)
             ],
             Some(Removal::Package) => alloc::vec![(Step::Remove, true), (Step::Autoremove, true)],
-            Some(Removal::Image { .. } | Removal::Msi { .. }) => alloc::vec![(Step::Delete, true)],
+            Some(Removal::Rpm { .. } | Removal::Flatpak { .. }) => alloc::vec![(Step::Remove, true)],
+            Some(Removal::Image { .. } | Removal::Msi { .. } | Removal::Mac { .. }) => {
+                alloc::vec![(Step::Delete, true)]
+            }
             Some(Removal::Windows { .. }) => alloc::vec![(Step::Program, true)],
         };
         let from = done.map_or(0, |d| all.iter().position(|(s, _)| *s == d).map_or(all.len(), |i| i + 1));
@@ -644,8 +922,21 @@ impl Installer {
         let known = self.package.is_some()
             || self.image.is_some()
             || self.msi.is_some()
+            || self.mac.is_some()
+            || self.rpm.is_some()
+            || self.flatpak.is_some()
             || self.windows_installer()
-            || matches!(self.removal, Some(Removal::Image { .. } | Removal::Windows { .. } | Removal::Msi { .. }));
+            || matches!(
+                self.removal,
+                Some(
+                    Removal::Image { .. }
+                        | Removal::Windows { .. }
+                        | Removal::Msi { .. }
+                        | Removal::Mac { .. }
+                        | Removal::Rpm { .. }
+                        | Removal::Flatpak { .. }
+                )
+            );
         if self.phase != Phase::Ready || !known {
             return None;
         }
@@ -713,6 +1004,7 @@ impl Installer {
             let what = match step {
                 Step::Configure => "This computer could not be prepared for Linux apps",
                 Step::Update => "The list of Debian's packages could not be downloaded",
+                Step::RemoteAdd => "The Flatpak remote could not be added",
                 Step::Install => "The app could not be installed",
                 Step::Remove => "The app could not be uninstalled",
                 Step::Autoremove => "What only the app needed could not be removed",
@@ -730,10 +1022,10 @@ impl Installer {
             return None;
         }
         match step {
-            Step::Configure | Step::Update => {
+            Step::Configure | Step::Update | Step::RemoteAdd => {
                 if step == Step::Configure {
                     self.unconfigured = 0;
-                } else {
+                } else if step == Step::Update {
                     self.have_lists = true;
                 }
                 let next = self.next_step(Some(step))?;
@@ -754,13 +1046,22 @@ impl Installer {
                 None
             }
             Step::Install | Step::Place | Step::Program => {
-                let name = self.package.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+                let name = self
+                    .package
+                    .as_ref()
+                    .map(|p| p.name.clone())
+                    .or_else(|| self.rpm.as_ref().map(|r| r.name.clone()))
+                    .or_else(|| self.flatpak.as_ref().map(|f| f.app_id.clone()))
+                    .unwrap_or_default();
                 self.apps = apps(&name);
                 self.installed = self
                     .package
                     .as_ref()
                     .map(|p| p.version.clone())
-                    .or_else(|| self.msi.as_ref().filter(|m| !m.version.is_empty()).map(|m| m.version.clone()));
+                    .or_else(|| self.rpm.as_ref().map(RpmInfo::full_version).filter(|v| !v.is_empty()))
+                    .or_else(|| self.flatpak.as_ref().map(|f| f.branch.clone()).filter(|v| !v.is_empty()))
+                    .or_else(|| self.msi.as_ref().filter(|m| !m.version.is_empty()).map(|m| m.version.clone()))
+                    .or_else(|| self.mac.as_ref().filter(|m| !m.version.is_empty()).map(|m| m.version.clone()));
                 self.percent = Some(100);
                 self.phase = Phase::Done;
                 None
@@ -955,10 +1256,10 @@ Description: scientific calculator\n A GTK 3 calculator.\n";
 
     #[test]
     fn other_files_are_refused_with_the_reason() {
-        let rpm = [0xed, 0xab, 0xee, 0xdb, 3, 0, 0, 0];
-        let it = Installer::new("/tmp/app.rpm", Ok(&rpm), None);
-        assert!(matches!(&it.phase, Phase::Refused(why) if why.contains("RPM")));
-        assert_eq!(it.name(), "app.rpm");
+        let snap = b"hsqs\x07\x00\x00\x00";
+        let it = Installer::new("/tmp/app.snap", Ok(snap), None);
+        assert!(matches!(&it.phase, Phase::Refused(why) if why.contains("Snap")));
+        assert_eq!(it.name(), "app.snap");
         assert_eq!(it.buttons(), [("Close", Action::Close)]);
         assert!(it.facts().is_empty());
 
@@ -1411,6 +1712,7 @@ Description: scientific calculator\n A GTK 3 calculator.\n";
             manufacturer: "Widget Corp".into(),
             summary: "Design widgets".into(),
             product_code: "{1111}".into(),
+            upgrade_code: "{2222}".into(),
             size: 50_000,
             installed_size: 450_000,
             file_count: 3,
@@ -1466,6 +1768,189 @@ Description: scientific calculator\n A GTK 3 calculator.\n";
         );
         assert_eq!(rem.start(), Some(Vec::new()));
         assert_eq!(rem.phase, Phase::Working(Step::Delete));
+        assert_eq!(rem.finished(true, |_| Vec::new()), None);
+        assert_eq!(rem.phase, Phase::Done);
+    }
+
+    #[test]
+    fn a_macos_package_installs_and_uninstalls_through_the_model() {
+        let info = MacPackageInfo {
+            kind: crate::macos::MacKind::Dmg,
+            name: "Sketch".into(),
+            version: "3.4.5".into(),
+            bundle_id: "org.poly.sketch".into(),
+            package_id: "org.poly.sketch".into(),
+            bundle_name: "Sketch.app".into(),
+            summary: "Installs Sketch.app into /Applications".into(),
+            size: 120_000,
+            installed_size: 450_000,
+            app_count: 1,
+            executable: Some("Sketch".into()),
+            icon_file: Some("sketch.icns".into()),
+        };
+        let mut it = Installer::for_mac("/home/poly/Downloads/Sketch.dmg", Ok(info));
+        assert_eq!(it.task, Task::Mac);
+        assert_eq!((it.name(), it.summary()), ("Sketch", "Installs Sketch.app into /Applications"));
+        assert_eq!(
+            it.facts(),
+            [
+                ("Version", "3.4.5".to_string()),
+                ("Size", "440 KB".to_string()),
+                ("Bundle ID", "org.poly.sketch".to_string()),
+                ("Kind", "macOS disk image (.dmg)".to_string()),
+            ]
+        );
+        assert_eq!(it.buttons(), [("Cancel", Action::Close), ("Install", Action::Install)]);
+        assert_eq!(it.start(), Some(Vec::new()));
+        assert_eq!(it.phase, Phase::Working(Step::Place));
+        let id = "poly-macos-org-poly-sketch.desktop".to_string();
+        assert_eq!(it.finished(true, |_| alloc::vec![(id.clone(), "Sketch".to_string())]), None);
+        assert_eq!(it.phase, Phase::Done);
+        assert_eq!(it.installed.as_deref(), Some("3.4.5"));
+        assert_eq!(it.buttons(), [("Close", Action::Close), ("Open", Action::Open)]);
+
+        // Refused macOS package.
+        let bad = Installer::for_mac("/tmp/broken.pkg", Err(crate::Error::Corrupt));
+        assert_eq!(bad.phase, Phase::Refused(crate::Error::Corrupt.describe().into()));
+
+        // Uninstall a macOS app.
+        let plan = Plan {
+            app: "Sketch".into(),
+            removal: Removal::Mac {
+                package_id: "org.poly.sketch".into(),
+                kind: crate::macos::MacKind::Dmg,
+                version: "3.4.5".into(),
+                size: 450_000,
+            },
+            package: None,
+            apps: alloc::vec![(id.clone(), "Sketch".to_string())],
+        };
+        let mut rem = Installer::for_removal(&id, Ok(plan));
+        assert_eq!(
+            rem.facts(),
+            [
+                ("Version", "3.4.5".to_string()),
+                ("Size", "440 KB".to_string()),
+                ("Bundle ID", "org.poly.sketch".to_string()),
+                ("Kind", "macOS app (.dmg)".to_string()),
+            ]
+        );
+        assert_eq!(rem.start(), Some(Vec::new()));
+        assert_eq!(rem.phase, Phase::Working(Step::Delete));
+        assert_eq!(rem.finished(true, |_| Vec::new()), None);
+        assert_eq!(rem.phase, Phase::Done);
+    }
+
+    #[test]
+    fn an_ubuntu_deb_shows_its_base_and_badge() {
+        let ctrl = b"Package: ubuntu-tool\nVersion: 2.0-1ubuntu2\nArchitecture: amd64\n\
+Maintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\n\
+Depends: libc6 (>= 2.39)\nDescription: Ubuntu utility\n Runs in Ubuntu LTS.\n";
+        let deb = deb::build(&[("control", ctrl)], &[]);
+        let m = deb::control_member(&deb).unwrap();
+        let control = ar::data(&deb, &m).unwrap();
+        let mut it = Installer::new("/tmp/ubuntu-tool.deb", Ok(&deb), Some(control));
+        it.base_root(None, true, true, 0);
+        assert_eq!(it.base_badge(), Some("Ubuntu LTS"));
+        assert!(it.facts().contains(&("Base", "Ubuntu LTS (/var/lib/poly/bases/ubuntu-lts)".to_string())));
+        assert!(it.message().contains("Ubuntu LTS"), "{}", it.message());
+
+        let deb_it = ready();
+        assert_eq!(deb_it.base_badge(), Some("Debian stable"));
+    }
+
+    #[test]
+    fn an_rpm_package_installs_and_uninstalls_via_fedora_base() {
+        let info = RpmInfo {
+            name: "neocalc".into(),
+            version: "1.4.2".into(),
+            release: "1.fc41".into(),
+            arch: "x86_64".into(),
+            summary: "Scientific calculator".into(),
+            vendor: "Fedora Project".into(),
+            size_bytes: Some(2_048_000),
+            requires: alloc::vec!["glibc".into(), "gtk3".into()],
+            ..RpmInfo::default()
+        };
+        let mut it = Installer::for_rpm("/home/poly/Downloads/neocalc.rpm", Ok(info));
+        assert_eq!(it.task, Task::Rpm);
+        assert_eq!(it.base_badge(), Some("Fedora base"));
+        assert_eq!(it.name(), "neocalc");
+        assert!(it.facts().contains(&("Base", "Fedora (/var/lib/poly/bases/fedora)".to_string())));
+        assert!(it.message().contains("Fedora base"));
+        assert_eq!(it.start().unwrap(), ["/usr/bin/dnf", "install", "-y", "--", "/home/poly/Downloads/neocalc.rpm"]);
+        assert_eq!(it.phase, Phase::Working(Step::Install));
+        assert_eq!(it.finished(true, |_| alloc::vec![("poly-rpm-neocalc.desktop".into(), "neocalc".into())]), None);
+        assert_eq!(it.phase, Phase::Done);
+        assert_eq!(it.installed.as_deref(), Some("1.4.2-1.fc41"));
+
+        let plan = Plan {
+            app: "neocalc".into(),
+            removal: Removal::Rpm {
+                name: "neocalc".into(),
+                version: "1.4.2-1.fc41".into(),
+                base_root: rpm::FEDORA_BASE_ROOT.into(),
+            },
+            package: None,
+            apps: alloc::vec![("poly-rpm-neocalc.desktop".into(), "neocalc".into())],
+        };
+        let mut rem = Installer::for_removal("poly-rpm-neocalc.desktop", Ok(plan));
+        assert_eq!(rem.base_badge(), Some("Fedora base"));
+        assert_eq!(rem.start().unwrap(), ["/usr/bin/rpm", "-e", "--", "neocalc"]);
+        assert_eq!(rem.finished(true, |_| Vec::new()), None);
+        assert_eq!(rem.phase, Phase::Done);
+    }
+
+    #[test]
+    fn a_flatpakref_sets_up_flathub_then_installs_and_uninstalls() {
+        let info = FlatpakInfo {
+            kind: FlatpakKind::Ref,
+            app_id: "org.example.Editor".into(),
+            title: "Example Editor".into(),
+            branch: "stable".into(),
+            runtime_repo: flatpak::FLATHUB_REPO_URL.into(),
+            remote_name: "flathub".into(),
+            comment: "Fast editor".into(),
+            ..FlatpakInfo::default()
+        };
+        let mut it = Installer::for_flatpak("/home/poly/Downloads/editor.flatpakref", Ok(info));
+        assert_eq!(it.task, Task::Flatpak);
+        assert_eq!(it.base_badge(), Some("Flatpak sandbox"));
+        assert!(it.facts().contains(&("Sandbox", "Sandboxed (XDG portals)".to_string())));
+        let remote_cmd = it.start().unwrap();
+        assert_eq!(
+            remote_cmd,
+            ["/usr/bin/flatpak", "remote-add", "--if-not-exists", "flathub", flatpak::FLATHUB_REPO_URL]
+        );
+        assert_eq!(it.phase, Phase::Working(Step::RemoteAdd));
+        let install_cmd = it.finished(true, |_| Vec::new()).unwrap();
+        assert_eq!(
+            install_cmd,
+            ["/usr/bin/flatpak", "install", "-y", "--from", "/home/poly/Downloads/editor.flatpakref"]
+        );
+        assert_eq!(it.phase, Phase::Working(Step::Install));
+        assert_eq!(
+            it.finished(true, |_| alloc::vec![(
+                "poly-flatpak-org-example-editor.desktop".into(),
+                "Example Editor".into()
+            )]),
+            None
+        );
+        assert_eq!(it.phase, Phase::Done);
+
+        let plan = Plan {
+            app: "Example Editor".into(),
+            removal: Removal::Flatpak {
+                app_id: "org.example.Editor".into(),
+                remote: "flathub".into(),
+                branch: "stable".into(),
+            },
+            package: None,
+            apps: alloc::vec![("poly-flatpak-org-example-editor.desktop".into(), "Example Editor".into())],
+        };
+        let mut rem = Installer::for_removal("poly-flatpak-org-example-editor.desktop", Ok(plan));
+        assert_eq!(rem.base_badge(), Some("Flatpak sandbox"));
+        assert_eq!(rem.start().unwrap(), ["/usr/bin/flatpak", "uninstall", "-y", "org.example.Editor"]);
         assert_eq!(rem.finished(true, |_| Vec::new()), None);
         assert_eq!(rem.phase, Phase::Done);
     }

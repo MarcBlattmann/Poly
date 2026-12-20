@@ -33,7 +33,7 @@
 use crate::initramfs::{self, Tree};
 use crate::programs::run_as_init;
 use crate::symbols::Symbols;
-use crate::{Result, cargo, ntdll, root, step};
+use crate::{Result, cargo, libdispatch, ntdll, root, step};
 use poly_macho::{DylibKind, MachO};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -55,7 +55,23 @@ struct Lib {
 /// The libraries in link order (each after those it links against).
 /// Versions: the SDK's `.tbd` files (`current-version`; compatibility 1.0.0
 /// where the file gives none, libdyld 0).
-const LIBS: [Lib; 7] = [
+const LIBS: [Lib; 22] = [
+    Lib {
+        feature: "compiler_rt",
+        name: "libcompiler_rt",
+        install: "/usr/lib/system/libcompiler_rt.dylib",
+        compatibility: "1",
+        current: "103.1",
+        links: &[],
+    },
+    Lib {
+        feature: "m",
+        name: "libsystem_m",
+        install: "/usr/lib/system/libsystem_m.dylib",
+        compatibility: "1",
+        current: "3296.40.1",
+        links: &[],
+    },
     Lib {
         feature: "kernel",
         name: "libsystem_kernel",
@@ -86,7 +102,7 @@ const LIBS: [Lib; 7] = [
         install: "/usr/lib/system/libsystem_pthread.dylib",
         compatibility: "1",
         current: "553.40.2",
-        links: &[],
+        links: &["libsystem_kernel"],
     },
     Lib {
         feature: "malloc",
@@ -97,12 +113,116 @@ const LIBS: [Lib; 7] = [
         links: &["libsystem_kernel"],
     },
     Lib {
+        feature: "blocks",
+        name: "libsystem_blocks",
+        install: "/usr/lib/system/libsystem_blocks.dylib",
+        compatibility: "1",
+        current: "96",
+        links: &["libsystem_malloc"],
+    },
+    Lib {
         feature: "c",
         name: "libsystem_c",
         install: "/usr/lib/system/libsystem_c.dylib",
         compatibility: "1",
         current: "1786.40.6",
         links: &["libsystem_kernel", "libsystem_malloc", "libdyld"],
+    },
+    Lib {
+        feature: "info",
+        name: "libsystem_info",
+        install: "/usr/lib/system/libsystem_info.dylib",
+        compatibility: "1",
+        current: "596.40.2",
+        links: &["libsystem_kernel", "libsystem_malloc", "libsystem_c"],
+    },
+    Lib {
+        feature: "trace",
+        name: "libsystem_trace",
+        install: "/usr/lib/system/libsystem_trace.dylib",
+        compatibility: "1",
+        current: "1608.40.1",
+        links: &[],
+    },
+    Lib {
+        feature: "notify",
+        name: "libsystem_notify",
+        install: "/usr/lib/system/libsystem_notify.dylib",
+        compatibility: "1",
+        current: "342.40.1",
+        links: &[],
+    },
+    Lib {
+        feature: "sandbox",
+        name: "libsystem_sandbox",
+        install: "/usr/lib/system/libsystem_sandbox.dylib",
+        compatibility: "1",
+        current: "2401.41.3",
+        links: &[],
+    },
+    Lib {
+        feature: "macho",
+        name: "libmacho",
+        install: "/usr/lib/system/libmacho.dylib",
+        compatibility: "1",
+        current: "1021",
+        links: &[],
+    },
+    Lib {
+        feature: "quarantine",
+        name: "libquarantine",
+        install: "/usr/lib/system/libquarantine.dylib",
+        compatibility: "1",
+        current: "172.40.1",
+        links: &[],
+    },
+    Lib {
+        feature: "common_crypto",
+        name: "libcommonCrypto",
+        install: "/usr/lib/system/libcommonCrypto.dylib",
+        compatibility: "1",
+        current: "1",
+        links: &[],
+    },
+    Lib {
+        feature: "coreservices",
+        name: "libsystem_coreservices",
+        install: "/usr/lib/system/libsystem_coreservices.dylib",
+        compatibility: "1",
+        current: "152",
+        links: &[],
+    },
+    Lib {
+        feature: "copyfile",
+        name: "libcopyfile",
+        install: "/usr/lib/system/libcopyfile.dylib",
+        compatibility: "1",
+        current: "212",
+        links: &["libsystem_kernel"],
+    },
+    Lib {
+        feature: "unwind",
+        name: "libunwind",
+        install: "/usr/lib/system/libunwind.dylib",
+        compatibility: "1",
+        current: "1700.130",
+        links: &[],
+    },
+    Lib {
+        feature: "launch",
+        name: "liblaunch",
+        install: "/usr/lib/system/liblaunch.dylib",
+        compatibility: "1",
+        current: "2866.40.1",
+        links: &["libsystem_kernel", "libsystem_malloc"],
+    },
+    Lib {
+        feature: "xpc",
+        name: "libxpc",
+        install: "/usr/lib/system/libxpc.dylib",
+        compatibility: "1",
+        current: "2866.40.1",
+        links: &["libsystem_kernel", "libsystem_malloc", "libsystem_c"],
     },
     Lib {
         feature: "system",
@@ -147,6 +267,11 @@ pub fn command(args: &[String]) -> Result {
             std::fs::copy(dir.join(format!("{}.dylib", lib.name)), &to)
                 .map_err(|e| format!("{}: {e}", to.display()))?;
         }
+        let to = out.join(libdispatch::INSTALL.trim_start_matches('/'));
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        std::fs::copy(dir.join("libdispatch.dylib"), &to).map_err(|e| format!("{}: {e}", to.display()))?;
     }
     for lib in &LIBS {
         let p = dir.join(format!("{}.dylib", lib.name));
@@ -161,12 +286,19 @@ pub fn command(args: &[String]) -> Result {
 /// bytes).
 pub fn tree_files() -> Result<Vec<(String, Vec<u8>)>> {
     let dir = ensure()?;
-    LIBS.iter()
+    let mut files: Vec<(String, Vec<u8>)> = LIBS
+        .iter()
         .map(|lib| {
             let p = dir.join(format!("{}.dylib", lib.name));
             Ok((tree_path(lib), std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?))
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    let dp = dir.join("libdispatch.dylib");
+    files.push((
+        libdispatch::INSTALL.trim_start_matches('/').to_string(),
+        std::fs::read(&dp).map_err(|e| format!("{}: {e}", dp.display()))?,
+    ));
+    Ok(files)
 }
 
 /// One `ensure` at a time in this process.
@@ -180,7 +312,7 @@ pub fn ensure() -> Result<PathBuf> {
     let key = hash_inputs(&root)?;
     let cache = ntdll::cache_dir(&root).with_file_name("libsystem-cache");
     let cached = cache.join(format!("{key:016x}"));
-    if cached.join("libSystem.B.dylib").is_file() {
+    if cached.join("libSystem.B.dylib").is_file() && cached.join("libdispatch.dylib").is_file() {
         return Ok(cached);
     }
     let started = std::time::Instant::now();
@@ -200,6 +332,8 @@ pub fn ensure() -> Result<PathBuf> {
         let f = format!("{}.dylib", lib.name);
         std::fs::copy(out.join(&f), tmp.join(&f)).map_err(|e| format!("{f}: {e}"))?;
     }
+    std::fs::copy(out.join("libdispatch.dylib"), tmp.join("libdispatch.dylib"))
+        .map_err(|e| format!("libdispatch.dylib: {e}"))?;
     if std::fs::rename(&tmp, &cached).is_err() {
         // Another process cached the same key first.
         let _ = std::fs::remove_dir_all(&tmp);
@@ -211,7 +345,11 @@ pub fn ensure() -> Result<PathBuf> {
 /// The files the dylibs are built from: the crate with its export lists,
 /// the crates it uses, the toolchain pin and this file.
 fn inputs(root: &Path) -> Result<Vec<PathBuf>> {
-    ntdll::inputs_from(root, &[CRATE], &["rust-toolchain.toml", "tools/xtask/src/libsystem.rs"])
+    let mut files = ntdll::inputs_from(root, &[CRATE], &["rust-toolchain.toml", "tools/xtask/src/libsystem.rs"])?;
+    files.extend(libdispatch::inputs(root)?);
+    files.sort();
+    files.dedup();
+    Ok(files)
 }
 
 fn hash_inputs(root: &Path) -> Result<u64> {
@@ -283,9 +421,13 @@ fn build(work: &Path, out: &Path) -> Result {
             cmd.arg(out.join(format!("{dep}.dylib")));
         }
         if lib.feature == "system" {
+            // Build and verify `libdispatch.dylib` against the lower sub-libraries
+            // just linked into `out`, then re-export it alongside them.
+            libdispatch::build_into(out)?;
             for other in LIBS.iter().filter(|l| l.feature != "system") {
                 cmd.arg("-reexport_library").arg(out.join(format!("{}.dylib", other.name)));
             }
+            cmd.arg("-reexport_library").arg(out.join("libdispatch.dylib"));
         }
         step(&format!("link {}.dylib (rust-lld, Mach-O)", lib.name), &mut cmd)?;
     }
@@ -342,7 +484,8 @@ fn map_name(symbol: &str) -> &str {
 
 /// Read every dylib back and check it (see the module documentation).
 fn verify(dir: &Path) -> Result {
-    let ours: BTreeSet<&str> = LIBS.iter().map(|l| l.install).collect();
+    let mut ours: BTreeSet<&str> = LIBS.iter().map(|l| l.install).collect();
+    ours.insert(libdispatch::INSTALL);
     for lib in &LIBS {
         let p = dir.join(format!("{}.dylib", lib.name));
         let bytes = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -375,7 +518,9 @@ fn verify(dir: &Path) -> Result {
             }
         }
         let want_reexports: BTreeSet<&str> = if lib.feature == "system" {
-            LIBS.iter().filter(|l| l.feature != "system").map(|l| l.install).collect()
+            let mut s: BTreeSet<&str> = LIBS.iter().filter(|l| l.feature != "system").map(|l| l.install).collect();
+            s.insert(libdispatch::INSTALL);
+            s
         } else {
             BTreeSet::new()
         };

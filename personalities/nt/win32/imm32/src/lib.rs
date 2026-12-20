@@ -44,8 +44,71 @@ const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 const WM_IME_SETCONTEXT: u32 = 0x0281;
 const WM_IME_NOTIFY: u32 = 0x0282;
 const ISC_SHOWUIALL: isize = 0xC000_000Fu32 as i32 as isize;
+const IMN_SETCONVERSIONMODE: usize = 0x6;
+const IMN_SETSENTENCEMODE: usize = 0x7;
+const IMN_SETOPENSTATUS: usize = 0x8;
 const IMN_SETCOMPOSITIONWINDOW: usize = 0xB;
 const IMM_ERROR_GENERAL: i32 = -2;
+
+#[derive(Clone, Copy, Default)]
+struct HimcState {
+    open: bool,
+    conversion: u32,
+    sentence: u32,
+}
+
+const MAX_HIMC_STATES: usize = 64;
+
+struct HimcStateTable {
+    lock: core::sync::atomic::AtomicBool,
+    slots: core::cell::UnsafeCell<[(u32, HimcState); MAX_HIMC_STATES]>,
+}
+
+// SAFETY: `slots` is accessed exclusively while `lock` is held.
+unsafe impl Sync for HimcStateTable {}
+
+static HIMC_STATES: HimcStateTable = HimcStateTable {
+    lock: core::sync::atomic::AtomicBool::new(false),
+    slots: core::cell::UnsafeCell::new([(0, HimcState { open: false, conversion: 0, sentence: 0 }); MAX_HIMC_STATES]),
+};
+
+fn with_himc_states<R>(f: impl FnOnce(&mut [(u32, HimcState); MAX_HIMC_STATES]) -> R) -> R {
+    use core::sync::atomic::Ordering;
+    while HIMC_STATES.lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+    // SAFETY: `lock` is held exclusively.
+    let r = f(unsafe { &mut *HIMC_STATES.slots.get() });
+    HIMC_STATES.lock.store(false, Ordering::Release);
+    r
+}
+
+fn get_himc_state(himc: u32) -> HimcState {
+    with_himc_states(|slots| slots.iter().find(|(h, _)| *h == himc).map(|(_, s)| *s).unwrap_or_default())
+}
+
+fn set_himc_state(himc: u32, f: impl FnOnce(&mut HimcState)) {
+    with_himc_states(|slots| {
+        if let Some((_, s)) = slots.iter_mut().find(|(h, _)| *h == himc) {
+            f(s);
+        } else if let Some((h, s)) = slots.iter_mut().find(|(h, _)| *h == 0) {
+            *h = himc;
+            *s = HimcState::default();
+            f(s);
+        }
+    });
+}
+
+fn remove_himc_state(himc: u32) {
+    with_himc_states(|slots| {
+        for (h, s) in slots.iter_mut() {
+            if *h == himc {
+                *h = 0;
+                *s = HimcState::default();
+            }
+        }
+    });
+}
 
 fn call(req: Request) -> Reply {
     let bytes = wire::encode(&req);
@@ -254,7 +317,10 @@ pub extern "system" fn ImmDestroyContext(himc: usize) -> i32 {
         return 0;
     }
     match ime(ImeOp::Destroy { himc: himc as u32 }) {
-        ImeRes::Ok {} => 1,
+        ImeRes::Ok {} => {
+            remove_himc_state(himc as u32);
+            1
+        }
         ImeRes::Err { code } => {
             if code != 0 {
                 set_last_error(code);
@@ -287,6 +353,76 @@ pub extern "system" fn ImmGetOpenStatus(himc: usize) -> i32 {
         return 0;
     }
     set_last_error(0);
+    i32::from(get_himc_state(himc as u32).open)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn ImmSetOpenStatus(himc: usize, open: i32) -> i32 {
+    if himc == 0 || !valid(himc) {
+        return 0;
+    }
+    let want = open != 0;
+    let mut changed = false;
+    set_himc_state(himc as u32, |s| {
+        changed = s.open != want;
+        s.open = want;
+    });
+    set_last_error(0);
+    if changed {
+        notify_window(himc, IMN_SETOPENSTATUS);
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn ImmGetConversionStatus(himc: usize, conversion: *mut u32, sentence: *mut u32) -> i32 {
+    if himc == 0 || !valid(himc) {
+        return 0;
+    }
+    let st = get_himc_state(himc as u32);
+    // SAFETY: caller provides writable out-pointers when non-null.
+    unsafe {
+        if !conversion.is_null() {
+            conversion.write_unaligned(st.conversion);
+        }
+        if !sentence.is_null() {
+            sentence.write_unaligned(st.sentence);
+        }
+    }
+    set_last_error(0);
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn ImmSetConversionStatus(himc: usize, conversion: u32, sentence: u32) -> i32 {
+    if himc == 0 || !valid(himc) {
+        return 0;
+    }
+    let mut conv_changed = false;
+    let mut sent_changed = false;
+    set_himc_state(himc as u32, |s| {
+        conv_changed = s.conversion != conversion;
+        sent_changed = s.sentence != sentence;
+        s.conversion = conversion;
+        s.sentence = sentence;
+    });
+    set_last_error(0);
+    if conv_changed {
+        notify_window(himc, IMN_SETCONVERSIONMODE);
+    }
+    if sent_changed {
+        notify_window(himc, IMN_SETSENTENCEMODE);
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn ImmDisableIME(_id_thread: u32) -> i32 {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn ImmGetVirtualKey(_hwnd: usize) -> u32 {
     0
 }
 
@@ -302,6 +438,11 @@ pub extern "system" fn ImmGetCompositionStringW(himc: usize, index: u32, _buf: *
     }
     set_last_error(0);
     if single_gcs(index) { 0 } else { IMM_ERROR_GENERAL }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn ImmGetCompositionStringA(himc: usize, index: u32, buf: *mut u8, len: u32) -> i32 {
+    ImmGetCompositionStringW(himc, index, buf, len)
 }
 
 #[unsafe(no_mangle)]

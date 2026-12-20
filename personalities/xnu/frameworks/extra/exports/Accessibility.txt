@@ -1,0 +1,3 @@
+_AXPrefersNonBlinkingTextInsertionIndicator
+_AXPrefersNonBlinkingTextInsertionIndicatorDidChangeNotification
+_OBJC_CLASS_$_AXCustomContent

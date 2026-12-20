@@ -264,9 +264,57 @@ pub unsafe extern "C" fn CFPreferencesGetAppIntegerValue(key: Ref, app: Ref, val
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn CFPreferencesAppValueIsForced(_key: Ref, _app: Ref) -> Boolean {
+    0
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn CFPropertyListCreateDeepCopy(_alloc: Ref, plist: Ref, _option: u64) -> Ref {
     if plist.is_null() {
         return plist;
     }
     deep_copy(plist)
+}
+
+/// # Safety
+/// `format` and `error` are null or writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CFPropertyListCreateWithData(
+    _alloc: Ref,
+    data: Ref,
+    _options: u64,
+    format: *mut CFIndex,
+    error: *mut Ref,
+) -> Ref {
+    if !error.is_null() {
+        // SAFETY: caller guarantees `error` is writable.
+        unsafe { *error = core::ptr::null() };
+    }
+    if data.is_null() {
+        return core::ptr::null();
+    }
+    let bytes = crate::data::bytes(data);
+    match poly_cf::plist::parse(bytes) {
+        Some(value) => {
+            if !format.is_null() {
+                // kCFPropertyListXMLFormat_v1_0 = 100
+                // SAFETY: caller guarantees `format` is writable.
+                unsafe { *format = 100 };
+            }
+            crate::bundle::to_cf(&value)
+        }
+        None => {
+            if !error.is_null() {
+                let e = crate::error::CFErrorCreate(
+                    core::ptr::null(),
+                    crate::error::kCFErrorDomainCocoa.0 as Ref,
+                    3840,
+                    core::ptr::null(),
+                );
+                // SAFETY: caller guarantees `error` is writable.
+                unsafe { *error = e };
+            }
+            core::ptr::null()
+        }
+    }
 }

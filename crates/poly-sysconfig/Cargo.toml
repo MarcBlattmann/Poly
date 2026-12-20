@@ -1,0 +1,13 @@
+[package]
+name = "poly-sysconfig"
+description = "The logic of Poly's SystemConfiguration.framework: dynamic store, proxies, network interfaces, reachability and error strings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -48,16 +48,18 @@ impl Vfs {
         check_path(path)?;
         let start = Self::start(ctx, at);
         let mut walk = Walk::restricted(self, cred, ctx.root.loc().clone(), &start, resolve);
-        let ((loc, named), created, made) = if !flags.contains(OpenFlags::CREAT) {
-            (walk.resolve_named(start, path, follow)?, false, None)
+        let ((loc, named), cached_attr, created, made) = if !flags.contains(OpenFlags::CREAT) {
+            let (found, attr) = walk.resolve_named_with_attr(start, path, follow)?;
+            (found, attr, false, None)
         } else {
-            self.open_creat(&mut walk, ctx, start, path, flags, mode)?
+            let (found, created, made) = self.open_creat(&mut walk, ctx, start, path, flags, mode)?;
+            (found, None, created, made)
         };
         // A file the file system created and opened in one step is open
         // already: whatever fails from here on gives its handle back.
-        let (fs, ino) = (loc.mount.sb.fs.clone(), loc.ino);
-        let opened = self.open_found(cred, loc, named, created, made, flags);
-        if let (Err(_), Some(h)) = (&opened, made) {
+        let rollback = made.map(|h| (loc.mount.sb.fs.clone(), loc.ino, h));
+        let opened = self.open_found(cred, loc, cached_attr, named, created, made, flags);
+        if let (Err(_), Some((fs, ino, h))) = (&opened, rollback) {
             fs.close_handle(ino, h, flags, false);
         }
         opened
@@ -66,10 +68,12 @@ impl Vfs {
     /// The rest of [`open_resolve`](Self::open_resolve), once the walk
     /// found (or created) the file at `loc`. `made` is the handle of a file
     /// created open ([`FileSystem::create_open`]).
+    #[allow(clippy::too_many_arguments)]
     fn open_found(
         &self,
         cred: &Cred,
         loc: Location,
+        cached_attr: Option<Attr>,
         named: Option<(Location, Vec<u8>)>,
         created: bool,
         made: Option<u64>,
@@ -80,7 +84,10 @@ impl Vfs {
             dir: dir.ino,
             name: name.into_boxed_slice(),
         });
-        let attr = loc.attr()?;
+        let attr = match cached_attr {
+            Some(a) => a,
+            None => loc.attr()?,
+        };
         let path_only = flags.contains(OpenFlags::PATH);
         if attr.kind == FileType::Symlink && !path_only {
             // Only reachable with O_NOFOLLOW.
@@ -296,10 +303,13 @@ impl Vfs {
                     let node = NewNode { kind: FileType::Regular, perm, uid, gid, rdev: DeviceId::default() };
                     // A file system with state per open creates the file open.
                     let fs = &p.dir.mount.sb.fs;
-                    let (ino, made) = self.name_changed(match fs.create_open(p.dir.ino, name, &node, flags)? {
-                        Some((ino, handle)) => Ok((ino, Some(handle))),
-                        None => fs.create(p.dir.ino, name, &node).map(|ino| (ino, None)),
-                    })?;
+                    let (ino, made) = self.name_changed_in(
+                        &p.dir,
+                        match fs.create_open(p.dir.ino, name, &node, flags)? {
+                            Some((ino, handle)) => Ok((ino, Some(handle))),
+                            None => fs.create(p.dir.ino, name, &node).map(|ino| (ino, None)),
+                        },
+                    )?;
                     inotify::entry_event(&p.dir, name, inotify::mask::IN_CREATE, false, 0);
                     let loc = Location { mount: p.dir.mount.clone(), ino };
                     return Ok(((loc, Some((p.dir, name.clone()))), true, made));
@@ -369,7 +379,7 @@ impl Vfs {
         let name = self.new_name(&p)?;
         let dir_attr = self.may_change(cred, &p.dir)?;
         let (uid, gid, perm) = Self::new_owner(cred, &dir_attr, mode & !ctx.umask & 0o1777, true);
-        self.name_changed(p.dir.mount.sb.fs.mkdir(p.dir.ino, name, perm, uid, gid))?;
+        self.name_changed_in(&p.dir, p.dir.mount.sb.fs.mkdir(p.dir.ino, name, perm, uid, gid))?;
         inotify::entry_event(&p.dir, name, inotify::mask::IN_CREATE, true, 0);
         Ok(())
     }
@@ -408,7 +418,10 @@ impl Vfs {
         let (uid, gid, perm) = Self::new_owner(cred, &dir_attr, mode & !ctx.umask, false);
         let rdev =
             if matches!(kind, FileType::CharDevice | FileType::BlockDevice) { rdev } else { DeviceId::default() };
-        self.name_changed(p.dir.mount.sb.fs.create(p.dir.ino, name, &NewNode { kind, perm, uid, gid, rdev }))?;
+        self.name_changed_in(
+            &p.dir,
+            p.dir.mount.sb.fs.create(p.dir.ino, name, &NewNode { kind, perm, uid, gid, rdev }),
+        )?;
         inotify::entry_event(&p.dir, name, inotify::mask::IN_CREATE, false, 0);
         Ok(())
     }
@@ -438,7 +451,7 @@ impl Vfs {
         }
         let dir_attr = self.may_change(cred, &p.dir)?;
         let (uid, gid, _) = Self::new_owner(cred, &dir_attr, 0o777, false);
-        self.name_changed(p.dir.mount.sb.fs.symlink(p.dir.ino, name, target, uid, gid))?;
+        self.name_changed_in(&p.dir, p.dir.mount.sb.fs.symlink(p.dir.ino, name, target, uid, gid))?;
         inotify::entry_event(&p.dir, name, inotify::mask::IN_CREATE, false, 0);
         Ok(())
     }
@@ -522,7 +535,7 @@ impl Vfs {
         if !nameable {
             return Err(Errno::ENOENT);
         }
-        self.name_changed(p.dir.mount.sb.fs.link(p.dir.ino, name, src.ino))?;
+        self.name_changed_in(&p.dir, p.dir.mount.sb.fs.link(p.dir.ino, name, src.ino))?;
         // inotify(7): the link count changed; a new name appeared.
         inotify::self_event(&src, inotify::mask::IN_ATTRIB, false);
         inotify::entry_event(&p.dir, name, inotify::mask::IN_CREATE, false, 0);

@@ -3,10 +3,12 @@
 //! goes to a terminal ([`Tty::open`]); the node's device only decides
 //! which one, and whether the open may make it a controlling terminal.
 
-use crate::tty::{Tty, Ttys};
+use crate::tty::{Host, Tty, Ttys};
+use crate::vt::VtManager;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use poly_vfs::lock::{Lock, RawSpinLock};
-use poly_vfs::{CharDevice, DeviceId, Errno, OpenFlags, Result};
+use poly_vfs::{CharDevice, DeviceId, Errno, OpenFlags, PollEvents, Result, WaitQueue};
 
 /// `/dev/tty` (tty(4): major 5, minor 0).
 pub const TTY: DeviceId = DeviceId::new(5, 0);
@@ -134,5 +136,93 @@ impl CharDevice for ControllingTty {
     fn open(&self, flags: OpenFlags) -> Result<Option<Arc<dyn CharDevice>>> {
         let tty = self.ttys.controlling().ok_or(Errno::ENXIO)?;
         Ok(Some(tty.open(flags, false)?))
+    }
+}
+
+/// `/dev/tty0`: the currently active virtual console (major 4, minor 0,
+/// console(4)). Every operation resolves to whichever VT is active now.
+pub struct CurrentVt {
+    vts: Vec<Arc<Tty>>,
+    manager: Arc<VtManager>,
+    host: Arc<dyn Host>,
+}
+
+impl CurrentVt {
+    pub fn new(vts: Vec<Arc<Tty>>, manager: Arc<VtManager>, host: Arc<dyn Host>) -> CurrentVt {
+        CurrentVt { vts, manager, host }
+    }
+
+    fn active_tty(&self) -> Result<&Arc<Tty>> {
+        let idx = usize::from(self.manager.active().saturating_sub(1));
+        self.vts.get(idx).ok_or(Errno::ENXIO)
+    }
+}
+
+impl core::fmt::Debug for CurrentVt {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CurrentVt").field("active", &self.manager.active()).finish()
+    }
+}
+
+impl CharDevice for CurrentVt {
+    fn read(&self, _: u64, _: &mut [u8], _: bool) -> Result<usize> {
+        Err(Errno::ENXIO)
+    }
+
+    fn write(&self, _: u64, _: &[u8], _: bool) -> Result<usize> {
+        Err(Errno::ENXIO)
+    }
+
+    fn open(&self, _flags: OpenFlags) -> Result<Option<Arc<dyn CharDevice>>> {
+        let _ = self.active_tty()?;
+        Ok(Some(Arc::new(CurrentVtFile {
+            vts: self.vts.clone(),
+            manager: Arc::clone(&self.manager),
+            host: Arc::clone(&self.host),
+        })))
+    }
+}
+
+struct CurrentVtFile {
+    vts: Vec<Arc<Tty>>,
+    manager: Arc<VtManager>,
+    host: Arc<dyn Host>,
+}
+
+impl CurrentVtFile {
+    fn active_tty(&self) -> Result<&Arc<Tty>> {
+        let idx = usize::from(self.manager.active().saturating_sub(1));
+        self.vts.get(idx).ok_or(Errno::ENXIO)
+    }
+}
+
+impl core::fmt::Debug for CurrentVtFile {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CurrentVtFile").field("active", &self.manager.active()).finish()
+    }
+}
+
+impl CharDevice for CurrentVtFile {
+    fn read(&self, _offset: u64, buf: &mut [u8], nonblock: bool) -> Result<usize> {
+        self.active_tty()?.read(buf, nonblock)
+    }
+
+    fn write(&self, _offset: u64, buf: &[u8], nonblock: bool) -> Result<usize> {
+        self.active_tty()?.write(buf, nonblock)
+    }
+
+    fn ioctl(&self, request: u32, arg: u64) -> Result<u64> {
+        if let Some(res) = self.manager.ioctl(None, request, arg, &*self.host) {
+            return res;
+        }
+        self.active_tty()?.ioctl(request, arg)
+    }
+
+    fn poll(&self) -> PollEvents {
+        self.active_tty().map_or(PollEvents::NONE, |t| t.poll())
+    }
+
+    fn wait_queue(&self) -> Option<&Arc<WaitQueue>> {
+        self.active_tty().ok().map(|t| t.queue())
     }
 }

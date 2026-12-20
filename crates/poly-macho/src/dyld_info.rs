@@ -17,6 +17,8 @@
 //! negative skip. Every record is checked after the addition, so a wrap
 //! that lands outside the segment is an error, not a wild address.
 
+use core::ops::Range;
+
 use crate::bytes::{Cursor, slice};
 use crate::command::DyldInfoCommand;
 use crate::consts::*;
@@ -26,6 +28,42 @@ use crate::symtab::MAX_NAME_LEN;
 
 /// The size of a pointer in a 64-bit image.
 const PTR: u64 = 8;
+
+/// Validated file ranges of the five streams in `LC_DYLD_INFO(_ONLY)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DyldInfoRanges {
+    pub rebase: Option<Range<u64>>,
+    pub bind: Option<Range<u64>>,
+    pub weak_bind: Option<Range<u64>>,
+    pub lazy_bind: Option<Range<u64>>,
+    pub export: Option<Range<u64>>,
+}
+
+impl DyldInfoCommand {
+    /// Validate every non-empty stream range against `file_len` (the thin
+    /// slice's length), so a loader can read only the streams it needs without
+    /// buffering the whole file.
+    pub fn validate_ranges(&self, file_len: u64) -> Result<DyldInfoRanges> {
+        let range = |off: u32, size: u32| -> Result<Option<Range<u64>>> {
+            if size == 0 {
+                return Ok(None);
+            }
+            let off = u64::from(off);
+            let end = off.checked_add(u64::from(size)).ok_or(Error::TableOutsideFile)?;
+            if end > file_len {
+                return Err(Error::TableOutsideFile);
+            }
+            Ok(Some(off..end))
+        };
+        Ok(DyldInfoRanges {
+            rebase: range(self.rebase_off, self.rebase_size)?,
+            bind: range(self.bind_off, self.bind_size)?,
+            weak_bind: range(self.weak_bind_off, self.weak_bind_size)?,
+            lazy_bind: range(self.lazy_bind_off, self.lazy_bind_size)?,
+            export: range(self.export_off, self.export_size)?,
+        })
+    }
+}
 
 /// The classic dyld streams of an image, borrowed from the file.
 #[derive(Clone, Copy, Debug)]
@@ -56,6 +94,19 @@ impl<'s> DyldInfo<'s> {
             lazy_bind: stream(cmd.lazy_bind_off, cmd.lazy_bind_size)?,
             segments,
         })
+    }
+
+    /// Build a [`DyldInfo`] directly from individually read opcode streams
+    /// (without requiring the whole Mach-O file to be resident in memory).
+    pub const fn from_streams(
+        command: DyldInfoCommand,
+        rebase: &'s [u8],
+        bind: &'s [u8],
+        weak_bind: &'s [u8],
+        lazy_bind: &'s [u8],
+        segments: &'s [SegmentInfo],
+    ) -> Self {
+        DyldInfo { command, rebase, bind, weak_bind, lazy_bind, segments }
     }
 
     /// The command's fields.

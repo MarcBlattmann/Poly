@@ -322,3 +322,110 @@ pub unsafe extern "system" fn PathFileExistsA(path: *const u8) -> i32 {
     // SAFETY: the caller's NUL-terminated path.
     i32::from(!path.is_null() && unsafe { GetFileAttributesA(path) } != INVALID_FILE_ATTRIBUTES)
 }
+
+/// `FILE_ATTRIBUTE_DIRECTORY` (`winnt.h`).
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+
+/// Split a Windows path into `(root_upper, components)`. Supports drive paths (`C:\...`) and UNC
+/// paths (`\\server\share\...`).
+fn split_path_components(s: &[u16]) -> Option<(alloc::vec::Vec<u16>, alloc::vec::Vec<alloc::vec::Vec<u16>>)> {
+    let norm = |c: u16| if c == b'/' as u16 { BACKSLASH } else { c };
+    let is_sep = |c: u16| c == BACKSLASH || c == b'/' as u16;
+    let upper = |c: u16| if c < 0x80 { (c as u8).to_ascii_uppercase() as u16 } else { c };
+    let is_drive = s.len() >= 2 && s[0] < 0x80 && (s[0] as u8).is_ascii_alphabetic() && s[1] == b':' as u16;
+    let (root, rest) = if is_drive {
+        let mut r = alloc::vec::Vec::with_capacity(3);
+        r.push(upper(s[0]));
+        r.push(b':' as u16);
+        r.push(BACKSLASH);
+        let start = if s.len() >= 3 && is_sep(s[2]) { 3 } else { 2 };
+        (r, &s[start..])
+    } else if s.len() >= 2 && is_sep(s[0]) && is_sep(s[1]) {
+        // UNC: `\\server\share\...`
+        let after = &s[2..];
+        let mut parts = after.split(|&c| is_sep(c)).filter(|p| !p.is_empty());
+        let server = parts.next()?;
+        let share = parts.next()?;
+        let mut r = alloc::vec![BACKSLASH, BACKSLASH];
+        r.extend(server.iter().map(|&c| upper(norm(c))));
+        r.push(BACKSLASH);
+        r.extend(share.iter().map(|&c| upper(norm(c))));
+        // Find start of remainder after `\\server\share`.
+        let mut idx = 2;
+        while idx < s.len() && is_sep(s[idx]) {
+            idx += 1;
+        }
+        idx += server.len();
+        while idx < s.len() && is_sep(s[idx]) {
+            idx += 1;
+        }
+        idx += share.len();
+        while idx < s.len() && is_sep(s[idx]) {
+            idx += 1;
+        }
+        (r, &s[idx..])
+    } else {
+        return None;
+    };
+    let comps = rest.split(|&c| is_sep(c)).filter(|p| !p.is_empty()).map(|p| p.to_vec()).collect();
+    Some((root, comps))
+}
+
+fn eq_wide_icase(a: &[u16], b: &[u16]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(&x, &y)| {
+            let lx = if x < 0x80 { (x as u8).to_ascii_lowercase() as u16 } else { x };
+            let ly = if y < 0x80 { (y as u8).to_ascii_lowercase() as u16 } else { y };
+            lx == ly
+        })
+}
+
+/// `PathRelativePathToW(pszPath, pszFrom, dwAttrFrom, pszTo, dwAttrTo)` (`shlwapi.h`).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn PathRelativePathToW(
+    out: *mut u16,
+    from: *const u16,
+    attr_from: u32,
+    to: *const u16,
+    attr_to: u32,
+) -> i32 {
+    if out.is_null() || from.is_null() || to.is_null() {
+        return 0;
+    }
+    // SAFETY: caller's NUL-terminated strings; `out` holds `MAX_PATH` units.
+    let (Some((from_root, mut from_parts)), Some((to_root, to_parts))) =
+        (split_path_components(unsafe { wide(from) }), split_path_components(unsafe { wide(to) }))
+    else {
+        return 0;
+    };
+    if !eq_wide_icase(&from_root, &to_root) {
+        return 0;
+    }
+    if attr_from & FILE_ATTRIBUTE_DIRECTORY == 0 && !from_parts.is_empty() {
+        from_parts.pop();
+    }
+    let _ = attr_to;
+    let common = from_parts.iter().zip(to_parts.iter()).take_while(|(a, b)| eq_wide_icase(a, b)).count();
+    let mut result = alloc::vec::Vec::new();
+    let ups = from_parts.len() - common;
+    if ups == 0 {
+        result.push(b'.' as u16);
+    } else {
+        for i in 0..ups {
+            if i > 0 {
+                result.push(BACKSLASH);
+            }
+            result.extend_from_slice(&[b'.' as u16, b'.' as u16]);
+        }
+    }
+    for part in &to_parts[common..] {
+        result.push(BACKSLASH);
+        result.extend_from_slice(part);
+    }
+    if result.len() + 1 > wp::MAX_PATH {
+        return 0;
+    }
+    // SAFETY: `out` holds `MAX_PATH >= result.len() + 1` writable units.
+    unsafe { put(out, &result) };
+    1
+}

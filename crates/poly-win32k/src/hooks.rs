@@ -104,6 +104,13 @@ impl Table {
     pub fn any(&self, id: i32) -> bool {
         self.list.iter().any(|h| h.id == id)
     }
+
+    /// Remove thread-specific hooks belonging to an exiting thread.
+    pub fn thread_gone(&mut self, tid: u32) {
+        if tid != 0 {
+            self.list.retain(|h| h.tid != tid);
+        }
+    }
 }
 
 #[cfg(test)]

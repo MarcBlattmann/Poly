@@ -80,7 +80,7 @@
 {"symbol":"PSGetNameFromPropertyKey","src":["wine-spec"],"seeds":["wine:propsys/tests/propsys.c:test_PropertySystem"]},
 {"symbol":"PSGetNamedPropertyFromPropertyStorage","src":["wine-spec"]},
 {"symbol":"PSGetPropertyDescription","status":"stub","src":["wine-spec"],"seeds":["wine:propsys/tests/propsys.c:test_PropertySystem"]},
-{"symbol":"PSGetPropertyDescriptionByName","src":["wine-spec"]},
+{"symbol":"PSGetPropertyDescriptionByName","status":"stub","src":["wine-spec"]},
 {"symbol":"PSGetPropertyDescriptionListFromString","src":["wine-spec"]},
 {"symbol":"PSGetPropertyFromPropertyStorage","src":["wine-spec"]},
 {"symbol":"PSGetPropertyKeyFromName","status":"stub","src":["wine-spec"],"seeds":["wine:propsys/tests/propsys.c:test_PropertySystem"]},

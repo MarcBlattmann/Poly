@@ -134,32 +134,56 @@ pub fn write_argv_block(args: &[Vec<u16>], base: u64, pointer: usize, block: &mu
 pub const CSIDL_FLAG_MASK: u32 = 0xFF00;
 /// `CSIDL_FLAG_CREATE` (`shlobj_core.h`): create the folder if it does not exist.
 pub const CSIDL_FLAG_CREATE: u32 = 0x8000;
-/// `CSIDL_APPDATA` (`shlobj_core.h`).
-pub const CSIDL_APPDATA: u32 = 0x001A;
-/// `CSIDL_LOCAL_APPDATA` (`shlobj_core.h`).
-pub const CSIDL_LOCAL_APPDATA: u32 = 0x001C;
-/// `CSIDL_COMMON_APPDATA` (`shlobj_core.h`).
-pub const CSIDL_COMMON_APPDATA: u32 = 0x0023;
-/// `CSIDL_WINDOWS` (`shlobj_core.h`).
-pub const CSIDL_WINDOWS: u32 = 0x0024;
-/// `CSIDL_SYSTEM` (`shlobj_core.h`).
-pub const CSIDL_SYSTEM: u32 = 0x0025;
-/// `CSIDL_PROGRAM_FILES` (`shlobj_core.h`).
-pub const CSIDL_PROGRAM_FILES: u32 = 0x0026;
-/// `CSIDL_PROFILE` (`shlobj_core.h`).
-pub const CSIDL_PROFILE: u32 = 0x0028;
-/// The Start menu's and the desktop's folders and the 32-bit program files (`shlobj_core.h`):
-/// `CSIDL_PROGRAMS`, `CSIDL_STARTUP`, `CSIDL_STARTMENU`, `CSIDL_COMMON_STARTMENU`,
-/// `CSIDL_COMMON_PROGRAMS`, `CSIDL_COMMON_STARTUP`, `CSIDL_COMMON_DESKTOPDIRECTORY`,
-/// `CSIDL_PROGRAM_FILESX86`.
+/// Standard `CSIDL_*` folder identifiers (`shlobj_core.h`).
+pub const CSIDL_DESKTOP: u32 = 0x0000;
+pub const CSIDL_INTERNET: u32 = 0x0001;
 pub const CSIDL_PROGRAMS: u32 = 0x0002;
+pub const CSIDL_CONTROLS: u32 = 0x0003;
+pub const CSIDL_PRINTERS: u32 = 0x0004;
+pub const CSIDL_PERSONAL: u32 = 0x0005;
+pub const CSIDL_MYDOCUMENTS: u32 = CSIDL_PERSONAL;
+pub const CSIDL_FAVORITES: u32 = 0x0006;
 pub const CSIDL_STARTUP: u32 = 0x0007;
+pub const CSIDL_RECENT: u32 = 0x0008;
+pub const CSIDL_SENDTO: u32 = 0x0009;
+pub const CSIDL_BITBUCKET: u32 = 0x000A;
 pub const CSIDL_STARTMENU: u32 = 0x000B;
+pub const CSIDL_MYMUSIC: u32 = 0x000D;
+pub const CSIDL_MYVIDEO: u32 = 0x000E;
+pub const CSIDL_DESKTOPDIRECTORY: u32 = 0x0010;
+pub const CSIDL_NETHOOD: u32 = 0x0013;
+pub const CSIDL_FONTS: u32 = 0x0014;
+pub const CSIDL_TEMPLATES: u32 = 0x0015;
 pub const CSIDL_COMMON_STARTMENU: u32 = 0x0016;
 pub const CSIDL_COMMON_PROGRAMS: u32 = 0x0017;
 pub const CSIDL_COMMON_STARTUP: u32 = 0x0018;
 pub const CSIDL_COMMON_DESKTOPDIRECTORY: u32 = 0x0019;
+pub const CSIDL_APPDATA: u32 = 0x001A;
+pub const CSIDL_PRINTHOOD: u32 = 0x001B;
+pub const CSIDL_LOCAL_APPDATA: u32 = 0x001C;
+pub const CSIDL_COMMON_FAVORITES: u32 = 0x001F;
+pub const CSIDL_INTERNET_CACHE: u32 = 0x0020;
+pub const CSIDL_COOKIES: u32 = 0x0021;
+pub const CSIDL_HISTORY: u32 = 0x0022;
+pub const CSIDL_COMMON_APPDATA: u32 = 0x0023;
+pub const CSIDL_WINDOWS: u32 = 0x0024;
+pub const CSIDL_SYSTEM: u32 = 0x0025;
+pub const CSIDL_PROGRAM_FILES: u32 = 0x0026;
+pub const CSIDL_MYPICTURES: u32 = 0x0027;
+pub const CSIDL_PROFILE: u32 = 0x0028;
+pub const CSIDL_SYSTEMX86: u32 = 0x0029;
 pub const CSIDL_PROGRAM_FILESX86: u32 = 0x002A;
+pub const CSIDL_PROGRAM_FILES_COMMON: u32 = 0x002B;
+pub const CSIDL_PROGRAM_FILES_COMMONX86: u32 = 0x002C;
+pub const CSIDL_COMMON_TEMPLATES: u32 = 0x002D;
+pub const CSIDL_COMMON_DOCUMENTS: u32 = 0x002E;
+pub const CSIDL_COMMON_ADMINTOOLS: u32 = 0x002F;
+pub const CSIDL_ADMINTOOLS: u32 = 0x0030;
+pub const CSIDL_COMMON_MUSIC: u32 = 0x0035;
+pub const CSIDL_COMMON_PICTURES: u32 = 0x0036;
+pub const CSIDL_COMMON_VIDEO: u32 = 0x0037;
+pub const CSIDL_RESOURCES: u32 = 0x0038;
+pub const CSIDL_CDBURN_AREA: u32 = 0x003B;
 /// The highest folder id `shlobj_core.h` defines (`CSIDL_COMPUTERSNEARME`).
 pub const CSIDL_LAST: u32 = 0x003D;
 
@@ -179,27 +203,54 @@ pub struct Folder {
 }
 
 /// The folder of a `nFolder` value (flags allowed), as Learn's CSIDL page gives its typical
-/// path: `Err(E_INVALIDARG)` for a value that is no CSIDL, `Err(E_FAIL)` for a folder Poly
-/// does not have yet.
+/// path: `Err(E_INVALIDARG)` for a value that is no CSIDL, `Err(E_FAIL)` for a virtual folder
+/// or one Poly does not have.
 pub fn folder(n_folder: u32) -> Result<Folder, u32> {
     let f = |variable, suffix| Ok(Folder { variable, suffix });
     match n_folder & !CSIDL_FLAG_MASK {
-        CSIDL_APPDATA => f("APPDATA", ""),
-        CSIDL_LOCAL_APPDATA => f("LOCALAPPDATA", ""),
-        CSIDL_COMMON_APPDATA => f("ProgramData", ""),
-        CSIDL_WINDOWS => f("SystemRoot", ""),
-        CSIDL_SYSTEM => f("SystemRoot", "\\System32"),
-        CSIDL_PROGRAM_FILES => f("ProgramFiles", ""),
+        CSIDL_DESKTOP | CSIDL_DESKTOPDIRECTORY => f("USERPROFILE", "\\Desktop"),
+        CSIDL_PERSONAL => f("USERPROFILE", "\\Documents"),
+        CSIDL_FAVORITES | CSIDL_COMMON_FAVORITES => f("USERPROFILE", "\\Favorites"),
+        CSIDL_MYMUSIC => f("USERPROFILE", "\\Music"),
+        CSIDL_MYPICTURES => f("USERPROFILE", "\\Pictures"),
+        CSIDL_MYVIDEO => f("USERPROFILE", "\\Videos"),
         CSIDL_PROFILE => f("USERPROFILE", ""),
-        // The paths of the sheets `SHGetSpecialFolderLocation.yaml` and `KnownFolders.Common.yaml`.
+        CSIDL_APPDATA => f("APPDATA", ""),
         CSIDL_PROGRAMS => f("APPDATA", "\\Microsoft\\Windows\\Start Menu\\Programs"),
         CSIDL_STARTUP => f("APPDATA", "\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"),
         CSIDL_STARTMENU => f("APPDATA", "\\Microsoft\\Windows\\Start Menu"),
+        CSIDL_RECENT => f("APPDATA", "\\Microsoft\\Windows\\Recent"),
+        CSIDL_SENDTO => f("APPDATA", "\\Microsoft\\Windows\\SendTo"),
+        CSIDL_NETHOOD => f("APPDATA", "\\Microsoft\\Windows\\Network Shortcuts"),
+        CSIDL_PRINTHOOD => f("APPDATA", "\\Microsoft\\Windows\\Printer Shortcuts"),
+        CSIDL_TEMPLATES => f("APPDATA", "\\Microsoft\\Windows\\Templates"),
+        CSIDL_ADMINTOOLS => f("APPDATA", "\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools"),
+        CSIDL_LOCAL_APPDATA => f("LOCALAPPDATA", ""),
+        CSIDL_INTERNET_CACHE => f("LOCALAPPDATA", "\\Microsoft\\Windows\\INetCache"),
+        CSIDL_COOKIES => f("LOCALAPPDATA", "\\Microsoft\\Windows\\INetCookies"),
+        CSIDL_HISTORY => f("LOCALAPPDATA", "\\Microsoft\\Windows\\History"),
+        CSIDL_CDBURN_AREA => f("LOCALAPPDATA", "\\Microsoft\\Windows\\Burn\\Burn"),
+        CSIDL_COMMON_APPDATA => f("ProgramData", ""),
         CSIDL_COMMON_STARTMENU => f("ProgramData", "\\Microsoft\\Windows\\Start Menu"),
         CSIDL_COMMON_PROGRAMS => f("ProgramData", "\\Microsoft\\Windows\\Start Menu\\Programs"),
         CSIDL_COMMON_STARTUP => f("ProgramData", "\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"),
+        CSIDL_COMMON_TEMPLATES => f("ProgramData", "\\Microsoft\\Windows\\Templates"),
+        CSIDL_COMMON_ADMINTOOLS => f("ProgramData", "\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools"),
         CSIDL_COMMON_DESKTOPDIRECTORY => f("PUBLIC", "\\Desktop"),
+        CSIDL_COMMON_DOCUMENTS => f("PUBLIC", "\\Documents"),
+        CSIDL_COMMON_MUSIC => f("PUBLIC", "\\Music"),
+        CSIDL_COMMON_PICTURES => f("PUBLIC", "\\Pictures"),
+        CSIDL_COMMON_VIDEO => f("PUBLIC", "\\Videos"),
+        CSIDL_WINDOWS => f("SystemRoot", ""),
+        CSIDL_SYSTEM => f("SystemRoot", "\\System32"),
+        CSIDL_SYSTEMX86 => f("SystemRoot", "\\SysWOW64"),
+        CSIDL_FONTS => f("SystemRoot", "\\Fonts"),
+        CSIDL_RESOURCES => f("SystemRoot", "\\resources"),
+        CSIDL_PROGRAM_FILES => f("ProgramFiles", ""),
         CSIDL_PROGRAM_FILESX86 => f("ProgramFiles(x86)", ""),
+        CSIDL_PROGRAM_FILES_COMMON => f("CommonProgramFiles", ""),
+        CSIDL_PROGRAM_FILES_COMMONX86 => f("CommonProgramFiles(x86)", ""),
+        CSIDL_INTERNET | CSIDL_CONTROLS | CSIDL_PRINTERS | CSIDL_BITBUCKET => Err(E_FAIL),
         n if n <= CSIDL_LAST => Err(E_FAIL),
         _ => Err(E_INVALIDARG),
     }
@@ -338,8 +389,22 @@ mod tests {
         assert_eq!(folder(0x25), Ok(Folder { variable: "SystemRoot", suffix: "\\System32" }));
         // The flags do not change the folder.
         assert_eq!(folder(0x1C | CSIDL_FLAG_CREATE), folder(0x1C));
-        // A CSIDL Poly has no folder for yet, and a value that is none.
-        assert_eq!(folder(0x05), Err(E_FAIL));
+        // Standard folders for Notepad++, 7-Zip GUI, Electron and Paint.NET.
+        assert_eq!(folder(CSIDL_DESKTOP), Ok(Folder { variable: "USERPROFILE", suffix: "\\Desktop" }));
+        assert_eq!(folder(CSIDL_DESKTOPDIRECTORY), Ok(Folder { variable: "USERPROFILE", suffix: "\\Desktop" }));
+        assert_eq!(folder(CSIDL_PERSONAL), Ok(Folder { variable: "USERPROFILE", suffix: "\\Documents" }));
+        assert_eq!(folder(CSIDL_MYDOCUMENTS), folder(CSIDL_PERSONAL));
+        assert_eq!(folder(CSIDL_FAVORITES), Ok(Folder { variable: "USERPROFILE", suffix: "\\Favorites" }));
+        assert_eq!(folder(CSIDL_FONTS), Ok(Folder { variable: "SystemRoot", suffix: "\\Fonts" }));
+        assert_eq!(folder(CSIDL_SYSTEMX86), Ok(Folder { variable: "SystemRoot", suffix: "\\SysWOW64" }));
+        assert_eq!(folder(CSIDL_COMMON_DOCUMENTS), Ok(Folder { variable: "PUBLIC", suffix: "\\Documents" }));
+        assert_eq!(folder(CSIDL_PROGRAM_FILES_COMMON), Ok(Folder { variable: "CommonProgramFiles", suffix: "" }));
+        assert_eq!(
+            folder(CSIDL_PROGRAM_FILES_COMMONX86),
+            Ok(Folder { variable: "CommonProgramFiles(x86)", suffix: "" })
+        );
+        // Virtual CSIDL and a value that is not a CSIDL.
+        assert_eq!(folder(CSIDL_CONTROLS), Err(E_FAIL));
         assert_eq!(folder(0x7F), Err(E_INVALIDARG));
         assert_eq!((S_OK, E_FAIL, E_INVALIDARG), (0, 0x8000_4005, 0x8007_0057));
     }
@@ -357,5 +422,16 @@ mod tests {
         assert_eq!(folder(0x18), Ok(Folder { variable: "ProgramData", suffix: startup }));
         assert_eq!(folder(0x07), Ok(Folder { variable: "APPDATA", suffix: startup }));
         assert_eq!(folder(0x2A), Ok(Folder { variable: "ProgramFiles(x86)", suffix: "" }));
+    }
+
+    #[test]
+    fn command_line_edge_cases() {
+        // Trailing unclosed quote, unicode characters, mixed quotes and escaped backslashes.
+        assert_eq!(
+            split("\"C:\\Program Files\\Notepad++\\notepad++.exe\" \"café.txt\""),
+            ["C:\\Program Files\\Notepad++\\notepad++.exe", "café.txt",]
+        );
+        assert_eq!(split("7zFM.exe \"a b\\\\\\\"c\" d"), ["7zFM.exe", "a b\\\"c", "d"]);
+        assert_eq!(split("app.exe \"trailing\\"), ["app.exe", "trailing\\"]);
     }
 }

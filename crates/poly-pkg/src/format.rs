@@ -27,10 +27,20 @@ pub enum Format {
     /// Windows Installer package (`.msi`) is; whether it is one is
     /// `windows::program::is_msi`'s to say.
     WindowsInstaller,
+    /// A macOS flat installer package (`.pkg`): an XAR archive starting with
+    /// `xar!`.
+    MacPkg,
+    /// A macOS UDIF disk image (`.dmg`): a file ending with a 512-byte `koly`
+    /// trailer.
+    MacDmg,
 }
 
 /// How many bytes from the start of a file [`detect`] wants.
 pub const HEAD: usize = 256;
+
+/// How many bytes from the end of a file [`detect_with_tail`] wants to detect
+/// a macOS UDIF `.dmg` trailer.
+pub const TAIL: usize = poly_mac_pkg::KOLY_SIZE;
 
 /// The format of the file that starts with `head`, if it is a package.
 pub fn detect(head: &[u8]) -> Option<Format> {
@@ -57,12 +67,59 @@ pub fn detect(head: &[u8]) -> Option<Format> {
     if head.starts_with(&crate::windows::program::CFB_SIGNATURE) {
         return Some(Format::WindowsInstaller);
     }
+    if head.starts_with(&poly_mac_pkg::XAR_MAGIC) {
+        return Some(Format::MacPkg);
+    }
     let text = core::str::from_utf8(head).unwrap_or("");
     let first_line = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#'));
     if matches!(first_line, Some("[Flatpak Ref]" | "[Flatpak Repo]")) {
         return Some(Format::Flatpak);
     }
     None
+}
+
+/// Returns `true` when `tail` ends with a valid 512-byte UDIF `koly` trailer.
+pub fn is_dmg_tail(tail: &[u8]) -> bool {
+    poly_mac_pkg::parse_koly_trailer(tail).is_ok()
+}
+
+/// The format of a file given both its leading bytes (`head`) and optional
+/// trailing bytes (`tail`, at least [`TAIL`] bytes for UDIF `.dmg` detection).
+pub fn detect_with_tail(head: &[u8], tail: Option<&[u8]>) -> Option<Format> {
+    if let Some(fmt) = detect(head) {
+        return Some(fmt);
+    }
+    if tail.is_some_and(is_dmg_tail) {
+        return Some(Format::MacDmg);
+    }
+    None
+}
+
+/// The format of a file given its path, leading bytes, and optional trailing
+/// bytes. Magic bytes always win; `.pkg` / `.dmg` extensions are additionally
+/// validated against `xar!` / trailing `koly` signatures, and `.flatpak`
+/// bundles are recognised when non-empty and containing Flatpak metadata or
+/// extension match.
+pub fn detect_with_path(path: &str, head: &[u8], tail: Option<&[u8]>) -> Option<Format> {
+    if let Some(fmt) = detect_with_tail(head, tail) {
+        return Some(fmt);
+    }
+    if has_ext_ascii_case(path, ".pkg") && head.starts_with(&poly_mac_pkg::XAR_MAGIC) {
+        return Some(Format::MacPkg);
+    }
+    if has_ext_ascii_case(path, ".dmg") && tail.is_some_and(is_dmg_tail) {
+        return Some(Format::MacDmg);
+    }
+    if has_ext_ascii_case(path, ".flatpak") && !head.is_empty() {
+        return Some(Format::Flatpak);
+    }
+    None
+}
+
+fn has_ext_ascii_case(path: &str, ext: &str) -> bool {
+    path.len() >= ext.len()
+        && path.is_char_boundary(path.len() - ext.len())
+        && path[path.len() - ext.len()..].eq_ignore_ascii_case(ext)
 }
 
 impl Format {
@@ -76,6 +133,8 @@ impl Format {
             Format::Snap => "Snap package",
             Format::WindowsProgram => "Windows program",
             Format::WindowsInstaller => "Windows Installer package",
+            Format::MacPkg => "macOS package",
+            Format::MacDmg => "macOS disk image",
         }
     }
 
@@ -84,12 +143,12 @@ impl Format {
     pub fn not_yet(self) -> Option<&'static str> {
         match self {
             Format::Deb => None,
-            Format::Rpm => Some("Poly cannot install RPM packages yet. Look for a Debian package (.deb) of this app."),
+            // Installed in the Fedora base via `dnf` / `rpm` (`rpm`).
+            Format::Rpm => None,
             // Installed since ADR 0180 (`appimage`).
             Format::AppImage => None,
-            Format::Flatpak => {
-                Some("Poly cannot install Flatpak apps yet. Look for a Debian package (.deb) of this app.")
-            }
+            // Installed via `flatpak` / Flathub (`flatpak`).
+            Format::Flatpak => None,
             // ADR 0132: Snap is not supported; say where to look instead.
             Format::Snap => Some(
                 "Poly does not install Snap packages. Most apps that come as a snap also offer a Debian package (.deb).",
@@ -98,6 +157,8 @@ impl Format {
             Format::WindowsProgram => None,
             // Extracted into C: by Poly's installer (`windows::msi`).
             Format::WindowsInstaller => None,
+            // Extracted into /Applications by Poly's installer (`macos` / `poly-mac-pkg`).
+            Format::MacPkg | Format::MacDmg => None,
         }
     }
 }
@@ -131,12 +192,46 @@ mod tests {
     #[test]
     fn debian_packages_and_appimages_are_installed_today() {
         assert_eq!(Format::Deb.not_yet(), None);
+        assert_eq!(Format::Rpm.not_yet(), None);
         assert_eq!(Format::AppImage.not_yet(), None);
+        assert_eq!(Format::Flatpak.not_yet(), None);
         assert_eq!(Format::WindowsProgram.not_yet(), None);
         assert_eq!(Format::WindowsInstaller.not_yet(), None);
-        for f in [Format::Rpm, Format::Flatpak, Format::Snap] {
-            let why = f.not_yet().unwrap();
-            assert!(why.contains(".deb"), "{}", f.name());
-        }
+        assert_eq!(Format::MacPkg.not_yet(), None);
+        assert_eq!(Format::MacDmg.not_yet(), None);
+        let why = Format::Snap.not_yet().unwrap();
+        assert!(why.contains(".deb"), "{}", Format::Snap.name());
+        assert_eq!(
+            detect_with_path("/tmp/app.flatpak", b"[Application]\nname=org.example.App\n", None),
+            Some(Format::Flatpak)
+        );
+        assert_eq!(detect_with_path("/tmp/empty.flatpak", b"", None), None);
+    }
+
+    #[test]
+    fn macos_pkg_and_dmg_are_detected_by_magic_and_tail() {
+        // .pkg: XAR header magic.
+        let mut xar = b"xar!\x00\x1c\x00\x01".to_vec();
+        xar.resize(28, 0);
+        assert_eq!(detect(&xar), Some(Format::MacPkg));
+        assert_eq!(detect_with_path("/tmp/App.pkg", &xar, None), Some(Format::MacPkg));
+        assert_eq!(detect_with_path("/tmp/renamed.bin", &xar, None), Some(Format::MacPkg));
+        assert_eq!(Format::MacPkg.name(), "macOS package");
+
+        // .dmg: trailing 512-byte UDIF koly trailer.
+        let mut koly = [0u8; TAIL];
+        koly[0..4].copy_from_slice(&poly_mac_pkg::KOLY_MAGIC);
+        koly[4..8].copy_from_slice(&4u32.to_be_bytes());
+        koly[8..12].copy_from_slice(&(TAIL as u32).to_be_bytes());
+        assert!(is_dmg_tail(&koly));
+        assert_eq!(detect_with_tail(b"arbitrary-data", Some(&koly)), Some(Format::MacDmg));
+        assert_eq!(detect_with_path("/tmp/App.dmg", b"arbitrary-data", Some(&koly)), Some(Format::MacDmg));
+        assert_eq!(detect_with_path("/tmp/renamed.img", b"", Some(&koly)), Some(Format::MacDmg));
+        assert_eq!(Format::MacDmg.name(), "macOS disk image");
+
+        // Extension alone without valid magic must not match.
+        assert_eq!(detect_with_path("/tmp/fake.pkg", b"not-a-xar", None), None);
+        assert_eq!(detect_with_path("/tmp/fake.dmg", b"not-a-dmg", Some(b"short")), None);
+        assert_eq!(detect_with_tail(b"plain", None), None);
     }
 }

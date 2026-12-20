@@ -664,7 +664,10 @@ impl<'a> Typeface<'a> {
         let k = if o.synth_italic { SLANT } else { 0.0 };
         // Device x = (X sx + k Y sy) cos - Y sy sin; y = -((X sx + k Y sy) sin + Y sy cos).
         let m = [sx * cs, -sx * sn, k * sy * cs - sy * sn, -(k * sy * sn + sy * cs)];
-        let upright = o.escapement == 0 && !o.synth_italic && !o.bilevel && !o.synth_bold && !o.lcd && o.ex == o.ey;
+        let cacheable = o.escapement == 0 && o.ex == o.ey;
+        let plain_gray = cacheable && !o.synth_italic && !o.bilevel && !o.synth_bold && !o.lcd;
+        let mode = if o.lcd && !o.bilevel { RenderMode::Lcd } else { RenderMode::Gray };
+        let style = u8::from(o.bilevel) | (u8::from(o.synth_bold) << 1) | (u8::from(o.synth_italic) << 2);
         let (mut dist, mut up) = (0i32, 0i32);
         // The pen `dist` along the escapement and `up` across it, rounded
         // to a whole pixel.
@@ -678,8 +681,25 @@ impl<'a> Typeface<'a> {
             if visible {
                 let (px, py) = pen(dist, up);
                 let rendered;
-                let bmp = if upright {
+                let bmp = if plain_gray {
                     cache.get(font, GlyphKey::new(o.src.key(), o.ey.em(), gid, 0, RenderMode::Gray))
+                } else if cacheable {
+                    let key = GlyphKey::new(o.src.key(), o.ey.em(), gid, 0, mode).with_style(style);
+                    cache.get_or_render(key, || {
+                        let mut b = render_xf(font, gid, m, o.lcd && !o.bilevel);
+                        if o.bilevel {
+                            threshold(&mut b);
+                        }
+                        if o.synth_bold {
+                            let mut e = embolden(&b);
+                            if o.bilevel {
+                                threshold(&mut e);
+                            }
+                            e
+                        } else {
+                            b
+                        }
+                    })
                 } else {
                     let mut b = render_xf(font, gid, m, o.lcd && !o.bilevel);
                     if o.bilevel {
@@ -900,5 +920,59 @@ pub(crate) mod tests {
         assert_eq!(t.height, t.ascent + t.descent);
         assert_eq!(t.height - t.internal_leading, 12);
         assert_eq!(t.pitch_and_family & 7, 1 | 2 | 4);
+    }
+
+    #[test]
+    fn outline_cache_covers_default_lcd_bilevel_bold_and_italic_with_exact_pixels() {
+        let ttf = crate::testfonts::build(&crate::testfonts::SANS);
+        let font = Font::parse(&ttf).unwrap();
+        let line: alloc::vec::Vec<u16> = "Hello World 123".encode_utf16().collect();
+        let mut cache = GlyphCache::new(4 * 1024 * 1024);
+
+        // (quality, weight, italic)
+        for &(quality, weight, italic) in &[(0u8, 400i32, false), (5, 700, false), (3, 400, false), (0, 400, true)] {
+            let mut b = [0u8; LOGFONT_SIZE];
+            b[0..4].copy_from_slice(&(-16i32).to_le_bytes());
+            b[16..20].copy_from_slice(&weight.to_le_bytes());
+            b[20] = u8::from(italic);
+            b[26] = quality;
+            let lf = LogFont::parse(&b).unwrap();
+            let o = Outline::new(&font, Src::Private(1), &lf, plain(), None);
+            let tf = Typeface::new(Face::System, Some(o), Some(&ttf));
+
+            let mut first = alloc::vec::Vec::new();
+            tf.draw_outline(&mut cache, &line, false, 0, 20, None, None, |x, y, c| first.push((x, y, c)));
+            let hits_before = cache.stats().hits;
+            let mut second = alloc::vec::Vec::new();
+            tf.draw_outline(&mut cache, &line, false, 0, 20, None, None, |x, y, c| second.push((x, y, c)));
+            assert_eq!(first, second, "cached pixels must match for quality={quality} weight={weight} italic={italic}");
+            assert!(cache.stats().hits > hits_before, "second draw must hit GlyphCache");
+        }
+    }
+
+    #[test]
+    fn fast_patblt_and_same_dc_scroll_match_expected_pixels() {
+        let mut gdi = crate::gdi::Gdi::new();
+        let screen = u64::from(gdi.create_display_dc(0, false));
+        let dc = u64::from(gdi.create_compatible_dc(screen));
+        let bmp = u64::from(gdi.create_compatible_bitmap(screen, 32, 32));
+        let _ = gdi.select_object(dc, bmp);
+
+        // PATCOPY, BLACKNESS, WHITENESS on 32-bpp bitmap.
+        let red = u64::from(gdi.create_solid_brush(0x0000_00FF));
+        let _ = gdi.select_object(dc, red);
+        assert!(gdi.pat_blt(dc, 2, 2, 10, 10, 0x00F0_0021));
+        assert_eq!(gdi.get_pixel(dc, 5, 5), 0x0000_00FF);
+        assert!(gdi.pat_blt(dc, 4, 4, 4, 4, 0x0000_0042)); // BLACKNESS
+        assert_eq!(gdi.get_pixel(dc, 5, 5), 0x0000_0000);
+        assert!(gdi.pat_blt(dc, 4, 4, 4, 4, 0x00FF_0062)); // WHITENESS
+        assert_eq!(gdi.get_pixel(dc, 5, 5), 0x00FF_FFFF);
+
+        // Same-DC overlapping scroll down, then scroll up.
+        assert!(gdi.bit_blt(dc, 2, 4, 10, 10, dc, 2, 2, 0x00CC_0020).0);
+        assert_eq!(gdi.get_pixel(dc, 5, 7), 0x00FF_FFFF);
+        assert_eq!(gdi.get_pixel(dc, 3, 5), 0x0000_00FF);
+        assert!(gdi.bit_blt(dc, 2, 1, 10, 10, dc, 2, 4, 0x00CC_0020).0);
+        assert_eq!(gdi.get_pixel(dc, 5, 4), 0x00FF_FFFF);
     }
 }

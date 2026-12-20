@@ -159,6 +159,7 @@ pub struct Summary<'a> {
 #[derive(Clone)]
 pub struct MachO<'a> {
     data: &'a [u8],
+    file_len: u64,
     header: Header,
     area: &'a [u8],
     segments: [SegmentInfo; MAX_SEGMENTS],
@@ -253,23 +254,61 @@ impl<'a> MachO<'a> {
     /// memory or in the file. If several commands of a kind exist (two
     /// `LC_SYMTAB`), the accessors use the first.
     pub fn parse(data: &'a [u8]) -> Result<MachO<'a>> {
-        let header = Header::parse(data)?;
+        MachO::parse_prefix(data, data.len() as u64)
+    }
+
+    /// Parses a thin 64-bit little-endian Mach-O file from its leading
+    /// `prefix` bytes (containing at least the 32-byte header and all
+    /// `sizeofcmds` bytes of load commands) and its full byte length
+    /// `file_len`.
+    ///
+    /// Every segment, section and metadata range is validated against
+    /// `file_len`, allowing a loader to plan file-backed mappings and read
+    /// only the `__LINKEDIT` tables it needs without copying the full file
+    /// into memory.
+    pub fn parse_prefix(prefix: &'a [u8], file_len: u64) -> Result<MachO<'a>> {
+        let mut slot = core::mem::MaybeUninit::<MachO<'a>>::uninit();
+        Self::parse_prefix_into(prefix, file_len, &mut slot)?;
+        // SAFETY: `parse_prefix_into` initialized every field of `MachO` before returning `Ok`.
+        Ok(unsafe { slot.assume_init() })
+    }
+
+    /// Like [`MachO::parse_prefix`], writing directly into caller-provided
+    /// storage (`slot`, e.g. `Box::new_uninit()`) so the multi-KiB segment
+    /// table never lives on a 16 KiB kernel thread stack.
+    pub fn parse_prefix_into<'b>(
+        prefix: &'a [u8],
+        file_len: u64,
+        slot: &'b mut core::mem::MaybeUninit<MachO<'a>>,
+    ) -> Result<&'b mut MachO<'a>> {
+        if prefix.len() as u64 > file_len {
+            return Err(Error::Truncated);
+        }
+        let header = Header::parse(prefix)?;
         let end = (MACH_HEADER_64_SIZE as u64).checked_add(u64::from(header.sizeofcmds)).ok_or(Error::Truncated)?;
-        let area = slice(data, MACH_HEADER_64_SIZE as u64, u64::from(header.sizeofcmds)).ok_or(Error::Truncated)?;
-        debug_assert!(end <= data.len() as u64);
-        let mut macho = MachO {
-            data,
-            header,
-            area,
-            segments: [SegmentInfo::EMPTY; MAX_SEGMENTS],
-            nsegments: 0,
-            index: Index::default(),
+        let area = slice(prefix, MACH_HEADER_64_SIZE as u64, u64::from(header.sizeofcmds)).ok_or(Error::Truncated)?;
+        debug_assert!(end <= prefix.len() as u64);
+        let p = slot.as_mut_ptr();
+        // SAFETY: `p` points to valid uninitialized storage for `MachO<'a>`; we initialize every
+        // field before creating `&mut MachO<'a>` (`MachO` has no `Drop` impl).
+        let macho = unsafe {
+            core::ptr::addr_of_mut!((*p).data).write(prefix);
+            core::ptr::addr_of_mut!((*p).file_len).write(file_len);
+            core::ptr::addr_of_mut!((*p).header).write(header);
+            core::ptr::addr_of_mut!((*p).area).write(area);
+            let segs_ptr = core::ptr::addr_of_mut!((*p).segments).cast::<SegmentInfo>();
+            for i in 0..MAX_SEGMENTS {
+                segs_ptr.add(i).write(SegmentInfo::EMPTY);
+            }
+            core::ptr::addr_of_mut!((*p).nsegments).write(0);
+            core::ptr::addr_of_mut!((*p).index).write(Index::default());
+            &mut *p
         };
         for lc in LoadCommands::new(area, header.ncmds) {
             let cmd = Command::parse(lc?)?;
             macho.index.note(&cmd);
             if let Command::Segment(seg) = cmd {
-                seg.validate(data.len() as u64)?;
+                seg.validate(file_len)?;
                 if macho.nsegments == MAX_SEGMENTS {
                     return Err(Error::TooManySegments);
                 }
@@ -317,10 +356,18 @@ impl<'a> MachO<'a> {
         Ok(())
     }
 
-    /// The bytes of the file (the slice, for a universal file). Every
-    /// offset in the file is relative to this.
+    /// The bytes passed to [`MachO::parse`] (or the prefix passed to
+    /// [`MachO::parse_prefix`]). Every offset in the file is relative to the
+    /// start of this slice.
     pub const fn data(&self) -> &'a [u8] {
         self.data
+    }
+
+    /// The full byte length of the thin Mach-O file (equal to `data().len()`
+    /// when parsed with [`MachO::parse`], or the `file_len` passed to
+    /// [`MachO::parse_prefix`]).
+    pub const fn file_len(&self) -> u64 {
+        self.file_len
     }
 
     /// The header.
@@ -438,6 +485,52 @@ impl<'a> MachO<'a> {
         self.index.build_version.or(self.index.version_min)
     }
 
+    /// The validated file range of a `linkedit_data_command` blob within the
+    /// thin slice, if the file has one of that kind. Works with
+    /// [`MachO::parse_prefix`].
+    pub fn linkedit_range(&self, kind: LinkeditKind) -> Result<Option<Range<u64>>> {
+        let Some(l) = self.index.linkedit[kind.index()] else {
+            return Ok(None);
+        };
+        let off = u64::from(l.dataoff);
+        let end = off.checked_add(u64::from(l.datasize)).ok_or(Error::TableOutsideFile)?;
+        if end > self.file_len {
+            return Err(Error::TableOutsideFile);
+        }
+        Ok(Some(off..end))
+    }
+
+    /// The validated file range of the export trie (`LC_DYLD_EXPORTS_TRIE`,
+    /// or else the export range of `LC_DYLD_INFO(_ONLY)`). Works with
+    /// [`MachO::parse_prefix`].
+    pub fn exports_range(&self) -> Result<Option<Range<u64>>> {
+        if let Some(r) = self.linkedit_range(LinkeditKind::ExportsTrie)? {
+            return Ok(Some(r));
+        }
+        match self.dyld_info_command() {
+            Some(i) if i.export_size != 0 => {
+                let off = u64::from(i.export_off);
+                let end = off.checked_add(u64::from(i.export_size)).ok_or(Error::TableOutsideFile)?;
+                if end > self.file_len {
+                    return Err(Error::TableOutsideFile);
+                }
+                Ok(Some(off..end))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The validated file range of `LC_DYLD_CHAINED_FIXUPS`. Works with
+    /// [`MachO::parse_prefix`].
+    pub fn chained_fixups_range(&self) -> Result<Option<Range<u64>>> {
+        self.linkedit_range(LinkeditKind::ChainedFixups)
+    }
+
+    /// The `LC_SYMTAB` load command, if present.
+    pub fn symtab_command(&self) -> Option<SymtabCommand> {
+        self.index.symtab
+    }
+
     /// The bytes of a `linkedit_data_command` blob, if the file has one of
     /// that kind.
     pub fn linkedit_data(&self, kind: LinkeditKind) -> Result<Option<&'a [u8]>> {
@@ -463,7 +556,8 @@ impl<'a> MachO<'a> {
         }
     }
 
-    fn dyld_info_command(&self) -> Option<DyldInfoCommand> {
+    /// The `LC_DYLD_INFO(_ONLY)` load command, if present.
+    pub fn dyld_info_command(&self) -> Option<DyldInfoCommand> {
         self.index.dyld_info
     }
 

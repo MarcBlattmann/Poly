@@ -24,6 +24,7 @@ pub fn round(x: f32) -> f32 {
 
 /// The square root of `x` (0 for `x <= 0`): a guess from the exponent and
 /// three Newton steps, within a few ulps.
+#[allow(dead_code)]
 pub fn sqrt(x: f32) -> f32 {
     if x <= 0.0 || x.is_nan() {
         return 0.0;

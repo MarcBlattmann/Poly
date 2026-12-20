@@ -10,12 +10,17 @@ members = [
     "crates/poly-a64-jit",
     "crates/poly-a64-xnu",
     "crates/poly-abi",
+    "crates/poly-accelerate",
     "crates/poly-acpi",
     "crates/poly-audio",
+    "crates/poly-coreaudio",
+    "crates/poly-coremedia",
     "crates/poly-backtrace",
     "crates/poly-binfmt",
     "crates/poly-block",
     "crates/poly-bpf",
+    "crates/poly-bridge",
+    "crates/poly-cgroup",
     "crates/poly-comdlg",
     "crates/poly-compress",
     "crates/poly-console",
@@ -26,6 +31,7 @@ members = [
     "crates/poly-ext2",
     "crates/poly-fbdev",
     "crates/poly-files",
+    "crates/poly-foreign-bridge",
     "crates/poly-com",
     "crates/poly-taskschd",
     "crates/poly-cmd",
@@ -38,12 +44,14 @@ members = [
     "crates/poly-gdi",
     "crates/poly-bochs-vbe",
     "crates/poly-d3d",
+    "crates/poly-d2d",
     "crates/poly-gfx",
     "crates/poly-hda",
     "crates/poly-heap",
     "crates/poly-http",
     "crates/poly-comctl",
     "crates/poly-imagelist",
+    "crates/poly-installer",
     "crates/poly-lnk",
     "crates/poly-input",
     "crates/poly-iphlp",
@@ -60,7 +68,26 @@ members = [
     "crates/poly-dyld",
     "crates/poly-objc",
     "crates/poly-libsystem",
+    "crates/poly-dispatch",
     "crates/poly-cf",
+    "crates/poly-cg",
+    "crates/poly-ct",
+    "crates/poly-corevideo",
+    "crates/poly-appservices",
+    "crates/poly-carbon",
+    "crates/poly-iosurface",
+    "crates/poly-foundation",
+    "crates/poly-coreservices",
+    "crates/poly-iokit",
+    "crates/poly-mac-security",
+    "crates/poly-mac-syslibs",
+    "crates/poly-sysconfig",
+    "crates/poly-appkit",
+    "crates/poly-mac-metal",
+    "crates/poly-mac-extra",
+    "crates/poly-mac-pkg",
+    "crates/poly-cfnetwork",
+    "crates/poly-mac-network",
     "crates/poly-mem",
     "crates/poly-ntobj",
     "crates/poly-overlayfs",
@@ -81,6 +108,7 @@ members = [
     "crates/poly-rtc",
     "crates/poly-rtl",
     "crates/poly-sched",
+    "crates/poly-session",
     "crates/poly-shell",
     "crates/poly-security",
     "crates/poly-seh",
@@ -91,7 +119,9 @@ members = [
     "crates/poly-stubs",
     "crates/poly-term",
     "crates/poly-tty",
+    "crates/poly-udev",
     "crates/poly-unix",
+    "crates/poly-uxtheme",
     "crates/poly-vt",
     "crates/poly-virtio",
     "crates/poly-virtio-blk",
@@ -119,12 +149,15 @@ members = [
     "userland/poly-app",
     "userland/poly-compositor",
     "userland/poly-files-app",
+    "userland/poly-foreign-bridged",
+    "userland/poly-greeter",
+    "userland/poly-installer",
     "userland/poly-installer-app",
     "userland/poly-notify",
     "userland/poly-terminal",
     "userland/poly-wl-demo",
 ]
-exclude = ["kernel", "userland/native", "personalities/nt/ntdll", "personalities/xnu/libsystem", "personalities/xnu/corefoundation", "personalities/nt/msvc32", "personalities/nt/win32", "tests/windows/support", "tools/wintrace"]
+exclude = ["kernel", "userland/native", "personalities/nt/ntdll", "personalities/xnu/libsystem", "personalities/xnu/libdispatch", "personalities/xnu/corefoundation", "personalities/xnu/foundation", "personalities/xnu/iosurface", "personalities/xnu/coregraphics", "personalities/xnu/coretext", "personalities/xnu/corevideo", "personalities/xnu/appservices", "personalities/xnu/carbon", "personalities/xnu/iokit", "personalities/xnu/security", "personalities/xnu/systemconfiguration", "personalities/xnu/coreservices", "personalities/xnu/appkit", "personalities/xnu/quartzcore", "personalities/xnu/frameworks/metal", "personalities/xnu/frameworks/opengl", "personalities/xnu/frameworks/cfnetwork", "personalities/xnu/frameworks/network", "personalities/xnu/frameworks/accelerate", "personalities/xnu/frameworks/coreaudio", "personalities/xnu/frameworks/audiotoolbox", "personalities/xnu/frameworks/audiounit", "personalities/xnu/frameworks/coremedia", "personalities/xnu/frameworks/videotoolbox", "personalities/xnu/frameworks/diskarb", "personalities/xnu/frameworks/coreimage", "personalities/xnu/frameworks/uttype", "personalities/xnu/frameworks/usernotif", "personalities/xnu/frameworks/libbz2", "personalities/xnu/frameworks/libresolv", "personalities/xnu/frameworks/libsandbox", "personalities/xnu/frameworks/libbsm", "personalities/xnu/frameworks/extra", "personalities/nt/msvc32", "personalities/nt/win32", "tests/windows/support", "tests/macos/libdispatch", "tests/macos/foundation", "tools/wintrace"]
 
 [workspace.package]
 version = "0.0.1"
@@ -138,12 +171,17 @@ poly-a64 = { path = "crates/poly-a64" }
 poly-a64-jit = { path = "crates/poly-a64-jit" }
 poly-a64-xnu = { path = "crates/poly-a64-xnu" }
 poly-abi = { path = "crates/poly-abi" }
+poly-accelerate = { path = "crates/poly-accelerate" }
 poly-acpi = { path = "crates/poly-acpi" }
 poly-audio = { path = "crates/poly-audio" }
+poly-coreaudio = { path = "crates/poly-coreaudio" }
+poly-coremedia = { path = "crates/poly-coremedia" }
 poly-backtrace = { path = "crates/poly-backtrace" }
 poly-binfmt = { path = "crates/poly-binfmt" }
 poly-block = { path = "crates/poly-block" }
 poly-bpf = { path = "crates/poly-bpf" }
+poly-bridge = { path = "crates/poly-bridge" }
+poly-cgroup = { path = "crates/poly-cgroup" }
 poly-comdlg = { path = "crates/poly-comdlg" }
 poly-compress = { path = "crates/poly-compress" }
 poly-console = { path = "crates/poly-console" }
@@ -154,6 +192,7 @@ poly-etw = { path = "crates/poly-etw" }
 poly-ext2 = { path = "crates/poly-ext2" }
 poly-fbdev = { path = "crates/poly-fbdev" }
 poly-files = { path = "crates/poly-files" }
+poly-foreign-bridge = { path = "crates/poly-foreign-bridge" }
 poly-fuse = { path = "crates/poly-fuse" }
 poly-cpio = { path = "crates/poly-cpio" }
 poly-dbus = { path = "crates/poly-dbus" }
@@ -164,11 +203,13 @@ poly-gdi = { path = "crates/poly-gdi" }
 poly-bochs-vbe = { path = "crates/poly-bochs-vbe" }
 poly-gfx = { path = "crates/poly-gfx" }
 poly-d3d = { path = "crates/poly-d3d" }
+poly-d2d = { path = "crates/poly-d2d" }
 poly-hda = { path = "crates/poly-hda" }
 poly-heap = { path = "crates/poly-heap" }
 poly-http = { path = "crates/poly-http" }
 poly-comctl = { path = "crates/poly-comctl" }
 poly-imagelist = { path = "crates/poly-imagelist" }
+poly-installer = { path = "crates/poly-installer" }
 poly-input = { path = "crates/poly-input" }
 poly-iphlp = { path = "crates/poly-iphlp" }
 poly-irq = { path = "crates/poly-irq" }
@@ -186,7 +227,26 @@ poly-mach = { path = "crates/poly-mach" }
 poly-macho = { path = "crates/poly-macho" }
 poly-dyld = { path = "crates/poly-dyld" }
 poly-libsystem = { path = "crates/poly-libsystem" }
+poly-dispatch = { path = "crates/poly-dispatch" }
 poly-cf = { path = "crates/poly-cf" }
+poly-cg = { path = "crates/poly-cg" }
+poly-ct = { path = "crates/poly-ct" }
+poly-corevideo = { path = "crates/poly-corevideo" }
+poly-appservices = { path = "crates/poly-appservices" }
+poly-carbon = { path = "crates/poly-carbon" }
+poly-iosurface = { path = "crates/poly-iosurface" }
+poly-foundation = { path = "crates/poly-foundation" }
+poly-coreservices = { path = "crates/poly-coreservices" }
+poly-iokit = { path = "crates/poly-iokit" }
+poly-mac-security = { path = "crates/poly-mac-security" }
+poly-mac-syslibs = { path = "crates/poly-mac-syslibs" }
+poly-sysconfig = { path = "crates/poly-sysconfig" }
+poly-appkit = { path = "crates/poly-appkit" }
+poly-mac-metal = { path = "crates/poly-mac-metal" }
+poly-mac-extra = { path = "crates/poly-mac-extra" }
+poly-mac-pkg = { path = "crates/poly-mac-pkg" }
+poly-cfnetwork = { path = "crates/poly-cfnetwork" }
+poly-mac-network = { path = "crates/poly-mac-network" }
 poly-mem = { path = "crates/poly-mem" }
 poly-ntobj = { path = "crates/poly-ntobj" }
 poly-overlayfs = { path = "crates/poly-overlayfs" }
@@ -207,6 +267,7 @@ poly-rt = { path = "crates/poly-rt" }
 poly-rtc = { path = "crates/poly-rtc" }
 poly-rtl = { path = "crates/poly-rtl" }
 poly-sched = { path = "crates/poly-sched" }
+poly-session = { path = "crates/poly-session" }
 poly-shell = { path = "crates/poly-shell" }
 poly-app = { path = "userland/poly-app" }
 poly-files-app = { path = "userland/poly-files-app" }
@@ -220,7 +281,9 @@ poly-smp = { path = "crates/poly-smp" }
 poly-squashfs = { path = "crates/poly-squashfs" }
 poly-term = { path = "crates/poly-term" }
 poly-tty = { path = "crates/poly-tty" }
+poly-udev = { path = "crates/poly-udev" }
 poly-unix = { path = "crates/poly-unix" }
+poly-uxtheme = { path = "crates/poly-uxtheme" }
 poly-vt = { path = "crates/poly-vt" }
 poly-virtio = { path = "crates/poly-virtio" }
 poly-virtio-blk = { path = "crates/poly-virtio-blk" }

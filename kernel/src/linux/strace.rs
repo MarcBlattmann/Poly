@@ -356,7 +356,7 @@ fn push_futex_timeout(line: &mut String, args: &[u64; 6]) {
         let now = if args[1] & CLOCK_REALTIME != 0 { crate::time::realtime_ns() } else { crate::time::now_ns() };
         ns = ns.saturating_sub(now as i64);
     }
-    let _ = write!(line, " timeout={:+}.{:03}s", ns / 1_000_000_000, (ns.abs() / 1_000_000) % 1000);
+    let _ = write!(line, " timeout={:+}.{:03}s", ns / 1_000_000_000, (ns.unsigned_abs() / 1_000_000) % 1000);
 }
 
 /// ` <label>={handler, flags}` of the `struct sigaction` at `addr`

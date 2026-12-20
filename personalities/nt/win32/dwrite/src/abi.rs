@@ -1154,3 +1154,143 @@ pub struct IDWriteFontFace1Vtbl {
     pub GetVerticalGlyphVariants: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut c_void) -> i32,
     pub HasVerticalGlyphVariants: unsafe extern "system" fn(*mut c_void) -> i32,
 }
+
+guid!(IID_IDWriteTextFormat, 0x9C906818, 0x31D7, 0x4FD3, 0xA1, 0x51, 0x7C, 0x5E, 0x22, 0x5D, 0xB5, 0x5A);
+guid!(IID_IDWriteTypography, 0x55F1112B, 0x1DC2, 0x4B3C, 0x95, 0x41, 0xF4, 0x68, 0x94, 0xED, 0x85, 0xB6);
+guid!(IID_IDWriteTextLayout, 0x53737037, 0x6D14, 0x410B, 0x9B, 0xFE, 0x0B, 0x18, 0x2B, 0xB7, 0x09, 0x61);
+guid!(IID_IDWriteInlineObject, 0x8339FDE3, 0x106F, 0x47AB, 0x83, 0x73, 0x1C, 0x62, 0x95, 0xEB, 0x10, 0xB3);
+guid!(IID_IDWriteTextRenderer, 0xEF8A8135, 0x5CC6, 0x45FE, 0x88, 0x25, 0xC5, 0xA0, 0x72, 0x4E, 0xB8, 0x19);
+
+/// `IDWriteTypography` (`dwrite.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IDWriteTypographyVtbl {
+    pub QueryInterface: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
+    pub AddRef: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub Release: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub AddFontFeature: unsafe extern "system" fn(*mut c_void, u64) -> i32,
+    pub GetFontFeatureCount: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub GetFontFeature: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> i32,
+}
+
+/// `IDWriteTextFormat` (`dwrite.h`, 28 slots).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IDWriteTextFormatVtbl {
+    pub QueryInterface: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
+    pub AddRef: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub Release: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub SetTextAlignment: unsafe extern "system" fn(*mut c_void, u32) -> i32,
+    pub SetParagraphAlignment: unsafe extern "system" fn(*mut c_void, u32) -> i32,
+    pub SetWordWrapping: unsafe extern "system" fn(*mut c_void, u32) -> i32,
+    pub SetReadingDirection: unsafe extern "system" fn(*mut c_void, u32) -> i32,
+    pub SetFlowDirection: unsafe extern "system" fn(*mut c_void, u32) -> i32,
+    pub SetIncrementalTabStop: unsafe extern "system" fn(*mut c_void, f32) -> i32,
+    pub SetTrimming: unsafe extern "system" fn(*mut c_void, *const c_void, *mut c_void) -> i32,
+    pub SetLineSpacing: unsafe extern "system" fn(*mut c_void, u32, f32, f32) -> i32,
+    pub GetTextAlignment: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub GetParagraphAlignment: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub GetWordWrapping: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub GetReadingDirection: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub GetFlowDirection: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub GetIncrementalTabStop: unsafe extern "system" fn(*mut c_void) -> f32,
+    pub GetTrimming: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
+    pub GetLineSpacing: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> i32,
+    pub GetFontCollection: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
+    pub GetFontFamilyNameLength: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub GetFontFamilyName: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> i32,
+    pub GetFontWeight: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub GetFontStyle: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub GetFontStretch: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub GetFontSize: unsafe extern "system" fn(*mut c_void) -> f32,
+    pub GetLocaleNameLength: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub GetLocaleName: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> i32,
+}
+
+/// `IDWriteTextLayout` (`dwrite.h`, 67 slots).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IDWriteTextLayoutVtbl {
+    pub base: IDWriteTextFormatVtbl,
+    pub SetMaxWidth: unsafe extern "system" fn(*mut c_void, f32) -> i32,
+    pub SetMaxHeight: unsafe extern "system" fn(*mut c_void, f32) -> i32,
+    pub SetFontCollection: unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> i32,
+    pub SetFontFamilyName: unsafe extern "system" fn(*mut c_void, *const u16, u64) -> i32,
+    pub SetFontWeight: unsafe extern "system" fn(*mut c_void, u32, u64) -> i32,
+    pub SetFontStyle: unsafe extern "system" fn(*mut c_void, u32, u64) -> i32,
+    pub SetFontStretch: unsafe extern "system" fn(*mut c_void, u32, u64) -> i32,
+    pub SetFontSize: unsafe extern "system" fn(*mut c_void, f32, u64) -> i32,
+    pub SetUnderline: unsafe extern "system" fn(*mut c_void, i32, u64) -> i32,
+    pub SetStrikethrough: unsafe extern "system" fn(*mut c_void, i32, u64) -> i32,
+    pub SetDrawingEffect: unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> i32,
+    pub SetInlineObject: unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> i32,
+    pub SetTypography: unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> i32,
+    pub SetLocaleName: unsafe extern "system" fn(*mut c_void, *const u16, u64) -> i32,
+    pub GetMaxWidth: unsafe extern "system" fn(*mut c_void) -> f32,
+    pub GetMaxHeight: unsafe extern "system" fn(*mut c_void) -> f32,
+    pub GetFontCollection: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut c_void) -> i32,
+    pub GetFontFamilyNameLength: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut c_void) -> i32,
+    pub GetFontFamilyName: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut c_void) -> i32,
+    pub GetFontWeight: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut c_void) -> i32,
+    pub GetFontStyle: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut c_void) -> i32,
+    pub GetFontStretch: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut c_void) -> i32,
+    pub GetFontSize: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut c_void) -> i32,
+    pub GetUnderline: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut c_void) -> i32,
+    pub GetStrikethrough: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut c_void) -> i32,
+    pub GetDrawingEffect: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut c_void) -> i32,
+    pub GetInlineObject: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut c_void) -> i32,
+    pub GetTypography: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut c_void) -> i32,
+    pub GetLocaleNameLength: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut c_void) -> i32,
+    pub GetLocaleName: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut c_void) -> i32,
+    pub Draw: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, f32, f32) -> i32,
+    pub GetLineMetrics: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void) -> i32,
+    pub GetMetrics: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
+    pub GetOverhangMetrics: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
+    pub GetClusterMetrics: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void) -> i32,
+    pub DetermineMinWidth: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
+    pub HitTestPoint: unsafe extern "system" fn(*mut c_void, f32, f32, *mut c_void, *mut c_void, *mut c_void) -> i32,
+    pub HitTestTextPosition:
+        unsafe extern "system" fn(*mut c_void, u32, i32, *mut c_void, *mut c_void, *mut c_void) -> i32,
+    pub HitTestTextRange:
+        unsafe extern "system" fn(*mut c_void, u32, u32, f32, f32, *mut c_void, u32, *mut c_void) -> i32,
+}
+
+/// `IDWriteInlineObject` (`dwrite.h`, 7 slots).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IDWriteInlineObjectVtbl {
+    pub QueryInterface: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
+    pub AddRef: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub Release: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub Draw: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, f32, f32, i32, i32, *mut c_void) -> i32,
+    pub GetMetrics: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
+    pub GetOverhangMetrics: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
+    pub GetBreakConditions: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
+}
+
+/// `IDWriteTextRenderer` (`dwrite.h`, extends `IDWritePixelSnapping`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IDWriteTextRendererVtbl {
+    pub QueryInterface: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
+    pub AddRef: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub Release: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub IsPixelSnappingDisabled: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i32) -> i32,
+    pub GetCurrentTransform: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
+    pub GetPixelsPerDip: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut f32) -> i32,
+    pub DrawGlyphRun: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        f32,
+        f32,
+        u32,
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+    ) -> i32,
+    pub DrawUnderline: unsafe extern "system" fn(*mut c_void, *mut c_void, f32, f32, *const c_void, *mut c_void) -> i32,
+    pub DrawStrikethrough:
+        unsafe extern "system" fn(*mut c_void, *mut c_void, f32, f32, *const c_void, *mut c_void) -> i32,
+    pub DrawInlineObject:
+        unsafe extern "system" fn(*mut c_void, *mut c_void, f32, f32, *mut c_void, i32, i32, *mut c_void) -> i32,
+}

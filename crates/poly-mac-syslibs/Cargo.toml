@@ -1,0 +1,11 @@
+[package]
+name = "poly-mac-syslibs"
+description = "Host-testable clean-room logic for Poly's DiskArbitration, CoreImage, UniformTypeIdentifiers, UserNotifications, libbz2, libresolv, libsandbox, and libbsm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

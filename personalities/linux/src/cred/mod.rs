@@ -767,6 +767,13 @@ pub fn current(k: &mut dyn LinuxKernel) -> Creds {
     with_own(k, |p| p.thread(tid).creds.clone())
 }
 
+/// Inspect the calling thread's credentials without cloning `Creds` or bumping its `Arc`s.
+#[inline]
+pub fn with_current<R>(k: &mut dyn LinuxKernel, f: impl FnOnce(&Creds) -> R) -> R {
+    let tid = k.tid();
+    with_own(k, |p| f(&p.thread(tid).creds))
+}
+
 /// Change the calling thread's credentials with `f`, which leaves them
 /// alone when it fails.
 pub fn change<R>(k: &mut dyn LinuxKernel, f: impl FnOnce(&mut Creds) -> R) -> R {

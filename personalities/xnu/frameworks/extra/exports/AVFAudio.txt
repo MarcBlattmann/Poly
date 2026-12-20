@@ -1,0 +1,5 @@
+_AVSpeechUtteranceDefaultSpeechRate
+_AVSpeechUtteranceMaximumSpeechRate
+_OBJC_CLASS_$_AVSpeechSynthesisVoice
+_OBJC_CLASS_$_AVSpeechSynthesizer
+_OBJC_CLASS_$_AVSpeechUtterance

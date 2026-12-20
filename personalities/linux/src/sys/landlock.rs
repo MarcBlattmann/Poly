@@ -139,7 +139,7 @@ pub fn landlock_restrict_self(k: &mut dyn LinuxKernel, a: &Args) -> SysResult {
 
 /// The calling thread's Landlock domain, if it has one.
 fn domain(k: &mut dyn LinuxKernel) -> Option<Arc<Domain>> {
-    cred::current(k).landlock
+    cred::with_current(k, |c| c.landlock.clone())
 }
 
 /// `O_NOFOLLOW`, `O_EXCL` and the `O_TMPFILE` bit (UAPI

@@ -253,6 +253,11 @@ impl IoState {
         Ok(())
     }
 
+    /// Whether any console has pending terminal bytes or kernel events.
+    pub fn has_console_work(&self) -> bool {
+        !self.consoles.events.is_empty() || self.consoles.map.values().any(|e| e.console.has_output())
+    }
+
     /// What the kernel must do (oldest first).
     pub fn take_console_events(&mut self) -> Vec<ConsoleEvent> {
         self.consoles.events.drain(..).collect()

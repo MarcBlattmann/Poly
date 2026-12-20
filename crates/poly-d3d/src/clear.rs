@@ -4,6 +4,7 @@
 use crate::format;
 
 /// A float colour channel as UNORM8: clamped to [0, 1], NaN as 0, rounded to nearest.
+#[inline]
 pub fn unorm8(v: f32) -> u8 {
     let v = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
     round_half_even((v * 255.0) as f64) as u8
@@ -11,35 +12,25 @@ pub fn unorm8(v: f32) -> u8 {
 
 /// Round to nearest, ties to even, of a product computed in single precision (as the device does:
 /// 0.3 * 0xFFFFFF stores 0x4CCCCC).
+#[inline]
 fn round_half_even(x: f64) -> u64 {
     let f = x as u64;
     let d = x - f as f64;
     if d > 0.5 || (d == 0.5 && f % 2 == 1) { f + 1 } else { f }
 }
 
-/// The linear value `v` (0..1) as an sRGB-encoded UNORM8 (Learn, "Gamma correction"; IEC 61966-2-1).
-pub fn srgb8(v: f32) -> u8 {
-    let v = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) } as f64;
-    let e = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * libm_pow(v, 1.0 / 2.4) - 0.055 };
-    round_half_even(e * 255.0) as u8
+const fn srgb_to_linear_f64(c: f64) -> f64 {
+    if c <= 0.040_45 { c / 12.92 } else { const_pow((c + 0.055) / 1.055, 2.4) }
 }
 
-/// sRGB-encoded UNORM8 to linear.
-pub fn srgb_to_linear(c: u8) -> f64 {
-    let c = c as f64 / 255.0;
-    if c <= 0.040_45 { c / 12.92 } else { libm_pow((c + 0.055) / 1.055, 2.4) }
-}
-
-/// `x^y` for x > 0 by exp(y ln x), in core only.
-fn libm_pow(x: f64, y: f64) -> f64 {
+const fn const_pow(x: f64, y: f64) -> f64 {
     if x <= 0.0 {
         return 0.0;
     }
-    exp(y * ln(x))
+    const_exp(y * const_ln(x))
 }
 
-fn ln(x: f64) -> f64 {
-    // x = m * 2^e with m in [1, 2): ln x = e ln 2 + ln m, ln m by atanh series.
+const fn const_ln(x: f64) -> f64 {
     let bits = x.to_bits();
     let e = ((bits >> 52) & 0x7ff) as i64 - 1023;
     let m = f64::from_bits((bits & !(0x7ff << 52)) | (1023 << 52));
@@ -48,30 +39,85 @@ fn ln(x: f64) -> f64 {
     let mut sum = 0.0;
     let mut term = t;
     let mut k = 1.0;
-    for _ in 0..30 {
+    let mut i = 0;
+    while i < 30 {
         sum += term / k;
         term *= t2;
         k += 2.0;
+        i += 1;
     }
     e as f64 * core::f64::consts::LN_2 + 2.0 * sum
 }
 
-fn floor(x: f64) -> f64 {
+const fn const_floor(x: f64) -> f64 {
     let t = x as i64 as f64;
     if t > x { t - 1.0 } else { t }
 }
 
-fn exp(x: f64) -> f64 {
-    // e^x = 2^k e^r, |r| <= ln2/2.
-    let k = floor(x / core::f64::consts::LN_2 + 0.5);
+const fn const_exp(x: f64) -> f64 {
+    let k = const_floor(x / core::f64::consts::LN_2 + 0.5);
     let r = x - k * core::f64::consts::LN_2;
     let mut sum = 1.0;
     let mut term = 1.0;
-    for n in 1..30 {
+    let mut n = 1;
+    while n < 30 {
         term *= r / n as f64;
         sum += term;
+        n += 1;
     }
     sum * f64::from_bits(((k as i64 + 1023) as u64) << 52)
+}
+
+const fn build_srgb_to_linear_table() -> [f64; 256] {
+    let mut t = [0.0; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = srgb_to_linear_f64(i as f64 / 255.0);
+        i += 1;
+    }
+    t
+}
+
+/// Linear thresholds for each sRGB output transition `k -> k + 1` (midpoint `(k + 0.5) / 255`).
+const fn build_linear_to_srgb_thresh() -> [f32; 255] {
+    let mut t = [0.0f32; 255];
+    let mut i = 0;
+    while i < 255 {
+        t[i] = srgb_to_linear_f64((i as f64 + 0.5) / 255.0) as f32;
+        i += 1;
+    }
+    t
+}
+
+static SRGB_TO_LINEAR_LUT: [f64; 256] = build_srgb_to_linear_table();
+static LINEAR_TO_SRGB_THRESH: [f32; 255] = build_linear_to_srgb_thresh();
+
+/// The linear value `v` (0..1) as an sRGB-encoded UNORM8 (Learn, "Gamma correction"; IEC 61966-2-1).
+#[inline]
+pub fn srgb8(v: f32) -> u8 {
+    if v.is_nan() || v <= 0.0 {
+        return 0;
+    }
+    if v >= 1.0 {
+        return 255;
+    }
+    // 8-step branchless binary search over the 255 exact midpoint thresholds.
+    let mut lo = 0usize;
+    let mut step = 128usize;
+    while step > 0 {
+        let mid = lo + step;
+        if mid <= 255 && v > LINEAR_TO_SRGB_THRESH[mid - 1] {
+            lo = mid;
+        }
+        step >>= 1;
+    }
+    lo as u8
+}
+
+/// sRGB-encoded UNORM8 to linear.
+#[inline]
+pub fn srgb_to_linear(c: u8) -> f64 {
+    SRGB_TO_LINEAR_LUT[c as usize]
 }
 
 /// The bytes one texel of `format` holds after `ClearRenderTargetView` with `rgba`, for the 8-bit
@@ -123,16 +169,19 @@ pub fn f16(v: f32) -> u16 {
 
 /// A depth value as the format stores it: values outside [0, 1] and NaN clear to 1.0
 /// (ClearDepthStencilView.yaml `d24_s8`, `d32`, `d16`); UNORM with round half to even.
+#[inline]
 pub fn depth_value(depth: f32) -> f32 {
     if depth.is_nan() || !(0.0..=1.0).contains(&depth) { 1.0 } else { depth }
 }
 
 /// The 24-bit UNORM of a depth value.
+#[inline]
 pub fn depth24(depth: f32) -> u32 {
     round_half_even((depth_value(depth) * 16_777_215.0) as f64) as u32
 }
 
 /// The 16-bit UNORM of a depth value.
+#[inline]
 pub fn depth16(depth: f32) -> u16 {
     round_half_even((depth_value(depth) * 65535.0) as f64) as u16
 }
@@ -143,6 +192,7 @@ pub const CLEAR_STENCIL: u32 = 2;
 
 /// Clear one texel of depth `format` in place (`texel` is its bytes) with `flags`, `depth`,
 /// `stencil`: the planes the flags do not name are kept.
+#[inline]
 pub fn clear_depth_texel(format: u32, texel: &mut [u8], flags: u32, depth: f32, stencil: u8) {
     let d = flags & CLEAR_DEPTH != 0;
     let s = flags & CLEAR_STENCIL != 0;
@@ -229,5 +279,17 @@ mod tests {
         assert!((srgb_to_linear(0xBC) - 0.5).abs() < 0.01);
         assert_eq!(f16(1.0), 0x3C00);
         assert_eq!(f16(0.5), 0x3800);
+        // Verify fast srgb8 matches reference IEC 61966-2-1 across 1025 samples.
+        for i in 0..=1024u32 {
+            let v = i as f32 / 1024.0;
+            let vd = v as f64;
+            let e = if vd <= 0.003_130_8 { vd * 12.92 } else { 1.055 * const_pow(vd, 1.0 / 2.4) - 0.055 };
+            let want = round_half_even(e * 255.0) as u8;
+            let got = srgb8(v);
+            assert!((i32::from(got) - i32::from(want)).abs() <= 1, "srgb8({v}) = {got}, want {want}");
+        }
+        assert_eq!(srgb8(-1.0), 0);
+        assert_eq!(srgb8(f32::NAN), 0);
+        assert_eq!(srgb8(2.0), 255);
     }
 }

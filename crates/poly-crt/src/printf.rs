@@ -108,14 +108,31 @@ impl Args for Slots<'_> {
     }
 }
 
-/// Where the output goes, one unit at a time.
+/// Where the output goes, one unit (or slice) at a time.
 pub trait Sink<C> {
     fn put(&mut self, c: C);
+
+    /// Append a contiguous slice of units; defaults to calling [`put`](Self::put).
+    #[inline]
+    fn put_slice(&mut self, s: &[C])
+    where
+        C: Copy,
+    {
+        for &c in s {
+            self.put(c);
+        }
+    }
 }
 
 impl<C: Copy> Sink<C> for Vec<C> {
+    #[inline]
     fn put(&mut self, c: C) {
         self.push(c);
+    }
+
+    #[inline]
+    fn put_slice(&mut self, s: &[C]) {
+        self.extend_from_slice(s);
     }
 }
 
@@ -332,8 +349,12 @@ unsafe fn run<C: Unit, A: Args, S: Sink<C>>(
     let mut i = 0;
     while i < fmt.len() {
         if !is(i, b'%') {
-            f.put(fmt[i]);
+            let lit_start = i;
             i += 1;
+            while i < fmt.len() && !is(i, b'%') {
+                i += 1;
+            }
+            f.put_units(&fmt[lit_start..i]);
             continue;
         }
         i += 1;
@@ -484,27 +505,33 @@ unsafe fn run<C: Unit, A: Args, S: Sink<C>>(
                 let wide = f.wide_arg::<C>(size, conv == b'C');
                 let raw = args.arg(pos);
                 let ch: u32 = if wide { u32::from(raw as u16) } else { u32::from(raw as u8) };
-                let mut units: Vec<C> = Vec::new();
-                f.convert_char::<C>(ch, wide, &mut units)?;
-                f.pad_units(&units, &Spec { zero: false, ..spec });
+                let u = f.convert_single::<C>(ch, wide)?;
+                f.pad_units(&[u], &Spec { zero: false, ..spec });
             }
             b's' | b'S' => {
                 let wide = f.wide_arg::<C>(size, conv == b'S');
                 let p = args.arg(pos) as usize;
-                let mut units: Vec<C> = Vec::new();
+                let str_spec = Spec { zero: false, ..spec };
                 if p == 0 {
-                    f.null_text(&mut units, spec.precision);
-                } else if wide {
-                    // SAFETY: a valid wide string (the caller's contract),
-                    // read no further than the precision.
+                    let n = spec.precision.unwrap_or(usize::MAX).min(6);
+                    f.pad_out::<C>(&[], &b"(null)"[..n], &str_spec);
+                } else if wide && C::WIDE {
+                    // SAFETY: valid wide string; `C::WIDE` guarantees `size_of::<C>() == 2`.
                     let s = unsafe { unit::slice_max(p as *const u16, spec.precision.unwrap_or(usize::MAX)) };
-                    f.convert_str(s.iter().map(|&c| u32::from(c)), true, spec.precision, &mut units)?;
-                } else {
-                    // SAFETY: as above, narrow.
+                    f.pad_wide_direct(s, &str_spec);
+                } else if !wide && !C::WIDE {
+                    // SAFETY: valid narrow string; `!C::WIDE` guarantees narrow output.
                     let s = unsafe { unit::slice_max(p as *const u8, spec.precision.unwrap_or(usize::MAX)) };
-                    f.convert_str(s.iter().map(|&c| u32::from(c)), false, spec.precision, &mut units)?;
+                    f.pad_narrow_direct(s, &str_spec);
+                } else if wide {
+                    // SAFETY: valid wide string read up to precision.
+                    let s = unsafe { unit::slice_max(p as *const u16, spec.precision.unwrap_or(usize::MAX)) };
+                    f.pad_converted_str(s.iter().map(|&c| u32::from(c)), true, spec.precision, &str_spec)?;
+                } else {
+                    // SAFETY: valid narrow string read up to precision.
+                    let s = unsafe { unit::slice_max(p as *const u8, spec.precision.unwrap_or(usize::MAX)) };
+                    f.pad_converted_str(s.iter().map(|&c| u32::from(c)), false, spec.precision, &str_spec)?;
                 }
-                f.pad_units(&units, &Spec { zero: false, ..spec });
             }
             b'Z' => {
                 let wide = match size {
@@ -514,7 +541,7 @@ unsafe fn run<C: Unit, A: Args, S: Sink<C>>(
                     _ => !C::WIDE,
                 };
                 let p = args.arg(pos) as usize;
-                let mut units: Vec<C> = Vec::new();
+                let str_spec = Spec { zero: false, ..spec };
                 let (bytes, buffer) = if p == 0 {
                     (0, 0)
                 } else {
@@ -524,19 +551,29 @@ unsafe fn run<C: Unit, A: Args, S: Sink<C>>(
                     unsafe { ((p as *const u16).read_unaligned(), ((p + 8) as *const usize).read_unaligned()) }
                 };
                 if p == 0 || buffer == 0 {
-                    f.null_text(&mut units, spec.precision);
+                    let n = spec.precision.unwrap_or(usize::MAX).min(6);
+                    f.pad_out::<C>(&[], &b"(null)"[..n], &str_spec);
+                } else if wide && C::WIDE {
+                    // SAFETY: Length bytes of the Buffer are readable.
+                    let s = unsafe { core::slice::from_raw_parts(buffer as *const u16, usize::from(bytes) / 2) };
+                    let s = &s[..s.len().min(spec.precision.unwrap_or(usize::MAX))];
+                    f.pad_wide_direct(s, &str_spec);
+                } else if !wide && !C::WIDE {
+                    // SAFETY: Length bytes of the Buffer are readable.
+                    let s = unsafe { core::slice::from_raw_parts(buffer as *const u8, usize::from(bytes)) };
+                    let s = &s[..s.len().min(spec.precision.unwrap_or(usize::MAX))];
+                    f.pad_narrow_direct(s, &str_spec);
                 } else if wide {
                     // SAFETY: Length bytes of the Buffer are readable.
                     let s = unsafe { core::slice::from_raw_parts(buffer as *const u16, usize::from(bytes) / 2) };
                     let s = &s[..s.len().min(spec.precision.unwrap_or(usize::MAX))];
-                    f.convert_str(s.iter().map(|&c| u32::from(c)), true, spec.precision, &mut units)?;
+                    f.pad_converted_str(s.iter().map(|&c| u32::from(c)), true, spec.precision, &str_spec)?;
                 } else {
                     // SAFETY: as above.
                     let s = unsafe { core::slice::from_raw_parts(buffer as *const u8, usize::from(bytes)) };
                     let s = &s[..s.len().min(spec.precision.unwrap_or(usize::MAX))];
-                    f.convert_str(s.iter().map(|&c| u32::from(c)), false, spec.precision, &mut units)?;
+                    f.pad_converted_str(s.iter().map(|&c| u32::from(c)), false, spec.precision, &str_spec)?;
                 }
-                f.pad_units(&units, &Spec { zero: false, ..spec });
             }
             b'n' => {
                 if !count_output {
@@ -586,6 +623,7 @@ impl<S> Formatter<'_, S> {
         self.options & LEGACY_MSVCRT_COMPATIBILITY != 0
     }
 
+    #[inline]
     fn put<C: Unit>(&mut self, c: C)
     where
         S: Sink<C>,
@@ -594,21 +632,48 @@ impl<S> Formatter<'_, S> {
         self.count += 1;
     }
 
+    #[inline]
+    fn put_units<C: Unit>(&mut self, s: &[C])
+    where
+        S: Sink<C>,
+    {
+        self.out.put_slice(s);
+        self.count += s.len();
+    }
+
+    #[inline]
     fn put_ascii<C: Unit>(&mut self, s: &[u8])
     where
         S: Sink<C>,
     {
-        for &b in s {
-            self.put(C::ascii(b));
+        if !C::WIDE && core::mem::size_of::<C>() == 1 {
+            // SAFETY: `!C::WIDE` and `size_of::<C>() == 1`; `u8` has identical layout to `C`.
+            let units = unsafe { core::slice::from_raw_parts(s.as_ptr() as *const C, s.len()) };
+            self.put_units(units);
+        } else {
+            for &b in s {
+                self.put(C::ascii(b));
+            }
         }
     }
 
+    #[inline]
     fn fill<C: Unit>(&mut self, b: u8, n: usize)
     where
         S: Sink<C>,
     {
-        for _ in 0..n {
-            self.put(C::ascii(b));
+        if n == 0 {
+            return;
+        }
+        let unit = C::ascii(b);
+        let chunk = [unit; 32];
+        let mut rem = n;
+        while rem >= 32 {
+            self.put_units(&chunk);
+            rem -= 32;
+        }
+        if rem > 0 {
+            self.put_units(&chunk[..rem]);
         }
     }
 
@@ -623,46 +688,108 @@ impl<S> Formatter<'_, S> {
         }
     }
 
-    fn null_text<C: Unit>(&self, units: &mut Vec<C>, precision: Option<usize>) {
-        let n = precision.unwrap_or(usize::MAX).min(6);
-        units.extend(b"(null)"[..n].iter().map(|&b| C::ascii(b)));
-    }
-
     /// One character of the argument's width in the output's width (the
     /// "C" locale's conversions).
-    fn convert_char<C: Unit>(&self, ch: u32, wide: bool, units: &mut Vec<C>) -> Result<(), Error> {
+    #[inline]
+    fn convert_single<C: Unit>(&self, ch: u32, wide: bool) -> Result<C, Error> {
         if C::WIDE || !wide {
-            units.push(C::from_u32(if !C::WIDE || wide { ch } else { u32::from(unit::c_locale_to_wide(ch as u8)) }));
-            return Ok(());
+            return Ok(C::from_u32(if !C::WIDE || wide { ch } else { u32::from(unit::c_locale_to_wide(ch as u8)) }));
         }
         match unit::c_locale_to_narrow(ch as u16) {
-            Some(b) => {
-                units.push(C::from_u32(u32::from(b)));
-                Ok(())
-            }
+            Some(b) => Ok(C::from_u32(u32::from(b))),
             None => Err(Error::Encoding),
         }
     }
 
-    /// A string of the argument's width in the output's width, cut at
-    /// `precision` output units.
-    fn convert_str<C: Unit>(
-        &self,
+    /// Zero-allocation narrow string output when `!C::WIDE`.
+    #[inline]
+    fn pad_narrow_direct<C: Unit>(&mut self, s: &[u8], spec: &Spec)
+    where
+        S: Sink<C>,
+    {
+        if core::mem::size_of::<C>() == 1 {
+            // SAFETY: `!C::WIDE` and `size_of::<C>() == 1`.
+            let units = unsafe { core::slice::from_raw_parts(s.as_ptr() as *const C, s.len()) };
+            self.pad_units(units, spec);
+        } else {
+            let pad = spec.width.saturating_sub(s.len());
+            if !spec.left {
+                self.fill::<C>(b' ', pad);
+            }
+            for &b in s {
+                self.put(C::from_u32(u32::from(b)));
+            }
+            if spec.left {
+                self.fill::<C>(b' ', pad);
+            }
+        }
+    }
+
+    /// Zero-allocation wide string output when `C::WIDE`.
+    #[inline]
+    fn pad_wide_direct<C: Unit>(&mut self, s: &[u16], spec: &Spec)
+    where
+        S: Sink<C>,
+    {
+        if core::mem::size_of::<C>() == 2 && core::mem::align_of::<C>() <= 2 {
+            // SAFETY: `C::WIDE` and `size_of::<C>() == 2`, `align_of::<C>() <= 2`.
+            let units = unsafe { core::slice::from_raw_parts(s.as_ptr() as *const C, s.len()) };
+            self.pad_units(units, spec);
+        } else {
+            let pad = spec.width.saturating_sub(s.len());
+            if !spec.left {
+                self.fill::<C>(b' ', pad);
+            }
+            for &u in s {
+                self.put(C::from_u32(u32::from(u)));
+            }
+            if spec.left {
+                self.fill::<C>(b' ', pad);
+            }
+        }
+    }
+
+    /// Convert a cross-width string using a stack buffer for short strings, falling back to `Vec`.
+    fn pad_converted_str<C: Unit>(
+        &mut self,
         s: impl Iterator<Item = u32>,
         wide: bool,
         precision: Option<usize>,
-        units: &mut Vec<C>,
-    ) -> Result<(), Error> {
+        spec: &Spec,
+    ) -> Result<(), Error>
+    where
+        S: Sink<C>,
+    {
         let max = precision.unwrap_or(usize::MAX);
+        let mut stack = [C::default(); 128];
+        let mut n = 0usize;
+        let mut heap: Option<Vec<C>> = None;
         for ch in s {
-            if units.len() >= max {
+            let cur_len = heap.as_ref().map_or(n, Vec::len);
+            if cur_len >= max {
                 break;
             }
-            self.convert_char(ch, wide, units)?;
+            let u = self.convert_single::<C>(ch, wide)?;
+            if let Some(ref mut v) = heap {
+                v.push(u);
+            } else if n < stack.len() {
+                stack[n] = u;
+                n += 1;
+            } else {
+                let mut v = Vec::with_capacity(256);
+                v.extend_from_slice(&stack);
+                v.push(u);
+                heap = Some(v);
+            }
+        }
+        match heap {
+            Some(ref v) => self.pad_units(v, spec),
+            None => self.pad_units(&stack[..n], spec),
         }
         Ok(())
     }
 
+    #[inline]
     fn pad_units<C: Unit>(&mut self, units: &[C], spec: &Spec)
     where
         S: Sink<C>,
@@ -671,9 +798,7 @@ impl<S> Formatter<'_, S> {
         if !spec.left {
             self.fill::<C>(b' ', pad);
         }
-        for &u in units {
-            self.put(u);
-        }
+        self.put_units(units);
         if spec.left {
             self.fill::<C>(b' ', pad);
         }
@@ -714,34 +839,94 @@ impl<S> Formatter<'_, S> {
         }
     }
 
+    /// Zero-allocation integer formatting using a 32-byte stack buffer and
+    /// two-digit-at-a-time decimal conversion.
     fn integer<C: Unit>(&mut self, v: u64, neg: bool, base: u64, upper: bool, spec: &Spec, signed: bool)
     where
         S: Sink<C>,
     {
-        let table: &[u8; 16] = if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" };
-        let mut digits: Vec<u8> = Vec::new();
+        const DEC_PAIRS: &[u8; 200] = b"\
+            0001020304050607080910111213141516171819\
+            2021222324252627282930313233343536373839\
+            4041424344454647484950515253545556575859\
+            6061626364656667686970717273747576777879\
+            8081828384858687888990919293949596979899";
+
+        let mut buf = [0u8; 32];
+        let mut pos = buf.len();
         let mut x = v;
-        while x != 0 {
-            digits.push(table[(x % base) as usize]);
-            x /= base;
+        if base == 10 {
+            while x >= 100 {
+                let rem = (x % 100) as usize * 2;
+                x /= 100;
+                pos -= 2;
+                buf[pos] = DEC_PAIRS[rem];
+                buf[pos + 1] = DEC_PAIRS[rem + 1];
+            }
+            if x >= 10 {
+                let rem = (x as usize) * 2;
+                pos -= 2;
+                buf[pos] = DEC_PAIRS[rem];
+                buf[pos + 1] = DEC_PAIRS[rem + 1];
+            } else if x > 0 {
+                pos -= 1;
+                buf[pos] = b'0' + x as u8;
+            }
+        } else if base == 16 {
+            let table: &[u8; 16] = if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" };
+            while x != 0 {
+                pos -= 1;
+                buf[pos] = table[(x & 0xF) as usize];
+                x >>= 4;
+            }
+        } else {
+            while x != 0 {
+                pos -= 1;
+                buf[pos] = b'0' + (x & 7) as u8;
+                x >>= 3;
+            }
         }
+
+        let digit_len = buf.len() - pos;
         let precision = spec.precision.unwrap_or(1);
-        while digits.len() < precision {
-            digits.push(b'0');
+        let mut prec_zeros = precision.saturating_sub(digit_len);
+        if spec.alt && base == 8 && prec_zeros == 0 && (digit_len == 0 || buf[pos] != b'0') {
+            prec_zeros = 1;
         }
-        if spec.alt && base == 8 && digits.last() != Some(&b'0') {
-            digits.push(b'0');
-        }
-        digits.reverse();
-        let mut prefix: Vec<u8> = Vec::new();
+
+        let mut prefix = [0u8; 4];
+        let mut plen = 0usize;
         if signed {
-            prefix.extend_from_slice(Self::sign(neg, spec));
+            let s = Self::sign(neg, spec);
+            prefix[..s.len()].copy_from_slice(s);
+            plen += s.len();
         }
         if spec.alt && base == 16 && v != 0 {
-            prefix.extend_from_slice(if upper { b"0X" } else { b"0x" });
+            let p = if upper { b"0X" } else { b"0x" };
+            prefix[plen..plen + 2].copy_from_slice(p);
+            plen += 2;
         }
-        let zero = spec.zero && spec.precision.is_none();
-        self.pad_out::<C>(&prefix, &digits, &Spec { zero, ..*spec });
+
+        let body_len = prec_zeros + digit_len;
+        let total = plen + body_len;
+        let pad = spec.width.saturating_sub(total);
+        let zero_pad = spec.zero && spec.precision.is_none();
+        let digits = &buf[pos..];
+        if spec.left {
+            self.put_ascii::<C>(&prefix[..plen]);
+            self.fill::<C>(b'0', prec_zeros);
+            self.put_ascii::<C>(digits);
+            self.fill::<C>(b' ', pad);
+        } else if zero_pad {
+            self.put_ascii::<C>(&prefix[..plen]);
+            self.fill::<C>(b'0', pad + prec_zeros);
+            self.put_ascii::<C>(digits);
+        } else {
+            self.fill::<C>(b' ', pad);
+            self.put_ascii::<C>(&prefix[..plen]);
+            self.fill::<C>(b'0', prec_zeros);
+            self.put_ascii::<C>(digits);
+        }
     }
 
     fn float<C: Unit>(&mut self, v: f64, conv: u8, spec: &Spec)
@@ -1031,12 +1216,25 @@ pub struct Buffer<C> {
 }
 
 impl<C: Unit> Sink<C> for Buffer<C> {
+    #[inline]
     fn put(&mut self, c: C) {
         if self.kept < self.capacity {
             // SAFETY: the buffer holds `capacity` units (the caller's
             // contract when it made the sink).
             unsafe { self.ptr.add(self.kept).write(c) };
             self.kept += 1;
+        }
+    }
+
+    #[inline]
+    fn put_slice(&mut self, s: &[C]) {
+        let room = self.capacity.saturating_sub(self.kept);
+        let take = s.len().min(room);
+        if take > 0 {
+            // SAFETY: `self.ptr` holds `self.capacity >= self.kept + take` units
+            // and `s` does not overlap the destination slice.
+            unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), self.ptr.add(self.kept), take) };
+            self.kept += take;
         }
     }
 }

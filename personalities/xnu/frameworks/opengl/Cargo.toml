@@ -1,0 +1,31 @@
+# Poly's own OpenGL.framework: a Mach-O dylib built from Rust for
+# x86_64-apple-darwin with -Zbuild-std and linked by rust-lld's Mach-O flavour
+# against Poly's libSystem (`cargo xtask macfw-net`).
+# Its own standalone workspace; host-testable logic lives in crates/poly-mac-metal.
+[workspace]
+
+[package]
+name = "opengl"
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "opengl"
+crate-type = ["staticlib"]
+
+[dependencies]
+poly-mac-metal = { path = "../../../../crates/poly-mac-metal" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+codegen-units = 1
+debug = false
+
+[profile.dev]
+panic = "abort"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

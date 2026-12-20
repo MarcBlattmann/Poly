@@ -111,7 +111,7 @@ pub fn create_section(
             match made {
                 Ok((size, Some(img), _)) => {
                     let source = SectionSource::Image(img.image.clone());
-                    (size, SectionKind::Image { image: alloc::boxed::Box::new(img), file: Some(file) }, source)
+                    (size, SectionKind::Image { image: alloc::sync::Arc::new(img), file: Some(file) }, source)
                 }
                 Ok((size, None, Some(open))) => (size, SectionKind::File { file }, SectionSource::Vfs { file: open }),
                 Ok((size, None, None)) => (size, SectionKind::File { file }, SectionSource::File { file: key }),
@@ -414,8 +414,7 @@ fn map_section_inner(
         if req.offset.is_some_and(|o| o != 0) {
             return Err(STATUS_INVALID_VIEW_SIZE);
         }
-        let pages = page_states(img.pages.len(), |i| PageState::Committed(img.pages[i]))?;
-        let pages = crate::pagemap::PageMap::from_states(&pages);
+        let pages = img.pages.clone();
         let info = ViewInfo {
             section: key,
             object,
@@ -485,7 +484,7 @@ fn map_section_inner(
         } else {
             req.view_size.checked_add(offset - start).and_then(page_up).ok_or(STATUS_INVALID_VIEW_SIZE)?
         };
-        if start + size > total {
+        if start.checked_add(size).is_none_or(|end| end > total) {
             return Err(STATUS_INVALID_VIEW_SIZE);
         }
         let first = (start / PAGE_SIZE) as usize;

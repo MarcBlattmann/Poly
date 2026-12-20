@@ -1,0 +1,150 @@
+//! Thin shim for `AuthenticationServices.framework` (20 Chrome x86_64 imports).
+
+use crate::{cfstr_export, define_objc_class};
+use poly_mac_extra::constants::*;
+
+cfstr_export!(ASAuthorizationErrorDomain, DATA_AS_ERR_DOMAIN, AS_AUTHORIZATION_ERROR_DOMAIN_Z);
+cfstr_export!(
+    ASAuthorizationPublicKeyCredentialAttestationKindNone,
+    DATA_AS_ATTEST_NONE,
+    AS_ATTESTATION_KIND_NONE_Z
+);
+cfstr_export!(
+    ASAuthorizationPublicKeyCredentialUserVerificationPreferenceDiscouraged,
+    DATA_AS_UV_DISCOURAGED,
+    AS_USER_VERIFICATION_DISCOURAGED_Z
+);
+cfstr_export!(
+    ASAuthorizationPublicKeyCredentialUserVerificationPreferencePreferred,
+    DATA_AS_UV_PREFERRED,
+    AS_USER_VERIFICATION_PREFERRED_Z
+);
+cfstr_export!(
+    ASAuthorizationPublicKeyCredentialUserVerificationPreferenceRequired,
+    DATA_AS_UV_REQUIRED,
+    AS_USER_VERIFICATION_REQUIRED_Z
+);
+cfstr_export!(
+    ASWebAuthenticationSessionErrorDomain,
+    DATA_AS_WEB_ERR_DOMAIN,
+    AS_WEB_AUTH_SESSION_ERROR_DOMAIN_Z
+);
+
+define_objc_class!(
+    export_meta,
+    "ASAuthorizationController",
+    OBJC_CLASS_ASAUTHORIZATIONCONTROLLER,
+    OBJC_METACLASS_ASAUTHORIZATIONCONTROLLER,
+    RO_ASAUTHORIZATIONCONTROLLER,
+    MRO_ASAUTHORIZATIONCONTROLLER,
+    core::ptr::null(),
+    core::ptr::null()
+);
+define_objc_class!(
+    "ASAuthorizationPlatformPublicKeyCredentialAssertion",
+    OBJC_CLASS_ASAUTHPLATPKASSERTION,
+    META_ASAUTHPLATPKASSERTION,
+    RO_ASAUTHPLATPKASSERTION,
+    MRO_ASAUTHPLATPKASSERTION,
+    core::ptr::null(),
+    core::ptr::null()
+);
+define_objc_class!(
+    "ASAuthorizationPlatformPublicKeyCredentialDescriptor",
+    OBJC_CLASS_ASAUTHPLATPKDESC,
+    META_ASAUTHPLATPKDESC,
+    RO_ASAUTHPLATPKDESC,
+    MRO_ASAUTHPLATPKDESC,
+    core::ptr::null(),
+    core::ptr::null()
+);
+define_objc_class!(
+    "ASAuthorizationPlatformPublicKeyCredentialProvider",
+    OBJC_CLASS_ASAUTHPLATPKPROV,
+    META_ASAUTHPLATPKPROV,
+    RO_ASAUTHPLATPKPROV,
+    MRO_ASAUTHPLATPKPROV,
+    core::ptr::null(),
+    core::ptr::null()
+);
+define_objc_class!(
+    "ASAuthorizationPlatformPublicKeyCredentialRegistration",
+    OBJC_CLASS_ASAUTHPLATPKREG,
+    META_ASAUTHPLATPKREG,
+    RO_ASAUTHPLATPKREG,
+    MRO_ASAUTHPLATPKREG,
+    core::ptr::null(),
+    core::ptr::null()
+);
+define_objc_class!(
+    "ASAuthorizationPublicKeyCredentialLargeBlobAssertionInput",
+    OBJC_CLASS_ASAUTHPKLBASSERT,
+    META_ASAUTHPKLBASSERT,
+    RO_ASAUTHPKLBASSERT,
+    MRO_ASAUTHPKLBASSERT,
+    core::ptr::null(),
+    core::ptr::null()
+);
+define_objc_class!(
+    "ASAuthorizationPublicKeyCredentialLargeBlobRegistrationInput",
+    OBJC_CLASS_ASAUTHPKLBREG,
+    META_ASAUTHPKLBREG,
+    RO_ASAUTHPKLBREG,
+    MRO_ASAUTHPKLBREG,
+    core::ptr::null(),
+    core::ptr::null()
+);
+define_objc_class!(
+    "ASAuthorizationPublicKeyCredentialPRFAssertionInput",
+    OBJC_CLASS_ASAUTHPKPRFASSERT,
+    META_ASAUTHPKPRFASSERT,
+    RO_ASAUTHPKPRFASSERT,
+    MRO_ASAUTHPKPRFASSERT,
+    core::ptr::null(),
+    core::ptr::null()
+);
+define_objc_class!(
+    "ASAuthorizationPublicKeyCredentialPRFAssertionInputValues",
+    OBJC_CLASS_ASAUTHPKPRFASSERTVALS,
+    META_ASAUTHPKPRFASSERTVALS,
+    RO_ASAUTHPKPRFASSERTVALS,
+    MRO_ASAUTHPKPRFASSERTVALS,
+    core::ptr::null(),
+    core::ptr::null()
+);
+define_objc_class!(
+    "ASAuthorizationPublicKeyCredentialPRFRegistrationInput",
+    OBJC_CLASS_ASAUTHPKPRFREG,
+    META_ASAUTHPKPRFREG,
+    RO_ASAUTHPKPRFREG,
+    MRO_ASAUTHPKPRFREG,
+    core::ptr::null(),
+    core::ptr::null()
+);
+define_objc_class!(
+    "ASAuthorizationSingleSignOnProvider",
+    OBJC_CLASS_ASAUTHSSOPROV,
+    META_ASAUTHSSOPROV,
+    RO_ASAUTHSSOPROV,
+    MRO_ASAUTHSSOPROV,
+    core::ptr::null(),
+    core::ptr::null()
+);
+define_objc_class!(
+    "ASAuthorizationWebBrowserPublicKeyCredentialManager",
+    OBJC_CLASS_ASAUTHWEBBROWSERPKMGR,
+    META_ASAUTHWEBBROWSERPKMGR,
+    RO_ASAUTHWEBBROWSERPKMGR,
+    MRO_ASAUTHWEBBROWSERPKMGR,
+    core::ptr::null(),
+    core::ptr::null()
+);
+define_objc_class!(
+    "ASWebAuthenticationSessionWebBrowserSessionManager",
+    OBJC_CLASS_ASWEBAUTHSESSMGR,
+    META_ASWEBAUTHSESSMGR,
+    RO_ASWEBAUTHSESSMGR,
+    MRO_ASWEBAUTHSESSMGR,
+    core::ptr::null(),
+    core::ptr::null()
+);

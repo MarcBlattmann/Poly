@@ -882,15 +882,17 @@ fn accept_ex<K: NtKernel>(k: &mut K, file: (ObjectId, u64), n: Notify, input: &[
         }
         Ok(f.1)
     })?;
-    let op = PendOp::Accept {
-        target,
-        buf: req.buf,
-        recv_len: req.recv_len as usize,
-        local_len: req.local_len as usize,
-        remote_len: req.remote_len as usize,
-        conn: None,
-    };
-    let len = (req.recv_len + req.local_len + req.remote_len) as usize;
+    const MAX_ACCEPT_RECV: usize = 1 << 20;
+    const MAX_ACCEPT_ADDR: usize = 4096;
+    let recv_len = req.recv_len as usize;
+    let local_len = req.local_len as usize;
+    let remote_len = req.remote_len as usize;
+    if recv_len > MAX_ACCEPT_RECV || local_len > MAX_ACCEPT_ADDR || remote_len > MAX_ACCEPT_ADDR {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    let len =
+        recv_len.checked_add(local_len).and_then(|v| v.checked_add(remote_len)).ok_or(STATUS_INVALID_PARAMETER)?;
+    let op = PendOp::Accept { target, buf: req.buf, recv_len, local_len, remote_len, conn: None };
     let irp_op = IrpOp::Read { offset: 0, len, buf: req.buf, key: crate::io::irp::SOCKET_CONNECT_KEY };
     pend(k, file, n, sock, op, irp_op)
 }
@@ -1113,7 +1115,7 @@ fn poll<K: NtKernel>(k: &mut K, input: &[u8]) -> Result<Option<Done>> {
         if wait != SockWait::Now {
             // Nothing to watch: just wait out the timeout.
             let t = match wait {
-                SockWait::Millis(ms) => crate::kernel::NtTimeout::Relative(ms * 10_000),
+                SockWait::Millis(ms) => crate::kernel::NtTimeout::Relative(ms.saturating_mul(10_000)),
                 _ => crate::kernel::NtTimeout::Infinite,
             };
             let _ = k.delay(t, false);

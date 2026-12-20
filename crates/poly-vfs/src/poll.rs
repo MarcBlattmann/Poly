@@ -28,6 +28,7 @@ use crate::sync::SpinMutex;
 use crate::{Errno, Result};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// Poll event bits (`POLLIN` and friends, `EPOLLIN` and friends).
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -132,6 +133,9 @@ pub trait Waker: Send + Sync {
 #[derive(Default)]
 pub struct WaitQueue {
     waiters: SpinMutex<Waiters>,
+    /// Lock-free count of registered waiters so `notify` skips locking
+    /// entirely when nobody is waiting (the common pipe/socket write path).
+    count: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -153,27 +157,48 @@ impl WaitQueue {
         let id = w.next_id;
         w.next_id += 1;
         w.list.push((id, interest | PollEvents::ALWAYS, waker));
+        self.count.store(w.list.len(), Ordering::Release);
         Registration { queue: Arc::clone(self), id }
     }
 
     /// Readiness may have changed by `events`: wake every waiter that
     /// cares, after letting go of the queue's lock.
     pub fn notify(&self, events: PollEvents) {
-        let wake: Vec<Arc<dyn Waker>> = {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut stack: [Option<Arc<dyn Waker>>; 8] = [const { None }; 8];
+        let mut stack_len = 0usize;
+        let mut overflow: Vec<Arc<dyn Waker>> = Vec::new();
+        {
             let w = self.waiters.lock();
             if w.list.is_empty() {
                 return;
             }
-            w.list.iter().filter(|(_, interest, _)| interest.intersects(events)).map(|(_, _, k)| k.clone()).collect()
-        };
-        for waker in wake {
+            for (_, interest, k) in &w.list {
+                if interest.intersects(events) {
+                    if stack_len < stack.len() {
+                        stack[stack_len] = Some(k.clone());
+                        stack_len += 1;
+                    } else {
+                        overflow.push(k.clone());
+                    }
+                }
+            }
+        }
+        for slot in &mut stack[..stack_len] {
+            if let Some(waker) = slot.take() {
+                waker.wake(events);
+            }
+        }
+        for waker in overflow {
             waker.wake(events);
         }
     }
 
     /// Registered waiters.
     pub fn len(&self) -> usize {
-        self.waiters.lock().list.len()
+        self.count.load(Ordering::Acquire)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -197,7 +222,9 @@ impl Drop for Registration {
     fn drop(&mut self) {
         let removed = {
             let mut w = self.queue.waiters.lock();
-            w.list.iter().position(|(id, _, _)| *id == self.id).map(|i| w.list.swap_remove(i))
+            let r = w.list.iter().position(|(id, _, _)| *id == self.id).map(|i| w.list.swap_remove(i));
+            self.queue.count.store(w.list.len(), Ordering::Release);
+            r
         };
         // The waker's last reference (an epoll entry, say) goes unlocked.
         drop(removed);

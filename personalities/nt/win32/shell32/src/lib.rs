@@ -687,14 +687,6 @@ pub unsafe extern "system" fn SHGetSpecialFolderPathW(_hwnd: *mut u8, path: *mut
     i32::from(unsafe { SHGetFolderPathW(core::ptr::null_mut(), folder, core::ptr::null_mut(), 0, path) } == shell::S_OK)
 }
 
-/// `Shell_NotifyIconW(dwMessage, lpData)`: "Returns TRUE if successful, or FALSE otherwise"
-/// (Learn). Poly's panel has no notification area for Windows programs yet, so no icon can be
-/// added, changed or removed.
-#[unsafe(no_mangle)]
-pub extern "system" fn Shell_NotifyIconW(_message: u32, _data: *const u8) -> i32 {
-    0
-}
-
 /// The entry point (`DllMain`): nothing to set up.
 #[unsafe(no_mangle)]
 pub extern "system" fn shell32_main(_module: *mut u8, _reason: u32, _reserved: *mut u8) -> i32 {
@@ -705,14 +697,18 @@ mod assoc;
 mod com;
 mod delayed;
 mod dispatch;
+mod dragdrop;
 mod exec;
+mod extracticon;
 mod fileinfo;
 mod fileop;
 mod folder;
 mod idle;
 mod item;
 mod link;
+mod notify;
 mod shellchild;
+mod shfileop;
 mod taskbar;
 
 mod apps;

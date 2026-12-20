@@ -130,8 +130,8 @@ pub struct NodeKey {
 
 impl NodeKey {
     pub fn of(node: &NodeRef) -> Result<NodeKey, NtStatus> {
-        let st = node.stat().map_err(status_of)?;
-        Ok(NodeKey { dev: (u64::from(st.dev.major) << 32) | u64::from(st.dev.minor), ino: st.ino })
+        let dev = node.mount().dev();
+        Ok(NodeKey { dev: (u64::from(dev.major) << 32) | u64::from(dev.minor), ino: node.ino() })
     }
 }
 
@@ -951,6 +951,128 @@ impl IoState {
             }
             (None, Err(e)) => Err(e),
         }
+    }
+
+    /// Direct attribute query for disk paths (`NtQueryAttributesFile` /
+    /// `NtQueryFullAttributesFile`): resolves the path and reads `facts()`
+    /// without opening a VFS `OpenFile`, allocating an NT `FileRecord` or
+    /// handle, or running `reap()`. Returns `None` for non-disk devices,
+    /// volume-device opens, or alternate data streams so the caller can fall
+    /// back to the full open+query+close path.
+    pub fn query_disk_attributes(
+        &self,
+        om: &mut ObjectManager,
+        caller: &Caller,
+        attrs: &ObjectAttributes<'_>,
+        full: bool,
+    ) -> Option<Result<Vec<u8>, NtStatus>> {
+        struct Stop<'a> {
+            io: &'a IoState,
+            found: Option<(NodeRef, Vec<u16>, Vec<u16>)>,
+            fallback: bool,
+        }
+        impl poly_ntobj::ParseHook for Stop<'_> {
+            fn parse(&mut self, _: &mut ObjectManager, r: &poly_ntobj::ParseRequest<'_>) -> poly_ntobj::Parsed {
+                let start = match r.kind {
+                    ObjectType::Device => match self.io.device(r.cookie) {
+                        Some(Device::Volume(v)) if !r.remaining.is_empty() => {
+                            let vol = &self.io.volumes[v];
+                            Some((vol.root.clone(), Vec::new(), r.remaining.to_vec()))
+                        }
+                        _ => None,
+                    },
+                    ObjectType::File => self.io.file(r.cookie).and_then(|rec| {
+                        let d = rec.disk()?;
+                        if !r.remaining.is_empty() && rec.kind != FileType::Directory {
+                            return None;
+                        }
+                        Some((d.node.clone(), d.path.clone(), r.remaining.to_vec()))
+                    }),
+                    _ => None,
+                };
+                match start {
+                    Some(s) => {
+                        self.found = Some(s);
+                        poly_ntobj::Parsed::Fail(STATUS_REPARSE_POINT_ENCOUNTERED)
+                    }
+                    None => {
+                        self.fallback = true;
+                        poly_ntobj::Parsed::Fail(STATUS_NOT_SAME_DEVICE)
+                    }
+                }
+            }
+        }
+        let mut hook = Stop { io: self, found: None, fallback: false };
+        let r = om.open_object(caller, attrs, 0, None, &mut hook);
+        if hook.fallback {
+            return None;
+        }
+        let (start, start_path, remaining) = match (hook.found, r) {
+            (Some(found), _) => found,
+            (None, Ok(h)) => {
+                let _ = om.close(caller, h);
+                return None;
+            }
+            (None, Err(e)) => return Some(Err(e)),
+        };
+        let (parts, trailing) = match names::split_path(&remaining) {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        };
+        if let Some(last) = parts.last()
+            && last.contains(&(b':' as u16))
+        {
+            // Alternate data stream (`file:stream`): use the full open path.
+            return None;
+        }
+        let is_dots = |p: &[u16]| !p.is_empty() && p.len() <= 2 && p.iter().all(|&c| c == u16::from(b'.'));
+        for part in parts.iter().filter(|p| !is_dots(p)) {
+            if let Err(e) = names::check_component(part) {
+                return Some(Err(e));
+            }
+        }
+        let vr = match self.vfs() {
+            Ok(vr) => vr,
+            Err(e) => return Some(Err(e)),
+        };
+        if let Some(dots) = parts.iter().position(|p| is_dots(p)) {
+            let before = match walk::resolve(vr, &start, &start_path, &parts[..dots], true) {
+                Ok(b) => b,
+                Err(e) => return Some(Err(e)),
+            };
+            if dots > 0 && before.node.is_none() {
+                return Some(Err(STATUS_OBJECT_PATH_NOT_FOUND));
+            }
+            return Some(Err(STATUS_OBJECT_NAME_INVALID));
+        }
+        let found = match walk::resolve(vr, &start, &start_path, &parts, true) {
+            Ok(f) => f,
+            Err(e) => return Some(Err(e)),
+        };
+        let Some(node) = found.node else {
+            return Some(Err(STATUS_OBJECT_NAME_NOT_FOUND));
+        };
+        if trailing {
+            match node.kind().map_err(status_of) {
+                Ok(FileType::Directory) => {}
+                Ok(_) => return Some(Err(STATUS_OBJECT_NAME_INVALID)),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        if !self.nodes.is_empty() {
+            let key = match NodeKey::of(&node) {
+                Ok(k) => k,
+                Err(e) => return Some(Err(e)),
+            };
+            if self.nodes.get(&key).is_some_and(|n| n.delete_pending) {
+                return Some(Err(STATUS_DELETE_PENDING));
+            }
+        }
+        let facts = match self.facts(&node) {
+            Ok(f) => f,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(Ok(if full { info::network_open(&facts).to_vec() } else { info::basic(&facts).to_vec() }))
     }
 }
 

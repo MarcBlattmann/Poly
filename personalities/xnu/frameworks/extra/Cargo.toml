@@ -1,0 +1,50 @@
+# Poly's extra macOS frameworks + libcups.2.dylib: 18 Mach-O dylibs built from
+# ONE no_std Rust crate (one feature per library) so `-Zbuild-std` compiles once.
+# Host-testable logic and constants live in crates/poly-mac-extra.
+[workspace]
+
+[package]
+name = "poly-macfw-extra"
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "poly_macfw_extra"
+crate-type = ["staticlib"]
+
+[features]
+avfoundation = []
+avfaudio = []
+libcups = []
+coremidi = []
+vision = []
+authenticationservices = []
+screencapturekit = []
+gamecontroller = []
+mediaaccessibility = []
+mediaplayer = []
+corebluetooth = []
+coreml = []
+corehaptics = []
+forcefeedback = []
+iobluetooth = []
+opendirectory = []
+accessibility = []
+corelocation = []
+
+[dependencies]
+poly-mac-extra = { path = "../../../../crates/poly-mac-extra" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+codegen-units = 1
+debug = false
+
+[profile.dev]
+panic = "abort"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
