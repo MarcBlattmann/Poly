@@ -30,6 +30,7 @@ members = [
     "crates/poly-ext2",
     "crates/poly-fbdev",
     "crates/poly-files",
+    "crates/poly-foreign-bridge",
     "crates/poly-com",
     "crates/poly-taskschd",
     "crates/poly-cmd",
@@ -184,6 +185,7 @@ poly-etw = { path = "crates/poly-etw" }
 poly-ext2 = { path = "crates/poly-ext2" }
 poly-fbdev = { path = "crates/poly-fbdev" }
 poly-files = { path = "crates/poly-files" }
+poly-foreign-bridge = { path = "crates/poly-foreign-bridge" }
 poly-fuse = { path = "crates/poly-fuse" }
 poly-cpio = { path = "crates/poly-cpio" }
 poly-dbus = { path = "crates/poly-dbus" }
