@@ -78,6 +78,7 @@ fn info() -> SystemInfo {
         sound: Some("virtio-sound".into()),
         network: "connected (eth0)".into(),
         session_bus: "unix:path=/run/user/0/bus".into(),
+        ..Default::default()
     }
 }
 

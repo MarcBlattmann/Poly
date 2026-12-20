@@ -8,6 +8,8 @@ pub(super) enum Control {
     Segmented(Vec<(String, bool, Target)>),
     Slider(u32, Option<Target>),
     Toggle(bool, Option<Target>),
+    /// One or more right-aligned ghost action buttons (e.g. Remove, Switch now).
+    Buttons(Vec<(String, Target)>),
     /// A shortcut: its caps (or "Press a shortcut"), its reset, Set.
     Binding {
         action: Action,
@@ -176,6 +178,19 @@ impl Builder<'_, '_> {
                 self.items.push(Item::Toggle { rect, on });
                 if let Some(tg) = target {
                     self.targets.push((rect, tg));
+                }
+            }
+            Control::Buttons(buttons) => {
+                let bst = Style::new(Face::Medium, t::DENSE_SIZE);
+                let mut x = right;
+                for (label, target) in buttons.into_iter().rev() {
+                    let bw = self.cx.text.measure(&label, bst) as i32 + 24;
+                    x -= bw;
+                    let rect = Rect::new(x, mid - 14, bw, 28);
+                    let hover = self.hover == Some(target);
+                    self.items.push(Item::Button { rect, label, hover });
+                    self.targets.push((rect, target));
+                    x -= 8;
                 }
             }
         }

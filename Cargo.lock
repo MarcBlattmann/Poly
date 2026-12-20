@@ -206,6 +206,7 @@ dependencies = [
  "poly-font",
  "poly-input",
  "poly-rt",
+ "poly-session",
  "poly-shell",
  "poly-wayland",
  "poly-win32k",
@@ -753,6 +754,7 @@ dependencies = [
  "poly-gfx",
  "poly-input",
  "poly-png",
+ "poly-session",
  "poly-wayland",
  "poly-x509",
 ]

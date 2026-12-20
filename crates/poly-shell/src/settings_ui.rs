@@ -46,10 +46,12 @@ use poly_wayland::compose::paint::{self, Radii, Shadow};
 use poly_wayland::compose::{Framebuffer, Rect};
 
 mod builder;
+mod desktop;
 mod draw;
 mod input;
 
 use builder::{Builder, Control, DENSE, DESC};
+pub use desktop::{DesktopRow, DesktopSettingsState};
 
 /// The pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,10 +67,11 @@ pub enum Page {
     Sound,
     DateTime,
     About,
+    Desktop,
 }
 
 impl Page {
-    pub const ALL: [Page; 11] = [
+    pub const ALL: [Page; 12] = [
         Page::Home,
         Page::Wallpaper,
         Page::Appearance,
@@ -80,6 +83,7 @@ impl Page {
         Page::Keyboard,
         Page::DateTime,
         Page::About,
+        Page::Desktop,
     ];
 
     pub fn label(self) -> &'static str {
@@ -95,6 +99,7 @@ impl Page {
             Page::Sound => "Sound",
             Page::DateTime => "Date & time",
             Page::About => "About",
+            Page::Desktop => "Desktop",
         }
     }
 
@@ -112,6 +117,7 @@ impl Page {
             Page::Sound => lucide::VOLUME_2,
             Page::DateTime => lucide::CALENDAR_CLOCK,
             Page::About => lucide::INFO,
+            Page::Desktop => lucide::APP_WINDOW,
         }
     }
 
@@ -129,6 +135,7 @@ impl Page {
             Page::Sound => &["volume", "mute", "audio", "speaker"],
             Page::DateTime => &["clock", "time zone", "timezone", "date"],
             Page::About => &["kernel", "processor", "cpu", "memory", "network", "version"],
+            Page::Desktop => &["session", "switch", "gnome", "kde", "plasma", "wayland", "login"],
         }
     }
 
@@ -142,12 +149,11 @@ impl Page {
     }
 }
 
-/// Alpine's sections with Poly's pages (sections without pages are left
-/// out, as Alpine does: Poly has nothing in Desktop yet).
+/// Alpine's sections with Poly's pages.
 const SECTIONS: [(&str, &[Page]); 5] = [
     ("Home", &[Page::Home]),
     ("Personal", &[Page::Wallpaper, Page::Appearance]),
-    ("Desktop", &[Page::Search, Page::Tiling, Page::Shortcuts]),
+    ("Desktop", &[Page::Search, Page::Tiling, Page::Shortcuts, Page::Desktop]),
     ("Devices", &[Page::Display, Page::Sound, Page::Keyboard]),
     ("System", &[Page::DateTime, Page::About]),
 ];
@@ -171,6 +177,8 @@ pub struct SystemInfo {
     pub sound: Option<String>,
     pub network: String,
     pub session_bus: String,
+    /// Installed desktops, active session, and quick-switch status.
+    pub desktop: DesktopSettingsState,
 }
 
 /// The Search hotkey's description (Alpine's, less what Poly's launcher
@@ -201,6 +209,10 @@ pub enum Target {
     Record(Action),
     ResetShortcut(Action),
     ResetShortcuts,
+    /// Settings -> Desktop actions indexed into `cx.info.desktop.desktops`.
+    SwitchDesktop(usize),
+    InstallDesktop(usize),
+    RemoveDesktop(usize),
 }
 
 /// One thing to draw.
@@ -725,6 +737,63 @@ impl SettingsWindow {
                 .map(|(l, v)| (l.to_string(), None, Control::Value(v)))
                 .collect();
                 b.rows(rows);
+            }
+            Page::Desktop => {
+                use poly_session::catalog::DesktopState;
+                b.title("Desktop");
+                b.label("Installed desktops");
+                let rows: Vec<(String, Option<String>, Control)> = cx
+                    .info
+                    .desktop
+                    .desktops
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, d)| {
+                        let control = match (d.state, d.active) {
+                            (DesktopState::BuiltIn, true) => Control::Value("Active".into()),
+                            (DesktopState::BuiltIn, false) => {
+                                Control::Buttons(vec![("Switch now".into(), Target::SwitchDesktop(idx))])
+                            }
+                            (DesktopState::Installed, true) => {
+                                if d.removable {
+                                    Control::Buttons(vec![("Remove".into(), Target::RemoveDesktop(idx))])
+                                } else {
+                                    Control::Value("Active".into())
+                                }
+                            }
+                            (DesktopState::Installed, false) => {
+                                let mut btns = vec![("Switch now".into(), Target::SwitchDesktop(idx))];
+                                if d.removable {
+                                    btns.insert(0, ("Remove".into(), Target::RemoveDesktop(idx)));
+                                }
+                                Control::Buttons(btns)
+                            }
+                            (DesktopState::NotInstalled, _) => {
+                                Control::Buttons(vec![("Install".into(), Target::InstallDesktop(idx))])
+                            }
+                            (DesktopState::Broken, _) => {
+                                let mut btns = vec![("Install".into(), Target::InstallDesktop(idx))];
+                                if d.removable {
+                                    btns.insert(0, ("Remove".into(), Target::RemoveDesktop(idx)));
+                                }
+                                Control::Buttons(btns)
+                            }
+                        };
+                        (d.name.clone(), Some(d.subtitle()), control)
+                    })
+                    .collect();
+                b.rows(rows);
+                b.label("Quick switch");
+                b.rows(vec![(
+                    "Keep shared settings in sync".into(),
+                    Some("Keyboard, language, time zone and display scale follow you across desktops.".into()),
+                    Control::Value("On".into()),
+                )]);
+                if let Some(msg) = &cx.info.desktop.status_message {
+                    b.note(msg);
+                } else {
+                    b.note("Desktops stay installed side by side — switch without reinstalling.");
+                }
             }
         }
         let _ = h;

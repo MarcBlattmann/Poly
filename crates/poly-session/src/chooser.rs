@@ -20,6 +20,37 @@ pub struct UserAccount {
     pub prefs: UserSessionConfig,
 }
 
+/// One user row exposed by [`GreeterViewModel`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GreeterUserItem {
+    pub name: String,
+    pub uid: u32,
+    pub home: String,
+    pub remembered_session: String,
+    pub selected: bool,
+}
+
+/// One installed desktop session row exposed by [`GreeterViewModel`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GreeterSessionItem {
+    pub id: String,
+    pub name: String,
+    pub comment: String,
+    pub is_default: bool,
+    pub selected: bool,
+}
+
+/// Snapshot view model for Poly's native login / session chooser screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GreeterViewModel {
+    pub users: Vec<GreeterUserItem>,
+    pub sessions: Vec<GreeterSessionItem>,
+    pub selected_user_name: Option<String>,
+    pub selected_session_id: String,
+    pub error: Option<String>,
+    pub can_submit: bool,
+}
+
 /// Everything the launcher needs to start a user's chosen desktop session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoginPlan {
@@ -128,6 +159,82 @@ impl ChooserState {
         })
     }
 
+    /// Parse real loginable human accounts from `/etc/passwd` text.
+    ///
+    /// Keeps accounts with `1000 <= uid < 65534` and a login shell that is not
+    /// `nologin`/`false`, attaching any remembered per-user session preferences.
+    pub fn parse_passwd_users(passwd_text: &str, prefs: &[(String, UserSessionConfig)]) -> Vec<UserAccount> {
+        let mut users = Vec::new();
+        for line in passwd_text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut fields = line.split(':');
+            let (Some(name), Some(_pw), Some(uid_s), Some(gid_s), Some(_gecos), Some(home), shell) = (
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next().unwrap_or(""),
+            ) else {
+                continue;
+            };
+            let (Ok(uid), Ok(gid)) = (uid_s.parse::<u32>(), gid_s.parse::<u32>()) else { continue };
+            if !(1000..65534).contains(&uid) || name.is_empty() {
+                continue;
+            }
+            if matches!(shell, "/usr/sbin/nologin" | "/sbin/nologin" | "/bin/false" | "/usr/bin/false") {
+                continue;
+            }
+            let user_prefs = prefs.iter().find(|(u, _)| u == name).map(|(_, p)| p.clone()).unwrap_or_default();
+            users.push(UserAccount { name: name.to_string(), uid, gid, home: home.to_string(), prefs: user_prefs });
+        }
+        users
+    }
+
+    /// Produce a pure snapshot view model listing real users and installed
+    /// Wayland desktop sessions for the login/greeter screen.
+    pub fn view_model(&self) -> GreeterViewModel {
+        let users: Vec<GreeterUserItem> = self
+            .users
+            .iter()
+            .enumerate()
+            .map(|(i, u)| GreeterUserItem {
+                name: u.name.clone(),
+                uid: u.uid,
+                home: u.home.clone(),
+                remembered_session: effective_session(&self.system_config, Some(&u.prefs), &self.registry).id.clone(),
+                selected: i == self.selected_user,
+            })
+            .collect();
+        let sessions: Vec<GreeterSessionItem> = self
+            .registry
+            .available()
+            .into_iter()
+            .filter(|s| s.kind == crate::session::SessionKind::Wayland)
+            .map(|s| GreeterSessionItem {
+                id: s.id.clone(),
+                name: s.name.clone(),
+                comment: s.comment.clone(),
+                is_default: s.id == self.system_config.default_session,
+                selected: s.id == self.selected_session_id,
+            })
+            .collect();
+        let selected_user_name = self.users.get(self.selected_user).map(|u| u.name.clone());
+        let can_submit = selected_user_name.is_some() && !sessions.is_empty();
+        GreeterViewModel {
+            users,
+            sessions,
+            selected_user_name,
+            selected_session_id: self.selected_session_id.clone(),
+            error: self.error.clone(),
+            can_submit,
+        }
+    }
+
     /// Redeem a one-time quick-switch ticket and immediately produce a
     /// [`LoginPlan`] without prompting for a password.
     pub fn redeem_switch(
@@ -214,5 +321,44 @@ mod tests {
         assert_eq!(plan.session.id, "gnome");
         assert_eq!(c.users[0].prefs.last_session.as_deref(), Some("gnome"));
         assert_eq!(c.redeem_switch(&mut ticket, 20_001, "tok-1", "5", 1), Err(TicketError::AlreadyConsumed));
+    }
+
+    #[test]
+    fn parses_real_passwd_users_and_builds_greeter_view_model() {
+        let passwd = "\
+root:x:0:0:root:/root:/bin/bash
+daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
+nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin
+poly:x:1000:1000:Poly User:/home/poly:/bin/bash
+svc:x:1002:1002:Service:/var/lib/svc:/bin/false
+alice:x:1001:1001:Alice:/home/alice:/bin/zsh
+";
+        let prefs = alloc::vec![(
+            "alice".into(),
+            UserSessionConfig { last_session: Some("plasma".into()), ..Default::default() },
+        )];
+        let users = ChooserState::parse_passwd_users(passwd, &prefs);
+        assert_eq!(users.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(), ["poly", "alice"]);
+
+        let mut reg = SessionRegistry::with_builtins();
+        reg.load_entries(
+            SessionKind::Wayland,
+            &[
+                ("gnome.desktop", "[Desktop Entry]\nName=GNOME\nExec=gnome-session\nDesktopNames=GNOME\n"),
+                ("plasma.desktop", "[Desktop Entry]\nName=KDE Plasma\nExec=startplasma-wayland\nDesktopNames=KDE\n"),
+            ],
+        );
+        reg.load_entries(SessionKind::X11, &[("openbox.desktop", "[Desktop Entry]\nName=Openbox\nExec=openbox\n")]);
+        let mut chooser = ChooserState::new(reg, SystemSessionConfig::default(), users);
+        chooser.select_user(1);
+        let vm = chooser.view_model();
+        assert!(vm.can_submit);
+        assert_eq!(vm.selected_user_name.as_deref(), Some("alice"));
+        assert_eq!(vm.selected_session_id, "plasma");
+        // Only Wayland sessions appear in the greeter session list.
+        assert_eq!(vm.sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["poly", "gnome", "plasma"]);
+        assert!(vm.sessions[0].is_default);
+        assert!(vm.sessions[2].selected);
+        assert_eq!(vm.users[1].remembered_session, "plasma");
     }
 }
