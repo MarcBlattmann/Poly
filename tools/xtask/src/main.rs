@@ -95,6 +95,12 @@
 //!                       (Linux), make target/poly-chromium-disk.img
 //!   chromium [--release] [--fresh-disk] [--scale=N] [STEP...]
 //!                       boot Chromium's disk to the desktop, steps as for toolkits (--scale=N: a HiDPI desktop)
+//!   appkit [--out <dir>] [--cache-key]
+//!                       build Poly's AppKit.framework (first slice), verify it, optionally copy
+//!                       it into <dir>/System/Library/Frameworks (appkit.rs)
+//!   quartzcore [--out <dir>] [--cache-key]
+//!                       build Poly's QuartzCore.framework, verify it, optionally copy it into
+//!                       <dir>/System/Library/Frameworks (quartzcore.rs)
 //!   corefoundation [--out <dir>] [--cache-key]
 //!                       build Poly's CoreFoundation.framework (or take it from the content-hash
 //!                       cache), verify it, optionally copy it into <dir>/System/Library/Frameworks
@@ -141,6 +147,7 @@
 
 mod aarch64;
 mod accel;
+mod appkit;
 mod asmlabels;
 mod busybox;
 mod chromecalls;
@@ -190,6 +197,7 @@ mod ntdll;
 mod prebuilt;
 mod programs;
 mod progress;
+mod quartzcore;
 mod quicklint;
 mod resources;
 mod rfb;
@@ -316,6 +324,8 @@ const COMMANDS: &[&str] = &[
     "security",
     "systemconfiguration",
     "coreservices",
+    "appkit",
+    "quartzcore",
     "ntdll",
     "win32",
     "wow64",
@@ -369,6 +379,8 @@ fn dispatch(args: &[String]) -> Result {
         Some("security") => macfw::command(&macfw::SECURITY, rest),
         Some("systemconfiguration") => macfw::command(&macfw::SYSTEMCONFIGURATION, rest),
         Some("coreservices") => macfw::command(&macfw::CORESERVICES, rest),
+        Some("appkit") => appkit::command(rest),
+        Some("quartzcore") => quartzcore::command(rest),
         Some("ntdll") => ntdll::command(rest),
         Some("win32") => win32::command(rest),
         Some("wow64") => wow64::command(rest),
@@ -2338,6 +2350,20 @@ fn fmt_checks(plan: &quicklint::Plan) -> Result {
             )?;
         }
     }
+    if plan.appkit {
+        step(
+            "fmt (appkit)",
+            cargo().args(["fmt", "--check", "--manifest-path"]).arg(root().join("personalities/xnu/appkit/Cargo.toml")),
+        )?;
+    }
+    if plan.quartzcore {
+        step(
+            "fmt (quartzcore)",
+            cargo()
+                .args(["fmt", "--check", "--manifest-path"])
+                .arg(root().join("personalities/xnu/quartzcore/Cargo.toml")),
+        )?;
+    }
     if plan.win32 {
         step(
             "fmt (win32)",
@@ -2489,6 +2515,13 @@ fn lint_units(plan: &quicklint::Plan) -> Result {
         if on {
             macfw::lint(fw)?;
         }
+    }
+    // Poly's AppKit and QuartzCore, for their Darwin target.
+    if plan.appkit {
+        appkit::lint()?;
+    }
+    if plan.quartzcore {
+        quartzcore::lint()?;
     }
     Ok(())
 }

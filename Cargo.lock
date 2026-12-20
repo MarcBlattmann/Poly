@@ -112,6 +112,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "poly-appkit"
+version = "0.0.1"
+
+[[package]]
 name = "poly-audio"
 version = "0.0.1"
 

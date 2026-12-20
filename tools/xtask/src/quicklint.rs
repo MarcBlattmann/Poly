@@ -55,6 +55,10 @@ pub struct Plan {
     pub systemconfiguration: bool,
     /// Poly's CoreServices crate (fmt and clippy for its Darwin target).
     pub coreservices: bool,
+    /// Poly's AppKit crate (fmt and clippy for its Darwin target).
+    pub appkit: bool,
+    /// Poly's QuartzCore crate (fmt and clippy for its Darwin target).
+    pub quartzcore: bool,
 }
 
 impl Plan {
@@ -83,6 +87,8 @@ impl Plan {
             security: true,
             systemconfiguration: true,
             coreservices: true,
+            appkit: true,
+            quartzcore: true,
         }
     }
 
@@ -114,6 +120,8 @@ impl Plan {
             (self.security, "security"),
             (self.systemconfiguration, "systemconfiguration"),
             (self.coreservices, "coreservices"),
+            (self.appkit, "appkit"),
+            (self.quartzcore, "quartzcore"),
         ] {
             if on {
                 units.push(name.into());
@@ -174,6 +182,10 @@ pub fn plan(changed: &[String], members: &[(String, String)]) -> std::result::Re
             plan.systemconfiguration = true;
         } else if under(file, "personalities/xnu/coreservices") {
             plan.coreservices = true;
+        } else if under(file, "personalities/xnu/appkit") {
+            plan.appkit = true;
+        } else if under(file, "personalities/xnu/quartzcore") {
+            plan.quartzcore = true;
         } else if let Some((_, package)) =
             members.iter().filter(|(dir, _)| under(file, dir)).max_by_key(|(dir, _)| dir.len())
         {
@@ -185,6 +197,10 @@ pub fn plan(changed: &[String], members: &[(String, String)]) -> std::result::Re
             }
             if package == "poly-foundation" {
                 plan.foundation = true;
+            }
+            if package == "poly-appkit" {
+                plan.appkit = true;
+                plan.quartzcore = true;
             }
             if !plan.packages.contains(package) {
                 plan.packages.push(package.clone());
@@ -377,6 +393,8 @@ mod tests {
                 security: false,
                 systemconfiguration: false,
                 coreservices: false,
+                appkit: false,
+                quartzcore: false,
             }
         );
         assert!(p.describe().starts_with("poly-nt, xtask, xtask for Windows, the kernel"));
