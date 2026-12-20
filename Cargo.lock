@@ -247,6 +247,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "poly-d2d"
+version = "0.0.1"
+dependencies = [
+ "poly-libm",
+]
+
+[[package]]
 name = "poly-d3d"
 version = "0.0.1"
 

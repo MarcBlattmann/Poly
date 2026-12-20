@@ -142,6 +142,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "d2d1"
+version = "0.0.1"
+dependencies = [
+ "poly-d2d",
+ "poly-win32-gui",
+ "poly-win32-rt",
+]
+
+[[package]]
 name = "d3d11"
 version = "0.0.1"
 dependencies = [
@@ -452,6 +461,13 @@ name = "poly-cxxeh"
 version = "0.0.1"
 dependencies = [
  "poly-seh",
+]
+
+[[package]]
+name = "poly-d2d"
+version = "0.0.1"
+dependencies = [
+ "poly-libm",
 ]
 
 [[package]]

@@ -18,6 +18,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod face;
+pub mod layout;
 pub mod model;
 pub mod names;
 pub mod numsub;
