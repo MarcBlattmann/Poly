@@ -707,6 +707,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "poly-udev"
+version = "0.0.1"
+dependencies = [
+ "poly-bpf",
+ "poly-input",
+ "poly-procfs",
+ "poly-vfs",
+]
+
+[[package]]
 name = "poly-unix"
 version = "0.0.1"
 dependencies = [

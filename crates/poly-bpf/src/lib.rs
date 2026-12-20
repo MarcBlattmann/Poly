@@ -452,5 +452,8 @@ fn decode(pc: usize, insn: &Insn, len: usize, rules: Rules) -> Result<Op, Error>
     })
 }
 
+mod packet;
+pub use packet::SocketFilter;
+
 #[cfg(test)]
 mod tests;

@@ -83,6 +83,9 @@ pub const SO_SNDLOWAT: i32 = 19;
 /// `SO_RCVTIMEO_OLD`, which `SO_RCVTIMEO` is where `time_t` is 64 bits.
 pub const SO_RCVTIMEO: i32 = 20;
 pub const SO_SNDTIMEO: i32 = 21;
+/// `SO_ATTACH_FILTER` / `SO_DETACH_FILTER` (`asm-generic/socket.h`).
+pub const SO_ATTACH_FILTER: i32 = 26;
+pub const SO_DETACH_FILTER: i32 = 27;
 pub const SO_ACCEPTCONN: i32 = 30;
 pub const SO_SNDBUFFORCE: i32 = 32;
 pub const SO_RCVBUFFORCE: i32 = 33;
@@ -164,8 +167,14 @@ pub const TCP_NOTSENT_LOWAT: i32 = 25;
 pub const TCP_FASTOPEN_CONNECT: i32 = 30;
 
 pub const NETLINK_ROUTE: i32 = 0;
+/// `NETLINK_KOBJECT_UEVENT` (`linux/netlink.h`): kernel/udev device events.
+pub const NETLINK_KOBJECT_UEVENT: i32 = 15;
 pub const NETLINK_ADD_MEMBERSHIP: i32 = 1;
 pub const NETLINK_DROP_MEMBERSHIP: i32 = 2;
+
+/// `sizeof(struct sock_fprog)` on x86-64 (`linux/filter.h`): `u16 len`,
+/// 6 bytes padding, `struct sock_filter *filter`.
+pub const SOCK_FPROG_SIZE: usize = 16;
 
 /// `SIOCINQ` is `FIONREAD`; `SIOCOUTQ` is `TIOCOUTQ` (`linux/sockios.h`).
 pub const SIOCINQ: u32 = 0x541B;

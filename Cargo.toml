@@ -91,6 +91,7 @@ members = [
     "crates/poly-stubs",
     "crates/poly-term",
     "crates/poly-tty",
+    "crates/poly-udev",
     "crates/poly-unix",
     "crates/poly-vt",
     "crates/poly-virtio",
@@ -220,6 +221,7 @@ poly-smp = { path = "crates/poly-smp" }
 poly-squashfs = { path = "crates/poly-squashfs" }
 poly-term = { path = "crates/poly-term" }
 poly-tty = { path = "crates/poly-tty" }
+poly-udev = { path = "crates/poly-udev" }
 poly-unix = { path = "crates/poly-unix" }
 poly-vt = { path = "crates/poly-vt" }
 poly-virtio = { path = "crates/poly-virtio" }

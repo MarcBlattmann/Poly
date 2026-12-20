@@ -61,7 +61,7 @@ pub use source::{
     CpuFeatures, CpuInfo, CpuTimes, FdInfo, IdMapFile, IpcFile, KernelInfo, KernelName, MagicLink, MapEntry, MapName,
     MountEntry, NANOS_PER_TICK, NetFile, Owner, ProcSource, ProcState, ProcessInfo, SignalSets, SystemInfo, USER_HZ,
 };
-pub use staticfs::{Contents, StaticFs, StaticFsBuilder};
+pub use staticfs::{Contents, StaticFs, StaticFsBuilder, Writer};
 
 #[cfg(test)]
 mod tests;

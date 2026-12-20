@@ -169,12 +169,26 @@ impl VblankClock {
     }
 }
 
+/// Per-CRTC hardware cursor state (`MODE_CURSOR` / `MODE_CURSOR2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CursorState {
+    pub bo: Option<BoId>,
+    pub owner: Option<FileId>,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub hot_x: i32,
+    pub hot_y: i32,
+}
+
 #[derive(Debug)]
 pub(crate) struct Crtc {
     pub id: u32,
     pub vblank: VblankClock,
     /// When the flip or commit last queued on it completes.
     pub pending: Option<u64>,
+    pub cursor: CursorState,
 }
 
 #[derive(Debug)]
@@ -430,6 +444,7 @@ impl<H: Hardware> Device<H> {
                 id: crtc,
                 vblank: VblankClock { base_ns: 0, base_seq: 0, frame_ns: 16_666_667, running: false },
                 pending: None,
+                cursor: CursorState::default(),
             });
             let encoder = d.add_object(Obj::Encoder(i));
             d.encoders.push(encoder);
@@ -610,6 +625,15 @@ impl<H: Hardware> Device<H> {
         for fb in fbs {
             self.remove_fb(fb, now);
         }
+        for idx in 0..self.crtcs.len() {
+            if self.crtcs[idx].cursor.owner == Some(file) {
+                if let Some(bo) = self.crtcs[idx].cursor.bo.take() {
+                    self.unref(bo);
+                }
+                self.crtcs[idx].cursor = CursorState::default();
+                let _ = self.hw.set_cursor(idx, None);
+            }
+        }
         let blobs: Vec<u32> = self.blobs.iter().filter(|(_, b)| b.owner == Some(file)).map(|(id, _)| *id).collect();
         for b in blobs {
             self.drop_blob(b);
@@ -638,11 +662,32 @@ impl<H: Hardware> Device<H> {
         if !self.display_taken {
             return;
         }
+        for idx in 0..self.crtcs.len() {
+            if self.crtcs[idx].cursor.bo.is_some() {
+                let _ = self.hw.set_cursor(idx, None);
+            }
+        }
         let off = State::empty(self.crtcs.len());
         let _ = self.apply(&off, 0, now);
         self.set_state(off, now);
         self.hw.give_back_display();
         self.display_taken = false;
+    }
+
+    /// Notify DRM of a virtual-terminal switch. When switching to a `KD_TEXT`
+    /// VT after the outgoing compositor dropped DRM master, the console gets
+    /// the display back immediately.
+    pub fn on_vt_switch(&mut self, to_text: bool, now: u64) {
+        if to_text && self.master.is_none() {
+            self.restore_console(now);
+        }
+    }
+
+    /// Current cursor geometry on CRTC `index`, if visible:
+    /// `(x, y, width, height, hot_x, hot_y)`.
+    pub fn cursor_geometry(&self, index: usize) -> Option<(i32, i32, u32, u32, i32, i32)> {
+        let c = &self.crtcs.get(index)?.cursor;
+        c.bo.map(|_| (c.x, c.y, c.width, c.height, c.hot_x, c.hot_y))
     }
 
     /// Clear flips and commits that completed by `now`.

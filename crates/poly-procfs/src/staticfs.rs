@@ -11,9 +11,12 @@ use poly_vfs::{DeviceId, SetAttr, Timespec};
 /// Makes a file's contents.
 pub type Contents = Box<dyn Fn() -> Vec<u8> + Send + Sync>;
 
+/// Handles writes to a writable attribute file (e.g. `/sys/.../uevent`).
+pub type Writer = Box<dyn Fn(&[u8]) -> Result<usize> + Send + Sync>;
+
 enum Kind {
     Dir(Vec<(Box<[u8]>, Ino)>),
-    File(Contents),
+    File { read: Contents, write: Option<Writer> },
     Link(Box<[u8]>),
 }
 
@@ -105,7 +108,22 @@ impl StaticFsBuilder {
         let (dir, name) = Self::split(path);
         let dir = self.dir(dir);
         assert!(self.child(dir, name.as_bytes()).is_none(), "StaticFs: {path} made twice");
-        self.add(dir, name.as_bytes(), Kind::File(Box::new(f)), 0o444);
+        self.add(dir, name.as_bytes(), Kind::File { read: Box::new(f), write: None }, 0o444);
+        self
+    }
+
+    /// A writable attribute file at `path` (mode `0o644`): `read` makes its
+    /// contents and `write` receives writes (e.g. sysfs `uevent` triggers).
+    pub fn rw_file(
+        &mut self,
+        path: &str,
+        read: impl Fn() -> Vec<u8> + Send + Sync + 'static,
+        write: impl Fn(&[u8]) -> Result<usize> + Send + Sync + 'static,
+    ) -> &mut Self {
+        let (dir, name) = Self::split(path);
+        let dir = self.dir(dir);
+        assert!(self.child(dir, name.as_bytes()).is_none(), "StaticFs: {path} made twice");
+        self.add(dir, name.as_bytes(), Kind::File { read: Box::new(read), write: Some(Box::new(write)) }, 0o644);
         self
     }
 
@@ -113,6 +131,17 @@ impl StaticFsBuilder {
     pub fn text(&mut self, path: &str, text: &str) -> &mut Self {
         let bytes: Vec<u8> = text.as_bytes().to_vec();
         self.file(path, move || bytes.clone())
+    }
+
+    /// A writable attribute file with fixed text on read and a write handler.
+    pub fn rw_text(
+        &mut self,
+        path: &str,
+        text: &str,
+        write: impl Fn(&[u8]) -> Result<usize> + Send + Sync + 'static,
+    ) -> &mut Self {
+        let bytes: Vec<u8> = text.as_bytes().to_vec();
+        self.rw_file(path, move || bytes.clone(), write)
     }
 
     /// A symbolic link at `path` to `target`.
@@ -157,7 +186,7 @@ impl FileSystem for StaticFs {
         let node = self.node(ino)?;
         let (kind, nlink, size) = match &node.kind {
             Kind::Dir(_) => (FileType::Directory, 2, 0),
-            Kind::File(_) => (FileType::Regular, 1, 4096),
+            Kind::File { .. } => (FileType::Regular, 1, 4096),
             Kind::Link(t) => (FileType::Symlink, 1, t.len() as u64),
         };
         Ok(Attr {
@@ -216,16 +245,28 @@ impl FileSystem for StaticFs {
         }
     }
 
+    fn writable_file(&self, ino: Ino) -> bool {
+        matches!(self.node(ino), Ok(Node { kind: Kind::File { write: Some(_), .. }, .. }))
+    }
+
     fn read(&self, ino: Ino, offset: u64, buf: &mut [u8]) -> Result<usize> {
         match &self.node(ino)?.kind {
-            Kind::File(f) => Ok(crate::copy_at(&f(), offset, buf)),
+            Kind::File { read, .. } => Ok(crate::copy_at(&read(), offset, buf)),
             Kind::Dir(_) => Err(Errno::EISDIR),
             Kind::Link(_) => Err(Errno::EINVAL),
         }
     }
 
-    fn write(&self, _: Ino, _: u64, _: &[u8]) -> Result<usize> {
-        Err(Errno::EROFS)
+    fn write(&self, ino: Ino, _offset: u64, buf: &[u8]) -> Result<usize> {
+        match &self.node(ino)?.kind {
+            Kind::File { write: Some(w), .. } => w(buf),
+            Kind::File { write: None, .. } | Kind::Link(_) => Err(Errno::EROFS),
+            Kind::Dir(_) => Err(Errno::EISDIR),
+        }
+    }
+
+    fn truncate(&self, ino: Ino, _size: u64) -> Result<()> {
+        if self.writable_file(ino) { Ok(()) } else { Err(Errno::EROFS) }
     }
 
     fn readdir(&self, dir: Ino, pos: u64, emit: &mut dyn FnMut(&DirEntry<'_>) -> bool) -> Result<()> {
@@ -244,5 +285,42 @@ impl FileSystem for StaticFs {
 
     fn statfs(&self) -> Result<FsStats> {
         Ok(FsStats { magic: self.magic, block_size: 4096, fragment_size: 4096, name_max: 255, ..FsStats::default() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn writable_attribute_file_reads_writes_and_truncates() {
+        let writes = Arc::new(AtomicUsize::new(0));
+        let writes_cb = Arc::clone(&writes);
+        let mut b = StaticFsBuilder::new("sysfs", poly_vfs::SYSFS_MAGIC, Timespec::default());
+        b.text("ro", "readonly\n");
+        b.rw_text("uevent", "MAJOR=13\nMINOR=64\n", move |buf| {
+            writes_cb.fetch_add(1, Ordering::Relaxed);
+            if buf.starts_with(b"add") { Ok(buf.len()) } else { Err(Errno::EINVAL) }
+        });
+        let fs = b.build();
+        let ro = fs.lookup(fs.root(), b"ro").unwrap();
+        let rw = fs.lookup(fs.root(), b"uevent").unwrap();
+
+        assert!(!fs.writable_file(ro));
+        assert!(fs.writable_file(rw));
+        assert_eq!(fs.getattr(ro).unwrap().perm, 0o444);
+        assert_eq!(fs.getattr(rw).unwrap().perm, 0o644);
+        assert_eq!(fs.write(ro, 0, b"x"), Err(Errno::EROFS));
+        assert_eq!(fs.truncate(ro, 0), Err(Errno::EROFS));
+
+        let mut buf = [0u8; 32];
+        let n = fs.read(rw, 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"MAJOR=13\nMINOR=64\n");
+        assert_eq!(fs.truncate(rw, 0), Ok(()));
+        assert_eq!(fs.write(rw, 0, b"add\n"), Ok(4));
+        assert_eq!(fs.write(rw, 0, b"bogus\n"), Err(Errno::EINVAL));
+        assert_eq!(writes.load(Ordering::Relaxed), 2);
     }
 }

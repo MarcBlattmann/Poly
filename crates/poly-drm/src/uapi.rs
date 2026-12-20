@@ -169,6 +169,8 @@ pub mod ioctl {
     pub const MODE_GETRESOURCES: u32 = iowr(nr::MODE_GETRESOURCES, super::CardRes::SIZE);
     pub const MODE_GETCRTC: u32 = iowr(nr::MODE_GETCRTC, super::ModeCrtc::SIZE);
     pub const MODE_SETCRTC: u32 = iowr(nr::MODE_SETCRTC, super::ModeCrtc::SIZE);
+    pub const MODE_CURSOR: u32 = iowr(nr::MODE_CURSOR, super::Cursor::SIZE);
+    pub const MODE_CURSOR2: u32 = iowr(nr::MODE_CURSOR2, super::Cursor2::SIZE);
     pub const MODE_GETENCODER: u32 = iowr(nr::MODE_GETENCODER, super::GetEncoder::SIZE);
     pub const MODE_GETCONNECTOR: u32 = iowr(nr::MODE_GETCONNECTOR, super::GetConnector::SIZE);
     pub const MODE_GETPROPERTY: u32 = iowr(nr::MODE_GETPROPERTY, super::GetProperty::SIZE);
@@ -568,9 +570,24 @@ impl Field for ModeInfo {
     }
 }
 
+/// `DRM_MODE_CURSOR_*` flags (`drm/drm_mode.h`).
+pub mod cursor {
+    pub const BO: u32 = 0x01;
+    pub const MOVE: u32 = 0x02;
+    pub const FLAGS: u32 = BO | MOVE;
+}
+
 layout! {
     /// `struct drm_mode_cursor` (the start of `struct drm_mode_cursor2`).
     Cursor [28] { flags: u32 = 0, crtc_id: u32 = 4, x: i32 = 8, y: i32 = 12, width: u32 = 16, height: u32 = 20, handle: u32 = 24 }
+}
+
+layout! {
+    /// `struct drm_mode_cursor2` (`drm/drm_mode.h`).
+    Cursor2 [36] {
+        flags: u32 = 0, crtc_id: u32 = 4, x: i32 = 8, y: i32 = 12,
+        width: u32 = 16, height: u32 = 20, handle: u32 = 24, hot_x: i32 = 28, hot_y: i32 = 32,
+    }
 }
 
 layout! {

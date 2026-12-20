@@ -64,11 +64,47 @@ pub const TIOCGSERIAL: u32 = 0x541E;
 /// `VT_OPENQRY` (`linux/vt.h`, ioctl_console(2)): the first free virtual
 /// console, as an `int`.
 pub const VT_OPENQRY: u32 = 0x5600;
+/// `VT_GETMODE` (`linux/vt.h`): get `struct vt_mode`.
+pub const VT_GETMODE: u32 = 0x5601;
+/// `VT_SETMODE` (`linux/vt.h`): set `struct vt_mode`.
+pub const VT_SETMODE: u32 = 0x5602;
 /// `VT_GETSTATE` (`linux/vt.h`, ioctl_console(2)): the active virtual
 /// console and which are open, as a `struct vt_stat`.
 pub const VT_GETSTATE: u32 = 0x5603;
+/// `VT_RELDISP` (`linux/vt.h`): release or acknowledge a VT switch.
+pub const VT_RELDISP: u32 = 0x5605;
+/// `VT_ACTIVATE` (`linux/vt.h`): switch to virtual console `arg` (1-based).
+pub const VT_ACTIVATE: u32 = 0x5606;
+/// `VT_WAITACTIVE` (`linux/vt.h`): wait until virtual console `arg` is active.
+pub const VT_WAITACTIVE: u32 = 0x5607;
+/// `VT_DISALLOCATE` (`linux/vt.h`): free memory associated with a VT.
+pub const VT_DISALLOCATE: u32 = 0x5608;
+
+/// `VT_AUTO` / `VT_PROCESS` / `VT_ACKACQ` (`linux/vt.h`).
+pub const VT_AUTO: u8 = 0x00;
+pub const VT_PROCESS: u8 = 0x01;
+pub const VT_ACKACQ: u64 = 0x02;
+
+/// `KIOCSOUND` / `KDMKTONE` / `KDGETLED` / `KDSETLED` (`linux/kd.h`).
+pub const KIOCSOUND: u32 = 0x4B2F;
+pub const KDMKTONE: u32 = 0x4B30;
+pub const KDGETLED: u32 = 0x4B31;
+pub const KDSETLED: u32 = 0x4B32;
 /// `KDGKBTYPE` (`linux/kd.h`, ioctl_console(2)): the keyboard type, one byte.
 pub const KDGKBTYPE: u32 = 0x4B33;
+/// `KDSETMODE` / `KDGETMODE` (`linux/kd.h`): text vs graphics console mode.
+pub const KDSETMODE: u32 = 0x4B3A;
+pub const KDGETMODE: u32 = 0x4B3B;
+pub const KD_TEXT: u32 = 0x00;
+pub const KD_GRAPHICS: u32 = 0x01;
+/// `KDGKBMODE` / `KDSKBMODE` (`linux/kd.h`): keyboard translation mode.
+pub const KDGKBMODE: u32 = 0x4B44;
+pub const KDSKBMODE: u32 = 0x4B45;
+pub const K_RAW: u32 = 0x00;
+pub const K_XLATE: u32 = 0x01;
+pub const K_MEDIUMRAW: u32 = 0x02;
+pub const K_UNICODE: u32 = 0x03;
+pub const K_OFF: u32 = 0x04;
 
 /// The status byte that starts every read of a pty master in packet mode
 /// (ioctl_tty(2), `TIOCPKT`): `TIOCPKT_DATA` (0) means data follows, the

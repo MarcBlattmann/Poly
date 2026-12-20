@@ -417,7 +417,8 @@ impl<H: Hardware> Device<H> {
             nr::MODE_GETRESOURCES => done(self.get_resources(file, b, ctx.user)),
             nr::MODE_GETCRTC => done(self.get_crtc(b)),
             nr::MODE_SETCRTC => self.set_crtc(file, b, ctx.user, now),
-            nr::MODE_CURSOR | nr::MODE_CURSOR2 => Err(Errno::ENXIO),
+            nr::MODE_CURSOR => done(self.set_cursor(file, b, false)),
+            nr::MODE_CURSOR2 => done(self.set_cursor(file, b, true)),
             nr::MODE_GETGAMMA | nr::MODE_SETGAMMA => {
                 let lut = CrtcLut::decode(b);
                 self.crtc_index(lut.crtc_id)?;
@@ -505,6 +506,86 @@ impl<H: Hardware> Device<H> {
             nr::CRTC_QUEUE_SEQUENCE => done(self.queue_sequence(file, b, now)),
             _ => Err(Errno::EINVAL),
         }
+    }
+
+    fn set_cursor(&mut self, file: FileId, b: &[u8], with_hotspot: bool) -> Result<()> {
+        let (flags, crtc_id, x, y, width, height, handle, hot_x, hot_y) = if with_hotspot {
+            let c = uapi::Cursor2::decode(b);
+            (c.flags, c.crtc_id, c.x, c.y, c.width, c.height, c.handle, c.hot_x, c.hot_y)
+        } else {
+            let c = uapi::Cursor::decode(b);
+            (c.flags, c.crtc_id, c.x, c.y, c.width, c.height, c.handle, 0, 0)
+        };
+        if flags & !uapi::cursor::FLAGS != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let idx = self.crtc_index(crtc_id)?;
+        if flags & uapi::cursor::BO != 0 {
+            if handle == 0 {
+                if let Some(old) = self.crtcs[idx].cursor.bo.take() {
+                    self.unref(old);
+                }
+                self.crtcs[idx].cursor.owner = None;
+                self.crtcs[idx].cursor.width = 0;
+                self.crtcs[idx].cursor.height = 0;
+                self.crtcs[idx].cursor.hot_x = 0;
+                self.crtcs[idx].cursor.hot_y = 0;
+            } else {
+                if width == 0 || height == 0 || width > 64 || height > 64 {
+                    return Err(Errno::EINVAL);
+                }
+                let need = u64::from(width) * u64::from(height) * 4;
+                let bo_id = self.lookup(file, handle)?;
+                {
+                    let bo = self.bos.get(&bo_id).ok_or(Errno::ENOENT)?;
+                    if bo.buffer.is_none() || bo.size < need {
+                        return Err(Errno::EINVAL);
+                    }
+                }
+                let prev = self.crtcs[idx].cursor.bo;
+                if prev != Some(bo_id) {
+                    if let Some(bo) = self.bos.get_mut(&bo_id) {
+                        bo.refs += 1;
+                    }
+                    if let Some(old) = prev {
+                        self.unref(old);
+                    }
+                }
+                let cur = &mut self.crtcs[idx].cursor;
+                cur.bo = Some(bo_id);
+                cur.owner = Some(file);
+                cur.width = width;
+                cur.height = height;
+                if with_hotspot {
+                    cur.hot_x = hot_x;
+                    cur.hot_y = hot_y;
+                }
+            }
+        }
+        if flags & uapi::cursor::MOVE != 0 {
+            self.crtcs[idx].cursor.x = x;
+            self.crtcs[idx].cursor.y = y;
+        }
+        let cur = self.crtcs[idx].cursor;
+        let hw_res = match cur.bo {
+            Some(bo_id) => {
+                let buf = self.bos.get(&bo_id).and_then(|b| b.buffer.as_ref()).ok_or(Errno::ENOENT)?;
+                self.hw.set_cursor(
+                    idx,
+                    Some(crate::CursorInfo {
+                        buffer: buf,
+                        width: cur.width,
+                        height: cur.height,
+                        x: cur.x,
+                        y: cur.y,
+                        hot_x: cur.hot_x,
+                        hot_y: cur.hot_y,
+                    }),
+                )
+            }
+            None => self.hw.set_cursor(idx, None),
+        };
+        hw_res.map_err(|_| Errno::EIO)
     }
 
     fn get_resources(&self, file: FileId, b: &mut [u8], user: &mut dyn UserMemory) -> Result<()> {

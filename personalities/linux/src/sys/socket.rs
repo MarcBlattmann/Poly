@@ -139,7 +139,11 @@ pub fn check_kind(domain: i32, ty: u32, protocol: i32) -> Result<(Kind, NewFd), 
             return Err(Errno::ESOCKTNOSUPPORT);
         }
         (Family::Inet | Family::Inet6, _) => return Err(Errno::EPROTONOSUPPORT),
-        (Family::Netlink, SockType::Raw | SockType::Datagram) if protocol == abi::NETLINK_ROUTE => protocol,
+        (Family::Netlink, SockType::Raw | SockType::Datagram)
+            if protocol == abi::NETLINK_ROUTE || protocol == abi::NETLINK_KOBJECT_UEVENT =>
+        {
+            protocol
+        }
         (Family::Netlink, SockType::Raw | SockType::Datagram) => return Err(Errno::EPROTONOSUPPORT),
         (Family::Netlink, _) => return Err(Errno::ESOCKTNOSUPPORT),
         // packet(7): SOCK_RAW or SOCK_DGRAM; the protocol is an Ethernet
@@ -739,8 +743,11 @@ fn recvmsg_one(k: &mut dyn LinuxKernel, fd: i32, msg_ptr: UserPtr, flags: u32) -
     let controllen = if m.control == 0 { 0 } else { m.controllen };
     let (mut got, ret) = recv_data(k, fd, &iovs, total, flags, rights_room(controllen))?;
     // The sender's id as the receiver's pid namespace sees it (0 if it
-    // sees none), unix(7) / pid_namespaces(7).
-    if let Some(c) = got.creds.as_mut() {
+    // sees none), unix(7) / pid_namespaces(7). Kernel-originated uevents
+    // carry pid 0, which stays 0 in every namespace.
+    if let Some(c) = got.creds.as_mut()
+        && c.pid != 0
+    {
         c.pid = crate::ns::pid::view(k, c.pid);
     }
     let (control, ctrunc) = build_control(&got, controllen as usize);
@@ -924,6 +931,24 @@ fn decode_opt(k: &mut dyn LinuxKernel, level: i32, name: i32, val: UserPtr, len:
         }
         (abi::SOL_SOCKET, abi::SO_RCVTIMEO) => SockOpt::RcvTimeout(read_timeval(k, val, len)?),
         (abi::SOL_SOCKET, abi::SO_SNDTIMEO) => SockOpt::SndTimeout(read_timeval(k, val, len)?),
+        (abi::SOL_SOCKET, abi::SO_ATTACH_FILTER) => {
+            if (len as usize) < abi::SOCK_FPROG_SIZE {
+                return Err(Errno::EINVAL);
+            }
+            let mut hdr = [0u8; abi::SOCK_FPROG_SIZE];
+            k.copy_from_user(val, &mut hdr)?;
+            let count = usize::from(u16::from_le_bytes([hdr[0], hdr[1]]));
+            let ptr = u64::from_le_bytes(hdr[8..16].try_into().expect("8 bytes"));
+            if count == 0 || count > poly_bpf::MAXINSNS {
+                return Err(Errno::EINVAL);
+            }
+            let mut raw = alloc::vec![0u8; count * poly_bpf::Insn::SIZE];
+            k.copy_from_user(UserPtr(ptr), &mut raw)?;
+            let insns = poly_bpf::Insn::parse(&raw);
+            let filter = poly_bpf::SocketFilter::new(&insns).map_err(|_| Errno::EINVAL)?;
+            SockOpt::AttachFilter(filter)
+        }
+        (abi::SOL_SOCKET, abi::SO_DETACH_FILTER) => SockOpt::DetachFilter,
         (abi::SOL_SOCKET, abi::SO_LINGER) => {
             if (len as usize) < abi::LINGER_SIZE {
                 return Err(Errno::EINVAL);
