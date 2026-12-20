@@ -30,6 +30,7 @@ pub mod style {
     pub const BS_DEFPUSHBUTTON: u32 = 1;
     pub const BS_AUTOCHECKBOX: u32 = 3;
     pub const BS_GROUPBOX: u32 = 7;
+    pub const BS_AUTORADIOBUTTON: u32 = 9;
     pub const ES_AUTOHSCROLL: u32 = 0x80;
     pub const ES_NUMBER: u32 = 0x2000;
     pub const ES_READONLY: u32 = 0x800;

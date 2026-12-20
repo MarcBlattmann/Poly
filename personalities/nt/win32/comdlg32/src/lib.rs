@@ -20,6 +20,7 @@ extern crate alloc;
 mod ansi;
 mod colordlg;
 mod file;
+mod finddlg;
 mod fontdlg;
 mod itemdlg;
 mod sys;
@@ -72,6 +73,30 @@ pub unsafe extern "system" fn ChooseColorW(cc: *mut u8) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn ChooseFontW(cf: *mut u8) -> i32 {
     fontdlg::run(cf)
+}
+
+/// `FindTextW(lpfr)`: creates a modeless Find dialog.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn FindTextW(fr: *mut u8) -> usize {
+    finddlg::run(fr, false, false)
+}
+
+/// `ReplaceTextW(lpfr)`: creates a modeless Replace dialog.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn ReplaceTextW(fr: *mut u8) -> usize {
+    finddlg::run(fr, true, false)
+}
+
+/// `FindTextA(lpfr)`: creates a modeless Find dialog (ANSI buffers).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn FindTextA(fr: *mut u8) -> usize {
+    finddlg::run(fr, false, true)
+}
+
+/// `ReplaceTextA(lpfr)`: creates a modeless Replace dialog (ANSI buffers).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn ReplaceTextA(fr: *mut u8) -> usize {
+    finddlg::run(fr, true, true)
 }
 
 /// `GetFileTitleW(file, title, size)`: the name part of a path; 0 when it fits, else the

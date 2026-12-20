@@ -1,6 +1,6 @@
 [package]
 name = "uxtheme"
-description = "Our uxtheme.dll (ADR 0155, step 9): visual styles are not active, so no theme can be opened"
+description = "Our uxtheme.dll: visual styles state, theme queries, drawing, and buffered paint over poly-uxtheme"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,6 +12,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 poly-win32-rt = { path = "../rt" }
+poly-win32-gui = { path = "../gui" }
+poly-uxtheme = { path = "../../../../crates/poly-uxtheme" }
 
 [lints]
 workspace = true

@@ -1,0 +1,9 @@
+[package]
+name = "poly-uxtheme"
+description = "Clean-room host-testable state, handle tables, metrics, and colors for uxtheme.dll"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
