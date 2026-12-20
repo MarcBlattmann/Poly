@@ -467,6 +467,8 @@ impl ObjectManager {
             self.settle(m);
         }
         self.threads.remove(&thread);
+        self.forget_thread_token(thread);
+        self.wakes.retain(|w| w.thread != thread);
         self.flush_deferred();
     }
 

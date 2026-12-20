@@ -221,6 +221,34 @@ impl ObjectSecurity {
     pub fn token_count(&self) -> usize {
         self.tokens.len()
     }
+
+    /// Security descriptors held for live objects.
+    pub fn sd_count(&self) -> usize {
+        self.sds.len()
+    }
+
+    /// Object-to-path security entries held.
+    pub fn object_path_count(&self) -> usize {
+        self.object_path.len()
+    }
+
+    /// Process primary token bindings held.
+    pub fn process_token_count(&self) -> usize {
+        self.process.len()
+    }
+
+    /// Thread impersonation token bindings held.
+    pub fn thread_token_count(&self) -> usize {
+        self.thread.len()
+    }
+
+    pub(crate) fn on_object_deleted(&mut self, id: ObjectId, kind: ObjectType, cookie: u64) {
+        self.sds.remove(&id);
+        self.object_path.remove(&id);
+        if kind == ObjectType::Token {
+            self.tokens.remove(&cookie);
+        }
+    }
 }
 
 /// `GENERIC_MAPPING` of an object type, as the security crate's.

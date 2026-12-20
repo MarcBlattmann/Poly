@@ -228,6 +228,7 @@ impl ObjectManager {
             debug_assert_eq!(h.handle_count, 0);
             debug_assert!(h.waiters.is_empty());
             let object = self.objects.remove(id.index, id.generation).expect("live object");
+            self.security.on_object_deleted(id, object.header.kind, object.header.cookie);
             match object.body {
                 Body::Directory(dir) => debug_assert!(dir.is_empty()),
                 Body::Opaque { .. } => {
@@ -337,6 +338,31 @@ impl ObjectManager {
     /// Live objects, the root included.
     pub fn object_count(&self) -> usize {
         self.objects.len()
+    }
+
+    /// Number of live process handle tables registered in this manager.
+    pub fn process_count(&self) -> usize {
+        self.processes.len()
+    }
+
+    /// Number of registered thread-object bindings.
+    pub fn thread_count(&self) -> usize {
+        self.threads.len()
+    }
+
+    /// Number of queued wake notifications not yet popped.
+    pub fn wake_count(&self) -> usize {
+        self.wakes.len()
+    }
+
+    /// Number of deleted opaque notifications not yet popped.
+    pub fn deleted_count(&self) -> usize {
+        self.deleted.len()
+    }
+
+    /// Number of cleaned opaque notifications not yet popped.
+    pub fn cleaned_count(&self) -> usize {
+        self.cleaned.len()
     }
 
     /// Narrow (or widen) what user-mode opens may be granted on an object:

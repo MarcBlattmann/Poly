@@ -159,6 +159,17 @@ impl Ime {
         self.ctxs.retain(|_, c| c.owner != key);
         self.defaults.remove(&key);
     }
+
+    /// A process ended: all of its threads' contexts go.
+    pub fn process_gone(&mut self, pid: u32) {
+        self.ctxs.retain(|_, c| c.owner.0 != pid);
+        self.defaults.retain(|k, _| k.0 != pid);
+    }
+
+    /// Number of `(explicit_contexts, default_contexts)` currently allocated.
+    pub fn counts(&self) -> (usize, usize) {
+        (self.ctxs.len(), self.defaults.len())
+    }
 }
 
 /// Whether a window class belongs to the text services' windows (`IME`, `MSCTFIME UI`; compared

@@ -176,6 +176,22 @@ impl Table {
     pub fn any(&self) -> bool {
         !self.hooks.is_empty()
     }
+
+    /// Remove all hooks installed by an exiting thread and discard any queued events for them.
+    pub fn thread_gone(&mut self, tid: u32) {
+        let mut removed = Vec::new();
+        self.hooks.retain(|h| {
+            if h.owner == tid {
+                removed.push(h.handle);
+                false
+            } else {
+                true
+            }
+        });
+        if !removed.is_empty() {
+            self.queue.retain(|q| !removed.contains(&q.hook));
+        }
+    }
 }
 
 /// The flag bits that make a call fail: the high bit (`0x80000000`) is no flag.

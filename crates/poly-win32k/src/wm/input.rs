@@ -517,6 +517,9 @@ impl Wm {
                 q.input.capture = 0;
             }
         }
+        if self.fg_return == h {
+            self.fg_return = 0;
+        }
         if self.foreground == h {
             self.hand_foreground_over(None);
         }
