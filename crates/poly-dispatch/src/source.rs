@@ -501,4 +501,38 @@ mod tests {
         assert!(s.has_pending_event());
         assert_eq!(s.take_event(), Some((ev, 5)));
     }
+
+    #[test]
+    fn read_mach_recv_and_signal_source_lifecycles() {
+        let ev = handler(11);
+        let cancel_h = handler(12);
+
+        let cases = [(SourceType::Read, 5, 0), (SourceType::MachRecv, 0x103, 0), (SourceType::Signal, 15, 0)];
+        for (ty, handle, mask) in cases {
+            let mut src = Source::new(ty, handle, mask, 2).unwrap();
+            assert_eq!(src.handle(), handle);
+            assert_eq!(src.mask(), mask);
+            assert!(!src.is_cancelled());
+
+            src.set_event_handler(Some(ev));
+            src.set_cancel_handler(Some(cancel_h));
+
+            // merge_data ignores non-DataAdd/DataOr sources.
+            assert!(!src.merge_data(1));
+            assert_eq!(src.pending_data, 0);
+
+            // External readiness delivery sets pending_data.
+            src.pending_data = 64;
+            assert!(src.has_pending_event());
+            assert_eq!(src.take_event(), Some((ev, 64)));
+            assert_eq!(src.data(), 64);
+            assert_eq!(src.finish_event(), None);
+            assert_eq!(src.data(), 0);
+
+            // Cancel fires cancel_handler once.
+            assert_eq!(src.cancel(), Some(cancel_h));
+            assert!(src.is_cancelled());
+            assert_eq!(src.cancel(), None);
+        }
+    }
 }

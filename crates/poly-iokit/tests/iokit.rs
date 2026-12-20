@@ -234,3 +234,54 @@ fn power_hid_and_dynstore_models() {
     assert_eq!(poly_iokit::hid::check_access(), 0);
     assert_eq!(state.dynstore.last_error, 0);
 }
+
+#[test]
+fn platform_planes_power_assertions_and_connect_lifecycle() {
+    use poly_iokit::error::{kIODeviceTreePlane, kIOPowerPlane, kIOUSBPlane};
+    use poly_iokit::hid::{HidDeviceState, HidElementState, HidManagerState, HidValueState};
+
+    let mut state = IoKitState::new();
+    let pe_id = state.registry.match_class("IOPlatformExpertDevice")[0];
+    assert!(matches!(
+        state.registry.property(pe_id, "product-name"),
+        Some(PropertyValue::String(s)) if s == "PolyMac1,1"
+    ));
+    assert!(matches!(state.registry.property(pe_id, "board-id"), Some(PropertyValue::Bytes(_))));
+    assert!(matches!(state.registry.property(pe_id, "system-type"), Some(PropertyValue::Bytes(b)) if b.len() == 4));
+    assert!(state.registry.search_property(pe_id, kIODeviceTreePlane, "IOPlatformUUID", 0).unwrap().is_some());
+    assert!(state.registry.search_property(pe_id, kIOPowerPlane, "IOPlatformSerialNumber", 0).unwrap().is_some());
+    assert!(state.registry.search_property(pe_id, kIOUSBPlane, "IOClass", 0).unwrap().is_some());
+
+    // Multiple power assertions tracked independently and releasable in any order.
+    let (r1, a1) = state.power.create_assertion("PreventUserIdleDisplaySleep", "video-playback");
+    let (r2, a2) = state.power.create_assertion("PreventUserIdleSystemSleep", "download");
+    assert_eq!((r1, r2), (kIOReturnSuccess, kIOReturnSuccess));
+    assert_ne!(a1, a2);
+    assert_eq!(state.power.active_count(), 2);
+    assert_eq!(state.power.assertion_info(a1), Some(("PreventUserIdleDisplaySleep", "video-playback")));
+    assert_eq!(state.power.assertion_info(a2), Some(("PreventUserIdleSystemSleep", "download")));
+    assert_eq!(state.power.release_assertion(a1), kIOReturnSuccess);
+    assert_eq!(state.power.assertion_info(a1), None);
+    assert_eq!(state.power.active_count(), 1);
+    assert_eq!(state.power.release_assertion(a2), kIOReturnSuccess);
+    assert_eq!(state.power.active_count(), 0);
+
+    // Connect handle lifecycle.
+    let conn = state.handles.create_connect(pe_id, 1);
+    assert_eq!(state.handles.connect_service(conn), Some(pe_id));
+    assert_eq!(state.handles.close_connect(conn), kIOReturnSuccess);
+    assert_eq!(state.handles.connect_service(conn), None);
+    assert_eq!(state.handles.close_connect(conn), MACH_SEND_INVALID_DEST);
+
+    // HID state defaults.
+    let mgr = HidManagerState::default();
+    assert!(!mgr.opened && !mgr.scheduled);
+    let pe_handle = state.handles.acquire_entry(pe_id);
+    let dev = HidDeviceState::new(pe_handle);
+    assert_eq!(dev.service, pe_handle);
+    assert_eq!(state.handles.release(pe_handle), kIOReturnSuccess);
+    let elem = HidElementState::default();
+    assert_eq!(elem.element_type, 0);
+    let val = HidValueState::default();
+    assert_eq!(val.length, 0);
+}

@@ -22,6 +22,9 @@ _dispatch_barrier_async_f
 _dispatch_barrier_sync
 _dispatch_barrier_sync_f
 _dispatch_data_create
+_dispatch_data_create_concat
+_dispatch_data_create_map
+_dispatch_data_get_size
 _dispatch_get_context
 _dispatch_get_global_queue
 _dispatch_get_specific

@@ -16,6 +16,7 @@ _FSEventStreamStart
 _FSEventStreamStop
 _FSEventsGetCurrentEventId
 _Gestalt
+_LSCopyDefaultHandlerForURLScheme
 _LSOpenCFURLRef
 _LSRegisterURL
 _LSSharedFileListCopySnapshot

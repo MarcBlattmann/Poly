@@ -167,9 +167,24 @@ pub extern "C" fn IOHIDDeviceClose(device: *mut c_void, _options: IoOptionBits) 
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn IOHIDDeviceGetProperty(device: *const c_void, _key: CFStringRef) -> CFTypeRef {
-    let _ = device;
-    core::ptr::null()
+pub extern "C" fn IOHIDDeviceGetProperty(device: *const c_void, key: CFStringRef) -> CFTypeRef {
+    if device.is_null() {
+        return core::ptr::null();
+    }
+    let Some(key_str) = cf::read_cf_string(key) else {
+        return core::ptr::null();
+    };
+    // SAFETY: caller passed a live `IOHIDDeviceRef`.
+    let service = unsafe { (*(device as *const IOHIDDevice)).state.service };
+    crate::with_state(|s| {
+        let Some(id) = s.handles.entry_id(service) else {
+            return core::ptr::null();
+        };
+        let Some(val) = s.registry.property(id, &key_str) else {
+            return core::ptr::null();
+        };
+        cf::property_to_cf(core::ptr::null(), val)
+    })
 }
 
 #[unsafe(no_mangle)]

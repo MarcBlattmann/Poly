@@ -5,6 +5,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 
+use poly_dispatch::data::DispatchData;
 use poly_dispatch::group::Group;
 use poly_dispatch::object::ObjectMeta;
 use poly_dispatch::qos::GlobalQueueKind;
@@ -88,12 +89,12 @@ pub struct SourceObj {
     pub source: Source,
 }
 
-/// Heap-allocated dispatch data object (basic byte buffer).
+/// Heap-allocated dispatch data object (immutable byte buffer).
 #[repr(C)]
 pub struct DataObj {
     pub header: DispatchHeader,
     pub meta: ObjectMeta,
-    pub bytes: Vec<u8>,
+    pub data: DispatchData,
 }
 
 /// Static header for the main queue (`_dispatch_main_q`).

@@ -21,9 +21,9 @@ mod random;
 use core::ffi::c_void;
 
 unsafe extern "C" {
-    fn malloc(n: usize) -> *mut c_void;
+    pub(crate) fn malloc(n: usize) -> *mut c_void;
     fn realloc(p: *mut c_void, n: usize) -> *mut c_void;
-    fn free(p: *mut c_void);
+    pub(crate) fn free(p: *mut c_void);
     fn posix_memalign(out: *mut *mut c_void, align: usize, n: usize) -> i32;
 }
 

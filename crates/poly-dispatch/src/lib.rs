@@ -16,12 +16,14 @@
 //!   barriers, queue-specific storage, and target-chain lookup.
 //! - [`object`]: shared reference count, suspension, context, and finalizer
 //!   metadata for dispatch objects.
+//! - [`data`]: immutable byte-buffer objects (`dispatch_data_*`).
 
 #![no_std]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
+pub mod data;
 pub mod group;
 pub mod object;
 pub mod once;

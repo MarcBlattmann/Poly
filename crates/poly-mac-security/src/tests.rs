@@ -295,3 +295,92 @@ fn code_and_authorization_models() {
     assert_eq!(auth.set_right("system.privilege.admin", b"allow".to_vec()), ERR_AUTHORIZATION_SUCCESS);
     assert_eq!(auth.get_right("system.privilege.admin"), Some(b"allow".as_slice()));
 }
+
+#[test]
+fn generic_password_add_find_modify_and_collision_guards() {
+    let mut kc = Keychain::new();
+
+    // Chrome OSCrypt-style flow: add -> find -> duplicate -> modify -> delete.
+    let id = kc.add_generic_password("Chrome Safe Storage", "Chrome", b"master-key-bytes").unwrap();
+    assert!(id > 0);
+    assert_eq!(kc.add_generic_password("Chrome Safe Storage", "Chrome", b"other"), Err(ERR_SEC_DUPLICATE_ITEM));
+    let found = kc.find_generic_password("Chrome Safe Storage", "Chrome").unwrap();
+    assert_eq!(found.attrs.value_data.as_deref(), Some(b"master-key-bytes".as_slice()));
+
+    kc.modify_generic_password("Chrome Safe Storage", "Chrome", b"rotated-key").unwrap();
+    let updated = kc.find_generic_password("Chrome Safe Storage", "Chrome").unwrap();
+    assert_eq!(updated.attrs.value_data.as_deref(), Some(b"rotated-key".as_slice()));
+
+    // Updating a second item's account to collide with the first returns ERR_SEC_DUPLICATE_ITEM.
+    let _id2 = kc.add_generic_password("Chrome Safe Storage", "Chromium", b"second").unwrap();
+    let q_chromium = Query {
+        class: Some(ItemClass::GenericPassword),
+        service: Some(String::from("Chrome Safe Storage")),
+        account: Some(String::from("Chromium")),
+        ..Query::default()
+    };
+    let collide =
+        kc.update(&q_chromium, &Attributes { account: Some(String::from("Chrome")), ..Attributes::default() });
+    assert_eq!(collide, Err(ERR_SEC_DUPLICATE_ITEM));
+
+    // Delete missing returns ERR_SEC_ITEM_NOT_FOUND.
+    let q_missing = Query {
+        class: Some(ItemClass::GenericPassword),
+        service: Some(String::from("NoSuchService")),
+        ..Query::default()
+    };
+    assert_eq!(kc.delete(&q_missing), Err(ERR_SEC_ITEM_NOT_FOUND));
+    assert_eq!(kc.update(&q_missing, &Attributes::default()), Err(ERR_SEC_ITEM_NOT_FOUND));
+}
+
+#[test]
+fn keychain_filtering_for_keys_certs_and_identities() {
+    let mut kc = Keychain::new();
+    let k_attrs = Attributes {
+        label: Some(String::from("Signing Key")),
+        application_label: Some(vec![1, 2, 3]),
+        application_tag: Some(b"com.example.tag".to_vec()),
+        access_group: Some(String::from("TEAM.com.example")),
+        key_type: Some(String::from("73")),
+        token_id: Some(String::from("com.apple.setoken")),
+        ..Attributes::default()
+    };
+    let _kid = kc.add(ItemClass::Key, k_attrs.clone()).unwrap();
+    assert_eq!(kc.add(ItemClass::Key, k_attrs), Err(ERR_SEC_DUPLICATE_ITEM));
+
+    let q_key = Query {
+        class: Some(ItemClass::Key),
+        application_label: Some(vec![1, 2, 3]),
+        application_tag: Some(b"com.example.tag".to_vec()),
+        access_group: Some(String::from("TEAM.com.example")),
+        key_type: Some(String::from("73")),
+        token_id: Some(String::from("com.apple.setoken")),
+        limit: Some(MatchLimit::All),
+        ..Query::default()
+    };
+    assert_eq!(kc.copy_matching(&q_key).unwrap().len(), 1);
+
+    let cert_attrs = Attributes { value_data: Some(vec![0x30, 0x82, 0x01]), ..Attributes::default() };
+    let _cid = kc.add(ItemClass::Certificate, cert_attrs.clone()).unwrap();
+    assert_eq!(kc.add(ItemClass::Certificate, cert_attrs), Err(ERR_SEC_DUPLICATE_ITEM));
+}
+
+#[test]
+fn rng_large_buffer_and_task_entitlements() {
+    let mut rng = SecRng::from_seed(&[0xAB; 32]);
+    let mut big = vec![0u8; 512];
+    rng.fill_bytes(&mut big);
+    assert!(big.iter().any(|&b| b != 0));
+    assert_ne!(&big[..256], &big[256..]);
+
+    let mut task = SecTask::from_self();
+    task.signing_identifier = Some(String::from("com.google.Chrome"));
+    task.entitlements.push((String::from("com.apple.security.cs.allow-jit"), String::from("true")));
+    assert_eq!(task.signing_identifier.as_deref(), Some("com.google.Chrome"));
+    assert_eq!(task.entitlement("com.apple.security.cs.allow-jit"), Some("true"));
+    assert_eq!(task.entitlement("missing"), None);
+
+    let empty_trust = Trust::new(Vec::new(), vec![Policy::BasicX509]);
+    assert_eq!(empty_trust.evaluate(now_unix()).status, ERR_SEC_CREATE_CHAIN_FAILED);
+    assert_eq!(empty_trust.evaluate(now_unix()).result, TrustResult::Invalid);
+}

@@ -34,6 +34,7 @@ _SecKeyCreateSignature
 _SecKeyGetTypeID
 _SecKeyIsAlgorithmSupported
 _SecKeychainAddCallback
+_SecKeychainAddGenericPassword
 _SecKeychainCopyDefault
 _SecKeychainFindGenericPassword
 _SecKeychainGetStatus
@@ -59,6 +60,7 @@ _SecTaskCreateFromSelf
 _SecTaskGetCodeSignStatus
 _SecTrustCopyCertificateChain
 _SecTrustCreateWithCertificates
+_SecTrustEvaluate
 _SecTrustEvaluateWithError
 _SecTrustSettingsCopyCertificates
 _SecTrustSettingsCopyTrustSettings

@@ -215,4 +215,40 @@ mod tests {
         let s = FSEventStream::new(Vec::new(), EVENT_ID_SINCE_NOW, 0.1, 0, 0, 0);
         assert!(s.latest_event_id() >= now);
     }
+
+    #[test]
+    fn stream_restart_and_invalidation_idempotency() {
+        let mut s = FSEventStream::new(vec![String::from("/Users/test/Library")], 1, 0.25, 0, 0x100, 0x200);
+        assert_eq!(s.callback(), 0x100);
+        assert_eq!(s.callback_info(), 0x200);
+
+        // Stop before start leaves state Created.
+        s.stop();
+        assert_eq!(s.state(), StreamState::Created);
+
+        // Start, stop, restart cycle.
+        assert!(s.start());
+        assert!(s.start());
+        assert!(s.is_started());
+        s.stop();
+        assert_eq!(s.state(), StreamState::Stopped);
+        s.stop();
+        assert_eq!(s.state(), StreamState::Stopped);
+        assert!(s.start());
+        assert!(s.is_started());
+
+        // Detach dispatch queue keeps started state intact.
+        s.set_dispatch_queue(true);
+        assert!(s.has_dispatch_queue());
+        s.set_dispatch_queue(false);
+        assert!(!s.has_dispatch_queue());
+
+        // Invalidation is permanent and idempotent.
+        s.invalidate();
+        assert_eq!(s.state(), StreamState::Invalidated);
+        s.invalidate();
+        s.set_dispatch_queue(true);
+        assert!(!s.has_dispatch_queue());
+        assert!(!s.start());
+    }
 }

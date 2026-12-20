@@ -119,6 +119,24 @@ pub fn open_url(url: &str) -> i32 {
     if url.is_empty() { PARAM_ERR } else { NO_ERR }
 }
 
+/// Returns the default application bundle identifier for a URL scheme
+/// (`LSCopyDefaultHandlerForURLScheme`).
+///
+/// Matches schemes case-insensitively. Returns `None` for empty or unknown
+/// schemes.
+#[must_use]
+pub fn default_handler_for_url_scheme(scheme: &str) -> Option<&'static str> {
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        Some("com.apple.Safari")
+    } else if scheme.eq_ignore_ascii_case("mailto") {
+        Some("com.apple.mail")
+    } else if scheme.eq_ignore_ascii_case("file") {
+        Some("com.apple.finder")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,5 +170,15 @@ mod tests {
         assert_eq!(register_url(""), PARAM_ERR);
         assert_eq!(open_url("https://example.com"), NO_ERR);
         assert_eq!(open_url(""), PARAM_ERR);
+    }
+
+    #[test]
+    fn default_handler_for_url_schemes() {
+        assert_eq!(default_handler_for_url_scheme("http"), Some("com.apple.Safari"));
+        assert_eq!(default_handler_for_url_scheme("HTTPS"), Some("com.apple.Safari"));
+        assert_eq!(default_handler_for_url_scheme("mailto"), Some("com.apple.mail"));
+        assert_eq!(default_handler_for_url_scheme("File"), Some("com.apple.finder"));
+        assert_eq!(default_handler_for_url_scheme(""), None);
+        assert_eq!(default_handler_for_url_scheme("unknown-scheme"), None);
     }
 }

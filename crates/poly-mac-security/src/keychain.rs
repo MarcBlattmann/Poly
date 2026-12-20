@@ -265,15 +265,35 @@ impl Keychain {
     }
 
     /// Update matching items (`SecItemUpdate`). Returns the number of updated items.
+    ///
+    /// Returns `ERR_SEC_DUPLICATE_ITEM` if updating an item would cause its
+    /// unique key tuple to collide with another stored item of the same class.
     pub fn update(&mut self, query: &Query, attrs: &Attributes) -> Result<usize, i32> {
-        let mut count = 0usize;
-        for item in &mut self.items {
+        let mut updated_indices = Vec::new();
+        for (i, item) in self.items.iter().enumerate() {
             if query.matches(item) {
-                merge_attrs(&mut item.attrs, attrs);
-                count += 1;
+                updated_indices.push(i);
             }
         }
-        if count == 0 { Err(ERR_SEC_ITEM_NOT_FOUND) } else { Ok(count) }
+        if updated_indices.is_empty() {
+            return Err(ERR_SEC_ITEM_NOT_FOUND);
+        }
+
+        // Pre-validate that applying `attrs` produces no duplicate unique keys.
+        let mut candidate_items = self.items.clone();
+        for &idx in &updated_indices {
+            merge_attrs(&mut candidate_items[idx].attrs, attrs);
+        }
+        for (i, a) in candidate_items.iter().enumerate() {
+            for b in candidate_items.iter().skip(i + 1) {
+                if a.class == b.class && unique_key_collides(a.class, &a.attrs, &b.attrs) {
+                    return Err(ERR_SEC_DUPLICATE_ITEM);
+                }
+            }
+        }
+
+        self.items = candidate_items;
+        Ok(updated_indices.len())
     }
 
     /// Delete matching items (`SecItemDelete`). Returns the number of deleted items.
@@ -287,6 +307,24 @@ impl Keychain {
     /// Look up an item by its internal ID.
     pub fn get_by_id(&self, id: u64) -> Option<&KeychainItem> {
         self.items.iter().find(|item| item.id == id)
+    }
+
+    /// `SecKeychainAddGenericPassword` helper.
+    pub fn add_generic_password(&mut self, service: &str, account: &str, password: &[u8]) -> Result<u64, i32> {
+        self.create_from_content(ItemClass::GenericPassword, Some(service), Some(account), password)
+    }
+
+    /// `SecKeychainItemModifyAttributesAndData` helper for generic passwords.
+    pub fn modify_generic_password(&mut self, service: &str, account: &str, password: &[u8]) -> Result<(), i32> {
+        let query = Query {
+            class: Some(ItemClass::GenericPassword),
+            service: Some(String::from(service)),
+            account: Some(String::from(account)),
+            limit: Some(MatchLimit::One),
+            ..Query::default()
+        };
+        let attrs = Attributes { value_data: Some(password.to_vec()), ..Attributes::default() };
+        self.update(&query, &attrs).map(|_| ())
     }
 
     /// `SecKeychainFindGenericPassword` helper.

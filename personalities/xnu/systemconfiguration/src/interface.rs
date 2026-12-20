@@ -39,7 +39,7 @@ pub extern "C" fn SCNetworkInterfaceCopyAll() -> Ref {
     }
     let arr = cf::make_array(&refs);
     for r in refs {
-        let _ = r;
+        cf::release_opt(r);
     }
     error::set_last_error(error::kSCStatusOK);
     arr

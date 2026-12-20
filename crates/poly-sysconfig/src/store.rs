@@ -286,4 +286,42 @@ mod tests {
         assert_eq!(store.notification_keys(), &["State:/Network/Global/IPv4"]);
         assert_eq!(store.notification_patterns(), &["State:/Network/Service/.*/IPv4"]);
     }
+
+    #[test]
+    fn proxies_dict_and_name_setters() {
+        let mut store = DynamicStore::new();
+        store.set_computer_name("Test Mac");
+        store.set_local_host_name("test-mac");
+        assert_eq!(store.computer_name(), "Test Mac");
+        assert_eq!(store.local_host_name(), "test-mac");
+
+        // Default disabled proxies dict has all 17 keys with PAC/WPAD disabled.
+        let StoreValue::Dict(def) = store.proxies().to_store_dict() else {
+            panic!("expected dict");
+        };
+        assert_eq!(def.len(), 17);
+        assert_eq!(def.get("HTTPEnable"), Some(&StoreValue::Int(0)));
+        assert_eq!(def.get("HTTPSEnable"), Some(&StoreValue::Int(0)));
+        assert_eq!(def.get("ProxyAutoConfigEnable"), Some(&StoreValue::Int(0)));
+        assert_eq!(def.get("ProxyAutoDiscoveryEnable"), Some(&StoreValue::Int(0)));
+        assert_eq!(def.get("ExceptionsList"), Some(&StoreValue::StringArray(Vec::new())));
+
+        // Updating proxies synchronizes State:/Network/Global/Proxies.
+        let custom = ProxySettings {
+            http_enable: 1,
+            http_proxy: "127.0.0.1".to_string(),
+            http_port: 8080,
+            exceptions_list: vec!["*.local".to_string()],
+            ..ProxySettings::disabled()
+        };
+        store.set_proxies(custom);
+        let synced = store.get("State:/Network/Global/Proxies").expect("synced proxies");
+        let StoreValue::Dict(d) = synced else {
+            panic!("expected dict");
+        };
+        assert_eq!(d.get("HTTPEnable"), Some(&StoreValue::Int(1)));
+        assert_eq!(d.get("HTTPProxy"), Some(&StoreValue::String("127.0.0.1".to_string())));
+        assert_eq!(d.get("HTTPPort"), Some(&StoreValue::Int(8080)));
+        assert_eq!(d.get("ExceptionsList"), Some(&StoreValue::StringArray(vec!["*.local".to_string()])));
+    }
 }
