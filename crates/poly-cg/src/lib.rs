@@ -14,6 +14,7 @@ extern crate std;
 pub mod bitmap;
 pub mod color;
 pub mod context;
+pub mod display;
 pub mod geom;
 pub mod gradient;
 pub mod path;

@@ -14,6 +14,7 @@ extern crate alloc;
 
 mod bridge;
 mod bundle;
+mod chrome_extras;
 mod collections;
 mod data;
 mod exception;

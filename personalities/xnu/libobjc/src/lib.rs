@@ -173,6 +173,12 @@ pub(crate) struct State {
     pub handoff: alloc::collections::BTreeMap<u64, u64>,
     /// `Ivar` records made by `class_getInstanceVariable`: (class, name) -> record.
     pub ivars: alloc::collections::BTreeMap<(u64, u64), u64>,
+    /// `objc_property_t` records made by `class_getProperty`: (class, name) -> record.
+    pub properties: alloc::collections::BTreeMap<(u64, u64), u64>,
+    /// Installed `objc_setExceptionPreprocessor` callback (0: none).
+    pub exception_preprocessor: u64,
+    /// Next slot index for `imp_implementationWithBlock`.
+    pub next_block_tramp: usize,
 }
 
 static LOCKED: AtomicBool = AtomicBool::new(false);
@@ -226,6 +232,9 @@ pub(crate) fn lock() -> Guard {
                 sync: SyncLocks::default(),
                 handoff: alloc::collections::BTreeMap::new(),
                 ivars: alloc::collections::BTreeMap::new(),
+                properties: alloc::collections::BTreeMap::new(),
+                exception_preprocessor: 0,
+                next_block_tramp: 0,
             });
         }
     }

@@ -31,6 +31,7 @@ const TYPE_FONT: usize = 320;
 const TYPE_DESCRIPTOR: usize = 321;
 const TYPE_LINE: usize = 322;
 const TYPE_RUN: usize = 323;
+const TYPE_COLLECTION: usize = 324;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -81,6 +82,7 @@ static FONT_CLASS: Class = Class { objc: [0; 10], type_id: TYPE_FONT };
 static DESC_CLASS: Class = Class { objc: [0; 10], type_id: TYPE_DESCRIPTOR };
 static LINE_CLASS: Class = Class { objc: [0; 10], type_id: TYPE_LINE };
 static RUN_CLASS: Class = Class { objc: [0; 10], type_id: TYPE_RUN };
+static COLLECTION_CLASS: Class = Class { objc: [0; 10], type_id: TYPE_COLLECTION };
 
 unsafe extern "C" {
     fn malloc(n: usize) -> *mut c_void;
@@ -125,7 +127,13 @@ unsafe extern "C" {
     fn CFDictionaryCreateCopy(alloc: Ref, dict: Ref) -> Ref;
     fn CFDictionaryGetValue(dict: Ref, key: Ref) -> Ref;
     fn CFURLGetFileSystemRepresentation(url: Ref, resolve: Boolean, buf: *mut u8, max_len: CFIndex) -> Boolean;
+    fn CFCharacterSetCreateMutable(alloc: Ref) -> *mut c_void;
+    fn CFCharacterSetAddCharactersInRange(the_set: *mut c_void, the_range: CFRange);
+    fn CFCharacterSetCreateCopy(alloc: Ref, the_set: Ref) -> Ref;
 
+    fn CGDataProviderCreateWithCFData(data: Ref) -> Ref;
+    fn CGDataProviderRelease(provider: Ref);
+    fn CGFontCreateWithDataProvider(provider: Ref) -> Ref;
     fn CGPathCreateMutable() -> *mut c_void;
     fn CGPathMoveToPoint(path: *mut c_void, m: *const AffineTransform, x: f64, y: f64);
     fn CGPathAddLineToPoint(path: *mut c_void, m: *const AffineTransform, x: f64, y: f64);
@@ -257,6 +265,20 @@ key_const!(K_UNIQUE_KEY, kCTFontUniqueNameKey, "CTFontUniqueNameKey");
 key_const!(K_VERSION_KEY, kCTFontVersionNameKey, "CTFontVersionNameKey");
 key_const!(K_WEIGHT_TRAIT, kCTFontWeightTrait, "CTFontWeightTrait");
 key_const!(K_WIDTH_TRAIT, kCTFontWidthTrait, "CTFontWidthTrait");
+key_const!(K_CASCADE_LIST_ATTR, kCTFontCascadeListAttribute, "NSCTFontCascadeListAttribute");
+key_const!(K_COLL_REMOVE_DUPS, kCTFontCollectionRemoveDuplicatesOption, "CTFontCollectionRemoveDuplicatesOption");
+key_const!(K_FORMAT_ATTR, kCTFontFormatAttribute, "NSCTFontFormatAttribute");
+key_const!(
+    K_MGR_FONTS_CHANGED,
+    kCTFontManagerRegisteredFontsChangedNotification,
+    "CTFontManagerRegisteredFontsChangedNotification"
+);
+key_const!(K_VARIATION_ATTR, kCTFontVariationAttribute, "NSCTFontVariationAttribute");
+key_const!(K_VARIATION_AXES_ATTR, kCTFontVariationAxesAttribute, "NSCTFontVariationAxesAttribute");
+key_const!(K_VAR_DEFAULT_KEY, kCTFontVariationAxisDefaultValueKey, "NSCTFontVariationAxisDefaultValueKey");
+key_const!(K_VAR_ID_KEY, kCTFontVariationAxisIdentifierKey, "NSCTFontVariationAxisIdentifierKey");
+key_const!(K_VAR_MAX_KEY, kCTFontVariationAxisMaximumValueKey, "NSCTFontVariationAxisMaximumValueKey");
+key_const!(K_VAR_MIN_KEY, kCTFontVariationAxisMinimumValueKey, "NSCTFontVariationAxisMinimumValueKey");
 
 // ----- Font registry & objects -----
 
@@ -1178,4 +1200,312 @@ pub extern "C" fn CTRunGetStringIndices(run: Ref, range: CFRange, buffer: *mut C
             *buffer.add(i) = s[start + i] as CFIndex;
         }
     }
+}
+
+// ----- Additional CoreText APIs (collections, descriptors, font attributes) -----
+
+#[repr(C)]
+struct CollectionObj {
+    header: Header,
+    descriptors: Vec<Ref>,
+}
+
+fn descriptor_from_entry(entry: &FontEntry) -> Ref {
+    Box::into_raw(Box::new(DescriptorObj {
+        header: Header::new(&DESC_CLASS, TYPE_DESCRIPTOR),
+        bytes: Some(entry.bytes.clone()),
+        attrs: core::ptr::null(),
+        size: 0.0,
+    })) as Ref
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CTFontCollectionCreateFromAvailableFonts(_options: Ref) -> Ref {
+    let descriptors: Vec<Ref> = registry().iter().map(descriptor_from_entry).collect();
+    Box::into_raw(Box::new(CollectionObj { header: Header::new(&COLLECTION_CLASS, TYPE_COLLECTION), descriptors }))
+        as Ref
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CTFontCollectionCreateMatchingFontDescriptors(collection: Ref) -> Ref {
+    if collection.is_null() {
+        return core::ptr::null();
+    }
+    // SAFETY: valid `CollectionObj`.
+    let c = unsafe { &*(collection as *const CollectionObj) };
+    // SAFETY: creates CFArray referencing descriptors.
+    unsafe {
+        CFArrayCreate(
+            core::ptr::null(),
+            c.descriptors.as_ptr(),
+            c.descriptors.len() as CFIndex,
+            &raw const kCFTypeArrayCallBacks,
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CTFontCollectionCreateMatchingFontDescriptorsForFamily(family: Ref, _options: Ref) -> Ref {
+    let want = cf_str_to_rust(family).unwrap_or_default();
+    let descs: Vec<Ref> = registry()
+        .iter()
+        .filter(|e| want.is_empty() || e.family.eq_ignore_ascii_case(&want))
+        .map(descriptor_from_entry)
+        .collect();
+    // SAFETY: creates CFArray referencing matched descriptors.
+    unsafe {
+        CFArrayCreate(core::ptr::null(), descs.as_ptr(), descs.len() as CFIndex, &raw const kCFTypeArrayCallBacks)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CTFontDescriptorCopyLocalizedAttribute(desc: Ref, attribute: Ref, language: *mut Ref) -> Ref {
+    if !language.is_null() {
+        // SAFETY: caller out pointer.
+        unsafe { *language = rust_to_cf_str("en") };
+    }
+    CTFontDescriptorCopyAttribute(desc, attribute)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CTFontDescriptorCreateMatchingFontDescriptor(desc: Ref, _mandatory: Ref) -> Ref {
+    if desc.is_null() {
+        return core::ptr::null();
+    }
+    // SAFETY: valid `DescriptorObj`.
+    let d = unsafe { &*(desc as *const DescriptorObj) };
+    if let Some(bytes) = &d.bytes {
+        return Box::into_raw(Box::new(DescriptorObj {
+            header: Header::new(&DESC_CLASS, TYPE_DESCRIPTOR),
+            bytes: Some(bytes.clone()),
+            attrs: core::ptr::null(),
+            size: d.size,
+        })) as Ref;
+    }
+    let name_k = rust_to_cf_str("NSFontNameAttribute");
+    let fam_k = rust_to_cf_str("NSFontFamilyAttribute");
+    let name_s = if !d.attrs.is_null() {
+        // SAFETY: queries optional font/family name.
+        unsafe {
+            let v = CFDictionaryGetValue(d.attrs, name_k);
+            let f = if v.is_null() { CFDictionaryGetValue(d.attrs, fam_k) } else { v };
+            CFRelease(name_k);
+            CFRelease(fam_k);
+            cf_str_to_rust(f)
+        }
+    } else {
+        // SAFETY: release temporary keys.
+        unsafe {
+            CFRelease(name_k);
+            CFRelease(fam_k);
+        }
+        None
+    };
+    let bytes = name_s.as_deref().and_then(find_font_by_name).or_else(|| registry().first().map(|e| e.bytes.clone()));
+    let Some(bytes) = bytes else {
+        return core::ptr::null();
+    };
+    Box::into_raw(Box::new(DescriptorObj {
+        header: Header::new(&DESC_CLASS, TYPE_DESCRIPTOR),
+        bytes: Some(bytes),
+        attrs: core::ptr::null(),
+        size: d.size,
+    })) as Ref
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CTFontDescriptorCreateMatchingFontDescriptors(desc: Ref, mandatory: Ref) -> Ref {
+    let m = CTFontDescriptorCreateMatchingFontDescriptor(desc, mandatory);
+    let items = if m.is_null() { alloc::vec![] } else { alloc::vec![m] };
+    // SAFETY: creates CFArray of matched descriptors.
+    unsafe {
+        CFArrayCreate(core::ptr::null(), items.as_ptr(), items.len() as CFIndex, &raw const kCFTypeArrayCallBacks)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CTFontDescriptorIsSystemUIFont(_desc: Ref) -> Boolean {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CTFontCopyAttribute(font: Ref, attribute: Ref) -> Ref {
+    if font.is_null() || attribute.is_null() {
+        return core::ptr::null();
+    }
+    let key = cf_str_to_rust(attribute).unwrap_or_default();
+    match key.as_str() {
+        "NSFontTraitsAttribute" => CTFontCopyTraits(font),
+        "NSCTFontVariationAxesAttribute" => CTFontCopyVariationAxes(font),
+        "NSCTFontVariationAttribute" => CTFontCopyVariation(font),
+        _ => {
+            let desc = CTFontCopyFontDescriptor(font);
+            let val = CTFontDescriptorCopyAttribute(desc, attribute);
+            // SAFETY: release temporary descriptor.
+            unsafe { CFRelease(desc) };
+            val
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CTFontCopyCharacterSet(font: Ref) -> Ref {
+    if font.is_null() {
+        return core::ptr::null();
+    }
+    // SAFETY: valid `FontObj`.
+    let f = unsafe { &*(font as *const FontObj) };
+    // SAFETY: creates mutable CFCharacterSet and populates font's covered BMP ranges.
+    unsafe {
+        let mset = CFCharacterSetCreateMutable(core::ptr::null());
+        if mset.is_null() {
+            return core::ptr::null();
+        }
+        for (start, len) in poly_ct::covered_bmp_ranges(&f.bytes) {
+            CFCharacterSetAddCharactersInRange(mset, CFRange { location: start as CFIndex, length: len as CFIndex });
+        }
+        let copy = CFCharacterSetCreateCopy(core::ptr::null(), mset as Ref);
+        CFRelease(mset as Ref);
+        copy
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CTFontCopyDefaultCascadeListForLanguages(_font: Ref, _languages: Ref) -> Ref {
+    let descs: Vec<Ref> = registry().iter().map(descriptor_from_entry).collect();
+    // SAFETY: creates CFArray of fallback font descriptors.
+    unsafe {
+        CFArrayCreate(core::ptr::null(), descs.as_ptr(), descs.len() as CFIndex, &raw const kCFTypeArrayCallBacks)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CTFontCopyGraphicsFont(font: Ref, attributes: *mut Ref) -> Ref {
+    if !attributes.is_null() {
+        // SAFETY: caller out pointer.
+        unsafe { *attributes = core::ptr::null() };
+    }
+    if font.is_null() {
+        return core::ptr::null();
+    }
+    // SAFETY: valid `FontObj`; creates CGFont via CoreGraphics data provider.
+    unsafe {
+        let f = &*(font as *const FontObj);
+        let data = CFDataCreate(core::ptr::null(), f.bytes.as_ptr(), f.bytes.len() as CFIndex);
+        if data.is_null() {
+            return core::ptr::null();
+        }
+        let provider = CGDataProviderCreateWithCFData(data);
+        CFRelease(data);
+        if provider.is_null() {
+            return core::ptr::null();
+        }
+        let cg_font = CGFontCreateWithDataProvider(provider);
+        CGDataProviderRelease(provider);
+        cg_font
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CTFontCopyTraits(font: Ref) -> Ref {
+    let m = font_metrics(font);
+    let sym = m.map_or(0i32, |m| m.symbolic_traits as i32);
+    let slant = m.map_or(0.0f64, |m| m.slant_angle);
+    let weight = if (sym as u32 & poly_ct::TRAIT_BOLD) != 0 { 0.4f64 } else { 0.0f64 };
+    let width = 0.0f64;
+    // SAFETY: creates CFDictionary with standard CoreText trait keys.
+    unsafe {
+        let sym_n = CFNumberCreate(core::ptr::null(), CF_NUMBER_SINT32, (&raw const sym).cast());
+        let w_n = CFNumberCreate(core::ptr::null(), CF_NUMBER_FLOAT64, (&raw const weight).cast());
+        let wd_n = CFNumberCreate(core::ptr::null(), CF_NUMBER_FLOAT64, (&raw const width).cast());
+        let sl_n = CFNumberCreate(core::ptr::null(), CF_NUMBER_FLOAT64, (&raw const slant).cast());
+        let keys = [
+            (&raw const kCTFontSymbolicTrait) as Ref,
+            (&raw const kCTFontWeightTrait) as Ref,
+            (&raw const kCTFontWidthTrait) as Ref,
+            (&raw const kCTFontSlantTrait) as Ref,
+        ];
+        let vals = [sym_n, w_n, wd_n, sl_n];
+        let dict = CFDictionaryCreate(
+            core::ptr::null(),
+            keys.as_ptr(),
+            vals.as_ptr(),
+            4,
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
+        );
+        CFRelease(sym_n);
+        CFRelease(w_n);
+        CFRelease(wd_n);
+        CFRelease(sl_n);
+        dict
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CTFontCopyVariation(_font: Ref) -> Ref {
+    core::ptr::null()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CTFontCopyVariationAxes(font: Ref) -> Ref {
+    if font.is_null() {
+        return core::ptr::null();
+    }
+    // SAFETY: valid `FontObj`.
+    let f = unsafe { &*(font as *const FontObj) };
+    let axes = poly_ct::parse_variation_axes(&f.bytes);
+    if axes.is_empty() {
+        return core::ptr::null();
+    }
+    let mut dicts = Vec::with_capacity(axes.len());
+    for ax in axes {
+        let tag = ax.tag as i32;
+        // SAFETY: constructs CFDictionary for one variation axis.
+        unsafe {
+            let id_n = CFNumberCreate(core::ptr::null(), CF_NUMBER_SINT32, (&raw const tag).cast());
+            let min_n = CFNumberCreate(core::ptr::null(), CF_NUMBER_FLOAT64, (&raw const ax.min_value).cast());
+            let def_n = CFNumberCreate(core::ptr::null(), CF_NUMBER_FLOAT64, (&raw const ax.default_value).cast());
+            let max_n = CFNumberCreate(core::ptr::null(), CF_NUMBER_FLOAT64, (&raw const ax.max_value).cast());
+            let keys = [
+                (&raw const kCTFontVariationAxisIdentifierKey) as Ref,
+                (&raw const kCTFontVariationAxisMinimumValueKey) as Ref,
+                (&raw const kCTFontVariationAxisDefaultValueKey) as Ref,
+                (&raw const kCTFontVariationAxisMaximumValueKey) as Ref,
+            ];
+            let vals = [id_n, min_n, def_n, max_n];
+            let d = CFDictionaryCreate(
+                core::ptr::null(),
+                keys.as_ptr(),
+                vals.as_ptr(),
+                4,
+                &raw const kCFTypeDictionaryKeyCallBacks,
+                &raw const kCFTypeDictionaryValueCallBacks,
+            );
+            CFRelease(id_n);
+            CFRelease(min_n);
+            CFRelease(def_n);
+            CFRelease(max_n);
+            dicts.push(d);
+        }
+    }
+    // SAFETY: creates CFArray of axis dictionaries.
+    let arr = unsafe {
+        CFArrayCreate(core::ptr::null(), dicts.as_ptr(), dicts.len() as CFIndex, &raw const kCFTypeArrayCallBacks)
+    };
+    for d in dicts {
+        // SAFETY: array retains each dictionary.
+        unsafe { CFRelease(d) };
+    }
+    arr
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CTFontCopyVariationAxesInternal(font: Ref) -> Ref {
+    CTFontCopyVariationAxes(font)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CTFontCreateForStringWithLanguage(current_font: Ref, string: Ref, range: CFRange, _lang: Ref) -> Ref {
+    CTFontCreateForString(current_font, string, range)
 }

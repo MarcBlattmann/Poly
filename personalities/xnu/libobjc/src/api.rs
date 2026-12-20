@@ -473,6 +473,266 @@ pub extern "C" fn ivar_getOffset(iv: u64) -> isize {
     if iv == 0 { 0 } else { Raw.u64(iv + 16) as isize }
 }
 
+// ---- properties & atomic helpers ---------------------------------------------
+
+/// `class_getProperty`: returns a stable 2-word `{ name, attributes }` record
+/// for the property declared on `cls` or a superclass.
+#[unsafe(no_mangle)]
+pub extern "C" fn class_getProperty(cls: u64, name: *const c_char) -> u64 {
+    if cls == 0 || name.is_null() {
+        return 0;
+    }
+    let n = cstr(name);
+    let mut g = lock();
+    let Some(prop) = g.rt.find_property(&Raw, cls, &n) else { return 0 };
+    if let Some(&h) = g.properties.get(&(cls, prop.name)) {
+        return h;
+    }
+    let mut rec = [0u8; 16];
+    rec[0..8].copy_from_slice(&prop.name.to_le_bytes());
+    rec[8..16].copy_from_slice(&prop.attributes.to_le_bytes());
+    let h = Raw.alloc(&rec);
+    g.properties.insert((cls, prop.name), h);
+    h
+}
+
+/// Property spinlock protecting atomic property getters/setters and struct copies.
+static PROP_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn prop_lock() {
+    while PROP_LOCK
+        .compare_exchange_weak(
+            false,
+            true,
+            core::sync::atomic::Ordering::Acquire,
+            core::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+}
+
+fn prop_unlock() {
+    PROP_LOCK.store(false, core::sync::atomic::Ordering::Release);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn objc_getProperty(obj: u64, _cmd: u64, offset: isize, atomic: i8) -> u64 {
+    if obj == 0 {
+        return 0;
+    }
+    let slot = (obj as isize).wrapping_add(offset) as u64;
+    if atomic == 0 {
+        return Raw.u64(slot);
+    }
+    prop_lock();
+    let val = Raw.u64(slot);
+    let retained = if val != 0 { crate::memory::objc_retain(val) } else { 0 };
+    prop_unlock();
+    crate::memory::objc_autorelease(retained)
+}
+
+fn set_property_inner(obj: u64, new_val: u64, offset: isize, atomic: bool, copy: bool) {
+    if obj == 0 {
+        return;
+    }
+    let stored = if new_val == 0 {
+        0
+    } else if copy {
+        send1(new_val, sel(b"copyWithZone:"), 0)
+    } else {
+        crate::memory::objc_retain(new_val)
+    };
+    let slot = (obj as isize).wrapping_add(offset) as u64;
+    let old = if atomic {
+        prop_lock();
+        let prev = Raw.u64(slot);
+        Raw.write_u64(slot, stored);
+        prop_unlock();
+        prev
+    } else {
+        let prev = Raw.u64(slot);
+        Raw.write_u64(slot, stored);
+        prev
+    };
+    if old != 0 {
+        crate::memory::objc_release(old);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn objc_setProperty_atomic(obj: u64, _cmd: u64, new_val: u64, offset: isize) {
+    set_property_inner(obj, new_val, offset, true, false);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn objc_setProperty_atomic_copy(obj: u64, _cmd: u64, new_val: u64, offset: isize) {
+    set_property_inner(obj, new_val, offset, true, true);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn objc_setProperty_nonatomic_copy(obj: u64, _cmd: u64, new_val: u64, offset: isize) {
+    set_property_inner(obj, new_val, offset, false, true);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn objc_copyStruct(dest: *mut u8, src: *const u8, size: isize, atomic: i8, _has_strong: i8) {
+    if dest.is_null() || src.is_null() || size <= 0 {
+        return;
+    }
+    if atomic != 0 {
+        prop_lock();
+    }
+    // SAFETY: caller guarantees `dest` and `src` are valid for `size` bytes.
+    unsafe { core::ptr::copy_nonoverlapping(src, dest, size as usize) };
+    if atomic != 0 {
+        prop_unlock();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn objc_copyCppObjectAtomic(dest: *mut u8, src: *const u8, copy_helper: u64) {
+    if copy_helper == 0 {
+        return;
+    }
+    prop_lock();
+    // SAFETY: `copy_helper` has C signature `void (*)(void *dest, const void *src)`.
+    let f: extern "C" fn(*mut u8, *const u8) = unsafe { core::mem::transmute(copy_helper as usize) };
+    f(dest, src);
+    prop_unlock();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn objc_enumerationMutation(obj: u64) -> ! {
+    let mut m = b"objc: mutation detected during enumeration of object ".to_vec();
+    crate::msgsend::push_hex(&mut m, obj);
+    m.push(b'\n');
+    crate::fatal(&m)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn objc_retainBlock(value: u64) -> u64 {
+    if value == 0 {
+        return 0;
+    }
+    let cls = Raw.u64(value);
+    if cls != 0 && lock().rt.class(cls).is_some() { send0(value, sel(b"copy")) } else { value }
+}
+
+// ---- block IMP trampolines (W^X-safe static slots) ---------------------------
+
+const BLOCK_TRAMP_COUNT: usize = 32;
+
+core::arch::global_asm!(
+    ".section __DATA,__data",
+    ".p2align 3",
+    ".globl _poly_block_slots",
+    "_poly_block_slots:",
+    "    .space 32 * 8",
+    ".section __TEXT,__text",
+    ".p2align 4",
+    ".globl _poly_block_tramp_table",
+    "L_bt_0:  mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 0*8];  jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_1:  mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 1*8];  jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_2:  mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 2*8];  jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_3:  mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 3*8];  jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_4:  mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 4*8];  jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_5:  mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 5*8];  jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_6:  mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 6*8];  jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_7:  mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 7*8];  jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_8:  mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 8*8];  jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_9:  mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 9*8];  jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_10: mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 10*8]; jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_11: mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 11*8]; jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_12: mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 12*8]; jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_13: mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 13*8]; jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_14: mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 14*8]; jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_15: mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 15*8]; jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_16: mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 16*8]; jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_17: mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 17*8]; jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_18: mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 18*8]; jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_19: mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 19*8]; jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_20: mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 20*8]; jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_21: mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 21*8]; jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_22: mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 22*8]; jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_23: mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 23*8]; jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_24: mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 24*8]; jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_25: mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 25*8]; jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_26: mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 26*8]; jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_27: mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 27*8]; jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_28: mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 28*8]; jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_29: mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 29*8]; jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_30: mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 30*8]; jmp qword ptr [rdi + 16]",
+    ".p2align 4",
+    "L_bt_31: mov rsi, rdi; mov rdi, [rip + _poly_block_slots + 31*8]; jmp qword ptr [rdi + 16]",
+    ".section __DATA,__const",
+    ".p2align 3",
+    "_poly_block_tramp_table:",
+    "    .quad L_bt_0, L_bt_1, L_bt_2, L_bt_3, L_bt_4, L_bt_5, L_bt_6, L_bt_7",
+    "    .quad L_bt_8, L_bt_9, L_bt_10, L_bt_11, L_bt_12, L_bt_13, L_bt_14, L_bt_15",
+    "    .quad L_bt_16, L_bt_17, L_bt_18, L_bt_19, L_bt_20, L_bt_21, L_bt_22, L_bt_23",
+    "    .quad L_bt_24, L_bt_25, L_bt_26, L_bt_27, L_bt_28, L_bt_29, L_bt_30, L_bt_31",
+    ".section __TEXT,__text",
+);
+
+unsafe extern "C" {
+    static mut poly_block_slots: [u64; BLOCK_TRAMP_COUNT];
+    static poly_block_tramp_table: [u64; BLOCK_TRAMP_COUNT];
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn imp_implementationWithBlock(block: u64) -> u64 {
+    if block == 0 {
+        return 0;
+    }
+    let copied = objc_retainBlock(block);
+    let slot = {
+        let mut g = lock();
+        if g.next_block_tramp >= BLOCK_TRAMP_COUNT {
+            return 0;
+        }
+        let idx = g.next_block_tramp;
+        g.next_block_tramp += 1;
+        idx
+    };
+    // SAFETY: `slot` is exclusively assigned once under `lock()`.
+    unsafe {
+        poly_block_slots[slot] = copied;
+        poly_block_tramp_table[slot]
+    }
+}
+
 // ---- images ------------------------------------------------------------------------
 
 /// `objc_copyClassNamesForImage`: the names of the classes the image at

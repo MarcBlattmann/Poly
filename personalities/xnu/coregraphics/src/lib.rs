@@ -35,6 +35,12 @@ const TYPE_IMAGE: usize = 313;
 const TYPE_PATH: usize = 314;
 const TYPE_GRADIENT: usize = 315;
 const TYPE_CONTEXT: usize = 316;
+const TYPE_DATA_CONSUMER: usize = 317;
+const TYPE_FONT: usize = 318;
+const TYPE_DISPLAY_MODE: usize = 319;
+const TYPE_EVENT: usize = 330;
+const TYPE_PDF_DOC: usize = 331;
+const TYPE_REGION: usize = 332;
 
 #[repr(C)]
 pub struct Class {
@@ -86,6 +92,12 @@ static IMG_CLASS: Class = Class { objc: [0; 10], type_id: TYPE_IMAGE };
 static PATH_CLASS: Class = Class { objc: [0; 10], type_id: TYPE_PATH };
 static GRAD_CLASS: Class = Class { objc: [0; 10], type_id: TYPE_GRADIENT };
 static CTX_CLASS: Class = Class { objc: [0; 10], type_id: TYPE_CONTEXT };
+static DC_CLASS: Class = Class { objc: [0; 10], type_id: TYPE_DATA_CONSUMER };
+static CG_FONT_CLASS: Class = Class { objc: [0; 10], type_id: TYPE_FONT };
+static DISPLAY_MODE_CLASS: Class = Class { objc: [0; 10], type_id: TYPE_DISPLAY_MODE };
+static EVENT_CLASS: Class = Class { objc: [0; 10], type_id: TYPE_EVENT };
+static PDF_DOC_CLASS: Class = Class { objc: [0; 10], type_id: TYPE_PDF_DOC };
+static REGION_CLASS: Class = Class { objc: [0; 10], type_id: TYPE_REGION };
 
 unsafe extern "C" {
     fn malloc(n: usize) -> *mut c_void;
@@ -95,8 +107,14 @@ unsafe extern "C" {
     fn write(fd: i32, buf: *const c_void, n: usize) -> isize;
 
     static __CFConstantStringClassReference: Class;
+    static kCFTypeArrayCallBacks: c_void;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
     fn CFGetTypeID(cf: Ref) -> CFTypeID;
     fn CFStringGetTypeID() -> CFTypeID;
+    fn CFNumberGetTypeID() -> CFTypeID;
+    fn CFRelease(cf: Ref);
+    fn CFRetain(cf: Ref) -> Ref;
     fn CFStringGetLength(s: Ref) -> CFIndex;
     fn CFStringGetMaximumSizeForEncoding(len: CFIndex, enc: u32) -> CFIndex;
     fn CFStringGetCString(s: Ref, buf: *mut c_char, size: CFIndex, enc: u32) -> Boolean;
@@ -104,6 +122,18 @@ unsafe extern "C" {
     fn CFDataCreate(alloc: Ref, bytes: *const u8, len: CFIndex) -> Ref;
     fn CFDataGetBytePtr(data: Ref) -> *const u8;
     fn CFDataGetLength(data: Ref) -> CFIndex;
+    fn CFNumberCreate(alloc: Ref, the_type: isize, value_ptr: *const c_void) -> Ref;
+    fn CFNumberGetValue(num: Ref, the_type: isize, value_ptr: *mut c_void) -> Boolean;
+    fn CFArrayCreate(alloc: Ref, values: *const Ref, count: CFIndex, cb: *const c_void) -> Ref;
+    fn CFDictionaryCreate(
+        alloc: Ref,
+        keys: *const Ref,
+        values: *const Ref,
+        count: CFIndex,
+        kcb: *const c_void,
+        vcb: *const c_void,
+    ) -> Ref;
+    fn CFDictionaryGetValue(dict: Ref, key: Ref) -> Ref;
 }
 
 struct Malloc;
@@ -248,6 +278,18 @@ key_const!(K_CS_LIN_SRGB, kCGColorSpaceLinearSRGB, "kCGColorSpaceLinearSRGB");
 key_const!(K_CS_EXT_LIN_SRGB, kCGColorSpaceExtendedLinearSRGB, "kCGColorSpaceExtendedLinearSRGB");
 key_const!(K_CS_EXT_LIN_2020, kCGColorSpaceExtendedLinearITUR_2020, "kCGColorSpaceExtendedLinearITUR_2020");
 key_const!(K_CS_PQ, kCGColorSpaceITUR_2100_PQ, "kCGColorSpaceITUR_2100_PQ");
+key_const!(K_DS_COLOR_SPACE, kCGDisplayStreamColorSpace, "CGDisplayStreamColorSpace");
+key_const!(K_DS_DEST_RECT, kCGDisplayStreamDestinationRect, "CGDisplayStreamDestinationRect");
+key_const!(K_DS_MIN_FRAME_TIME, kCGDisplayStreamMinimumFrameTime, "CGDisplayStreamMinimumFrameTime");
+key_const!(K_DS_PRESERVE_ASPECT, kCGDisplayStreamPreserveAspectRatio, "CGDisplayStreamPreserveAspectRatio");
+key_const!(K_DS_SHOW_CURSOR, kCGDisplayStreamShowCursor, "CGDisplayStreamShowCursor");
+key_const!(K_WIN_BOUNDS, kCGWindowBounds, "kCGWindowBounds");
+key_const!(K_WIN_IS_ONSCREEN, kCGWindowIsOnscreen, "kCGWindowIsOnscreen");
+key_const!(K_WIN_LAYER, kCGWindowLayer, "kCGWindowLayer");
+key_const!(K_WIN_NAME, kCGWindowName, "kCGWindowName");
+key_const!(K_WIN_NUMBER, kCGWindowNumber, "kCGWindowNumber");
+key_const!(K_WIN_OWNER_NAME, kCGWindowOwnerName, "kCGWindowOwnerName");
+key_const!(K_WIN_OWNER_PID, kCGWindowOwnerPID, "kCGWindowOwnerPID");
 key_const!(K_CS_HLG, kCGColorSpaceITUR_2100_HLG, "kCGColorSpaceITUR_2100_HLG");
 key_const!(K_CS_ADOBE, kCGColorSpaceAdobeRGB1998, "kCGColorSpaceAdobeRGB1998");
 key_const!(K_CS_GENERIC_GRAY, kCGColorSpaceGenericGray, "kCGColorSpaceGenericGray");
@@ -1623,4 +1665,546 @@ pub extern "C" fn CGContextDrawRadialGradient(
             options,
         );
     }
+}
+
+// ----- Additional CoreGraphics APIs (ColorSpace, Context text/PDF, Font, Display, Event, Window, CGS) -----
+
+const CF_NUMBER_FLOAT64: isize = 6;
+const CG_ERROR_SUCCESS: i32 = 0;
+const CG_ERROR_FAILURE: i32 = 1000;
+
+#[repr(C)]
+struct DataConsumerObj {
+    header: Header,
+    cf_data: Ref,
+}
+
+#[repr(C)]
+struct CGFontObj {
+    header: Header,
+    bytes: Vec<u8>,
+}
+
+#[repr(C)]
+struct DisplayModeObj {
+    header: Header,
+    mode: poly_cg::display::DisplayMode,
+}
+
+#[repr(C)]
+struct EventObj {
+    header: Header,
+    location: Point,
+}
+
+#[repr(C)]
+struct PdfDocObj {
+    header: Header,
+    page_count: usize,
+}
+
+#[repr(C)]
+struct RegionObj {
+    header: Header,
+    rect: Rect,
+}
+
+// ColorSpace
+#[unsafe(no_mangle)]
+pub extern "C" fn CGColorSpaceCopyICCData(_space: Ref) -> Ref {
+    core::ptr::null()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGColorSpaceCreateICCBased(
+    n_components: usize,
+    _range: *const f64,
+    _profile: Ref,
+    _alternate: Ref,
+) -> Ref {
+    let kind = match n_components {
+        1 => ColorSpaceKind::DeviceGray,
+        4 => ColorSpaceKind::DeviceCmyk,
+        _ => ColorSpaceKind::SRgb,
+    };
+    cs_singleton(kind)
+}
+
+// Context text, font, PDF & page helpers
+#[unsafe(no_mangle)]
+pub extern "C" fn CGContextBeginPage(_ctx: Ref, _media_box: *const Rect) {}
+#[unsafe(no_mangle)]
+pub extern "C" fn CGContextEndPage(_ctx: Ref) {}
+#[unsafe(no_mangle)]
+pub extern "C" fn CGContextDrawPDFPage(_ctx: Ref, _page: Ref) {}
+#[unsafe(no_mangle)]
+pub extern "C" fn CGContextSetAllowsFontSubpixelPositioning(_ctx: Ref, _allows: Boolean) {}
+#[unsafe(no_mangle)]
+pub extern "C" fn CGContextSetAllowsFontSubpixelQuantization(_ctx: Ref, _allows: Boolean) {}
+#[unsafe(no_mangle)]
+pub extern "C" fn CGContextSetFont(_ctx: Ref, _font: Ref) {}
+#[unsafe(no_mangle)]
+pub extern "C" fn CGContextSetFontSize(_ctx: Ref, _size: f64) {}
+#[unsafe(no_mangle)]
+pub extern "C" fn CGContextSetShouldSmoothFonts(_ctx: Ref, _should: Boolean) {}
+#[unsafe(no_mangle)]
+pub extern "C" fn CGContextSetShouldSubpixelPositionFonts(_ctx: Ref, _should: Boolean) {}
+#[unsafe(no_mangle)]
+pub extern "C" fn CGContextSetShouldSubpixelQuantizeFonts(_ctx: Ref, _should: Boolean) {}
+#[unsafe(no_mangle)]
+pub extern "C" fn CGContextSetTextDrawingMode(_ctx: Ref, _mode: i32) {}
+#[unsafe(no_mangle)]
+pub extern "C" fn CGContextSetTextMatrix(_ctx: Ref, _t: AffineTransform) {}
+#[unsafe(no_mangle)]
+pub extern "C" fn CGContextShowGlyphsAtPositions(
+    _ctx: Ref,
+    _glyphs: *const u16,
+    _positions: *const Point,
+    _count: usize,
+) {
+}
+
+// DataConsumer
+#[unsafe(no_mangle)]
+pub extern "C" fn CGDataConsumerCreateWithCFData(data: Ref) -> Ref {
+    if data.is_null() {
+        return core::ptr::null();
+    }
+    // SAFETY: retains caller's CFMutableDataRef.
+    unsafe { CFRetain(data) };
+    Box::into_raw(Box::new(DataConsumerObj { header: Header::new(&DC_CLASS, TYPE_DATA_CONSUMER), cf_data: data }))
+        as Ref
+}
+
+// CGFont
+#[unsafe(no_mangle)]
+pub extern "C" fn CGFontCreateWithDataProvider(provider: Ref) -> Ref {
+    if provider.is_null() {
+        return core::ptr::null();
+    }
+    // SAFETY: valid DataProviderObj.
+    let bytes = unsafe { (*(provider as *const DataProviderObj)).data.clone() };
+    Box::into_raw(Box::new(CGFontObj { header: Header::new(&CG_FONT_CLASS, TYPE_FONT), bytes })) as Ref
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGFontCopyTableForTag(font: Ref, tag: u32) -> Ref {
+    if font.is_null() {
+        return core::ptr::null();
+    }
+    // SAFETY: valid CGFontObj.
+    let f = unsafe { &*(font as *const CGFontObj) };
+    let Some(slice) = poly_cg::display::sfnt_table(&f.bytes, tag) else {
+        return core::ptr::null();
+    };
+    // SAFETY: creates CFData copy of sfnt table bytes.
+    unsafe { CFDataCreate(core::ptr::null(), slice.as_ptr(), slice.len() as CFIndex) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGFontGetGlyphWithGlyphName(_font: Ref, _name: Ref) -> u16 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGFontRelease(font: Ref) {
+    // SAFETY: valid CGFontObj.
+    unsafe { release_as::<CGFontObj>(font) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGFontRenderingGetFontSmoothingDisabled() -> Boolean {
+    0
+}
+
+// Displays, modes & streams
+#[unsafe(no_mangle)]
+pub extern "C" fn CGMainDisplayID() -> u32 {
+    poly_cg::display::MAIN_DISPLAY_ID
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGGetActiveDisplayList(max_displays: u32, active: *mut u32, count: *mut u32) -> i32 {
+    if !active.is_null() && max_displays > 0 {
+        // SAFETY: caller provides room for `max_displays` u32 entries.
+        unsafe { *active = poly_cg::display::MAIN_DISPLAY_ID };
+    }
+    if !count.is_null() {
+        // SAFETY: caller out pointer.
+        unsafe { *count = 1 };
+    }
+    CG_ERROR_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGGetOnlineDisplayList(max_displays: u32, online: *mut u32, count: *mut u32) -> i32 {
+    CGGetActiveDisplayList(max_displays, online, count)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGDirectDisplayCopyCurrentMetalDevice(_display: u32) -> Ref {
+    core::ptr::null()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGDisplayCopyColorSpace(_display: u32) -> Ref {
+    cs_singleton(ColorSpaceKind::SRgb)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGDisplayCopyDisplayMode(_display: u32) -> Ref {
+    Box::into_raw(Box::new(DisplayModeObj {
+        header: Header::new(&DISPLAY_MODE_CLASS, TYPE_DISPLAY_MODE),
+        mode: poly_cg::display::DisplayMode::DEFAULT,
+    })) as Ref
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGDisplayCreateImage(_display: u32) -> Ref {
+    core::ptr::null()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGDisplayIDToOpenGLDisplayMask(_display: u32) -> u32 {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGDisplayIsBuiltin(_display: u32) -> Boolean {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGDisplayIsInMirrorSet(_display: u32) -> Boolean {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGDisplayMirrorsDisplay(_display: u32) -> u32 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGDisplayModeGetWidth(mode: Ref) -> usize {
+    if mode.is_null() { 0 } else { unsafe { (*(mode as *const DisplayModeObj)).mode.width } }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGDisplayModeGetHeight(mode: Ref) -> usize {
+    if mode.is_null() { 0 } else { unsafe { (*(mode as *const DisplayModeObj)).mode.height } }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGDisplayModeGetRefreshRate(mode: Ref) -> f64 {
+    if mode.is_null() { 0.0 } else { unsafe { (*(mode as *const DisplayModeObj)).mode.refresh_rate } }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGDisplayModeRelease(mode: Ref) {
+    // SAFETY: valid DisplayModeObj.
+    unsafe { release_as::<DisplayModeObj>(mode) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGDisplayRegisterReconfigurationCallback(_cb: u64, _user_info: Ref) -> i32 {
+    CG_ERROR_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGDisplayRemoveReconfigurationCallback(_cb: u64, _user_info: Ref) -> i32 {
+    CG_ERROR_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGDisplayRotation(_display: u32) -> f64 {
+    0.0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGDisplayStreamCreate(
+    _display: u32,
+    _output_width: usize,
+    _output_height: usize,
+    _pixel_format: i32,
+    _properties: Ref,
+    _handler: u64,
+) -> Ref {
+    core::ptr::null()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGDisplayStreamGetRunLoopSource(_stream: Ref) -> Ref {
+    core::ptr::null()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGDisplayStreamStart(_stream: Ref) -> i32 {
+    CG_ERROR_FAILURE
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGDisplayStreamStop(_stream: Ref) -> i32 {
+    CG_ERROR_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGDisplayStreamUpdateGetRects(_update: Ref, _rect_type: i32, rect_count: *mut usize) -> *const Rect {
+    if !rect_count.is_null() {
+        // SAFETY: caller out pointer.
+        unsafe { *rect_count = 0 };
+    }
+    core::ptr::null()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGDisplayUsesForceToGray() -> Boolean {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGPreflightScreenCaptureAccess() -> Boolean {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGRequestScreenCaptureAccess() -> Boolean {
+    1
+}
+
+// Mouse & Events
+#[unsafe(no_mangle)]
+pub extern "C" fn CGAssociateMouseAndMouseCursorPosition(_connected: Boolean) -> i32 {
+    CG_ERROR_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGWarpMouseCursorPosition(_point: Point) -> i32 {
+    CG_ERROR_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGEventCreate(_source: Ref) -> Ref {
+    Box::into_raw(Box::new(EventObj { header: Header::new(&EVENT_CLASS, TYPE_EVENT), location: Point::new(0.0, 0.0) }))
+        as Ref
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGEventCreateData(_allocator: Ref, _event: Ref) -> Ref {
+    // SAFETY: creates an empty CFData placeholder.
+    unsafe { CFDataCreate(core::ptr::null(), core::ptr::null(), 0) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGEventCreateFromData(_allocator: Ref, _data: Ref) -> Ref {
+    CGEventCreate(core::ptr::null())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGEventGetIntegerValueField(_event: Ref, _field: u32) -> i64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGEventGetLocation(event: Ref) -> Point {
+    if event.is_null() {
+        Point::new(0.0, 0.0)
+    } else {
+        // SAFETY: valid EventObj.
+        unsafe { (*(event as *const EventObj)).location }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGEventSourceKeyState(_state_id: i32, _key: u16) -> Boolean {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGEventSourceSecondsSinceLastEventType(_state_id: i32, _event_type: u32) -> f64 {
+    0.0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGEventTapCreate(
+    _tap: u32,
+    _place: u32,
+    _options: u32,
+    _events_of_interest: u64,
+    _callback: u64,
+    _user_info: Ref,
+) -> Ref {
+    core::ptr::null()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGEventTapEnable(_tap: Ref, _enable: Boolean) {}
+
+// PDF
+#[unsafe(no_mangle)]
+pub extern "C" fn CGPDFContextClose(_ctx: Ref) {}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGPDFContextCreate(_consumer: Ref, _media_box: *const Rect, _aux_info: Ref) -> Ref {
+    CGBitmapContextCreate(core::ptr::null_mut(), 1, 1, 8, 4, cs_singleton(ColorSpaceKind::SRgb), 2)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGPDFDocumentCreateWithProvider(provider: Ref) -> Ref {
+    if provider.is_null() {
+        return core::ptr::null();
+    }
+    Box::into_raw(Box::new(PdfDocObj { header: Header::new(&PDF_DOC_CLASS, TYPE_PDF_DOC), page_count: 0 })) as Ref
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGPDFDocumentGetNumberOfPages(doc: Ref) -> usize {
+    if doc.is_null() { 0 } else { unsafe { (*(doc as *const PdfDocObj)).page_count } }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGPDFDocumentGetPage(_doc: Ref, _page_number: usize) -> Ref {
+    core::ptr::null()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGPDFPageGetBoxRect(_page: Ref, _box_type: i32) -> Rect {
+    Rect::ZERO
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGPDFPageGetRotationAngle(_page: Ref) -> i32 {
+    0
+}
+
+// Geometry dictionary & region
+#[unsafe(no_mangle)]
+pub extern "C" fn CGRectCreateDictionaryRepresentation(rect: Rect) -> Ref {
+    let kx = rust_to_cf_str("X");
+    let ky = rust_to_cf_str("Y");
+    let kw = rust_to_cf_str("Width");
+    let kh = rust_to_cf_str("Height");
+    // SAFETY: constructs CFDictionary with CFNumber values for X/Y/Width/Height.
+    unsafe {
+        let vx = CFNumberCreate(core::ptr::null(), CF_NUMBER_FLOAT64, (&raw const rect.origin.x).cast());
+        let vy = CFNumberCreate(core::ptr::null(), CF_NUMBER_FLOAT64, (&raw const rect.origin.y).cast());
+        let vw = CFNumberCreate(core::ptr::null(), CF_NUMBER_FLOAT64, (&raw const rect.size.width).cast());
+        let vh = CFNumberCreate(core::ptr::null(), CF_NUMBER_FLOAT64, (&raw const rect.size.height).cast());
+        let keys = [kx, ky, kw, kh];
+        let vals = [vx, vy, vw, vh];
+        let dict = CFDictionaryCreate(
+            core::ptr::null(),
+            keys.as_ptr(),
+            vals.as_ptr(),
+            4,
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
+        );
+        for r in [kx, ky, kw, kh, vx, vy, vw, vh] {
+            CFRelease(r);
+        }
+        dict
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGRectMakeWithDictionaryRepresentation(dict: Ref, rect: *mut Rect) -> Boolean {
+    if dict.is_null() || rect.is_null() {
+        return 0;
+    }
+    fn read_f64(dict: Ref, name: &str) -> Option<f64> {
+        let k = rust_to_cf_str(name);
+        // SAFETY: reads key from dictionary and checks CFNumber type ID.
+        let out = unsafe {
+            let v = CFDictionaryGetValue(dict, k);
+            CFRelease(k);
+            if v.is_null() || CFGetTypeID(v) != CFNumberGetTypeID() {
+                None
+            } else {
+                let mut f = 0.0f64;
+                if CFNumberGetValue(v, CF_NUMBER_FLOAT64, (&raw mut f).cast()) != 0 { Some(f) } else { None }
+            }
+        };
+        out
+    }
+    let (Some(x), Some(y), Some(w), Some(h)) =
+        (read_f64(dict, "X"), read_f64(dict, "Y"), read_f64(dict, "Width"), read_f64(dict, "Height"))
+    else {
+        return 0;
+    };
+    // SAFETY: caller passed valid out pointer.
+    unsafe { *rect = Rect::new(x, y, w, h) };
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGRegionCreateWithRect(rect: Rect) -> Ref {
+    Box::into_raw(Box::new(RegionObj { header: Header::new(&REGION_CLASS, TYPE_REGION), rect })) as Ref
+}
+
+// Window list
+#[unsafe(no_mangle)]
+pub extern "C" fn CGWindowListCopyWindowInfo(_option: u32, _relative_to: u32) -> Ref {
+    // SAFETY: creates empty CFArray.
+    unsafe { CFArrayCreate(core::ptr::null(), core::ptr::null(), 0, &raw const kCFTypeArrayCallBacks) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGWindowListCreateDescriptionFromArray(_window_array: Ref) -> Ref {
+    // SAFETY: creates empty CFArray.
+    unsafe { CFArrayCreate(core::ptr::null(), core::ptr::null(), 0, &raw const kCFTypeArrayCallBacks) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGWindowListCreateImage(
+    _screen_bounds: Rect,
+    _list_option: u32,
+    _window_id: u32,
+    _image_option: u32,
+) -> Ref {
+    core::ptr::null()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGWindowListCreateImageFromArray(
+    _screen_bounds: Rect,
+    _window_array: Ref,
+    _image_option: u32,
+) -> Ref {
+    core::ptr::null()
+}
+
+// Private CGS window server stubs
+#[unsafe(no_mangle)]
+pub extern "C" fn _CGSDefaultConnection() -> u32 {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGSMainConnectionID() -> u32 {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGSSetDenyWindowServerConnections(_deny: Boolean) -> i32 {
+    CG_ERROR_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGSSetWindowAlpha(_cid: u32, _wid: u32, _alpha: f32) -> i32 {
+    CG_ERROR_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGSSetWindowCaptureExcludeShape(_cid: u32, _wid: u32, _shape: Ref) -> i32 {
+    CG_ERROR_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGSSetWindowTransform(_cid: u32, _wid: u32, _transform: AffineTransform) -> i32 {
+    CG_ERROR_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CGSSetWindowWarp(_cid: u32, _wid: u32, _w: i32, _h: i32, _mesh: *const f32) -> i32 {
+    CG_ERROR_SUCCESS
 }
