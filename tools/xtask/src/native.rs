@@ -58,6 +58,26 @@ pub const PROGRAMS: [&str; 9] = [
 /// Mach-O programs (ADR 0257).
 pub const RUNTIMES: [(&str, &str); 1] = [("poly-a64", "usr/libexec/poly-a64")];
 
+/// Phase 12 session userland programs (`poly-greeter`, `poly-os-installer`,
+/// `poly-foreign-bridged`) and their target paths inside a bootable Poly image.
+///
+/// These crates currently live in the host workspace (`userland/poly-greeter`,
+/// `userland/poly-installer`, `userland/poly-foreign-bridged`) and are wired
+/// into the session layout by [`crate::desktop::phase12_session_files`]. Once
+/// promoted into `userland/native/Cargo.toml`, they move into [`PROGRAMS`].
+#[allow(dead_code)]
+pub const PHASE12_BINARIES: [(&str, &str); 3] = [
+    ("poly-greeter", "bin/poly-greeter"),
+    ("poly-os-installer", "bin/poly-os-installer"),
+    ("poly-foreign-bridged", "bin/poly-foreign-bridged"),
+];
+
+/// Target image paths for the Phase 12 session userland binaries.
+#[allow(dead_code)]
+pub fn phase12_staged_paths() -> [&'static str; 3] {
+    PHASE12_BINARIES.map(|(_, path)| path)
+}
+
 /// What `/bin/native-hello` prints last when every check passed.
 pub const HELLO_OUTPUT: &str = "native-hello: done, 0 failed";
 

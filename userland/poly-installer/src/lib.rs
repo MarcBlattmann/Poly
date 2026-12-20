@@ -22,8 +22,75 @@ pub mod view;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
-use poly_installer::{BlockDeviceInfo, InstallLogEntry, InstallPlan, InstallReport};
+use poly_installer::{
+    BackendError, BlockDeviceInfo, DesktopChoice, InstallLogEntry, InstallPlan, InstallReport, TargetBackend,
+};
 use view::{Host, SetupWizardApp};
+
+/// Default `/usr/share/wayland-sessions/poly.desktop` content written by the
+/// OS installer so `poly-greeter` always discovers Poly Desktop as default.
+pub const POLY_WAYLAND_SESSION_DESKTOP: &str = "\
+[Desktop Entry]
+Type=Application
+Name=Poly Desktop
+Comment=Poly's native desktop environment
+Exec=/bin/poly-compositor --desktop
+DesktopNames=Poly
+";
+
+/// Minimal `/usr/share/wayland-sessions/gnome.desktop` entry written when GNOME
+/// is selected side-by-side during installation.
+pub const GNOME_WAYLAND_SESSION_DESKTOP: &str = "\
+[Desktop Entry]
+Type=Application
+Name=GNOME
+Comment=Minimal GNOME Wayland session
+Exec=/usr/bin/gnome-session
+TryExec=/usr/bin/gnome-session
+DesktopNames=GNOME
+";
+
+/// Minimal `/usr/share/wayland-sessions/plasma.desktop` entry written when KDE
+/// Plasma is selected side-by-side during installation.
+pub const PLASMA_WAYLAND_SESSION_DESKTOP: &str = "\
+[Desktop Entry]
+Type=Application
+Name=KDE Plasma
+Comment=Minimal KDE Plasma Wayland session
+Exec=/usr/bin/startplasma-wayland
+TryExec=/usr/bin/startplasma-wayland
+DesktopNames=KDE
+";
+
+/// Ensure `/usr/share/wayland-sessions/` on the target root contains
+/// `poly.desktop` and an entry for every desktop chosen in `plan`.
+pub fn ensure_wayland_session_entries<B: TargetBackend>(
+    plan: &InstallPlan,
+    backend: &mut B,
+) -> Result<(), BackendError> {
+    backend.create_dir("/usr/share/wayland-sessions", 0, 0, 0o755)?;
+    backend.write_file("/usr/share/wayland-sessions/poly.desktop", POLY_WAYLAND_SESSION_DESKTOP.as_bytes(), 0o644)?;
+    for &desktop in &plan.summary.desktops {
+        match desktop {
+            DesktopChoice::Poly => {}
+            DesktopChoice::Gnome => {
+                backend.write_file(
+                    "/usr/share/wayland-sessions/gnome.desktop",
+                    GNOME_WAYLAND_SESSION_DESKTOP.as_bytes(),
+                    0o644,
+                )?;
+            }
+            DesktopChoice::Plasma => {
+                backend.write_file(
+                    "/usr/share/wayland-sessions/plasma.desktop",
+                    PLASMA_WAYLAND_SESSION_DESKTOP.as_bytes(),
+                    0o644,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Default window dimensions (logical pixels).
 pub const WINDOW_SIZE: (i32, i32) = view::SIZE;

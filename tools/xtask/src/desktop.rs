@@ -109,9 +109,104 @@ const NOTIFY_FILE: &str = "[Desktop Entry]\nType=Application\nName=Send Test Not
 /// the default.
 pub const MEMORY: &str = "512M";
 
+/// The default Wayland session file path inside the image.
+pub const POLY_WAYLAND_SESSION_PATH: &str = "usr/share/wayland-sessions/poly.desktop";
+/// The system default session configuration path inside the image
+/// (matches `poly_session::config::SYSTEM_SESSION_CONF`).
+pub const SYSTEM_SESSION_CONF_PATH: &str = "etc/poly/session.conf";
+/// Autostart entry launching `poly-foreign-bridged` inside foreign Wayland
+/// sessions (GNOME / KDE Plasma), skipped under Poly's own desktop.
+pub const FOREIGN_BRIDGE_AUTOSTART_PATH: &str = "etc/xdg/autostart/poly-foreign-bridged.desktop";
+/// Desktop entry for the lean 6-step OS installer (`poly-os-installer`).
+pub const OS_INSTALLER_DESKTOP_PATH: &str = "usr/share/applications/poly-os-installer.desktop";
+/// First-boot marker written in live-installer images.
+pub const FIRST_BOOT_CONF_PATH: &str = "etc/poly/first-boot.conf";
+
+/// Freedesktop Wayland session entry for Poly's built-in default desktop.
+pub const POLY_WAYLAND_SESSION_FILE: &str = "\
+[Desktop Entry]
+Type=Application
+Name=Poly Desktop
+Comment=Poly's native desktop environment
+Exec=/bin/poly-compositor --desktop
+DesktopNames=Poly
+";
+
+/// XDG autostart entry for `poly-foreign-bridged` inside foreign desktops.
+pub const FOREIGN_BRIDGE_AUTOSTART_FILE: &str = "\
+[Desktop Entry]
+Type=Application
+Name=Poly Foreign Desktop Bridge
+Comment=Shows Windows and macOS windows, notifications, and tray icons in foreign Wayland sessions
+Exec=/bin/poly-foreign-bridged
+NotShowIn=Poly;
+X-GNOME-Autostart-enabled=true
+";
+
+/// Desktop entry launching the lean 6-step OS installer in live mode.
+pub const OS_INSTALLER_DESKTOP_FILE: &str = "\
+[Desktop Entry]
+Type=Application
+Name=Install Poly
+Comment=Lean 6-step OS installer for Poly
+Exec=/bin/poly-os-installer
+Terminal=false
+Categories=System;
+Keywords=install;setup;os;poly;
+";
+
+/// Build the Phase 12 session configuration and `.desktop` files placed into
+/// Poly's bootable desktop image.
+pub fn phase12_session_files(default_session: &str, include_installer: bool) -> Vec<(String, u16, Vec<u8>)> {
+    let mut files = vec![
+        (POLY_WAYLAND_SESSION_PATH.to_string(), 0o644, POLY_WAYLAND_SESSION_FILE.as_bytes().to_vec()),
+        (
+            SYSTEM_SESSION_CONF_PATH.to_string(),
+            0o644,
+            format!("# Poly system default desktop session\ndefault-session={default_session}\n").into_bytes(),
+        ),
+        (FOREIGN_BRIDGE_AUTOSTART_PATH.to_string(), 0o644, FOREIGN_BRIDGE_AUTOSTART_FILE.as_bytes().to_vec()),
+    ];
+    if include_installer {
+        files.push((OS_INSTALLER_DESKTOP_PATH.to_string(), 0o644, OS_INSTALLER_DESKTOP_FILE.as_bytes().to_vec()));
+        files.push((
+            FIRST_BOOT_CONF_PATH.to_string(),
+            0o644,
+            format!(
+                "# Live installer boot configuration\nmode=installer\nauto-login=false\nsession={default_session}\n"
+            )
+            .into_bytes(),
+        ));
+    }
+    files
+}
+
 /// The kernel command line of a desktop boot.
 pub fn append(extra: &str) -> String {
-    format!("poly.init=/bin/poly-compositor poly.init.arg=--desktop poly.terminal=off {extra}").trim_end().to_string()
+    append_mode(false, false, extra)
+}
+
+/// The kernel command line of a desktop boot with optional Phase 12
+/// `--greeter` and `--installer` launch flags.
+pub fn append_mode(greeter: bool, installer: bool, extra: &str) -> String {
+    let mut cmd = String::from("poly.init=/bin/poly-compositor poly.init.arg=--desktop");
+    if greeter {
+        cmd.push_str(" poly.init.arg=--greeter");
+    }
+    if installer {
+        cmd.push_str(" poly.init.arg=--installer");
+    }
+    cmd.push_str(" poly.terminal=off");
+    if !extra.is_empty() {
+        cmd.push(' ');
+        cmd.push_str(extra);
+    }
+    cmd.trim_end().to_string()
+}
+
+/// The kernel command line for launching Poly in live-installer mode.
+pub fn live_installer_append(extra: &str) -> String {
+    append_mode(false, true, extra)
 }
 
 /// QEMU's devices for the desktop: a virtio GPU of [`SIZE`], a virtio
@@ -257,26 +352,36 @@ fn windows_app_files(test_apps: bool) -> Vec<(String, u16, Vec<u8>)> {
 /// Build the desktop's initramfs; test fixture apps are included only when
 /// requested, and the Windows app only when it can be built.
 pub fn image(test_apps: bool) -> Result<PathBuf> {
-    build_image("poly-desktop-initramfs.cpio", test_apps, move || windows_app_files(test_apps))
+    image_with_options(test_apps, false)
+}
+
+/// Build the desktop's initramfs with optional live-installer files
+/// (`usr/share/applications/poly-os-installer.desktop` and
+/// `etc/poly/first-boot.conf`).
+pub fn image_with_options(test_apps: bool, installer: bool) -> Result<PathBuf> {
+    let name = if installer { "poly-installer-initramfs.cpio" } else { "poly-desktop-initramfs.cpio" };
+    build_image(name, test_apps, installer, move || windows_app_files(test_apps))
 }
 
 /// [`image`] with `extra` files (path, mode, bytes) instead of the Windows
 /// app, written to `name`.
 pub(crate) fn image_with(name: &str, test_apps: bool, extra: Vec<(String, u16, Vec<u8>)>) -> Result<PathBuf> {
-    build_image(name, test_apps, move || extra)
+    build_image(name, test_apps, false, move || extra)
 }
 
 /// The desktop's initramfs with the files `extra` gives, written to `name`.
 fn build_image(
     name: &str,
     test_apps: bool,
+    installer: bool,
     extra: impl FnOnce() -> Vec<(String, u16, Vec<u8>)> + Send,
 ) -> Result<PathBuf> {
     // Every program is a native program, built on any host (ADR 0125;
     // the Wayland test clients since ADR 0133). The files are gathered
     // while they build.
     let (built, files, extra) = thread::scope(|s| {
-        let files = s.spawn(|| crate::progress::task("desktop files (fonts, wallpapers)", || image_files(test_apps)));
+        let files = s
+            .spawn(|| crate::progress::task("desktop files (fonts, wallpapers)", || image_files(test_apps, installer)));
         let extra = s.spawn(extra);
         let built = crate::native::build();
         let files = files.join().unwrap_or_else(|_| Err("gathering the desktop's files panicked".into()));
@@ -297,10 +402,12 @@ fn build_image(
 }
 
 /// The desktop image's files besides the programs: the desktop files, the
-/// fonts, the wallpapers.
-fn image_files(test_apps: bool) -> Result<initramfs::Tree> {
+/// fonts, the wallpapers, and Phase 12 Wayland session configuration.
+fn image_files(test_apps: bool, installer: bool) -> Result<initramfs::Tree> {
     let mut tree = initramfs::Tree::default();
     tree.files.extend(application_files(test_apps));
+    // Phase 12 session discovery & foreign-desktop bridge autostart.
+    tree.files.extend(phase12_session_files("poly", installer));
     // Poly's installer opens package files and Windows programs (ADR 0173,
     // 0230): Files finds it by its desktop file.
     tree.files.push((
@@ -425,6 +532,10 @@ pub struct Prepared {
     chromium_disk: Option<PathBuf>,
     /// `--chrome-win`: the disk is Chrome for Windows's (`chrometry.rs`), not Chromium's.
     chrome_win: bool,
+    /// `--greeter`: boot with the Phase 12 greeter / session chooser flag.
+    greeter: bool,
+    /// `--installer`: boot into the Phase 12 live OS installer launch path.
+    installer: bool,
     state: PathBuf,
     size: (u32, u32),
     /// The compositor's scale as it takes it (`1`, `1.25`, `1.5`, `2`).
@@ -448,6 +559,8 @@ pub fn prepare(args: &[String]) -> Result<Prepared> {
     let fresh = args.iter().any(|a| a == "--fresh-state");
     let qmp_port = parse_qmp_port(args)?;
     let test_apps = args.iter().any(|a| a == "--test-apps");
+    let greeter = args.iter().any(|a| a == "--greeter");
+    let installer = args.iter().any(|a| a == "--installer");
     let chromium = args.iter().any(|a| a == "--chromium");
     let chrome_win = args.iter().any(|a| a == "--chrome-win");
     let fresh_disk = args.iter().any(|a| a == "--fresh-disk");
@@ -496,6 +609,12 @@ pub fn prepare(args: &[String]) -> Result<Prepared> {
     // What the compositor is asked on Chromium's disk, where its first
     // program is not its own (`poly-desktop` reads them from a file).
     let mut compositor_args = vec!["--settings".to_string(), CHROMIUM_SETTINGS.to_string()];
+    if greeter {
+        compositor_args.push("--greeter".to_string());
+    }
+    if installer {
+        compositor_args.push("--installer".to_string());
+    }
     if asked.is_some() || percent != 100 {
         compositor_args.extend(["--scale".to_string(), scale.to_string()]);
     }
@@ -525,7 +644,7 @@ pub fn prepare(args: &[String]) -> Result<Prepared> {
                 .and_then(|()| crate::chromium::desktop_parts(&files, fresh_disk))
                 .map(|p| (p.initrd, Some(p.disk)))
         } else {
-            image(test_apps).map(|i| (i, None))
+            image_with_options(test_apps, installer).map(|i| (i, None))
         };
         let kernel = kernel.join().unwrap_or_else(|_| Err("building the kernel panicked".into()));
         (kernel, image, disk.join().unwrap_or_else(|_| Err("making the settings disk panicked".into())))
@@ -537,6 +656,8 @@ pub fn prepare(args: &[String]) -> Result<Prepared> {
         image,
         chromium_disk,
         chrome_win,
+        greeter,
+        installer,
         state,
         size,
         scale,
@@ -556,6 +677,8 @@ pub fn boot(p: Prepared) -> Result {
         image,
         chromium_disk,
         chrome_win,
+        greeter,
+        installer,
         state,
         size,
         scale,
@@ -583,7 +706,9 @@ pub fn boot(p: Prepared) -> Result {
         Some(_) if chrome_win => (
             crate::chrometry::MEMORY,
             crate::chrometry::CPUS,
-            append(
+            append_mode(
+                greeter,
+                installer,
                 format!(
                     "poly.mount={} poly.init.arg=--settings poly.init.arg=/mnt/poly/shell.conf console=ttyS0 poly.net=qemu poly.display.scale={scale} {force} poly.init.arg=--windows-hidpi {}",
                     crate::chrometry::mounts(true),
@@ -606,7 +731,17 @@ pub fn boot(p: Prepared) -> Result {
         None => (
             MEMORY,
             crate::QEMU_CPUS,
-            append(format!("{SETTINGS_ARGS} poly.display.scale={scale} {force} {}", extra.join(" ")).trim_end()),
+            if installer && !greeter {
+                live_installer_append(
+                    format!("{SETTINGS_ARGS} poly.display.scale={scale} {force} {}", extra.join(" ")).trim_end(),
+                )
+            } else {
+                append_mode(
+                    greeter,
+                    installer,
+                    format!("{SETTINGS_ARGS} poly.display.scale={scale} {force} {}", extra.join(" ")).trim_end(),
+                )
+            },
         ),
     };
     let mut cmd = crate::qemu_with(
@@ -643,6 +778,12 @@ pub fn boot(p: Prepared) -> Result {
         eprintln!(
             "==> Chromium's window takes about a minute to open (more without a hypervisor); the launcher lists it as Chromium"
         );
+    }
+    if greeter {
+        eprintln!("==> greeter mode (--greeter): /usr/share/wayland-sessions/poly.desktop & /etc/poly/session.conf");
+    }
+    if installer {
+        eprintln!("==> live installer mode (--installer): launching with poly-os-installer.desktop");
     }
     eprintln!("==> screen {}x{} at scale {scale} (--size=WxH, --scale=N)", size.0, size.1);
     // A QMP socket to drive the desktop from outside (scripted checks on a
@@ -2663,5 +2804,60 @@ mod tests {
             let v: i64 = e[0].split("\"value\": ").nth(1).unwrap().trim_end_matches("}}").parse().unwrap();
             assert_eq!(v * 1279 / 0x7fff, i64::from(x), "{x}");
         }
+    }
+
+    #[test]
+    fn phase12_session_layout_includes_poly_desktop_config_and_bridge_autostart() {
+        let base = phase12_session_files("poly", false);
+        let poly = base.iter().find(|(p, ..)| p == POLY_WAYLAND_SESSION_PATH).expect("poly.desktop");
+        let poly_text = std::str::from_utf8(&poly.2).unwrap();
+        assert_eq!(poly.1, 0o644);
+        assert!(poly_text.contains("[Desktop Entry]"));
+        assert!(poly_text.contains("Type=Application"));
+        assert!(poly_text.contains("Name=Poly Desktop"));
+        assert!(poly_text.contains("Exec=/bin/poly-compositor --desktop"));
+        assert!(poly_text.contains("DesktopNames=Poly"));
+
+        let conf = base.iter().find(|(p, ..)| p == SYSTEM_SESSION_CONF_PATH).expect("session.conf");
+        assert_eq!(std::str::from_utf8(&conf.2).unwrap().lines().last(), Some("default-session=poly"));
+
+        let bridge = base.iter().find(|(p, ..)| p == FOREIGN_BRIDGE_AUTOSTART_PATH).expect("bridge autostart");
+        let bridge_text = std::str::from_utf8(&bridge.2).unwrap();
+        assert!(bridge_text.contains("Exec=/bin/poly-foreign-bridged"));
+        assert!(bridge_text.contains("NotShowIn=Poly;"));
+
+        assert!(!base.iter().any(|(p, ..)| p == OS_INSTALLER_DESKTOP_PATH));
+        assert!(!base.iter().any(|(p, ..)| p == FIRST_BOOT_CONF_PATH));
+
+        let live = phase12_session_files("gnome", true);
+        let live_conf = live.iter().find(|(p, ..)| p == SYSTEM_SESSION_CONF_PATH).unwrap();
+        assert!(std::str::from_utf8(&live_conf.2).unwrap().contains("default-session=gnome"));
+        let inst = live.iter().find(|(p, ..)| p == OS_INSTALLER_DESKTOP_PATH).expect("poly-os-installer.desktop");
+        assert!(std::str::from_utf8(&inst.2).unwrap().contains("Exec=/bin/poly-os-installer"));
+        let fb = live.iter().find(|(p, ..)| p == FIRST_BOOT_CONF_PATH).expect("first-boot.conf");
+        let fb_text = std::str::from_utf8(&fb.2).unwrap();
+        assert!(fb_text.contains("mode=installer"));
+        assert!(fb_text.contains("auto-login=false"));
+    }
+
+    #[test]
+    fn phase12_boot_flags_compose_without_changing_default_append() {
+        assert_eq!(append(""), "poly.init=/bin/poly-compositor poly.init.arg=--desktop poly.terminal=off");
+        assert_eq!(
+            append_mode(true, false, ""),
+            "poly.init=/bin/poly-compositor poly.init.arg=--desktop poly.init.arg=--greeter poly.terminal=off"
+        );
+        assert_eq!(
+            live_installer_append("poly.net=qemu"),
+            "poly.init=/bin/poly-compositor poly.init.arg=--desktop poly.init.arg=--installer poly.terminal=off poly.net=qemu"
+        );
+        assert_eq!(
+            append_mode(true, true, ""),
+            "poly.init=/bin/poly-compositor poly.init.arg=--desktop poly.init.arg=--greeter poly.init.arg=--installer poly.terminal=off"
+        );
+        assert_eq!(
+            crate::native::phase12_staged_paths(),
+            ["bin/poly-greeter", "bin/poly-os-installer", "bin/poly-foreign-bridged"]
+        );
     }
 }
