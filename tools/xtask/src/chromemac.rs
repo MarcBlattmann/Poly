@@ -11,10 +11,14 @@
 //!   (pure Rust ZIP extraction, recording symlinks and POSIX modes in
 //!   manifests so both Windows and Linux hosts behave identically).
 //! - `cargo xtask chrome-mac stubs [--out DIR]`: stage Poly's real macOS
-//!   dylibs (`libSystem.B.dylib`, `libobjc.A.dylib`, `CoreFoundation`) and
-//!   generate clean x86_64 Mach-O stub dylibs (compiled via `llc` and linked
-//!   via `rust-lld -flavor darwin`, no Mac required) for the remaining
-//!   frameworks and missing symbols listed in `docs/macos/chrome-mac-imports.md`.
+//!   dylibs (`libSystem.B.dylib` with its sub-libraries including
+//!   `libdispatch.dylib` and `libsystem_blocks.dylib`, `libobjc.A.dylib`,
+//!   `CoreFoundation`, `Foundation`, `IOSurface`, `CoreGraphics`, `CoreText`,
+//!   `IOKit`, `Security`, `SystemConfiguration`, `CoreServices`, `AppKit`,
+//!   and `QuartzCore`) and generate clean x86_64 Mach-O stub dylibs (compiled
+//!   via `llc` and linked via `rust-lld -flavor darwin`, no Mac required) for
+//!   the remaining frameworks and missing symbols listed in
+//!   `docs/macos/chrome-mac-imports.md`.
 //! - `cargo xtask chrome-mac disk [--fresh-disk]`: build the ext4 disk image
 //!   `target/poly-chrome-mac-disk.img` containing Chrome `.app` and the
 //!   staged `/usr/lib` + `/System/Library/Frameworks`.
@@ -474,6 +478,7 @@ struct StubTools<'a> {
     llc: &'a Path,
     lld: &'a Path,
     work_dir: &'a Path,
+    sysroot: &'a Path,
 }
 
 /// Compile LLVM IR to an x86_64 Mach-O object file with `llc` and link it into
@@ -511,6 +516,8 @@ fn compile_and_link_stub(
         .args(["-platform_version", "macos", MIN_MACOS, MIN_MACOS])
         .args(["-install_name", install_name])
         .args(["-compatibility_version", "1", "-current_version", "1"])
+        .arg("-syslibroot")
+        .arg(tools.sysroot)
         .arg(&obj);
     for r in reexports {
         cmd.arg("-reexport_library").arg(r);
@@ -600,7 +607,32 @@ pub struct StagedSystem {
     pub real_libs: usize,
     pub stub_libs: usize,
     pub wrapped_libs: usize,
+    pub real_symbols: usize,
     pub stub_symbols: usize,
+    /// Per-real-framework summary: `(name, real_provided, total_imported)`.
+    pub real_breakdown: Vec<(String, usize, usize)>,
+}
+
+/// One real Poly macOS dylib loaded for staging (and optional wrapping).
+struct RealFramework {
+    stem: &'static str,
+    install: &'static str,
+    real_install: &'static str,
+    rel: String,
+    bytes: Vec<u8>,
+    exports: BTreeSet<String>,
+}
+
+fn load_real_framework(
+    stem: &'static str,
+    install: &'static str,
+    real_install: &'static str,
+    loaded: (String, Vec<u8>),
+) -> Result<RealFramework> {
+    debug_assert!(real_install.len() <= install.len(), "real_install {real_install:?} longer than install {install:?}");
+    let (rel, bytes) = loaded;
+    let exports = exported_symbols_of(&bytes)?;
+    Ok(RealFramework { stem, install, real_install, rel, bytes, exports })
 }
 
 /// Stage Poly's real macOS dylibs and generate Mach-O stub dylibs for all
@@ -627,9 +659,12 @@ pub fn stage_system_for(specs: &BTreeMap<String, LibSpec>, work_dir: &Path) -> R
     let mut real_libs = 0usize;
     let mut stub_libs = 0usize;
     let mut wrapped_libs = 0usize;
+    let mut real_symbols = 0usize;
     let mut stub_symbols = 0usize;
+    let mut real_breakdown: Vec<(String, usize, usize)> = Vec::new();
 
-    // 1. Gather Poly's real libSystem (all 6 sub-libraries + umbrella).
+    // 1. Gather Poly's real libSystem (all 7 sub-libraries including
+    //    libdispatch.dylib and libsystem_blocks.dylib + umbrella).
     let libsys = crate::libsystem::tree_files()?;
     let mut libsys_sub_paths = Vec::new();
     let mut libsys_exports = BTreeSet::new();
@@ -647,14 +682,83 @@ pub fn stage_system_for(specs: &BTreeMap<String, LibSpec>, work_dir: &Path) -> R
     }
     real_libs += 1;
 
-    // 2. Real libobjc.A.dylib and CoreFoundation.
-    let (objc_rel, objc_bytes) = crate::libobjc::tree_file()?;
-    let objc_exports = exported_symbols_of(&objc_bytes)?;
-    real_libs += 1;
-
-    let (cf_rel, cf_bytes) = crate::corefoundation::tree_file()?;
-    let cf_exports = exported_symbols_of(&cf_bytes)?;
-    real_libs += 1;
+    // 2. All other real Poly macOS runtime libraries and frameworks (12 total).
+    let real_frameworks = vec![
+        load_real_framework(
+            "libobjc",
+            "/usr/lib/libobjc.A.dylib",
+            "/usr/lib/libobjc.R.dylib",
+            crate::libobjc::tree_file()?,
+        )?,
+        load_real_framework(
+            "CoreFoundation",
+            crate::corefoundation::INSTALL,
+            "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CFReal",
+            crate::corefoundation::tree_file()?,
+        )?,
+        load_real_framework(
+            "Foundation",
+            crate::foundation::INSTALL,
+            "/System/Library/Frameworks/Foundation.framework/Versions/C/FoundReal",
+            crate::foundation::tree_file()?,
+        )?,
+        load_real_framework(
+            "IOSurface",
+            crate::macfw::IOSURFACE.install,
+            "/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurfR",
+            crate::macfw::tree_file(&crate::macfw::IOSURFACE)?,
+        )?,
+        load_real_framework(
+            "CoreGraphics",
+            crate::macfw::COREGRAPHICS.install,
+            "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CGReal",
+            crate::macfw::tree_file(&crate::macfw::COREGRAPHICS)?,
+        )?,
+        load_real_framework(
+            "CoreText",
+            crate::macfw::CORETEXT.install,
+            "/System/Library/Frameworks/CoreText.framework/Versions/A/CTReal",
+            crate::macfw::tree_file(&crate::macfw::CORETEXT)?,
+        )?,
+        load_real_framework(
+            "IOKit",
+            crate::macfw::IOKIT.install,
+            "/System/Library/Frameworks/IOKit.framework/Versions/A/IOR",
+            crate::macfw::tree_file(&crate::macfw::IOKIT)?,
+        )?,
+        load_real_framework(
+            "Security",
+            crate::macfw::SECURITY.install,
+            "/System/Library/Frameworks/Security.framework/Versions/A/SecReal",
+            crate::macfw::tree_file(&crate::macfw::SECURITY)?,
+        )?,
+        load_real_framework(
+            "SystemConfiguration",
+            crate::macfw::SYSTEMCONFIGURATION.install,
+            "/System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SCReal",
+            crate::macfw::tree_file(&crate::macfw::SYSTEMCONFIGURATION)?,
+        )?,
+        load_real_framework(
+            "CoreServices",
+            crate::macfw::CORESERVICES.install,
+            "/System/Library/Frameworks/CoreServices.framework/Versions/A/CSReal",
+            crate::macfw::tree_file(&crate::macfw::CORESERVICES)?,
+        )?,
+        load_real_framework(
+            "AppKit",
+            crate::appkit::INSTALL,
+            "/System/Library/Frameworks/AppKit.framework/Versions/C/AKReal",
+            crate::appkit::tree_file()?,
+        )?,
+        load_real_framework(
+            "QuartzCore",
+            crate::quartzcore::INSTALL,
+            "/System/Library/Frameworks/QuartzCore.framework/Versions/A/CAReal",
+            crate::quartzcore::tree_file()?,
+        )?,
+    ];
+    real_libs += real_frameworks.len();
+    let real_by_install: BTreeMap<&str, &RealFramework> = real_frameworks.iter().map(|fw| (fw.install, fw)).collect();
 
     let mut add_framework_symlinks = |install_name: &str| {
         if let Some((fw_dir, rest)) = install_name.trim_start_matches('/').split_once(".framework/Versions/")
@@ -666,13 +770,16 @@ pub fn stage_system_for(specs: &BTreeMap<String, LibSpec>, work_dir: &Path) -> R
         }
     };
 
-    let tools = StubTools { llc: &llc, lld: &lld, work_dir };
+    let tools = StubTools { llc: &llc, lld: &lld, work_dir, sysroot: &sysroot };
     for (idx, (install, spec)) in specs.iter().enumerate() {
         let rel = install.trim_start_matches('/');
         add_framework_symlinks(install);
 
         if install == "/usr/lib/libSystem.B.dylib" {
             let missing: Vec<String> = spec.symbols.iter().filter(|s| !libsys_exports.contains(*s)).cloned().collect();
+            let provided = spec.symbols.len() - missing.len();
+            real_symbols += provided;
+            real_breakdown.push(("libSystem.B".into(), provided, spec.symbols.len()));
             if missing.is_empty() {
                 if let Some((_, b)) = libsys.iter().find(|(p, _)| p == "usr/lib/libSystem.B.dylib") {
                     files.push(StagedLib { path: rel.to_string(), bytes: b.clone() });
@@ -688,15 +795,17 @@ pub fn stage_system_for(specs: &BTreeMap<String, LibSpec>, work_dir: &Path) -> R
             continue;
         }
 
-        if install == "/usr/lib/libobjc.A.dylib" {
-            let missing: Vec<String> = spec.symbols.iter().filter(|s| !objc_exports.contains(*s)).cloned().collect();
+        if let Some(fw) = real_by_install.get(install.as_str()) {
+            let missing: Vec<String> = spec.symbols.iter().filter(|s| !fw.exports.contains(*s)).cloned().collect();
+            let provided = spec.symbols.len() - missing.len();
+            real_symbols += provided;
+            real_breakdown.push((fw.stem.into(), provided, spec.symbols.len()));
             if missing.is_empty() {
-                files.push(StagedLib { path: rel.to_string(), bytes: objc_bytes.clone() });
+                files.push(StagedLib { path: fw.rel.clone(), bytes: fw.bytes.clone() });
             } else {
-                let real_install = "/usr/lib/libobjc.R.dylib";
-                let mut patched = objc_bytes.clone();
-                patch_install_name(&mut patched, real_install)?;
-                let real_rel = real_install.trim_start_matches('/');
+                let mut patched = fw.bytes.clone();
+                patch_install_name(&mut patched, fw.real_install)?;
+                let real_rel = fw.real_install.trim_start_matches('/');
                 let real_path = sysroot.join(real_rel);
                 if let Some(p) = real_path.parent() {
                     std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -705,33 +814,8 @@ pub fn stage_system_for(specs: &BTreeMap<String, LibSpec>, work_dir: &Path) -> R
                 files.push(StagedLib { path: real_rel.to_string(), bytes: patched });
 
                 let out = sysroot.join(rel);
-                compile_and_link_stub(&tools, "wrap_libobjc", install, &missing, &[real_path], &out)?;
-                let bytes = std::fs::read(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-                files.push(StagedLib { path: rel.to_string(), bytes });
-                wrapped_libs += 1;
-                stub_symbols += missing.len();
-            }
-            continue;
-        }
-
-        if install == crate::corefoundation::INSTALL {
-            let missing: Vec<String> = spec.symbols.iter().filter(|s| !cf_exports.contains(*s)).cloned().collect();
-            if missing.is_empty() {
-                files.push(StagedLib { path: cf_rel.clone(), bytes: cf_bytes.clone() });
-            } else {
-                let real_install = "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CFReal";
-                let mut patched = cf_bytes.clone();
-                patch_install_name(&mut patched, real_install)?;
-                let real_rel = real_install.trim_start_matches('/');
-                let real_path = sysroot.join(real_rel);
-                if let Some(p) = real_path.parent() {
-                    std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
-                }
-                std::fs::write(&real_path, &patched).map_err(|e| format!("{}: {e}", real_path.display()))?;
-                files.push(StagedLib { path: real_rel.to_string(), bytes: patched });
-
-                let out = sysroot.join(rel);
-                compile_and_link_stub(&tools, "wrap_CoreFoundation", install, &missing, &[real_path], &out)?;
+                let stem = format!("wrap_{}", fw.stem);
+                compile_and_link_stub(&tools, &stem, install, &missing, &[real_path], &out)?;
                 let bytes = std::fs::read(&out).map_err(|e| format!("{}: {e}", out.display()))?;
                 files.push(StagedLib { path: rel.to_string(), bytes });
                 wrapped_libs += 1;
@@ -751,15 +835,14 @@ pub fn stage_system_for(specs: &BTreeMap<String, LibSpec>, work_dir: &Path) -> R
         stub_symbols += symbols.len();
     }
 
-    // Also include real libobjc if it wasn't in `specs` (e.g. partial unit test).
-    if !specs.contains_key("/usr/lib/libobjc.A.dylib") {
-        files.push(StagedLib { path: objc_rel, bytes: objc_bytes });
-    }
-    if !specs.contains_key(crate::corefoundation::INSTALL) {
-        files.push(StagedLib { path: cf_rel, bytes: cf_bytes });
+    // Also include any real framework not present in `specs` (e.g. partial unit test).
+    for fw in &real_frameworks {
+        if !specs.contains_key(fw.install) {
+            files.push(StagedLib { path: fw.rel.clone(), bytes: fw.bytes.clone() });
+        }
     }
 
-    Ok(StagedSystem { files, symlinks, real_libs, stub_libs, wrapped_libs, stub_symbols })
+    Ok(StagedSystem { files, symlinks, real_libs, stub_libs, wrapped_libs, real_symbols, stub_symbols, real_breakdown })
 }
 
 /// Write a staged system tree to a host directory (`chrome-mac stubs --out DIR`).
@@ -829,8 +912,8 @@ pub fn disk(fresh: bool) -> Result<PathBuf> {
     let work_dir = crate::root().join("target").join("chrome-mac-stubs");
     let staged = stage_system(&work_dir)?;
     eprintln!(
-        "==> staged macOS system: {} real, {} wrapped (+{} stub syms), {} stub-only libraries",
-        staged.real_libs, staged.wrapped_libs, staged.stub_symbols, staged.stub_libs
+        "==> staged macOS system: {} real ({} real syms), {} wrapped (+{} stub syms), {} stub-only libraries",
+        staged.real_libs, staged.real_symbols, staged.wrapped_libs, staged.stub_symbols, staged.stub_libs
     );
     let mut parts: Vec<&[u8]> = vec![VERSION.as_bytes()];
     for f in &staged.files {
@@ -1289,9 +1372,13 @@ pub fn command(args: &[String]) -> Result {
                 write_staged_to_dir(&staged, &out)?;
                 eprintln!("==> wrote staged system tree to {}", out.display());
             }
+            for (name, real, total) in &staged.real_breakdown {
+                println!("  real: {name:<22} {real:>4}/{total:<4} real ({} stubbed)", total - real);
+            }
             println!(
-                "staged: {} real, {} wrapped ({} stub symbols), {} stub-only libraries, {} files total",
+                "staged: {} real ({} real symbols), {} wrapped ({} stub symbols), {} stub-only libraries, {} files total",
                 staged.real_libs,
+                staged.real_symbols,
                 staged.wrapped_libs,
                 staged.stub_symbols,
                 staged.stub_libs,
@@ -1358,7 +1445,7 @@ mod tests {
             "_select$1050".to_string(),
         ];
         let out = work.join("PolyStubTest");
-        let tools = StubTools { llc: &llc, lld: &lld, work_dir: &work };
+        let tools = StubTools { llc: &llc, lld: &lld, work_dir: &work, sysroot: &work };
         compile_and_link_stub(&tools, "unit", install, &syms, &[], &out).unwrap();
         let bytes = std::fs::read(&out).unwrap();
         let m = MachO::parse(&bytes).expect("valid Mach-O");
