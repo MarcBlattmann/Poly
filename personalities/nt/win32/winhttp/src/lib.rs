@@ -13,12 +13,18 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use poly_http::compress::{self, ContentEncoding};
 use poly_http::consts::*;
 use poly_http::date::{self, DateTime};
 use poly_http::options::{self, Kind, Options};
+use poly_http::query;
 use poly_http::request;
 use poly_win32_inet::{self as inet, Connect, Handle, Object, Request, Session, fail};
 use poly_win32_rt as _;
+
+const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+/// Per-handle decompressed body buffers when `WINHTTP_OPTION_DECOMPRESSION` is active.
+static DECODED: inet::Lock<Vec<(Handle, Vec<u8>, usize)>> = inet::Lock::new(Vec::new());
 
 const TRUE: i32 = 1;
 
@@ -103,8 +109,8 @@ pub unsafe extern "system" fn WinHttpOpenRequest(
     }))
 }
 
-/// `WinHttpAddRequestHeaders`: header lines added (or replacing fields
-/// of the same name with `WINHTTP_ADDREQ_FLAG_REPLACE`).
+/// `WinHttpAddRequestHeaders`: header lines added (or replacing / coalescing
+/// fields of the same name per `WINHTTP_ADDREQ_FLAG_*`).
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn WinHttpAddRequestHeaders(
     req: Handle,
@@ -117,7 +123,7 @@ pub unsafe extern "system" fn WinHttpAddRequestHeaders(
     let Some(fields) = request::parse_lines(&text) else { return fail(ERROR_INVALID_PARAMETER) };
     ret(inet::with_object(req, |o| {
         let r = inet::request_of(o)?;
-        request::add(&mut r.headers, fields, modifiers & WINHTTP_ADDREQ_FLAG_REPLACE != 0);
+        request::add_with_modifiers(&mut r.headers, fields, modifiers);
         Ok(())
     }))
 }
@@ -170,16 +176,49 @@ pub unsafe extern "system" fn WinHttpWriteData(req: Handle, buf: *const u8, n: u
     }))
 }
 
-/// `WinHttpReceiveResponse`: wait for the response head.
+/// `WinHttpReceiveResponse`: wait for the response head, and transparently
+/// decompress `gzip`/`deflate` bodies when `WINHTTP_OPTION_DECOMPRESSION`
+/// enables the matching coding.
 #[unsafe(no_mangle)]
 pub extern "system" fn WinHttpReceiveResponse(req: Handle, _reserved: *mut u8) -> i32 {
-    ret(inet::with_object(req, |o| inet::request_of(o)?.receive()))
+    ret(inet::with_object(req, |o| {
+        let r = inet::request_of(o)?;
+        r.receive()?;
+        let flags = r.session.options.get(options::OPTION_DECOMPRESSION).unwrap_or(0) as u32;
+        if flags != 0 {
+            let enc = r.head()?.content_encoding();
+            let wanted = (enc == ContentEncoding::Gzip && flags & WINHTTP_DECOMPRESSION_FLAG_GZIP != 0)
+                || (enc == ContentEncoding::Deflate && flags & WINHTTP_DECOMPRESSION_FLAG_DEFLATE != 0);
+            if wanted {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let k = r.read(&mut chunk)?;
+                    if k == 0 {
+                        break;
+                    }
+                    if raw.len().saturating_add(k) > MAX_DECOMPRESSED_BYTES {
+                        return Err(ERROR_INVALID_SERVER_RESPONSE);
+                    }
+                    raw.extend_from_slice(&chunk[..k]);
+                }
+                let decoded = compress::decompress(enc, &raw, MAX_DECOMPRESSED_BYTES)
+                    .map_err(|_| ERROR_INVALID_SERVER_RESPONSE)?;
+                DECODED.with(|list| {
+                    list.retain(|(h, _, _)| *h != req);
+                    list.push((req, decoded, 0));
+                });
+            }
+        }
+        Ok(())
+    }))
 }
 
 /// `WinHttpQueryHeaders` (`poly_http::query`): the answer in the caller's
 /// buffer, `ERROR_INSUFFICIENT_BUFFER` with the size needed,
 /// `ERROR_WINHTTP_HEADER_NOT_FOUND`; `*index` advanced for repeated
-/// fields.
+/// fields. Supports `WINHTTP_QUERY_FLAG_SYSTEMTIME` and
+/// `WINHTTP_QUERY_FLAG_REQUEST_HEADERS`.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn WinHttpQueryHeaders(
     req: Handle,
@@ -193,9 +232,48 @@ pub unsafe extern "system" fn WinHttpQueryHeaders(
     let (name, start) = unsafe { (inet::wstr(name), if index.is_null() { 0 } else { *index }) };
     ret(inet::with_object(req, |o| {
         let r = inet::request_of(o)?;
-        let (answer, next) = r.query(level, name.as_deref(), start)?;
-        // SAFETY: the caller's buffer and length.
-        unsafe { inet::put_answer(&answer, buf, len)? };
+        let flags = level & QUERY_MODIFIER_FLAGS_MASK;
+        let base = level & !QUERY_MODIFIER_FLAGS_MASK;
+        let next = if flags & QUERY_FLAG_SYSTEMTIME != 0 {
+            if len.is_null() {
+                return Err(ERROR_INVALID_PARAMETER);
+            }
+            let (dt, nxt) = query::query_systemtime(r.head()?, level, name.as_deref(), start)?;
+            let st = SystemTime {
+                year: dt.year,
+                month: dt.month,
+                day_of_week: dt.day_of_week,
+                day: dt.day,
+                hour: dt.hour,
+                minute: dt.minute,
+                second: dt.second,
+                milliseconds: dt.millis,
+            };
+            let need = core::mem::size_of::<SystemTime>() as u32;
+            // SAFETY: the caller's length pointer.
+            let room = unsafe { len.read_unaligned() };
+            if buf.is_null() || room < need {
+                // SAFETY: as above.
+                unsafe { len.write_unaligned(need) };
+                return Err(ERROR_INSUFFICIENT_BUFFER);
+            }
+            // SAFETY: the caller's buffer holds `need` bytes.
+            unsafe {
+                core::ptr::copy_nonoverlapping((&st as *const SystemTime).cast::<u8>(), buf, need as usize);
+                len.write_unaligned(need);
+            }
+            nxt
+        } else if flags & QUERY_FLAG_REQUEST_HEADERS != 0 || base == QUERY_REQUEST_METHOD {
+            let (answer, nxt) = query::query_request(&r.verb, &r.headers, level, name.as_deref(), start)?;
+            // SAFETY: the caller's buffer and length.
+            unsafe { inet::put_answer(&answer, buf, len)? };
+            nxt
+        } else {
+            let (answer, nxt) = r.query(level, name.as_deref(), start)?;
+            // SAFETY: the caller's buffer and length.
+            unsafe { inet::put_answer(&answer, buf, len)? };
+            nxt
+        };
         if !index.is_null() {
             // SAFETY: the caller's index.
             unsafe { *index = next };
@@ -208,6 +286,15 @@ pub unsafe extern "system" fn WinHttpQueryHeaders(
 /// if none (0 at the end).
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn WinHttpQueryDataAvailable(req: Handle, n: *mut u32) -> i32 {
+    let buffered =
+        DECODED.with(|list| list.iter().find(|(h, _, _)| *h == req).map(|(_, d, pos)| d.len().saturating_sub(*pos)));
+    if let Some(k) = buffered {
+        if !n.is_null() {
+            // SAFETY: the caller's count.
+            unsafe { *n = k.min(u32::MAX as usize) as u32 };
+        }
+        return TRUE;
+    }
     ret(inet::with_object(req, |o| {
         let k = inet::request_of(o)?.available()?;
         if !n.is_null() {
@@ -223,6 +310,22 @@ pub unsafe extern "system" fn WinHttpQueryDataAvailable(req: Handle, n: *mut u32
 pub unsafe extern "system" fn WinHttpReadData(req: Handle, buf: *mut u8, n: u32, read: *mut u32) -> i32 {
     if read.is_null() || (buf.is_null() && n > 0) {
         return fail(ERROR_INVALID_PARAMETER);
+    }
+    let buffered = DECODED.with(|list| {
+        let entry = list.iter_mut().find(|(h, _, _)| *h == req)?;
+        let avail = &entry.1[entry.2..];
+        let k = avail.len().min(n as usize);
+        if k > 0 {
+            // SAFETY: `n` bytes of the caller's buffer.
+            unsafe { core::ptr::copy_nonoverlapping(avail.as_ptr(), buf, k) };
+            entry.2 += k;
+        }
+        Some(k)
+    });
+    if let Some(k) = buffered {
+        // SAFETY: the caller's count.
+        unsafe { *read = k as u32 };
+        return TRUE;
     }
     ret(inet::with_object(req, |o| {
         let r = inet::request_of(o)?;
@@ -379,6 +482,7 @@ pub extern "system" fn WinHttpSetStatusCallback(h: Handle, callback: usize, flag
 /// `WinHttpCloseHandle`.
 #[unsafe(no_mangle)]
 pub extern "system" fn WinHttpCloseHandle(h: Handle) -> i32 {
+    DECODED.with(|list| list.retain(|(x, _, _)| *x != h));
     ret(inet::close_handle(h))
 }
 
@@ -556,6 +660,22 @@ pub unsafe extern "system" fn WinHttpGetProxyForUrl(
         return fail(ERROR_UNRECOGNIZED_SCHEME);
     }
     fail(if flags & CONFIG_URL != 0 { ERROR_UNABLE_TO_DOWNLOAD_SCRIPT } else { ERROR_AUTODETECTION_FAILED })
+}
+
+/// `WinHttpGetDefaultProxyConfiguration(pProxyInfo)`: `WINHTTP_PROXY_INFO`
+/// (x64, 24 bytes: `dwAccessType` at 0, `lpszProxy` at 8, `lpszProxyBypass`
+/// at 16). Poly has no system proxy configured: `WINHTTP_ACCESS_TYPE_NO_PROXY`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn WinHttpGetDefaultProxyConfiguration(info: *mut u8) -> i32 {
+    if info.is_null() {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    // SAFETY: the caller's WINHTTP_PROXY_INFO (24 bytes on x64).
+    unsafe {
+        core::ptr::write_bytes(info, 0, 24);
+        info.cast::<u32>().write_unaligned(WINHTTP_ACCESS_TYPE_NO_PROXY);
+    }
+    TRUE
 }
 
 mod delayed;

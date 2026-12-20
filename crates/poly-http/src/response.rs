@@ -43,6 +43,11 @@ impl Head {
     pub fn status_line(&self) -> String {
         alloc::format!("{} {} {}", self.version(), self.status, self.reason)
     }
+
+    /// The response's `Content-Encoding` coding.
+    pub fn content_encoding(&self) -> crate::compress::ContentEncoding {
+        crate::compress::detect_encoding(self.field("Content-Encoding", 0))
+    }
 }
 
 /// The response was not HTTP.
@@ -153,7 +158,13 @@ impl Parser {
     /// The `Content-Length` of the head, if it frames the body.
     pub fn content_length(&self) -> Option<u64> {
         match (self.head.as_ref(), self.body) {
-            (Some(h), Body::Length(_)) => h.field("Content-Length", 0).and_then(|v| v.parse().ok()),
+            (Some(h), Body::Length(_)) => h
+                .fields
+                .iter()
+                .filter(|(n, _)| n.eq_ignore_ascii_case("Content-Length"))
+                .flat_map(|(_, v)| v.split(','))
+                .next()
+                .and_then(|v| v.trim().parse().ok()),
             _ => None,
         }
     }
@@ -195,8 +206,16 @@ impl Parser {
         if self.head_request || head.status == 204 || head.status == 304 {
             return Ok(Body::None);
         }
-        if let Some(te) = head.field("Transfer-Encoding", 0) {
-            let last = te.rsplit(',').next().unwrap_or("").trim();
+        let mut last_te: Option<&str> = None;
+        for (_, v) in head.fields.iter().filter(|(n, _)| n.eq_ignore_ascii_case("Transfer-Encoding")) {
+            for part in v.split(',') {
+                let t = part.trim();
+                if !t.is_empty() {
+                    last_te = Some(t);
+                }
+            }
+        }
+        if let Some(last) = last_te {
             if last.eq_ignore_ascii_case("chunked") {
                 return Ok(Body::Chunked(Chunk::Size));
             }
@@ -228,7 +247,7 @@ impl Parser {
                 Ok(false)
             }
             Body::Length(left) => {
-                let n = (left as usize).min(self.buf.len());
+                let n = usize::try_from(left).unwrap_or(usize::MAX).min(self.buf.len());
                 self.out.extend(self.buf.drain(..n));
                 let left = left - n as u64;
                 self.body = Body::Length(left);
@@ -252,6 +271,9 @@ impl Parser {
                 };
                 let line = core::str::from_utf8(&self.buf[..end]).map_err(|_| BadResponse)?;
                 let size = line.split(';').next().unwrap_or("").trim();
+                if size.is_empty() || !size.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(BadResponse);
+                }
                 let size = u64::from_str_radix(size, 16).map_err(|_| BadResponse)?;
                 self.buf.drain(..end + 2);
                 self.body = Body::Chunked(if size == 0 { Chunk::Trailer } else { Chunk::Data(size) });
@@ -261,7 +283,7 @@ impl Parser {
                 if self.buf.is_empty() {
                     return Ok(false);
                 }
-                let n = (left as usize).min(self.buf.len());
+                let n = usize::try_from(left).unwrap_or(usize::MAX).min(self.buf.len());
                 self.out.extend(self.buf.drain(..n));
                 let left = left - n as u64;
                 self.body = Body::Chunked(if left == 0 { Chunk::DataEnd } else { Chunk::Data(left) });
@@ -389,5 +411,23 @@ mod tests {
         assert_eq!(h.field("set-cookie", 1), Some("b=2"));
         assert_eq!(h.field("x", 0), Some("one two"));
         assert_eq!(h.status_line(), "HTTP/1.1 302 Found");
+    }
+
+    #[test]
+    fn split_transfer_encoding_and_strict_chunk_hex() {
+        let r = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhey\r\n0\r\n\r\n";
+        let mut p = Parser::new(false);
+        p.feed(r).unwrap();
+        assert!(p.is_done());
+        assert_eq!(all(&mut p), b"hey");
+        assert_eq!(p.head().unwrap().content_encoding(), crate::compress::ContentEncoding::Gzip);
+
+        let mut p = Parser::new(false);
+        assert_eq!(p.feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+4\r\nabcd\r\n"), Err(BadResponse));
+
+        let mut p = Parser::new(false);
+        p.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\nhello").unwrap();
+        assert_eq!(p.content_length(), Some(5));
+        assert_eq!(all(&mut p), b"hello");
     }
 }

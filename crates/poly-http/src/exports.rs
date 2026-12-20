@@ -7,6 +7,7 @@ pub const WINHTTP_EXPORTS: &[&str] = &[
     "WinHttpCheckPlatform",
     "WinHttpCloseHandle",
     "WinHttpConnect",
+    "WinHttpGetDefaultProxyConfiguration",
     "WinHttpGetIEProxyConfigForCurrentUser",
     "WinHttpOpen",
     "WinHttpOpenRequest",
@@ -24,16 +25,30 @@ pub const WINHTTP_EXPORTS: &[&str] = &[
 
 /// `wininet.dll`'s exports, sorted.
 pub const WININET_EXPORTS: &[&str] = &[
+    "HttpAddRequestHeadersA",
     "HttpAddRequestHeadersW",
+    "HttpOpenRequestA",
     "HttpOpenRequestW",
+    "HttpQueryInfoA",
     "HttpQueryInfoW",
+    "HttpSendRequestA",
     "HttpSendRequestW",
     "InternetCloseHandle",
+    "InternetConnectA",
     "InternetConnectW",
+    "InternetCrackUrlA",
+    "InternetCrackUrlW",
+    "InternetGetConnectedState",
+    "InternetGetConnectedStateExW",
+    "InternetOpenA",
+    "InternetOpenUrlA",
     "InternetOpenUrlW",
     "InternetOpenW",
     "InternetQueryDataAvailable",
+    "InternetQueryOptionW",
     "InternetReadFile",
+    "InternetSetOptionA",
+    "InternetSetOptionW",
 ];
 
 #[cfg(test)]

@@ -27,6 +27,17 @@ pub fn dword(v: u32) -> Vec<u8> {
     v.to_le_bytes().to_vec()
 }
 
+/// KDF algorithm providers used with `BCryptKeyDerivation`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KdfKind {
+    Pbkdf2,
+    Hkdf,
+    Sp800108CtrHmac,
+    Sp80056aConcat,
+    Tls11,
+    Tls12,
+}
+
 /// What an algorithm provider handle does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AlgKind {
@@ -44,6 +55,8 @@ pub enum AlgKind {
     /// `ECDH_P256`/`ECDH_P384`, or `ECDH` with `ECCCurveName`.
     Ecdh(Option<Curve>),
     Rng,
+    /// Key derivation algorithm (`PBKDF2`, `HKDF`, `SP800_108_CTR_HMAC`, ...).
+    Kdf(KdfKind),
 }
 
 // `bcrypt.h` flags.
@@ -91,6 +104,12 @@ pub fn open_algorithm(id: &str, flags: u32) -> Result<AlgKind, NtStatus> {
         "ECDH_P384" => AlgKind::Ecdh(Some(Curve::P384)),
         "ECDH" => AlgKind::Ecdh(None),
         "RNG" => AlgKind::Rng,
+        "PBKDF2" => AlgKind::Kdf(KdfKind::Pbkdf2),
+        "HKDF" => AlgKind::Kdf(KdfKind::Hkdf),
+        "SP800_108_CTR_HMAC" => AlgKind::Kdf(KdfKind::Sp800108CtrHmac),
+        "SP800_56A_CONCAT" => AlgKind::Kdf(KdfKind::Sp80056aConcat),
+        "TLS1_1_KDF" => AlgKind::Kdf(KdfKind::Tls11),
+        "TLS1_2_KDF" => AlgKind::Kdf(KdfKind::Tls12),
         _ => return Err(STATUS_NOT_FOUND),
     };
     if flags & BCRYPT_ALG_HANDLE_HMAC_FLAG != 0 {
@@ -154,6 +173,12 @@ pub fn algorithm_name(k: AlgKind) -> &'static str {
         AlgKind::Ecdh(Some(Curve::P384)) => "ECDH_P384",
         AlgKind::Ecdh(None) => "ECDH",
         AlgKind::Rng => "RNG",
+        AlgKind::Kdf(KdfKind::Pbkdf2) => "PBKDF2",
+        AlgKind::Kdf(KdfKind::Hkdf) => "HKDF",
+        AlgKind::Kdf(KdfKind::Sp800108CtrHmac) => "SP800_108_CTR_HMAC",
+        AlgKind::Kdf(KdfKind::Sp80056aConcat) => "SP800_56A_CONCAT",
+        AlgKind::Kdf(KdfKind::Tls11) => "TLS1_1_KDF",
+        AlgKind::Kdf(KdfKind::Tls12) => "TLS1_2_KDF",
     }
 }
 

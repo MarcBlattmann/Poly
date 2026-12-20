@@ -211,6 +211,49 @@ mod tests {
     }
 
     #[test]
+    fn dpapi_authenticates_every_field_and_supports_legacy_magic() {
+        let master = [0x42u8; 32];
+        let desc: Vec<u16> = "Chrome Safe Storage 🔐".encode_utf16().collect();
+        let random = [0x11u8; 28];
+        let blob = protect(&master, b"cookie=secret", &desc, b"app-entropy", false, &random);
+        let (pt, got_desc) = unprotect(&master, &blob, b"app-entropy").unwrap();
+        assert_eq!(pt, b"cookie=secret");
+        assert_eq!(got_desc, desc);
+
+        // Flip every byte of the blob: every single mutation must fail authentication or parsing.
+        for i in 0..blob.len() {
+            let mut tampered = blob.clone();
+            tampered[i] ^= 0x01;
+            assert!(unprotect(&master, &tampered, b"app-entropy").is_err(), "byte {i} was not authenticated");
+        }
+
+        // Wrong entropy fails.
+        assert_eq!(unprotect(&master, &blob, b"wrong"), Err(ERROR_INVALID_DATA));
+        assert_eq!(unprotect(&master, &blob, b""), Err(ERROR_INVALID_DATA));
+
+        // Legacy PDP1 magic format still opens cleanly.
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(OLD_MAGIC);
+        legacy.extend_from_slice(&0u32.to_le_bytes());
+        legacy.extend_from_slice(&random);
+        legacy.extend_from_slice(&0u32.to_le_bytes());
+        let aad_len = legacy.len();
+        let mut ct = b"legacy-secret".to_vec();
+        let mut tag = [0u8; 16];
+        key(&master, &random[..16], b"ent").seal(&random[16..], &legacy[..aad_len], &mut ct, &mut tag);
+        legacy.extend_from_slice(&ct);
+        legacy.extend_from_slice(&tag);
+        let (lpt, ldesc) = unprotect(&master, &legacy, b"ent").unwrap();
+        assert_eq!(lpt, b"legacy-secret");
+        assert!(ldesc.is_empty());
+
+        // Odd description length is rejected.
+        let mut odd = blob.clone();
+        odd[40] |= 1;
+        assert_eq!(unprotect(&master, &odd, b"app-entropy"), Err(ERROR_INVALID_DATA));
+    }
+
+    #[test]
     fn memory_protection_round_trips_in_place_and_depends_on_key_and_flag() {
         let secret = [5u8; 32];
         let plain = *b"0123456789abcdef0123456789abcdef";

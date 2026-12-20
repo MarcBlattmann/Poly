@@ -39,6 +39,12 @@ enum Obj {
         kind: AlgKind,
         bits: u32,
     },
+    Kdf {
+        kind: cng::KdfKind,
+        secret: Vec<u8>,
+        hash: Option<poly_crypto::HashAlg>,
+        salt: Option<Vec<u8>>,
+    },
     Secret(Vec<u8>),
 }
 
@@ -241,6 +247,20 @@ pub unsafe extern "system" fn BCryptSetProperty(
             _ => STATUS_NOT_SUPPORTED,
         },
         Some(Obj::Sym(k)) => status(k.set_property(&prop, value)),
+        Some(Obj::Kdf { kind: cng::KdfKind::Hkdf, hash, salt, .. }) => match prop.as_str() {
+            "HkdfHashAlgorithm" => match cng::decode_wide(value).and_then(|s| cng::hash_by_name(&s)) {
+                Some(h) => {
+                    *hash = Some(h);
+                    STATUS_SUCCESS
+                }
+                None => STATUS_NOT_SUPPORTED,
+            },
+            "HkdfSaltAndFinalize" => {
+                *salt = Some(value.to_vec());
+                STATUS_SUCCESS
+            }
+            _ => STATUS_NOT_SUPPORTED,
+        },
         Some(_) => STATUS_NOT_SUPPORTED,
         None if cng::pseudo_handle(h).is_some() => STATUS_NOT_SUPPORTED,
         None => STATUS_INVALID_HANDLE,
@@ -418,17 +438,25 @@ pub unsafe extern "system" fn BCryptGenerateSymmetricKey(
     _flags: u32,
 ) -> NtStatus {
     let Some((kind, mode)) = alg(h) else { return STATUS_INVALID_HANDLE };
-    if kind != AlgKind::Aes {
-        return STATUS_INVALID_HANDLE;
-    }
-    if ph.is_null() || secret.is_null() {
+    if ph.is_null() || (secret.is_null() && cb_secret > 0) {
         return STATUS_INVALID_PARAMETER;
     }
     if !object.is_null() && cb_object < cng::OBJECT_LENGTH {
         return STATUS_BUFFER_TOO_SMALL;
     }
     // SAFETY: the caller's secret.
-    match SymKey::new(unsafe { rt::bytes(secret, cb_secret as usize) }, mode) {
+    let secret_bytes = unsafe { rt::bytes(secret, cb_secret as usize) };
+    if let AlgKind::Kdf(kdf_kind) = kind {
+        // SAFETY: the caller's handle slot.
+        unsafe {
+            ph.write(new_handle(Obj::Kdf { kind: kdf_kind, secret: secret_bytes.to_vec(), hash: None, salt: None }))
+        };
+        return STATUS_SUCCESS;
+    }
+    if kind != AlgKind::Aes {
+        return STATUS_INVALID_HANDLE;
+    }
+    match SymKey::new(secret_bytes, mode) {
         Ok(k) => {
             // SAFETY: the caller's handle slot.
             unsafe { ph.write(new_handle(Obj::Sym(k))) };
@@ -709,8 +737,58 @@ pub unsafe extern "system" fn BCryptDuplicateKey(
 /// `BCryptDestroyKey`.
 #[unsafe(no_mangle)]
 pub extern "system" fn BCryptDestroyKey(h: Handle) -> NtStatus {
-    destroy(h, |o| matches!(o, Obj::Sym(_) | Obj::Asym(_) | Obj::Pending { .. }))
+    destroy(h, |o| matches!(o, Obj::Sym(_) | Obj::Asym(_) | Obj::Pending { .. } | Obj::Kdf { .. }))
 }
+
+/// `BCryptKeyDerivation`: derive key material from a KDF key handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn BCryptKeyDerivation(
+    h: Handle,
+    params: *const u8,
+    out: *mut u8,
+    cb_out: u32,
+    result: *mut u32,
+    _flags: u32,
+) -> NtStatus {
+    // SAFETY: no other reference to this handle.
+    let Some(Obj::Kdf { kind, secret, hash, salt }) = (unsafe { obj(h) }) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    if result.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if out.is_null() {
+        // SAFETY: caller DWORD pointer.
+        unsafe { result.write(cb_out) };
+        return STATUS_SUCCESS;
+    }
+    let mut list: Vec<(u32, &[u8])> = Vec::new();
+    if !params.is_null() {
+        // SAFETY: BCryptBufferDesc layout (x64): ulVersion at 0, cBuffers at 4, pBuffers at 8.
+        unsafe {
+            let n = params.add(4).cast::<u32>().read_unaligned() as usize;
+            let bufs = params.add(8).cast::<*const u8>().read_unaligned();
+            if !bufs.is_null() {
+                for i in 0..n {
+                    let b = bufs.add(16 * i);
+                    let cb = b.cast::<u32>().read_unaligned() as usize;
+                    let t = b.add(4).cast::<u32>().read_unaligned();
+                    let p = b.add(8).cast::<*const u8>().read_unaligned();
+                    list.push((t, rt::bytes(p, cb)));
+                }
+            }
+        }
+    }
+    match keys::key_derivation(*kind, secret, &list, cb_out as usize, *hash, salt.as_deref()) {
+        // SAFETY: caller output buffer and DWORD pointer.
+        Ok(v) => unsafe { output(&v, out, cb_out, result) },
+        Err(e) => e,
+    }
+}
+
+/// `BCryptFreeBuffer`: no-op (Poly does not return CNG-allocated config buffers).
+#[unsafe(no_mangle)]
+pub extern "system" fn BCryptFreeBuffer(_buf: *mut u8) {}
 
 /// `BCryptDeriveKeyPBKDF2`.
 #[unsafe(no_mangle)]
