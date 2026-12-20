@@ -10,6 +10,10 @@
 extern crate alloc;
 
 mod controls;
+mod controls_list;
+mod controls_status;
+mod controls_toolbar;
+mod controls_tree;
 mod icons;
 mod imagelist;
 mod subclass;
