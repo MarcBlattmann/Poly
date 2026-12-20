@@ -1,0 +1,8 @@
+_IOBluetoothPreferenceSetControllerPowerState
+_OBJC_CLASS_$_IOBluetoothDevice
+_OBJC_CLASS_$_IOBluetoothDeviceInquiry
+_OBJC_CLASS_$_IOBluetoothHostController
+_OBJC_CLASS_$_IOBluetoothL2CAPChannel
+_OBJC_CLASS_$_IOBluetoothRFCOMMChannel
+_OBJC_CLASS_$_IOBluetoothSDPServiceRecord
+_OBJC_CLASS_$_IOBluetoothSDPUUID

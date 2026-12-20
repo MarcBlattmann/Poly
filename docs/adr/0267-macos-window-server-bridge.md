@@ -1,4 +1,4 @@
-# 0265: macOS Window Server bridge connecting AppKit (`NSWindow`) to `poly-compositor`
+# 0267: macOS Window Server bridge connecting AppKit (`NSWindow`) to `poly-compositor`
 
 **Status:** Accepted. Phase 10 Step 1 (groundwork for macOS GUI apps and windowed Chrome for macOS). Builds on [ADR 0106](0106-wayland-server-core-and-software-compositor.md) (one neutral server-side frame drawn by Poly for every app), [ADR 0107](0107-desktop-fbdev-input-routing-and-shell.md) (macOS menu bars drawn as a strip under Poly's neutral title bar; no global menu bar), [ADR 0126](0126-the-desktop-on-the-native-runtime.md) (native `poly-compositor`), and [ADR 0224](0224-nt-windows-hand-their-frames-to-the-compositor-as-sections.md) (foreign window sources submitting shared-memory buffers and damage rectangles to the compositor).
 
