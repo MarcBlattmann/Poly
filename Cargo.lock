@@ -367,6 +367,13 @@ name = "poly-font"
 version = "0.0.1"
 
 [[package]]
+name = "poly-foreign-bridge"
+version = "0.0.1"
+dependencies = [
+ "poly-dbus",
+]
+
+[[package]]
 name = "poly-foundation"
 version = "0.0.1"
 dependencies = [

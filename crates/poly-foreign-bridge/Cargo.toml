@@ -1,0 +1,15 @@
+[package]
+name = "poly-foreign-bridge"
+description = "Clean-room bridge exposing Poly Windows and macOS apps natively inside foreign Wayland desktops (GNOME / KDE Plasma): xdg-shell window bridge with live reconnect, XDG .desktop/mimeapps sync, and D-Bus Notifications / StatusNotifierItem tray; no I/O"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+poly-dbus = { workspace = true }
+
+[lints]
+workspace = true
