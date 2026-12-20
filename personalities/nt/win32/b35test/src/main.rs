@@ -577,10 +577,11 @@ unsafe fn dhcp_and_symbols() {
         check(SymSetOptions(0x1) == 0x1);
         let mut disp = 0u64;
         let mut sym = [0u8; 128];
+        sym[0..4].copy_from_slice(&88u32.to_le_bytes());
         check(SymFromAddr(-1, 0x1000, &mut disp, sym.as_mut_ptr()) == 0);
         is(GetLastError(), ERROR_MOD_NOT_FOUND);
         check(MiniDumpWriteDump(-1, 1, 0, 0, core::ptr::null(), core::ptr::null(), core::ptr::null()) == 0);
-        is(GetLastError(), ERROR_NOT_SUPPORTED);
+        is(GetLastError(), ERROR_INVALID_HANDLE);
         SetLastError(0);
         check(SymCleanup(-1) == 1);
     }

@@ -377,9 +377,10 @@ const fn make_purgeable_zone(version: u32, name: *const u8) -> MallocZone {
     z
 }
 
-static DEFAULT_ZONE: crate::Global<MallocZone> = crate::Global::new(make_zone(10, b"DefaultMallocZone\0".as_ptr()));
+static DEFAULT_ZONE: crate::Global<MallocZone> =
+    crate::Global::new(make_zone(10, c"DefaultMallocZone".as_ptr().cast::<u8>()));
 static PURGEABLE_ZONE: crate::Global<MallocZone> =
-    crate::Global::new(make_purgeable_zone(10, b"DefaultPurgeableMallocZone\0".as_ptr()));
+    crate::Global::new(make_purgeable_zone(10, c"DefaultPurgeableMallocZone".as_ptr().cast::<u8>()));
 
 // ------------------------------------------------ standard C allocator
 

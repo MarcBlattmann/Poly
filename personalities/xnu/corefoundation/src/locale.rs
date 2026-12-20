@@ -131,5 +131,5 @@ pub extern "C" fn CFLocaleGetValue(loc: Ref, key: Ref) -> Ref {
     if key.is_null() {
         return core::ptr::null();
     }
-    crate::dict::lookup(get(loc).values, key).unwrap_or(core::ptr::null())
+    crate::dict::lookup(get(loc).values, key).unwrap_or_default()
 }

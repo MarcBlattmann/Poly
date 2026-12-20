@@ -229,14 +229,18 @@ unsafe extern "C" fn if_nametoindex(name: *const c_char) -> u32 {
         return 0;
     }
     // SAFETY: caller passes a NUL-terminated interface name.
-    if unsafe { poly_libsystem::cstr::strncmp(name as *const u8, b"lo0\0".as_ptr(), 4) } == 0 { 1 } else { 0 }
+    if unsafe { poly_libsystem::cstr::strncmp(name as *const u8, c"lo0".as_ptr().cast::<u8>(), 4) } == 0 {
+        1
+    } else {
+        0
+    }
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn if_indextoname(ifindex: u32, ifname: *mut c_char) -> *mut c_char {
     if ifindex == 1 && !ifname.is_null() {
         // SAFETY: caller provides `IF_NAMESIZE` (16) byte buffer.
-        unsafe { core::ptr::copy_nonoverlapping(b"lo0\0".as_ptr(), ifname as *mut u8, 4) };
+        unsafe { core::ptr::copy_nonoverlapping(c"lo0".as_ptr().cast::<u8>(), ifname as *mut u8, 4) };
         return ifname;
     }
     crate::set_errno(6); // ENXIO
@@ -276,8 +280,8 @@ unsafe extern "C" fn getpwnam(name: *const c_char) -> *mut Passwd {
     }
     // SAFETY: caller passes a NUL-terminated user name.
     let n = name as *const u8;
-    if unsafe { poly_libsystem::cstr::strncmp(n, b"poly\0".as_ptr(), 5) } == 0
-        || unsafe { poly_libsystem::cstr::strncmp(n, b"root\0".as_ptr(), 5) } == 0
+    if unsafe { poly_libsystem::cstr::strncmp(n, c"poly".as_ptr().cast::<u8>(), 5) } == 0
+        || unsafe { poly_libsystem::cstr::strncmp(n, c"root".as_ptr().cast::<u8>(), 5) } == 0
     {
         &raw mut USER_PW
     } else {
@@ -296,7 +300,7 @@ unsafe extern "C" fn getgrnam(name: *const c_char) -> *mut Group {
         return core::ptr::null_mut();
     }
     // SAFETY: caller passes a NUL-terminated group name.
-    if unsafe { poly_libsystem::cstr::strncmp(name as *const u8, b"staff\0".as_ptr(), 6) } == 0 {
+    if unsafe { poly_libsystem::cstr::strncmp(name as *const u8, c"staff".as_ptr().cast::<u8>(), 6) } == 0 {
         &raw mut USER_GR
     } else {
         core::ptr::null_mut()

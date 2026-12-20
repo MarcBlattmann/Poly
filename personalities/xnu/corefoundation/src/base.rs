@@ -118,6 +118,7 @@ struct RegisteredClass {
     name: String,
 }
 
+#[allow(clippy::vec_box)] // Entries are heap-pinned so returned `&'static RegisteredClass` refs stay valid on Vec growth.
 static EXTERNAL_CLASSES: crate::Global<Vec<Box<RegisteredClass>>> = crate::Global::new(Vec::new());
 
 fn external_class<'a>(t: usize) -> Option<&'a RegisteredClass> {

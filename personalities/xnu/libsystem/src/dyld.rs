@@ -98,10 +98,14 @@ extern "C" fn init(
             if *table == IMAGES_MAGIC {
                 let count = (*table.add(1) as usize).min(MAX_IMAGES);
                 let entries = table.add(2) as *const [u64; 3];
+                let dst = (&raw mut IMAGE_LIST).cast::<ImageEntry>();
                 for i in 0..count {
                     let e = *entries.add(i);
-                    IMAGE_LIST[i] =
-                        ImageEntry { header: e[0], slide: e[1], name: block.add(e[2] as usize) as *const c_char };
+                    dst.add(i).write(ImageEntry {
+                        header: e[0],
+                        slide: e[1],
+                        name: block.add(e[2] as usize) as *const c_char,
+                    });
                 }
                 IMAGE_COUNT = count as u32;
                 BLOCK = block;

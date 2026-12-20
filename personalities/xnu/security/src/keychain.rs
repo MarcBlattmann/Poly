@@ -182,7 +182,7 @@ fn format_item_result(
     if want_attrs {
         item_to_attrs_dict(item, want_data, want_ref)
     } else if want_data {
-        item.attrs.value_data.as_deref().map(cf::cfdata).unwrap_or(core::ptr::null())
+        item.attrs.value_data.as_deref().map(cf::cfdata).unwrap_or_default()
     } else {
         wrap_item(item.id)
     }

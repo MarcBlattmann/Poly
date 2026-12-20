@@ -101,12 +101,12 @@ extern "C" fn __toupper(c: i32) -> i32 {
 
 #[unsafe(no_mangle)]
 extern "C" fn newlocale(_mask: i32, _locale: *const c_char, base: *mut c_void) -> *mut c_void {
-    if base.is_null() { 1usize as *mut c_void } else { base }
+    if base.is_null() { core::ptr::dangling_mut::<c_void>() } else { base }
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn uselocale(_loc: *mut c_void) -> *mut c_void {
-    1usize as *mut c_void
+    core::ptr::dangling_mut::<c_void>()
 }
 
 #[unsafe(no_mangle)]
@@ -417,7 +417,7 @@ unsafe extern "C" fn perror(s: *const u8) {
     unsafe {
         if !s.is_null() && *s != 0 {
             fputs(s, __stderrp);
-            fputs(b": \0".as_ptr(), __stderrp);
+            fputs(c": ".as_ptr().cast::<u8>(), __stderrp);
         }
         fputs(strerror(err) as *const u8, __stderrp);
         fputc(i32::from(b'\n'), __stderrp);
@@ -1228,7 +1228,7 @@ unsafe extern "C" fn tmpnam(s: *mut u8) -> *mut u8 {
     // SAFETY: single-threaded static buffer when `s` is null.
     unsafe {
         let out = if s.is_null() { TMP_BUF.get().as_mut_ptr() } else { s };
-        core::ptr::copy_nonoverlapping(b"/tmp/tmpXXXXXX\0".as_ptr(), out, 15);
+        core::ptr::copy_nonoverlapping(c"/tmp/tmpXXXXXX".as_ptr().cast::<u8>(), out, 15);
         const HEX: &[u8] = b"0123456789abcdef";
         for i in 8..14 {
             *out.add(i) = HEX[(arc4().next_u32() as usize) & 15];

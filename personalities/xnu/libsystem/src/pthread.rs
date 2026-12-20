@@ -212,7 +212,7 @@ unsafe extern "C" fn pthread_threadid_np(thread: *const Thread, id: *mut u64) ->
             if tid == 0 {
                 tid = 1;
             }
-            if t == main_thread() as *const Thread {
+            if core::ptr::eq(t, main_thread()) {
                 (*main_thread()).tid = tid;
             }
         }
@@ -225,7 +225,7 @@ unsafe extern "C" fn pthread_threadid_np(thread: *const Thread, id: *mut u64) ->
 unsafe extern "C" fn pthread_get_stackaddr_np(thread: *const Thread) -> *mut c_void {
     let t = if thread.is_null() { main_thread() as *const Thread } else { thread };
     // SAFETY: caller provides a valid or null `pthread_t`.
-    let addr = unsafe { if t == main_thread() as *const Thread { ensure_main_stack() } else { (*t).stack_addr } };
+    let addr = unsafe { if core::ptr::eq(t, main_thread()) { ensure_main_stack() } else { (*t).stack_addr } };
     addr as *mut c_void
 }
 
@@ -417,7 +417,7 @@ unsafe extern "C" fn pthread_join(thread: *mut Thread, _value_ptr: *mut *mut c_v
     if thread.is_null() {
         return ESRCH;
     }
-    if thread == main_thread() {
+    if core::ptr::eq(thread, main_thread()) {
         return EDEADLK;
     }
     ESRCH
@@ -428,7 +428,7 @@ unsafe extern "C" fn pthread_detach(thread: *mut Thread) -> i32 {
     if thread.is_null() {
         return ESRCH;
     }
-    if thread == main_thread() {
+    if core::ptr::eq(thread, main_thread()) {
         return EINVAL;
     }
     ESRCH
