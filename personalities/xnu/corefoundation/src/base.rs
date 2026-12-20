@@ -18,9 +18,11 @@
 //! `__CFConstantStringClassReference`, and that is how it is recognised.
 
 use crate::string::{self, ConstStr, cfstr};
+use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::ffi::c_void;
+use core::ffi::{c_char, c_void};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub type Ref = *const c_void;
@@ -52,6 +54,13 @@ pub mod id {
     pub const SOURCE: usize = 46;
     pub const TIMER: usize = 47;
     pub const LOCALE: usize = 55;
+    pub const ATTRIBUTED_STRING: usize = 56;
+    pub const MACH_PORT: usize = 57;
+    pub const NOTIFICATION_CENTER: usize = 58;
+    /// First `CFTypeID` handed out by `_CFRuntimeRegisterClass`.
+    pub const FIRST_EXTERNAL: usize = 64;
+    /// Maximum `CFTypeID` representable in the low 16 bits of `Header::info`.
+    pub const MAX_TYPE_ID: usize = 0xffff;
 }
 
 /// The class names `CFCopyTypeIDDescription` gives.
@@ -76,10 +85,56 @@ const NAMES: &[(usize, &str)] = &[
     (id::SOURCE, "CFRunLoopSource"),
     (id::TIMER, "CFRunLoopTimer"),
     (id::LOCALE, "CFLocale"),
+    (id::ATTRIBUTED_STRING, "CFAttributedString"),
+    (id::MACH_PORT, "CFMachPort"),
+    (id::NOTIFICATION_CENTER, "CFNotificationCenter"),
 ];
 
 pub fn type_name(t: usize) -> Option<&'static str> {
     NAMES.iter().find(|(i, _)| *i == t).map(|(_, n)| *n)
+}
+
+/// Public layout of `CFRuntimeClass` (`<CoreFoundation/CFRuntime.h>`).
+/// Only the version-0 fields (9 pointers) are read unconditionally.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CFRuntimeClass {
+    pub version: CFIndex,
+    pub class_name: *const c_char,
+    pub init: Option<unsafe extern "C" fn(Ref)>,
+    pub copy: Option<unsafe extern "C" fn(Ref, Ref) -> Ref>,
+    pub finalize: Option<unsafe extern "C" fn(Ref)>,
+    pub equal: Option<unsafe extern "C" fn(Ref, Ref) -> Boolean>,
+    pub hash: Option<unsafe extern "C" fn(Ref) -> CFHashCode>,
+    pub copy_formatting_desc: Option<unsafe extern "C" fn(Ref, Ref) -> Ref>,
+    pub copy_debug_desc: Option<unsafe extern "C" fn(Ref) -> Ref>,
+}
+
+/// An externally registered class stored on the heap so its address (and the
+/// embedded [`Class`] record's address) stays stable across registrations.
+struct RegisteredClass {
+    raw: CFRuntimeClass,
+    class: Class,
+    name: String,
+}
+
+static EXTERNAL_CLASSES: crate::Global<Vec<Box<RegisteredClass>>> = crate::Global::new(Vec::new());
+
+fn external_class<'a>(t: usize) -> Option<&'a RegisteredClass> {
+    if t < id::FIRST_EXTERNAL {
+        return None;
+    }
+    // SAFETY: v0 is single-threaded; entries are append-only and heap-pinned.
+    let table = unsafe { EXTERNAL_CLASSES.get() };
+    let idx = t - id::FIRST_EXTERNAL;
+    table.get(idx).map(|b| b.as_ref())
+}
+
+fn any_type_name(t: usize) -> Option<&'static str> {
+    if let Some(n) = type_name(t) {
+        return Some(n);
+    }
+    external_class(t).map(|r| r.name.as_str())
 }
 
 /// A class record: room for an Objective-C class structure (so the runtime
@@ -191,13 +246,20 @@ classes! {
     MUTABLE_DATA_CLASS = id::DATA;
     BOOLEAN_CLASS = id::BOOLEAN;
     NUMBER_CLASS = id::NUMBER;
+    CHARACTER_SET_CLASS = id::CHARACTER_SET;
+    ERROR_CLASS = id::ERROR;
     URL_CLASS = id::URL;
     BUNDLE_CLASS = id::BUNDLE;
+    UUID_CLASS = id::UUID;
     DATE_CLASS = id::DATE;
     RUN_LOOP_CLASS = id::RUN_LOOP;
     OBSERVER_CLASS = id::OBSERVER;
     SOURCE_CLASS = id::SOURCE;
     TIMER_CLASS = id::TIMER;
+    LOCALE_CLASS = id::LOCALE;
+    ATTRIBUTED_STRING_CLASS = id::ATTRIBUTED_STRING;
+    MACH_PORT_CLASS = id::MACH_PORT;
+    NOTIFICATION_CENTER_CLASS = id::NOTIFICATION_CENTER;
 }
 static OTHER_CLASS: Class = Class::new(0);
 
@@ -251,14 +313,24 @@ pub fn class_of(t: usize, mutable: bool) -> *const Class {
         (id::DATA, true) => &MUTABLE_DATA_CLASS,
         (id::BOOLEAN, _) => &BOOLEAN_CLASS,
         (id::NUMBER, _) => &NUMBER_CLASS,
+        (id::CHARACTER_SET, _) => &CHARACTER_SET_CLASS,
+        (id::ERROR, _) => &ERROR_CLASS,
         (id::URL, _) => &URL_CLASS,
         (id::BUNDLE, _) => &BUNDLE_CLASS,
+        (id::UUID, _) => &UUID_CLASS,
         (id::DATE, _) => &DATE_CLASS,
         (id::RUN_LOOP, _) => &RUN_LOOP_CLASS,
         (id::OBSERVER, _) => &OBSERVER_CLASS,
         (id::SOURCE, _) => &SOURCE_CLASS,
         (id::TIMER, _) => &TIMER_CLASS,
-        _ => &OTHER_CLASS,
+        (id::LOCALE, _) => &LOCALE_CLASS,
+        (id::ATTRIBUTED_STRING, _) => &ATTRIBUTED_STRING_CLASS,
+        (id::MACH_PORT, _) => &MACH_PORT_CLASS,
+        (id::NOTIFICATION_CENTER, _) => &NOTIFICATION_CENTER_CLASS,
+        (t, _) => match external_class(t) {
+            Some(reg) => &reg.class,
+            None => &OTHER_CLASS,
+        },
     }
 }
 
@@ -455,7 +527,22 @@ unsafe fn finalize(cf: Ref) {
             id::ALLOCATOR => crate::allocator::destroy(cf),
             id::BUNDLE => crate::bundle::destroy(cf),
             id::SOURCE | id::TIMER | id::OBSERVER | id::RUN_LOOP => crate::runloop::destroy(cf),
-            _ => {}
+            id::CHARACTER_SET => crate::charset::destroy(cf),
+            id::ATTRIBUTED_STRING => crate::attr_string::destroy(cf),
+            id::ERROR => crate::error::destroy(cf),
+            id::UUID => crate::uuid::destroy(cf),
+            id::LOCALE => crate::locale::destroy(cf),
+            id::MACH_PORT => crate::mach_port::destroy(cf),
+            t => {
+                if let Some(reg) = external_class(t) {
+                    if let Some(fin) = reg.raw.finalize {
+                        fin(cf);
+                    }
+                    let alloc = header(cf).alloc;
+                    crate::allocator::deallocate(alloc, cf as *mut c_void);
+                    crate::allocator::release_for_object(alloc);
+                }
+            }
         }
     }
 }
@@ -530,7 +617,15 @@ pub fn equal(a: Ref, b: Ref) -> bool {
         id::DICTIONARY | id::SET => crate::dict::equal(a, b),
         id::DATE => crate::date::time(a) == crate::date::time(b),
         id::URL => crate::url::equal(a, b),
-        _ => false,
+        id::CHARACTER_SET => crate::charset::equal(a, b),
+        id::ATTRIBUTED_STRING => crate::attr_string::equal(a, b),
+        id::UUID => crate::uuid::equal(a, b),
+        id::ERROR => crate::error::equal(a, b),
+        id::LOCALE => crate::locale::equal(a, b),
+        t => external_class(t)
+            .and_then(|reg| reg.raw.equal)
+            // SAFETY: registered class callback invoked with two live instances of that class.
+            .is_some_and(|eq_fn| unsafe { eq_fn(a, b) } != 0),
     }
 }
 
@@ -546,8 +641,14 @@ pub fn hash(cf: Ref) -> u64 {
         id::DICTIONARY | id::SET => crate::dict::count(cf) as u64,
         id::DATE => crate::date::time(cf).to_bits(),
         id::URL => crate::url::hash(cf),
+        id::UUID => crate::uuid::hash(cf),
+        id::ATTRIBUTED_STRING => crate::attr_string::hash(cf),
         id::NULL => 1984,
-        _ => cf as u64 >> 4,
+        t => match external_class(t).and_then(|reg| reg.raw.hash) {
+            // SAFETY: registered class callback invoked with a live instance of that class.
+            Some(hash_fn) => (unsafe { hash_fn(cf) }) as u64,
+            None => cf as u64 >> 4,
+        },
     }
 }
 
@@ -572,7 +673,7 @@ pub fn prefix(cf: Ref, name: &str) -> alloc::string::String {
 /// `CFCopyDescription`'s text.
 pub fn describe(cf: Ref) -> Vec<u16> {
     let t = type_of(cf);
-    let name = type_name(t).unwrap_or("CFType");
+    let name = any_type_name(t).unwrap_or("CFType");
     match t {
         id::STRING => {
             let mut v = units_of(&prefix(cf, name));
@@ -609,7 +710,25 @@ pub fn describe(cf: Ref) -> Vec<u16> {
             v.extend(units_of("}"));
             v
         }
-        _ => units_of(&prefix(cf, name)),
+        _ => {
+            if let Some(reg) = external_class(t) {
+                let custom = if let Some(desc_fn) = reg.raw.copy_debug_desc {
+                    // SAFETY: registered class callback invoked with a live instance.
+                    unsafe { desc_fn(cf) }
+                } else if let Some(fmt_fn) = reg.raw.copy_formatting_desc {
+                    // SAFETY: registered class callback invoked with a live instance and null options.
+                    unsafe { fmt_fn(cf, core::ptr::null()) }
+                } else {
+                    core::ptr::null()
+                };
+                if !custom.is_null() {
+                    let units = string::units(custom).to_vec();
+                    release(custom);
+                    return units;
+                }
+            }
+            units_of(&prefix(cf, name))
+        }
     }
 }
 
@@ -682,7 +801,7 @@ pub extern "C" fn CFCopyDescription(cf: Ref) -> Ref {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CFCopyTypeIDDescription(t: CFTypeID) -> Ref {
-    match type_name(t) {
+    match any_type_name(t) {
         Some(n) => string::from_units(core::ptr::null(), units_of(n), false),
         None => core::ptr::null(),
     }
@@ -737,20 +856,90 @@ pub extern "C" fn _CFRuntimeBridgeClasses(type_and_flags: usize, objc_class: *co
     }
 }
 
-// The type identifiers of classes v0 makes no objects of yet.
+/// Register an external CoreFoundation class (`<CoreFoundation/CFRuntime.h>`).
+/// Returns the newly assigned `CFTypeID`, or `0` (`_kCFRuntimeNotATypeID`) if
+/// `cls` is null or the type ID table is full.
+///
+/// # Safety
+/// `cls` is null or points to a valid `CFRuntimeClass` struct (version-0 fields).
 #[unsafe(no_mangle)]
-pub extern "C" fn CFUUIDGetTypeID() -> CFTypeID {
-    id::UUID
+pub unsafe extern "C" fn _CFRuntimeRegisterClass(cls: *const CFRuntimeClass) -> CFTypeID {
+    if cls.is_null() {
+        return 0;
+    }
+    // SAFETY: caller guarantees `cls` points to a readable `CFRuntimeClass`.
+    let raw = unsafe { *cls };
+    let name = if raw.class_name.is_null() {
+        String::from("CFType")
+    } else {
+        // SAFETY: `class_name` is a NUL-terminated ASCII C string per CFRuntime.h.
+        let bytes = unsafe { string::c_bytes(raw.class_name) };
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    // SAFETY: v0 is single-threaded; no callbacks run during registration.
+    let table = unsafe { EXTERNAL_CLASSES.get() };
+    let type_id = id::FIRST_EXTERNAL + table.len();
+    if type_id > id::MAX_TYPE_ID {
+        return 0;
+    }
+    table.push(Box::new(RegisteredClass { raw, class: Class::new(type_id), name }));
+    type_id
 }
+
+/// Return the `CFRuntimeClass` registered for `type_id`, or null if `type_id`
+/// does not refer to an externally registered class.
 #[unsafe(no_mangle)]
-pub extern "C" fn CFErrorGetTypeID() -> CFTypeID {
-    id::ERROR
+pub extern "C" fn _CFRuntimeGetClassWithTypeID(type_id: CFTypeID) -> *const CFRuntimeClass {
+    match external_class(type_id) {
+        Some(reg) => &raw const reg.raw,
+        None => core::ptr::null(),
+    }
 }
+
+/// Allocate and initialize an instance of a CoreFoundation class
+/// (`<CoreFoundation/CFRuntime.h>`). The caller's `extra_bytes` following the
+/// framework [`Header`] are zero-initialized.
 #[unsafe(no_mangle)]
-pub extern "C" fn CFLocaleGetTypeID() -> CFTypeID {
-    id::LOCALE
+pub extern "C" fn _CFRuntimeCreateInstance(
+    alloc: Ref,
+    type_id: CFTypeID,
+    extra_bytes: CFIndex,
+    _category: *const u8,
+) -> Ref {
+    let extra = extra_bytes.max(0) as usize;
+    let hdr_size = core::mem::size_of::<Header>();
+    let Some(total) = hdr_size.checked_add(extra) else {
+        return core::ptr::null();
+    };
+    let resolved = crate::allocator::resolve(alloc);
+    let p = crate::allocator::allocate(resolved, total) as *mut u8;
+    if p.is_null() {
+        return core::ptr::null();
+    }
+    if extra > 0 {
+        // SAFETY: `p` has `hdr_size + extra` allocated bytes.
+        unsafe { core::ptr::write_bytes(p.add(hdr_size), 0, extra) };
+    }
+    let h = Header {
+        isa: UnsafeCell::new(class_of(type_id, false)),
+        info: (type_id & id::MAX_TYPE_ID) as u64,
+        rc: AtomicU64::new(1),
+        alloc: crate::allocator::retain_for_object(resolved),
+    };
+    // SAFETY: `p` points to freshly allocated memory at least `size_of::<Header>()` bytes,
+    // 16-byte aligned as CF allocators return.
+    unsafe { (p as *mut Header).write(h) };
+    let cf = p as Ref;
+    if let Some(init_fn) = external_class(type_id).and_then(|reg| reg.raw.init) {
+        // SAFETY: registered class `init` callback invoked on a freshly initialized instance.
+        unsafe { init_fn(cf) };
+    }
+    cf
 }
+
+/// Static empty array and dictionary singletons exported for Objective-C
+/// constant collections (`___NSArray0__struct`, `___NSDictionary0__struct`).
 #[unsafe(no_mangle)]
-pub extern "C" fn CFCharacterSetGetTypeID() -> CFTypeID {
-    id::CHARACTER_SET
-}
+pub static __NSArray0__struct: Header = Header::immortal(&ARRAY_CLASS, id::ARRAY);
+#[unsafe(no_mangle)]
+pub static __NSDictionary0__struct: Header = Header::immortal(&DICTIONARY_CLASS, id::DICTIONARY);

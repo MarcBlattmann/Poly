@@ -43,8 +43,12 @@ static NEG_INF: Number = Number {
     ty: num::FLOAT64,
     value: Num::Float(f64::NEG_INFINITY),
 };
-static TRUE: BooleanObj = BooleanObj { h: Header::immortal(&base::BOOLEAN_CLASS, id::BOOLEAN), value: true };
-static FALSE: BooleanObj = BooleanObj { h: Header::immortal(&base::BOOLEAN_CLASS, id::BOOLEAN), value: false };
+#[unsafe(no_mangle)]
+pub static __kCFBooleanTrue: BooleanObj =
+    BooleanObj { h: Header::immortal(&base::BOOLEAN_CLASS, id::BOOLEAN), value: true };
+#[unsafe(no_mangle)]
+pub static __kCFBooleanFalse: BooleanObj =
+    BooleanObj { h: Header::immortal(&base::BOOLEAN_CLASS, id::BOOLEAN), value: false };
 static NULL: NullObj = NullObj { h: Header::immortal(&base::NULL_CLASS, id::NULL) };
 
 #[unsafe(no_mangle)]
@@ -54,14 +58,14 @@ pub static kCFNumberPositiveInfinity: Shared<Number> = Shared(&POS_INF);
 #[unsafe(no_mangle)]
 pub static kCFNumberNegativeInfinity: Shared<Number> = Shared(&NEG_INF);
 #[unsafe(no_mangle)]
-pub static kCFBooleanTrue: Shared<BooleanObj> = Shared(&TRUE);
+pub static kCFBooleanTrue: Shared<BooleanObj> = Shared(&__kCFBooleanTrue);
 #[unsafe(no_mangle)]
-pub static kCFBooleanFalse: Shared<BooleanObj> = Shared(&FALSE);
+pub static kCFBooleanFalse: Shared<BooleanObj> = Shared(&__kCFBooleanFalse);
 #[unsafe(no_mangle)]
 pub static kCFNull: Shared<NullObj> = Shared(&NULL);
 
 pub fn boolean(v: bool) -> Ref {
-    (if v { &TRUE } else { &FALSE }) as *const BooleanObj as Ref
+    (if v { &__kCFBooleanTrue } else { &__kCFBooleanFalse }) as *const BooleanObj as Ref
 }
 
 /// Update immortal `CFNumber` singletons' `isa` when Foundation bridges `NSNumber`.
@@ -84,8 +88,8 @@ pub unsafe fn bridge_numbers(cls: *const base::Class) {
 pub unsafe fn bridge_booleans(cls: *const base::Class) {
     // SAFETY: single-threaded startup initialization.
     unsafe {
-        TRUE.h.patch_isa(cls);
-        FALSE.h.patch_isa(cls);
+        __kCFBooleanTrue.h.patch_isa(cls);
+        __kCFBooleanFalse.h.patch_isa(cls);
     }
 }
 

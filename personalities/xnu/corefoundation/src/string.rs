@@ -773,3 +773,101 @@ pub extern "C" fn CFStringCreateByCombiningStrings(alloc: Ref, array: Ref, sep: 
 pub fn constant(s: &'static ConstStr) -> Ref {
     s as *const ConstStr as Ref
 }
+
+// ----- additional find / cluster / hyphenation helpers -----
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CFStringCreateArrayWithFindResults(
+    alloc: Ref,
+    the_string: Ref,
+    string_to_find: Ref,
+    range_to_search: CFRange,
+    compare_options: u64,
+) -> Ref {
+    let range = range_of(the_string, range_to_search);
+    let hay = units(the_string);
+    let needle = units(string_to_find);
+    if needle.is_empty() || needle.len() > range.len() {
+        return core::ptr::null();
+    }
+    let mut results: Vec<CFRange> = Vec::new();
+    let mut pos = range.start;
+    while pos + needle.len() <= range.end {
+        if compare::equal_at(&hay[pos..pos + needle.len()], &needle, compare_options) {
+            results.push(CFRange { location: pos as CFIndex, length: needle.len() as CFIndex });
+            pos += needle.len();
+        } else {
+            pos += 1;
+        }
+    }
+    if results.is_empty() {
+        return core::ptr::null();
+    }
+    // Allocate a `CFRange` array backed by `CFArray` with no retain/release callbacks.
+    // Callers retrieve pointers to the `CFRange` structs stored in `CFData` (wait:
+    // keep them alive inside a `CFData`? No, standard CF stores heap-allocated
+    // `CFRange*` freed by release callback).
+    let mut refs = Vec::with_capacity(results.len());
+    for r in results {
+        let p = crate::allocator::allocate(alloc, core::mem::size_of::<CFRange>()) as *mut CFRange;
+        if !p.is_null() {
+            // SAFETY: freshly allocated `size_of::<CFRange>()` bytes.
+            unsafe { p.write(r) };
+            refs.push(p as Ref);
+        }
+    }
+    unsafe extern "C" fn free_range(allocator: Ref, value: Ref) {
+        crate::allocator::deallocate(allocator, value as *mut c_void);
+    }
+    let cb = crate::array::ArrayCallBacks {
+        version: 0,
+        retain: None,
+        release: Some(free_range),
+        copy_description: None,
+        equal: None,
+    };
+    crate::array::from_refs(alloc, &refs, &cb, false)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CFStringGetRangeOfCharacterClusterAtIndex(
+    string: Ref,
+    char_index: CFIndex,
+    _cluster_type: CFIndex,
+) -> CFRange {
+    let u = units(string);
+    if char_index < 0 || (char_index as usize) >= u.len() {
+        base::raise("NSRangeException", "index out of bounds");
+    }
+    let mut start = char_index as usize;
+    // If positioned on a low surrogate preceded by a high surrogate, step back.
+    if (0xDC00..=0xDFFF).contains(&u[start]) && start > 0 && (0xD800..=0xDBFF).contains(&u[start - 1]) {
+        start -= 1;
+    }
+    let mut end = start + 1;
+    if (0xD800..=0xDBFF).contains(&u[start]) && end < u.len() && (0xDC00..=0xDFFF).contains(&u[end]) {
+        end += 1;
+    }
+    // Include trailing BMP combining diacritical marks (U+0300..=U+036F).
+    while end < u.len() && (0x0300..=0x036F).contains(&u[end]) {
+        end += 1;
+    }
+    CFRange { location: start as CFIndex, length: (end - start) as CFIndex }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CFStringIsHyphenationAvailableForLocale(_locale: Ref) -> Boolean {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CFStringGetHyphenationLocationBeforeIndex(
+    _string: Ref,
+    _location: CFIndex,
+    _limit_range: CFRange,
+    _options: u64,
+    _locale: Ref,
+    _character: *mut u32,
+) -> CFIndex {
+    -1
+}
