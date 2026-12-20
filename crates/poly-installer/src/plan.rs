@@ -275,7 +275,8 @@ impl InstallRunner {
         for (i, &desktop) in plan.summary.desktops.iter().enumerate() {
             let pct = 50 + ((i + 1) * 18 / desktop_count) as u8;
             emit(InstallPhase::InstallBaseAndDesktop, pct, format!("Configuring desktop: {}", desktop.display_name()));
-            backend.install_desktop_packages(desktop, desktop.package_set())?;
+            let pkgs = desktop.package_set();
+            backend.install_desktop_packages(desktop, &pkgs)?;
         }
 
         emit(

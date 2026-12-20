@@ -15,6 +15,14 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
+/// System-wide freedesktop/systemd locale configuration path.
+pub const SYSTEM_LOCALE_CONF_PATH: &str = "/etc/locale.conf";
+/// System-wide Linux console keymap configuration path.
+pub const SYSTEM_VCONSOLE_CONF_PATH: &str = "/etc/vconsole.conf";
+/// System-wide Debian keyboard configuration path.
+pub const SYSTEM_DEFAULT_KEYBOARD_PATH: &str = "/etc/default/keyboard";
+/// System-wide timezone file path.
+pub const SYSTEM_TIMEZONE_PATH: &str = "/etc/timezone";
 /// Relative path under `$HOME` for Poly Shell settings.
 pub const POLY_SHELL_CONF_REL: &str = ".config/poly/shell.conf";
 /// Relative path under `$HOME` for GNOME dconf keyfile overrides.
@@ -52,6 +60,41 @@ impl Default for SharedUserPrefs {
     }
 }
 
+/// Windows NT locale, keyboard layout, timezone, and HiDPI projection derived
+/// from [`SharedUserPrefs`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NtLocaleProjection {
+    /// Win32 KLID hex code (e.g. `"00000409"` for US, `"00000807"` for de-CH).
+    pub klid: &'static str,
+    /// Win32 LCID (e.g. `0x0409` for en-US, `0x0807` for de-CH).
+    pub lcid: u32,
+    /// BCP-47 locale name (e.g. `"en-US"`, `"de-CH"`).
+    pub bcp47_locale: String,
+    /// Windows `TimeZoneInformation` `StandardName` / `TimeZoneKeyName`.
+    pub timezone_standard_name: &'static str,
+    /// Win32 `LogPixels` DPI value (`96 * scale_percent / 100`).
+    pub log_pixels_dpi: u32,
+    /// Output scale percentage (`100`, `125`, `150`, `175`, `200`).
+    pub scale_percent: u32,
+}
+
+impl NtLocaleProjection {
+    /// Windows registry `(path, value)` pairs for projecting user preferences into
+    /// the NT personality registry.
+    pub fn to_registry_entries(&self) -> Vec<(String, String)> {
+        vec![
+            (String::from("HKCU\\Keyboard Layout\\Preload\\1"), String::from(self.klid)),
+            (String::from("HKCU\\Control Panel\\International\\Locale"), format!("{:08x}", self.lcid)),
+            (String::from("HKCU\\Control Panel\\International\\LocaleName"), self.bcp47_locale.clone()),
+            (
+                String::from("HKLM\\SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation\\TimeZoneKeyName"),
+                String::from(self.timezone_standard_name),
+            ),
+            (String::from("HKCU\\Control Panel\\Desktop\\LogPixels"), format!("{}", self.log_pixels_dpi)),
+        ]
+    }
+}
+
 impl SharedUserPrefs {
     /// Map the canonical keyboard name to an XKB `(layout, variant)` pair.
     pub fn xkb_layout_variant(&self) -> (&str, &str) {
@@ -67,8 +110,90 @@ impl SharedUserPrefs {
             "de" => ("de", ""),
             "fr" => ("fr", ""),
             "gb" | "uk" => ("gb", ""),
+            "it" => ("it", ""),
+            "es" => ("es", ""),
+            "jp" => ("jp", ""),
             other => (other, ""),
         }
+    }
+
+    /// Map the canonical keyboard name to a Linux console keymap for `/etc/vconsole.conf`.
+    pub fn vconsole_keymap(&self) -> &'static str {
+        match self.keyboard_layout.as_str() {
+            "us" => "us",
+            "de-ch" | "ch" => "sg",
+            "fr-ch" => "fr_CH",
+            "de" => "de",
+            "fr" => "fr",
+            "gb" | "uk" => "uk",
+            "it" => "it",
+            "es" => "es",
+            "jp" => "jp106",
+            _ => "us",
+        }
+    }
+
+    /// Build the unified locale, keyboard, and timezone session environment variables.
+    pub fn session_env(&self) -> Vec<(String, String)> {
+        let (layout, variant) = self.xkb_layout_variant();
+        let mut env = vec![
+            (String::from("LANG"), self.locale.clone()),
+            (String::from("LC_ALL"), self.locale.clone()),
+            (String::from("XKB_DEFAULT_LAYOUT"), String::from(layout)),
+            (String::from("TZ"), self.time_zone.clone()),
+        ];
+        if !variant.is_empty() {
+            env.push((String::from("XKB_DEFAULT_VARIANT"), String::from(variant)));
+        }
+        env
+    }
+
+    /// Project these preferences into Windows NT locale, KLID, LCID, timezone, and DPI.
+    pub fn nt_locale_projection(&self) -> NtLocaleProjection {
+        let klid = match self.keyboard_layout.as_str() {
+            "us" => "00000409",
+            "de-ch" | "ch" => "00000807",
+            "fr-ch" => "0000100c",
+            "de" => "00000407",
+            "fr" => "0000040c",
+            "gb" | "uk" => "00000809",
+            "it" => "00000410",
+            "es" => "0000040a",
+            "jp" => "00000411",
+            _ => "00000409",
+        };
+        let lang_base = self.locale.split('.').next().unwrap_or(&self.locale);
+        let lcid = match lang_base {
+            "en_US" => 0x0409,
+            "en_GB" => 0x0809,
+            "de_CH" => 0x0807,
+            "de_DE" => 0x0407,
+            "fr_CH" => 0x100C,
+            "fr_FR" => 0x040C,
+            "it_IT" => 0x0410,
+            "es_ES" => 0x040A,
+            "ja_JP" => 0x0411,
+            _ => 0x0409,
+        };
+        let bcp47_locale = lang_base.replace('_', "-");
+        let timezone_standard_name = match self.time_zone.as_str() {
+            "UTC" | "Etc/UTC" => "UTC",
+            "Europe/Zurich" | "Europe/Berlin" | "Europe/Rome" | "Europe/Vienna" | "Europe/Stockholm" => {
+                "W. Europe Standard Time"
+            }
+            "Europe/Paris" | "Europe/Madrid" | "Europe/Brussels" => "Romance Standard Time",
+            "Europe/London" => "GMT Standard Time",
+            "Europe/Warsaw" | "Europe/Prague" | "Europe/Budapest" => "Central Europe Standard Time",
+            "America/New_York" => "Eastern Standard Time",
+            "America/Chicago" => "Central Standard Time",
+            "America/Denver" => "Mountain Standard Time",
+            "America/Los_Angeles" => "Pacific Standard Time",
+            "Asia/Tokyo" => "Tokyo Standard Time",
+            _ => "UTC",
+        };
+        let scale_percent = self.scale_percent.clamp(50, 400);
+        let log_pixels_dpi = (96 * scale_percent + 50) / 100;
+        NtLocaleProjection { klid, lcid, bcp47_locale, timezone_standard_name, log_pixels_dpi, scale_percent }
     }
 
     /// Format the XKB input source list for GNOME's `org/gnome/desktop/input-sources`.
@@ -104,7 +229,7 @@ impl SharedUserPrefs {
             match k {
                 "locale" | "lang" if !v.is_empty() => prefs.locale = v.to_string(),
                 "keyboard" if !v.is_empty() => prefs.keyboard_layout = v.to_string(),
-                "timezone" if !v.is_empty() => prefs.time_zone = v.to_string(),
+                "timezone" | "time_zone" if !v.is_empty() => prefs.time_zone = v.to_string(),
                 "scale" => {
                     if let Ok(n) = v.parse::<u32>() {
                         prefs.scale_percent = match n {
@@ -145,8 +270,7 @@ pub fn build_sync_plan(
 ) -> SyncPlan {
     let existing = |path: &str| existing_files.iter().find(|(p, _)| p == path).map_or("", |(_, c)| c.as_str());
     let join = |rel: &str| format!("{}/{rel}", home.trim_end_matches('/'));
-    let env_overrides =
-        vec![(String::from("LANG"), prefs.locale.clone()), (String::from("TZ"), prefs.time_zone.clone())];
+    let env_overrides = prefs.session_env();
 
     match desktop_id {
         GNOME_SESSION_ID => {
@@ -252,6 +376,62 @@ pub fn parse_gnome_dconf_keyfile(text: &str) -> SharedUserPrefs {
 /// Update `LANG` in a freedesktop/systemd `locale.conf` file, keeping other `LC_*` keys.
 pub fn sync_locale_conf(existing: &str, prefs: &SharedUserPrefs) -> String {
     update_flat_kv(existing, &[("LANG", &prefs.locale)])
+}
+
+/// Update `LANG` and `LC_ALL` in `/etc/locale.conf`, keeping other `LC_*` keys.
+pub fn sync_system_locale_conf(existing: &str, prefs: &SharedUserPrefs) -> String {
+    update_flat_kv(existing, &[("LANG", &prefs.locale), ("LC_ALL", &prefs.locale)])
+}
+
+/// Render `/etc/vconsole.conf` (`KEYMAP=<layout>`).
+pub fn sync_vconsole_conf(prefs: &SharedUserPrefs) -> String {
+    format!("KEYMAP={}\n", prefs.vconsole_keymap())
+}
+
+/// Parse `KEYMAP` from `/etc/vconsole.conf`.
+pub fn parse_vconsole_conf(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim() == "KEYMAP"
+        {
+            return Some(v.trim().trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
+/// Render `/etc/default/keyboard` for Debian console/X11.
+pub fn sync_default_keyboard(prefs: &SharedUserPrefs) -> String {
+    let (layout, variant) = prefs.xkb_layout_variant();
+    format!("XKBMODEL=\"pc105\"\nXKBLAYOUT=\"{layout}\"\nXKBVARIANT=\"{variant}\"\nXKBOPTIONS=\"\"\n")
+}
+
+/// Render `/etc/timezone` (`<zone>\n`).
+pub fn sync_timezone_file(prefs: &SharedUserPrefs) -> String {
+    format!("{}\n", prefs.time_zone)
+}
+
+/// Parse the IANA time zone from `/etc/timezone`.
+pub fn parse_timezone_file(text: &str) -> Option<String> {
+    text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).map(ToString::to_string)
+}
+
+/// Generate the system-wide locale, console keymap, X11 keyboard, and timezone files.
+pub fn build_system_sync_files(prefs: &SharedUserPrefs, existing_files: &[(String, String)]) -> Vec<ConfigFile> {
+    let existing = |path: &str| existing_files.iter().find(|(p, _)| p == path).map_or("", |(_, c)| c.as_str());
+    vec![
+        ConfigFile {
+            path: String::from(SYSTEM_LOCALE_CONF_PATH),
+            content: sync_system_locale_conf(existing(SYSTEM_LOCALE_CONF_PATH), prefs),
+        },
+        ConfigFile { path: String::from(SYSTEM_VCONSOLE_CONF_PATH), content: sync_vconsole_conf(prefs) },
+        ConfigFile { path: String::from(SYSTEM_DEFAULT_KEYBOARD_PATH), content: sync_default_keyboard(prefs) },
+        ConfigFile { path: String::from(SYSTEM_TIMEZONE_PATH), content: sync_timezone_file(prefs) },
+    ]
 }
 
 /// Parse `LANG` from a `locale.conf` file.
@@ -553,5 +733,43 @@ scaling-factor=uint32 1
         let poly_plan = build_sync_plan("poly", "/home/alice", &prefs, &[]);
         assert_eq!(poly_plan.files.len(), 1);
         assert_eq!(poly_plan.files[0].path, "/home/alice/.config/poly/shell.conf");
+        assert!(poly_plan.env_overrides.contains(&("LANG".into(), "fr_CH.UTF-8".into())));
+        assert!(poly_plan.env_overrides.contains(&("LC_ALL".into(), "fr_CH.UTF-8".into())));
+        assert!(poly_plan.env_overrides.contains(&("XKB_DEFAULT_LAYOUT".into(), "ch".into())));
+        assert!(poly_plan.env_overrides.contains(&("XKB_DEFAULT_VARIANT".into(), "fr".into())));
+    }
+
+    #[test]
+    fn system_files_and_nt_locale_projection_cover_all_worlds() {
+        let prefs = sample_prefs();
+        let sys = build_system_sync_files(&prefs, &[(SYSTEM_LOCALE_CONF_PATH.into(), "LC_NUMERIC=C\n".into())]);
+        assert_eq!(sys.len(), 4);
+        assert!(sys[0].content.contains("LANG=de_CH.UTF-8\n"));
+        assert!(sys[0].content.contains("LC_ALL=de_CH.UTF-8\n"));
+        assert!(sys[0].content.contains("LC_NUMERIC=C\n"));
+        assert_eq!(parse_vconsole_conf(&sys[1].content).as_deref(), Some("sg"));
+        assert!(sys[2].content.contains("XKBLAYOUT=\"ch\""));
+        assert_eq!(parse_timezone_file(&sys[3].content).as_deref(), Some("Europe/Zurich"));
+
+        // Parses installer's `time_zone` key as well as `timezone`.
+        let parsed = SharedUserPrefs::from_poly_shell_conf("keyboard=de-ch\ntime_zone=Europe/Zurich\n");
+        assert_eq!(parsed.keyboard_layout, "de-ch");
+        assert_eq!(parsed.time_zone, "Europe/Zurich");
+
+        let nt = prefs.nt_locale_projection();
+        assert_eq!(nt.klid, "00000807");
+        assert_eq!(nt.lcid, 0x0807);
+        assert_eq!(nt.bcp47_locale, "de-CH");
+        assert_eq!(nt.timezone_standard_name, "W. Europe Standard Time");
+        assert_eq!(nt.log_pixels_dpi, 144);
+        let reg = nt.to_registry_entries();
+        assert!(reg.contains(&("HKCU\\Keyboard Layout\\Preload\\1".into(), "00000807".into())));
+        assert!(reg.contains(&("HKCU\\Control Panel\\Desktop\\LogPixels".into(), "144".into())));
+
+        let us = SharedUserPrefs::default().nt_locale_projection();
+        assert_eq!(us.klid, "00000409");
+        assert_eq!(us.lcid, 0x0409);
+        assert_eq!(us.log_pixels_dpi, 96);
+        assert_eq!(us.timezone_standard_name, "UTC");
     }
 }

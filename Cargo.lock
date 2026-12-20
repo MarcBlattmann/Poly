@@ -456,6 +456,7 @@ name = "poly-installer"
 version = "0.0.1"
 dependencies = [
  "poly-crypto",
+ "poly-session",
 ]
 
 [[package]]
@@ -817,6 +818,7 @@ version = "0.0.1"
 name = "poly-session"
 version = "0.0.1"
 dependencies = [
+ "poly-crypto",
  "poly-dbus",
 ]
 

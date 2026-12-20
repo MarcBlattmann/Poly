@@ -131,8 +131,16 @@ fn parse_args() -> Result<CliArgs, String> {
 fn exec_launch(outcome: &LaunchOutcome, dry_run: bool) -> Result<(), String> {
     let spec = &outcome.launch_spec;
     println!(
-        "Launching {} for {} (quick_switch={}, cgroup={}, seat={}, vt={})",
-        spec.desktop_id, outcome.user, outcome.via_quick_switch, spec.cgroup_path, spec.seat, spec.vtnr
+        "Launching {} for {} (uid={}, gid={}, groups={:?}, quick_switch={}, cgroup={}, seat={}, vt={})",
+        spec.desktop_id,
+        outcome.user,
+        spec.uid,
+        spec.gid,
+        spec.supplementary_gids,
+        outcome.via_quick_switch,
+        spec.cgroup_path,
+        spec.seat,
+        spec.vtnr
     );
     println!("  argv: {:?}", spec.argv);
     for (k, v) in &spec.env {

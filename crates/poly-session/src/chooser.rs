@@ -146,6 +146,9 @@ impl ChooserState {
         env.push((String::from("LOGNAME"), user.name.clone()));
         env.push((String::from("HOME"), user.home.clone()));
         env.push((String::from("XDG_RUNTIME_DIR"), alloc::format!("/run/user/{}", user.uid)));
+        env.push((String::from("USERNAME"), user.name.clone()));
+        env.push((String::from("USERPROFILE"), alloc::format!("C:\\Users\\{}", user.name)));
+        env.push((String::from("MACOS_HOME"), alloc::format!("/Users/{}", user.name)));
         env.push((String::from("XDG_SESSION_ID"), login_session_id.to_string()));
         env.push((String::from("XDG_VTNR"), alloc::format!("{vtnr}")));
         Some(LoginPlan {
