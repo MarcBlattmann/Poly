@@ -2,10 +2,10 @@
 //! media, audio, and vector-math frameworks:
 //! - `Accelerate` (12 Chrome x64 imports)
 //! - `CoreAudio` (19 imports)
-//! - `AudioToolbox` (13 imports)
+//! - `AudioToolbox` (24 exports)
 //! - `AudioUnit` (12 imports)
-//! - `CoreMedia` (55 imports)
-//! - `VideoToolbox` (57 imports)
+//! - `CoreMedia` (99 exports)
+//! - `VideoToolbox` (65 exports)
 //!
 //! All 6 Mach-O dylibs are cached together under
 //! `target/macfw-av-cache/<hash>/`, following the same content-hash model as
@@ -409,10 +409,10 @@ mod tests {
         let expected = [
             ("accelerate", 12),
             ("coreaudio", 19),
-            ("audiotoolbox", 13),
+            ("audiotoolbox", 24),
             ("audiounit", 12),
-            ("coremedia", 55),
-            ("videotoolbox", 57),
+            ("coremedia", 99),
+            ("videotoolbox", 65),
         ];
         assert_eq!(FRAMEWORKS.len(), expected.len());
         let mut total = 0;
@@ -425,6 +425,6 @@ mod tests {
             let foreign: Vec<_> = listed.iter().filter(|s| !sdk.contains(&map_name(s))).collect();
             assert!(foreign.is_empty(), "{}: foreign exports {foreign:?}", fw.name);
         }
-        assert_eq!(total, 168);
+        assert_eq!(total, 231);
     }
 }
