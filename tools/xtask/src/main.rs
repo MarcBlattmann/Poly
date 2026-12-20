@@ -312,6 +312,10 @@ const COMMANDS: &[&str] = &[
     "iosurface",
     "coregraphics",
     "coretext",
+    "iokit",
+    "security",
+    "systemconfiguration",
+    "coreservices",
     "ntdll",
     "win32",
     "wow64",
@@ -361,6 +365,10 @@ fn dispatch(args: &[String]) -> Result {
         Some("iosurface") => macfw::command(&macfw::IOSURFACE, rest),
         Some("coregraphics") => macfw::command(&macfw::COREGRAPHICS, rest),
         Some("coretext") => macfw::command(&macfw::CORETEXT, rest),
+        Some("iokit") => macfw::command(&macfw::IOKIT, rest),
+        Some("security") => macfw::command(&macfw::SECURITY, rest),
+        Some("systemconfiguration") => macfw::command(&macfw::SYSTEMCONFIGURATION, rest),
+        Some("coreservices") => macfw::command(&macfw::CORESERVICES, rest),
         Some("ntdll") => ntdll::command(rest),
         Some("win32") => win32::command(rest),
         Some("wow64") => wow64::command(rest),
@@ -2318,6 +2326,10 @@ fn fmt_checks(plan: &quicklint::Plan) -> Result {
         (plan.iosurface, &macfw::IOSURFACE),
         (plan.coregraphics, &macfw::COREGRAPHICS),
         (plan.coretext, &macfw::CORETEXT),
+        (plan.iokit, &macfw::IOKIT),
+        (plan.security, &macfw::SECURITY),
+        (plan.systemconfiguration, &macfw::SYSTEMCONFIGURATION),
+        (plan.coreservices, &macfw::CORESERVICES),
     ] {
         if on {
             step(
@@ -2469,6 +2481,10 @@ fn lint_units(plan: &quicklint::Plan) -> Result {
         (plan.iosurface, &macfw::IOSURFACE),
         (plan.coregraphics, &macfw::COREGRAPHICS),
         (plan.coretext, &macfw::CORETEXT),
+        (plan.iokit, &macfw::IOKIT),
+        (plan.security, &macfw::SECURITY),
+        (plan.systemconfiguration, &macfw::SYSTEMCONFIGURATION),
+        (plan.coreservices, &macfw::CORESERVICES),
     ] {
         if on {
             macfw::lint(fw)?;

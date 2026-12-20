@@ -66,6 +66,10 @@ members = [
     "crates/poly-ct",
     "crates/poly-iosurface",
     "crates/poly-foundation",
+    "crates/poly-coreservices",
+    "crates/poly-iokit",
+    "crates/poly-mac-security",
+    "crates/poly-sysconfig",
     "crates/poly-mem",
     "crates/poly-ntobj",
     "crates/poly-overlayfs",
@@ -130,7 +134,7 @@ members = [
     "userland/poly-terminal",
     "userland/poly-wl-demo",
 ]
-exclude = ["kernel", "userland/native", "personalities/nt/ntdll", "personalities/xnu/libsystem", "personalities/xnu/libdispatch", "personalities/xnu/corefoundation", "personalities/xnu/foundation", "personalities/xnu/iosurface", "personalities/xnu/coregraphics", "personalities/xnu/coretext", "personalities/nt/msvc32", "personalities/nt/win32", "tests/windows/support", "tests/macos/libdispatch", "tests/macos/foundation", "tools/wintrace"]
+exclude = ["kernel", "userland/native", "personalities/nt/ntdll", "personalities/xnu/libsystem", "personalities/xnu/libdispatch", "personalities/xnu/corefoundation", "personalities/xnu/foundation", "personalities/xnu/iosurface", "personalities/xnu/coregraphics", "personalities/xnu/coretext", "personalities/xnu/iokit", "personalities/xnu/security", "personalities/xnu/systemconfiguration", "personalities/xnu/coreservices", "personalities/nt/msvc32", "personalities/nt/win32", "tests/windows/support", "tests/macos/libdispatch", "tests/macos/foundation", "tools/wintrace"]
 
 [workspace.package]
 version = "0.0.1"
@@ -198,6 +202,10 @@ poly-cg = { path = "crates/poly-cg" }
 poly-ct = { path = "crates/poly-ct" }
 poly-iosurface = { path = "crates/poly-iosurface" }
 poly-foundation = { path = "crates/poly-foundation" }
+poly-coreservices = { path = "crates/poly-coreservices" }
+poly-iokit = { path = "crates/poly-iokit" }
+poly-mac-security = { path = "crates/poly-mac-security" }
+poly-sysconfig = { path = "crates/poly-sysconfig" }
 poly-mem = { path = "crates/poly-mem" }
 poly-ntobj = { path = "crates/poly-ntobj" }
 poly-overlayfs = { path = "crates/poly-overlayfs" }

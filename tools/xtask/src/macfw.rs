@@ -1,6 +1,7 @@
 //! Shared builder, linker, cache, and `poly-macho` verifier for Poly's own
-//! macOS framework dylibs (`IOSurface`, `CoreGraphics`, `CoreText`), following
-//! the exact build model of `corefoundation.rs` (ADR 0260):
+//! macOS framework dylibs (`IOSurface`, `CoreGraphics`, `CoreText`, `IOKit`,
+//! `Security`, `SystemConfiguration`, `CoreServices`), following the exact
+//! build model of `corefoundation.rs` (ADR 0260):
 //!
 //! 1. Build the `no_std` + `alloc` crate in `personalities/xnu/<dir>` for
 //!    `x86_64-apple-darwin` with `-Zbuild-std=core,compiler_builtins,alloc`.
@@ -26,7 +27,7 @@ const LINK_FLAGS: &[&str] = &["-flavor", "darwin", "-arch", "x86_64", "-dylib", 
 
 /// Configuration for one Poly-built macOS framework dylib.
 pub struct Framework {
-    /// Short CLI / cache name (`"iosurface"`, `"coregraphics"`, `"coretext"`).
+    /// Short CLI / cache name (`"iosurface"`, `"coregraphics"`, `"coretext"`, ...).
     pub name: &'static str,
     /// Path to the standalone Cargo workspace relative to repo root.
     pub crate_dir: &'static str,
@@ -40,9 +41,9 @@ pub struct Framework {
     pub install: &'static str,
     pub compatibility: &'static str,
     pub current: &'static str,
-    /// SDK API map JSON filename under `coverage/macos/api/`.
-    pub sdk_json: &'static str,
-    /// Prerequisite Poly frameworks linked directly (`coregraphics` needs `CoreFoundation`, etc.).
+    /// SDK API map JSON filenames under `coverage/macos/api/`.
+    pub sdk_json: &'static [&'static str],
+    /// Prerequisite Poly frameworks linked directly (`coretext` needs `CoreGraphics`).
     pub needs_cg: bool,
 }
 
@@ -55,7 +56,7 @@ pub const IOSURFACE: Framework = Framework {
     install: "/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface",
     compatibility: "1",
     current: "1",
-    sdk_json: "IOSurface.framework.json",
+    sdk_json: &["IOSurface.framework.json"],
     needs_cg: false,
 };
 
@@ -68,7 +69,7 @@ pub const COREGRAPHICS: Framework = Framework {
     install: "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics",
     compatibility: "64",
     current: "1690",
-    sdk_json: "CoreGraphics.framework.json",
+    sdk_json: &["CoreGraphics.framework.json"],
     needs_cg: false,
 };
 
@@ -81,19 +82,89 @@ pub const CORETEXT: Framework = Framework {
     install: "/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText",
     compatibility: "1",
     current: "1",
-    sdk_json: "CoreText.framework.json",
+    sdk_json: &["CoreText.framework.json"],
     needs_cg: true,
+};
+
+pub const IOKIT: Framework = Framework {
+    name: "iokit",
+    crate_dir: "personalities/xnu/iokit",
+    archive: "libiokit.a",
+    exports_file: "IOKit.txt",
+    file: "IOKit",
+    install: "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit",
+    compatibility: "1",
+    current: "275",
+    sdk_json: &["IOKit.framework.json"],
+    needs_cg: false,
+};
+
+pub const SECURITY: Framework = Framework {
+    name: "security",
+    crate_dir: "personalities/xnu/security",
+    archive: "libsecurity.a",
+    exports_file: "Security.txt",
+    file: "Security",
+    install: "/System/Library/Frameworks/Security.framework/Versions/A/Security",
+    compatibility: "1",
+    current: "61439",
+    sdk_json: &["Security.framework.json"],
+    needs_cg: false,
+};
+
+pub const SYSTEMCONFIGURATION: Framework = Framework {
+    name: "systemconfiguration",
+    crate_dir: "personalities/xnu/systemconfiguration",
+    archive: "libsystemconfiguration.a",
+    exports_file: "SystemConfiguration.txt",
+    file: "SystemConfiguration",
+    install: "/System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration",
+    compatibility: "1",
+    current: "1351",
+    sdk_json: &["SystemConfiguration.framework.json"],
+    needs_cg: false,
+};
+
+pub const CORESERVICES: Framework = Framework {
+    name: "coreservices",
+    crate_dir: "personalities/xnu/coreservices",
+    archive: "libcoreservices.a",
+    exports_file: "CoreServices.txt",
+    file: "CoreServices",
+    install: "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices",
+    compatibility: "1",
+    current: "1226",
+    sdk_json: &[
+        "AE.framework.json",
+        "CarbonCore.framework.json",
+        "FSEvents.framework.json",
+        "HIToolbox.framework.json",
+        "LaunchServices.framework.json",
+        "Metadata.framework.json",
+        "SharedFileList.framework.json",
+        "libsystem_coreservices.dylib.json",
+        "libSystem.B.dylib.json",
+    ],
+    needs_cg: false,
 };
 
 static IOSURFACE_LOCK: Mutex<()> = Mutex::new(());
 static CG_LOCK: Mutex<()> = Mutex::new(());
 static CT_LOCK: Mutex<()> = Mutex::new(());
+static IOKIT_LOCK: Mutex<()> = Mutex::new(());
+static SECURITY_LOCK: Mutex<()> = Mutex::new(());
+static SYSCONFIG_LOCK: Mutex<()> = Mutex::new(());
+static CORESERVICES_LOCK: Mutex<()> = Mutex::new(());
 
 fn lock_for(fw: &Framework) -> &'static Mutex<()> {
     match fw.name {
         "iosurface" => &IOSURFACE_LOCK,
         "coregraphics" => &CG_LOCK,
-        _ => &CT_LOCK,
+        "coretext" => &CT_LOCK,
+        "iokit" => &IOKIT_LOCK,
+        "security" => &SECURITY_LOCK,
+        "systemconfiguration" => &SYSCONFIG_LOCK,
+        _ => &CORESERVICES_LOCK,
     }
 }
 
@@ -117,7 +188,7 @@ pub fn command(fw: &Framework, args: &[String]) -> Result {
     Ok(())
 }
 
-/// Return the cached (or freshly built & verified) directory holding `fw.file`.
+/// Build (if needed), verify and cache the framework, returning its cache directory.
 pub fn ensure(fw: &Framework) -> Result<PathBuf> {
     let _one = lock_for(fw).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let root = root();
@@ -255,14 +326,21 @@ fn read_exports(fw: &Framework) -> Result<BTreeSet<String>> {
 }
 
 fn sdk_names(fw: &Framework) -> Result<BTreeSet<String>> {
-    let p = root().join("coverage/macos/api").join(fw.sdk_json);
-    let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?;
-    Ok(v.as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.get("symbol").and_then(|s| s.as_str()).map(str::to_string))
-        .collect())
+    let mut names = BTreeSet::new();
+    for file in fw.sdk_json {
+        let p = root().join("coverage/macos/api").join(file);
+        let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?;
+        for sym in v
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.get("symbol").and_then(|s| s.as_str()).map(str::to_string))
+        {
+            names.insert(sym);
+        }
+    }
+    Ok(names)
 }
 
 fn verify(fw: &Framework, p: &Path) -> Result {
@@ -313,7 +391,7 @@ fn verify(fw: &Framework, p: &Path) -> Result {
     let sdk = sdk_names(fw)?;
     let foreign: Vec<_> = listed.iter().filter(|s| !sdk.contains(s.strip_prefix('_').unwrap_or(s))).collect();
     if !foreign.is_empty() {
-        return Err(err(format!("exports names not in SDK {}: {foreign:?}", fw.sdk_json)));
+        return Err(err(format!("exports names not in SDK {:?}: {foreign:?}", fw.sdk_json)));
     }
     Ok(())
 }
@@ -324,7 +402,7 @@ mod tests {
 
     #[test]
     fn all_framework_exports_are_real_sdk_names() {
-        for fw in [&IOSURFACE, &COREGRAPHICS, &CORETEXT] {
+        for fw in [&IOSURFACE, &COREGRAPHICS, &CORETEXT, &IOKIT, &SECURITY, &SYSTEMCONFIGURATION, &CORESERVICES] {
             let sdk = sdk_names(fw).unwrap();
             let listed = read_exports(fw).unwrap();
             assert!(!listed.is_empty(), "{} exports empty", fw.name);

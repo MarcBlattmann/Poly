@@ -47,6 +47,14 @@ pub struct Plan {
     pub coregraphics: bool,
     /// Poly's CoreText crate (fmt and clippy for its Darwin target).
     pub coretext: bool,
+    /// Poly's IOKit crate (fmt and clippy for its Darwin target).
+    pub iokit: bool,
+    /// Poly's Security crate (fmt and clippy for its Darwin target).
+    pub security: bool,
+    /// Poly's SystemConfiguration crate (fmt and clippy for its Darwin target).
+    pub systemconfiguration: bool,
+    /// Poly's CoreServices crate (fmt and clippy for its Darwin target).
+    pub coreservices: bool,
 }
 
 impl Plan {
@@ -71,6 +79,10 @@ impl Plan {
             iosurface: true,
             coregraphics: true,
             coretext: true,
+            iokit: true,
+            security: true,
+            systemconfiguration: true,
+            coreservices: true,
         }
     }
 
@@ -98,6 +110,10 @@ impl Plan {
             (self.iosurface, "iosurface"),
             (self.coregraphics, "coregraphics"),
             (self.coretext, "coretext"),
+            (self.iokit, "iokit"),
+            (self.security, "security"),
+            (self.systemconfiguration, "systemconfiguration"),
+            (self.coreservices, "coreservices"),
         ] {
             if on {
                 units.push(name.into());
@@ -150,6 +166,14 @@ pub fn plan(changed: &[String], members: &[(String, String)]) -> std::result::Re
             plan.coregraphics = true;
         } else if under(file, "personalities/xnu/coretext") {
             plan.coretext = true;
+        } else if under(file, "personalities/xnu/iokit") {
+            plan.iokit = true;
+        } else if under(file, "personalities/xnu/security") {
+            plan.security = true;
+        } else if under(file, "personalities/xnu/systemconfiguration") {
+            plan.systemconfiguration = true;
+        } else if under(file, "personalities/xnu/coreservices") {
+            plan.coreservices = true;
         } else if let Some((_, package)) =
             members.iter().filter(|(dir, _)| under(file, dir)).max_by_key(|(dir, _)| dir.len())
         {
@@ -349,6 +373,10 @@ mod tests {
                 iosurface: false,
                 coregraphics: false,
                 coretext: false,
+                iokit: false,
+                security: false,
+                systemconfiguration: false,
+                coreservices: false,
             }
         );
         assert!(p.describe().starts_with("poly-nt, xtask, xtask for Windows, the kernel"));
