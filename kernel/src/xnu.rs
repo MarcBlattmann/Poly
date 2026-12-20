@@ -276,6 +276,30 @@ fn map_start<F>(memory: &Memory, program: &Program<F>, entry: poly_dyld::Entry) 
     Ok(code)
 }
 
+/// Compact ring buffer of recent XNU syscalls for fault diagnostics.
+#[derive(Clone, Debug)]
+pub struct RecentSyscalls {
+    entries: [(u64, u64, u64, u64, bool); 32],
+    next: usize,
+    count: usize,
+}
+
+impl Default for RecentSyscalls {
+    fn default() -> Self {
+        Self { entries: [(0, 0, 0, 0, false); 32], next: 0, count: 0 }
+    }
+}
+
+impl RecentSyscalls {
+    fn push(&mut self, call: u64, a0: u64, a1: u64, ret: u64, err: bool) {
+        self.entries[self.next] = (call, a0, a1, ret, err);
+        self.next = (self.next + 1) % self.entries.len();
+        if self.count < self.entries.len() {
+            self.count += 1;
+        }
+    }
+}
+
 /// The per-process state of the XNU personality: signals and the children
 /// `posix_spawn` started that were not waited for yet.
 #[derive(Debug)]
@@ -291,6 +315,8 @@ pub struct XnuState {
     /// Dynamic loader state (loaded images, next library address, TLV thunk)
     /// for runtime `dlopen`.
     pub dyld: crate::sync::Mutex<Option<DyldState>>,
+    /// Recent syscalls ring buffer for post-mortem fault diagnostics.
+    pub recent: SpinLock<RecentSyscalls>,
 }
 
 impl XnuState {
@@ -331,6 +357,7 @@ impl Default for XnuState {
             no_inherit: SpinLock::new(alloc::vec::Vec::new()),
             ids: SpinLock::new(None),
             dyld: crate::sync::Mutex::new(None),
+            recent: SpinLock::new(RecentSyscalls::default()),
         }
     }
 }
@@ -352,18 +379,24 @@ pub fn syscall(process: &Process, regs: &mut SyscallRegs) -> Outcome {
     let Some(state) = process.xnu.as_ref() else {
         return <poly_personality_xnu::Xnu as poly_abi::SyscallDispatch>::dispatch(regs);
     };
-    if regs.rax == start::SYS_POLY_DLOPEN {
-        return poly_dlopen_syscall(state, regs);
-    }
-    match bsd::dispatch_with(&mut Thread { process, state, flags: Arc::clone(&flags) }, regs) {
-        Some(outcome) => outcome,
-        // Not a call of the BSD layer (the registers are untouched): the
-        // Mach core's (ADR 0238).
-        None => {
-            let tid = user::current_tid().unwrap_or(0);
-            poly_personality_xnu::dispatch_with(&mut crate::xnu_mach::MachThread { process, flags, tid }, regs)
+    let call_in = regs.rax;
+    let a0 = regs.rdi;
+    let a1 = regs.rsi;
+    let outcome = if regs.rax == start::SYS_POLY_DLOPEN {
+        poly_dlopen_syscall(state, regs)
+    } else {
+        match bsd::dispatch_with(&mut Thread { process, state, flags: Arc::clone(&flags) }, regs) {
+            Some(outcome) => outcome,
+            // Not a call of the BSD layer (the registers are untouched): the
+            // Mach core's (ADR 0238).
+            None => {
+                let tid = user::current_tid().unwrap_or(0);
+                poly_personality_xnu::dispatch_with(&mut crate::xnu_mach::MachThread { process, flags, tid }, regs)
+            }
         }
-    }
+    };
+    state.recent.lock().push(call_in, a0, a1, regs.rax, regs.rflags & RFLAGS_CF != 0);
+    outcome
 }
 
 struct Thread<'a> {
@@ -1068,6 +1101,84 @@ fn prepare_child_deep(
 /// A new XNU process record for a Mach-O program.
 pub fn new_process(ppid: u32, format: poly_binfmt::Format, traced: bool) -> Arc<Process> {
     Arc::new(Process::new_xnu(process::alloc_pid(), ppid, format, traced))
+}
+
+/// Log which loaded Mach-O image contains `rip`, the register state, a frame
+/// backtrace mapped to loaded images, and recent XNU syscalls when an XNU
+/// process faults.
+pub fn log_fault_image(process: &Process, rip: u64) {
+    let Some(state) = process.xnu.as_ref() else { return };
+    let guard = state.dyld.lock();
+    let describe = |addr: u64| -> Option<(&str, u64, u64)> {
+        let dyld = guard.as_ref()?;
+        for im in &dyld.program.images {
+            let range = im.range();
+            if addr >= range.start && addr < range.end {
+                let short = im.path.rsplit('/').next().unwrap_or(&im.path);
+                return Some((short, addr - im.base, im.base));
+            }
+        }
+        None
+    };
+    if let Some((name, off, base)) = describe(rip) {
+        crate::kprintln!("xnu: fault rip {rip:#x} in {name} +{off:#x} (base {base:#x})");
+    } else {
+        crate::kprintln!("xnu: fault rip {rip:#x} outside loaded Mach-O images");
+    }
+    let regs = user::registers();
+    crate::kprintln!(
+        "xnu: regs rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rdi={:#x} rsi={:#x} rbp={:#x} rsp={:#x}",
+        regs.rax,
+        regs.rbx,
+        regs.rcx,
+        regs.rdx,
+        regs.rdi,
+        regs.rsi,
+        regs.rbp,
+        regs.rsp,
+    );
+    if let Some(mem) = user::current_memory() {
+        let mut fp = regs.rbp;
+        for depth in 0..12 {
+            if fp == 0 || fp & 7 != 0 || fp >= 0x0000_8000_0000_0000 {
+                break;
+            }
+            let mut frame = [0u8; 16];
+            if mem.read(fp, &mut frame).is_err() {
+                break;
+            }
+            let next_fp = u64::from_le_bytes(frame[0..8].try_into().unwrap());
+            let ret = u64::from_le_bytes(frame[8..16].try_into().unwrap());
+            if let Some((name, off, _)) = describe(ret) {
+                crate::kprintln!("xnu:   bt#{depth} {ret:#x} {name} +{off:#x}");
+            } else {
+                crate::kprintln!("xnu:   bt#{depth} {ret:#x}");
+            }
+            if next_fp <= fp {
+                break;
+            }
+            fp = next_fp;
+        }
+    }
+    drop(guard);
+    let rec = state.recent.lock().clone();
+    if rec.count > 0 {
+        crate::kprintln!("xnu: last {} syscalls:", rec.count);
+        let start = if rec.count == rec.entries.len() { rec.next } else { 0 };
+        for i in 0..rec.count {
+            let (call, a0, a1, ret, err) = rec.entries[(start + i) % rec.entries.len()];
+            let (cls, num) = poly_personality_xnu::decode(call);
+            crate::kprintln!(
+                "xnu:   {} #{} (a0={:#x}, a1={:#x}) -> {}{:#x}",
+                cls.name(),
+                num,
+                a0,
+                a1,
+                if err { "ERR " } else { "" },
+                ret,
+            );
+        }
+    }
 }
 
 /// Start `loaded`'s first thread in `process`.

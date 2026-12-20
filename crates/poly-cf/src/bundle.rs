@@ -9,9 +9,11 @@ use alloc::vec::Vec;
 /// The kind of directory a bundle is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
-    /// `X.app/Contents/{Info.plist, MacOS, Resources}` (also frameworks'
-    /// and plug-ins' modern layout).
+    /// `X.app/Contents/{Info.plist, MacOS, Resources}` (apps and modern plug-ins).
     Contents,
+    /// `X.framework/{Resources/Info.plist, Resources/, <name>}` (versioned or
+    /// unversioned macOS framework bundle).
+    Framework,
     /// A plain directory: resources in the directory itself, no Info.plist
     /// unless one lies there.
     Flat,
@@ -92,6 +94,7 @@ pub fn main_bundle_dir(exe: &str) -> (String, Layout) {
 pub fn info_plist(dir: &str, layout: Layout) -> String {
     match layout {
         Layout::Contents => join(dir, "Contents/Info.plist"),
+        Layout::Framework => join(dir, "Resources/Info.plist"),
         Layout::Flat => join(dir, "Info.plist"),
     }
 }
@@ -100,15 +103,17 @@ pub fn info_plist(dir: &str, layout: Layout) -> String {
 pub fn resources_dir(dir: &str, layout: Layout) -> String {
     match layout {
         Layout::Contents => join(dir, "Contents/Resources"),
+        Layout::Framework => join(dir, "Resources"),
         Layout::Flat => String::from(dir.trim_end_matches('/')),
     }
 }
 
 /// The resources directory relative to the bundle directory, as a URL path
-/// (`Contents/Resources/`, or `./` for a flat bundle).
+/// (`Contents/Resources/`, `Resources/`, or `./` for a flat bundle).
 pub fn resources_relative(layout: Layout) -> &'static str {
     match layout {
         Layout::Contents => "Contents/Resources/",
+        Layout::Framework => "Resources/",
         Layout::Flat => "./",
     }
 }
@@ -117,7 +122,7 @@ pub fn resources_relative(layout: Layout) -> &'static str {
 pub fn executable(dir: &str, layout: Layout, name: &str) -> String {
     match layout {
         Layout::Contents => join(dir, &alloc::format!("Contents/MacOS/{name}")),
-        Layout::Flat => join(dir, name),
+        Layout::Framework | Layout::Flat => join(dir, name),
     }
 }
 

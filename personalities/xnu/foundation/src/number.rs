@@ -400,6 +400,31 @@ extern "C" fn curl_file_url(_cls: u64, _cmd: u64, path: u64) -> u64 {
     objc_class::autorelease(cf as u64)
 }
 
+extern "C" fn curl_file_url_is_dir(_cls: u64, _cmd: u64, path: u64, is_dir: i8) -> u64 {
+    if path == 0 {
+        return 0;
+    }
+    // SAFETY: valid CFString.
+    let cf = unsafe {
+        sys::CFURLCreateWithFileSystemPath(
+            core::ptr::null(),
+            path as Ref,
+            sys::K_CF_URL_POSIX_PATH_STYLE,
+            u8::from(is_dir != 0),
+        )
+    };
+    objc_class::autorelease(cf as u64)
+}
+
+extern "C" fn curl_file_url_fsrep(_cls: u64, _cmd: u64, rep: *const i8, is_dir: i8, _rel: u64) -> u64 {
+    if rep.is_null() {
+        return 0;
+    }
+    // SAFETY: NUL-terminated C string from caller.
+    let s = unsafe { core::ffi::CStr::from_ptr(rep) }.to_string_lossy();
+    objc_class::autorelease(file_url_owned(&s, is_dir != 0))
+}
+
 extern "C" fn curl_with_string(_cls: u64, _cmd: u64, s: u64) -> u64 {
     if s == 0 {
         return 0;
@@ -409,15 +434,72 @@ extern "C" fn curl_with_string(_cls: u64, _cmd: u64, s: u64) -> u64 {
     objc_class::autorelease(cf as u64)
 }
 
+extern "C" fn iurl_init_file_url(this: u64, _cmd: u64, path: u64) -> u64 {
+    objc_class::release(this);
+    if path == 0 {
+        return 0;
+    }
+    // SAFETY: valid CFString.
+    unsafe {
+        sys::CFURLCreateWithFileSystemPath(core::ptr::null(), path as Ref, sys::K_CF_URL_POSIX_PATH_STYLE, 0) as u64
+    }
+}
+
+extern "C" fn iurl_init_file_url_is_dir(this: u64, _cmd: u64, path: u64, is_dir: i8) -> u64 {
+    objc_class::release(this);
+    if path == 0 {
+        return 0;
+    }
+    // SAFETY: valid CFString.
+    unsafe {
+        sys::CFURLCreateWithFileSystemPath(
+            core::ptr::null(),
+            path as Ref,
+            sys::K_CF_URL_POSIX_PATH_STYLE,
+            u8::from(is_dir != 0),
+        ) as u64
+    }
+}
+
+extern "C" fn iurl_init_with_string(this: u64, _cmd: u64, s: u64) -> u64 {
+    objc_class::release(this);
+    if s == 0 {
+        return 0;
+    }
+    // SAFETY: valid CFString.
+    unsafe { sys::CFURLCreateWithString(core::ptr::null(), s as Ref, core::ptr::null()) as u64 }
+}
+
 extern "C" fn iurl_path(this: u64, _cmd: u64) -> u64 {
     // SAFETY: valid CFURL.
     let cf = unsafe { sys::CFURLCopyFileSystemPath(this as Ref, sys::K_CF_URL_POSIX_PATH_STYLE) };
     objc_class::autorelease(cf as u64)
 }
 
+extern "C" fn iurl_fs_rep(this: u64, _cmd: u64) -> *const i8 {
+    let p = iurl_path(this, _cmd);
+    if p == 0 {
+        return c"".as_ptr();
+    }
+    let s = string::to_rust_string(p);
+    let owned = string::from_rust_str(&s);
+    let sel = objc_class::sel(b"UTF8String\0");
+    objc_class::send0(owned, sel) as *const i8
+}
+
 extern "C" fn iurl_abs_string(this: u64, _cmd: u64) -> u64 {
     // SAFETY: valid CFURL.
     unsafe { sys::CFURLGetString(this as Ref) as u64 }
+}
+
+extern "C" fn iurl_self(this: u64, _cmd: u64) -> u64 {
+    this
+}
+
+extern "C" fn iurl_scheme(this: u64, _cmd: u64) -> u64 {
+    // SAFETY: valid CFURL.
+    let cf = unsafe { sys::CFURLCopyScheme(this as Ref) };
+    objc_class::autorelease(cf as u64)
 }
 
 extern "C" fn iurl_is_file_url(this: u64, _cmd: u64) -> i8 {
@@ -430,6 +512,39 @@ extern "C" fn iurl_is_file_url(this: u64, _cmd: u64) -> i8 {
     // SAFETY: release owned CFString.
     unsafe { sys::CFRelease(scheme) };
     i8::from(s.eq_ignore_ascii_case("file"))
+}
+
+extern "C" fn iurl_appending_component(this: u64, _cmd: u64, comp: u64) -> u64 {
+    iurl_appending_component_dir(this, _cmd, comp, 0)
+}
+
+extern "C" fn iurl_appending_component_dir(this: u64, _cmd: u64, comp: u64, is_dir: i8) -> u64 {
+    let base = string::to_rust_string(iurl_path(this, 0));
+    let c = string::to_rust_string(comp);
+    let joined = poly_foundation::path::string_by_appending_path_component(&base, &c);
+    objc_class::autorelease(file_url_owned(&joined, is_dir != 0))
+}
+
+extern "C" fn iurl_deleting_last(this: u64, _cmd: u64) -> u64 {
+    let base = string::to_rust_string(iurl_path(this, 0));
+    let parent = poly_foundation::path::string_by_deleting_last_path_component(&base);
+    objc_class::autorelease(file_url_owned(&parent, true))
+}
+
+extern "C" fn iurl_last_component(this: u64, _cmd: u64) -> u64 {
+    let base = string::to_rust_string(iurl_path(this, 0));
+    string::from_rust_str(poly_foundation::path::last_path_component(&base))
+}
+
+extern "C" fn iurl_path_extension(this: u64, _cmd: u64) -> u64 {
+    let base = string::to_rust_string(iurl_path(this, 0));
+    string::from_rust_str(poly_foundation::path::path_extension(&base))
+}
+
+extern "C" fn iurl_standardized(this: u64, _cmd: u64) -> u64 {
+    let base = string::to_rust_string(iurl_path(this, 0));
+    let std = poly_foundation::path::string_by_standardizing_path(&base, &crate::functions::home_dir_string());
+    objc_class::autorelease(file_url_owned(&std, false))
 }
 
 pub mod url {
@@ -450,12 +565,29 @@ pub mod url {
             m!("hash", "Q16@0:8", cf_hash),
             m!("isEqual:", "c24@0:8@16", cf_is_equal),
             m!("copyWithZone:", "@24@0:8^{_NSZone=}16", cf_copy_self),
+            m!("initFileURLWithPath:", "@24@0:8@16", iurl_init_file_url),
+            m!("initFileURLWithPath:isDirectory:", "@28@0:8@16c24", iurl_init_file_url_is_dir),
+            m!("initWithString:", "@24@0:8@16", iurl_init_with_string),
             m!("path", "@16@0:8", iurl_path),
+            m!("fileSystemRepresentation", "r*16@0:8", iurl_fs_rep),
             m!("absoluteString", "@16@0:8", iurl_abs_string),
+            m!("description", "@16@0:8", iurl_abs_string),
+            m!("absoluteURL", "@16@0:8", iurl_self),
+            m!("standardizedURL", "@16@0:8", iurl_standardized),
+            m!("URLByStandardizingPath", "@16@0:8", iurl_standardized),
+            m!("URLByResolvingSymlinksInPath", "@16@0:8", iurl_standardized),
+            m!("scheme", "@16@0:8", iurl_scheme),
             m!("isFileURL", "c16@0:8", iurl_is_file_url),
+            m!("URLByAppendingPathComponent:", "@24@0:8@16", iurl_appending_component),
+            m!("URLByAppendingPathComponent:isDirectory:", "@28@0:8@16c24", iurl_appending_component_dir),
+            m!("URLByDeletingLastPathComponent", "@16@0:8", iurl_deleting_last),
+            m!("lastPathComponent", "@16@0:8", iurl_last_component),
+            m!("pathExtension", "@16@0:8", iurl_path_extension),
         ],
         class_methods: [
             m!("fileURLWithPath:", "@24@0:8@16", curl_file_url),
+            m!("fileURLWithPath:isDirectory:", "@28@0:8@16c24", curl_file_url_is_dir),
+            m!("fileURLWithFileSystemRepresentation:isDirectory:relativeToURL:", "@36@0:8r*16c24@28", curl_file_url_fsrep),
             m!("URLWithString:", "@24@0:8@16", curl_with_string),
         ]
     }
