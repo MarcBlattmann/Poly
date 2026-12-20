@@ -247,127 +247,13 @@ pub(crate) unsafe fn copy(dest: *mut u8, src: *const u8) -> Hresult {
     unsafe { VariantCopy(dest, src) as Hresult }
 }
 
-/// A number held by a variant of a numeric type, as `f64` and, when integral, `i128`.
-fn number(vt: u16, bits: u64) -> Option<(f64, Option<i128>)> {
-    let i = |v: i128| Some((v as f64, Some(v)));
-    match vt {
-        VT_I1 => i(i128::from(bits as u8 as i8)),
-        VT_UI1 => i(i128::from(bits as u8)),
-        VT_I2 => i(i128::from(bits as u16 as i16)),
-        VT_UI2 => i(i128::from(bits as u16)),
-        VT_I4 | VT_INT | VT_ERROR => i(i128::from(bits as u32 as i32)),
-        VT_UI4 | VT_UINT => i(i128::from(bits as u32)),
-        VT_I8 => i(i128::from(bits as i64)),
-        VT_UI8 => i(i128::from(bits)),
-        VT_BOOL => i(if bits as u16 == 0 { 0 } else { -1 }),
-        VT_R4 => {
-            let f = f64::from(f32::from_bits(bits as u32));
-            Some((f, None))
-        }
-        VT_R8 | VT_DATE => Some((f64::from_bits(bits), None)),
-        VT_CY => Some(((bits as i64) as f64 / 10000.0, None)),
-        VT_EMPTY => i(0),
-        _ => None,
-    }
-}
-
-/// Round half to even (Learn: conversions to integers round "to the nearest even integer").
-fn round_even(f: f64) -> f64 {
-    let r = libm_round(f);
-    // A half-way value `(f - trunc(f)).abs() == 0.5` has `|f| < 2^52`, so `r` fits in `i64`.
-    if (f - trunc(f)).abs() == 0.5 && (r as i64) & 1 != 0 { r - f.signum() } else { r }
-}
-
-fn trunc(f: f64) -> f64 {
-    if f.abs() >= 4_503_599_627_370_496.0 { f } else { (f as i64) as f64 }
-}
-
-fn libm_round(f: f64) -> f64 {
-    let t = trunc(f);
-    if (f - t).abs() >= 0.5 { t + f.signum() } else { t }
-}
-
-/// The text of a number as `VariantChangeType` writes it (plain decimal).
-fn number_text(vt: u16, bits: u64) -> Option<String> {
-    let (f, i) = number(vt, bits)?;
-    if vt == VT_BOOL {
-        return Some(String::from(if i == Some(0) { "False" } else { "True" }));
-    }
-    Some(match i {
-        Some(v) => alloc::format!("{v}"),
-        None => {
-            if f == trunc(f) && f.abs() < 1e15 {
-                alloc::format!("{}", f as i64)
-            } else {
-                alloc::format!("{f}")
-            }
-        }
-    })
-}
-
-/// A string's number (decimal integers and simple decimals; blanks around are allowed).
-fn parse_number(s: &str) -> Option<f64> {
-    let t = s.trim();
-    if t.is_empty() {
-        return None;
-    }
-    let (neg, digits) = match t.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, t.strip_prefix('+').unwrap_or(t)),
-    };
-    let (ip, fp) = digits.split_once('.').unwrap_or((digits, ""));
-    if (ip.is_empty() && fp.is_empty())
-        || !ip.bytes().all(|c| c.is_ascii_digit())
-        || !fp.bytes().all(|c| c.is_ascii_digit())
-    {
-        return None;
-    }
-    let mut v = 0f64;
-    for c in ip.bytes() {
-        v = v * 10.0 + f64::from(c - b'0');
-    }
-    let mut scale = 0.1;
-    for c in fp.bytes() {
-        v += f64::from(c - b'0') * scale;
-        scale /= 10.0;
-    }
-    Some(if neg { -v } else { v })
-}
-
-/// The bits of a `to` value for the number `(f, i)`; `DISP_E_OVERFLOW` out of range.
-fn to_number(to: u16, f: f64, i: Option<i128>) -> Result<u64, Hresult> {
-    let int = |lo: i128, hi: i128| -> Result<i128, Hresult> {
-        let v = i.unwrap_or_else(|| round_even(f) as i128);
-        if v < lo || v > hi { Err(DISP_E_OVERFLOW) } else { Ok(v) }
-    };
-    Ok(match to {
-        VT_I1 => int(-128, 127)? as i8 as u8 as u64,
-        VT_UI1 => int(0, 255)? as u64,
-        VT_I2 => int(-32768, 32767)? as i16 as u16 as u64,
-        VT_UI2 => int(0, 65535)? as u64,
-        VT_I4 | VT_INT => int(i128::from(i32::MIN), i128::from(i32::MAX))? as i32 as u32 as u64,
-        VT_UI4 | VT_UINT => int(0, i128::from(u32::MAX))? as u64,
-        VT_I8 => int(i128::from(i64::MIN), i128::from(i64::MAX))? as i64 as u64,
-        VT_UI8 => int(0, i128::from(u64::MAX))? as u64,
-        VT_R4 => u64::from((f as f32).to_bits()),
-        VT_R8 | VT_DATE => f.to_bits(),
-        VT_CY => ((f * 10000.0) as i64) as u64,
-        VT_BOOL => {
-            if f != 0.0 {
-                0xFFFF
-            } else {
-                0
-            }
-        }
-        _ => return Err(DISP_E_TYPEMISMATCH),
-    })
-}
-
-/// Convert `src` to type `to` into `dest` (a fresh variant).
+/// Convert `src` to type `to` into `dest` (a fresh variant), delegating numeric/bool/BSTR
+/// conversions to the host-tested `poly_kernelbase::oleaut` helpers.
 ///
 /// # Safety
 /// `src` and `dest` are variants.
 pub(crate) unsafe fn change_type(dest: *mut u8, src: *const u8, to: u16) -> Hresult {
+    use poly_kernelbase::oleaut as oa;
     let mut vt = vt_of(src);
     let mut bits = value_of(src);
     let mut deref: Variant = [0; VARIANT_SIZE];
@@ -385,7 +271,7 @@ pub(crate) unsafe fn change_type(dest: *mut u8, src: *const u8, to: u16) -> Hres
         // SAFETY: the variants.
         unsafe { copy(dest, src_v) }
     } else if to == VT_BSTR {
-        let text = if vt == VT_EMPTY { Some(String::new()) } else { number_text(vt, bits) };
+        let text = if vt == VT_EMPTY { Some(String::new()) } else { oa::var_number_text(vt, bits) };
         match text {
             Some(t) => {
                 set(dest, VT_BSTR, bstr(&t) as u64);
@@ -396,32 +282,24 @@ pub(crate) unsafe fn change_type(dest: *mut u8, src: *const u8, to: u16) -> Hres
     } else if vt == VT_BSTR {
         // SAFETY: the BSTR the variant holds.
         let s = unsafe { bstr_text(bits as *const u16) }.unwrap_or_default();
-        let n = if to == VT_BOOL && (s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false")) {
-            Some(if s.eq_ignore_ascii_case("true") { -1.0 } else { 0.0 })
-        } else {
-            parse_number(&s)
-        };
-        match n {
-            Some(f) => match to_number(to, f, if f == trunc(f) { Some(f as i128) } else { None }) {
-                Ok(b) => {
-                    set(dest, to, b);
-                    S_OK
-                }
-                Err(hr) => hr,
-            },
-            None => DISP_E_TYPEMISMATCH,
+        match oa::parse_bstr_to_number(&s, to) {
+            Ok(b) => {
+                set(dest, to, b);
+                S_OK
+            }
+            Err(hr) => hr as Hresult,
         }
     } else if to == VT_EMPTY {
         set(dest, VT_EMPTY, 0);
         S_OK
     } else {
-        match number(vt, bits) {
-            Some((f, i)) => match to_number(to, f, i) {
+        match oa::var_number(vt, bits) {
+            Some((f, i)) => match oa::to_var_number(to, f, i) {
                 Ok(b) => {
                     set(dest, to, b);
                     S_OK
                 }
-                Err(hr) => hr,
+                Err(hr) => hr as Hresult,
             },
             None => DISP_E_TYPEMISMATCH,
         }
@@ -447,11 +325,7 @@ pub unsafe extern "system" fn VariantChangeType(dest: *mut u8, src: *const u8, _
         if hr < 0 {
             return hr;
         }
-        if !core::ptr::eq(dest as *const u8, src) {
-            VariantClear(dest);
-        } else {
-            VariantClear(dest);
-        }
+        VariantClear(dest);
         core::ptr::copy_nonoverlapping(tmp.as_ptr(), dest, VARIANT_SIZE);
     }
     S_OK

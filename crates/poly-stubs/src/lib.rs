@@ -77,6 +77,7 @@ const HRESULT_DLLS: &[&str] = &[
     "oleaut32",
     "oleacc",
     "dwrite",
+    "d2d1",
     "dxgi",
     "d3d11",
     "d3d12",

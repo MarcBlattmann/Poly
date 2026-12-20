@@ -191,6 +191,7 @@ pub(super) fn prepare(sys: &mut NtSystem) {
         ("dbghelp.dll", super::DBGHELP),
         // ADR 0170.
         ("dwrite.dll", super::DWRITE),
+        ("d2d1.dll", super::D2D1),
         // ADR 0172.
         ("shcore.dll", super::SHCORE),
         ("dwmapi.dll", super::DWMAPI),

@@ -282,17 +282,12 @@ unsafe extern "system" fn stm_seek(
 ) -> Hresult {
     // SAFETY: a live stream.
     let s = unsafe { &*this };
-    let base: i64 = match origin {
-        0 => 0,
-        1 => s.pos.with(|p| *p) as i64,
-        2 => s.buf.with(|b| b.len as i64),
-        _ => return STG_E_INVALIDFUNCTION,
+    let pos = s.pos.with(|p| *p);
+    let len = s.buf.with(|b| b.len as u64);
+    let target = match poly_com::memstream::seek_target(pos, len, dlib_move, origin) {
+        Ok(t) => t,
+        Err(hr) => return hr,
     };
-    let Some(target) = base.checked_add(dlib_move) else { return STG_E_INVALIDFUNCTION };
-    if target < 0 {
-        return STG_E_INVALIDFUNCTION;
-    }
-    let target = target as u64;
     s.pos.with(|p| *p = target);
     if !new_pos.is_null() {
         // SAFETY: the caller's out parameter.
