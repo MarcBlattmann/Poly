@@ -15,9 +15,12 @@ use core::ffi::{c_char, c_void};
 use core::sync::atomic::AtomicU64;
 use poly_carbon::{
     EVENT_LOOP_TIMED_OUT_ERR, EVENT_NOT_HANDLED_ERR, EVENT_PARAMETER_NOT_FOUND_ERR, HotKeyRegistry,
-    K_KEYBOARD_TYPE_ANSI, K_TIS_INPUT_SOURCE_ID_US, K_TIS_PROPERTY_INPUT_SOURCE_ID,
-    K_TIS_PROPERTY_UNICODE_KEY_LAYOUT_DATA, NO_ERR, PARAM_ERR, SecureEventInput, build_us_keyboard_layout,
-    uc_key_translate,
+    K_KEYBOARD_TYPE_ANSI, K_TIS_CATEGORY_KEYBOARD_INPUT_SOURCE, K_TIS_INPUT_SOURCE_ID_US, K_TIS_LOCALIZED_NAME_US,
+    K_TIS_PROPERTY_INPUT_SOURCE_CATEGORY, K_TIS_PROPERTY_INPUT_SOURCE_ID, K_TIS_PROPERTY_INPUT_SOURCE_IS_ASCII_CAPABLE,
+    K_TIS_PROPERTY_INPUT_SOURCE_IS_ENABLE_CAPABLE, K_TIS_PROPERTY_INPUT_SOURCE_IS_SELECT_CAPABLE,
+    K_TIS_PROPERTY_INPUT_SOURCE_LANGUAGES, K_TIS_PROPERTY_INPUT_SOURCE_TYPE, K_TIS_PROPERTY_LOCALIZED_NAME,
+    K_TIS_PROPERTY_UNICODE_KEY_LAYOUT_DATA, K_TIS_TYPE_KEYBOARD_LAYOUT, NO_ERR, PARAM_ERR, SecureEventInput,
+    US_KEYBOARD_LAYOUT_BYTE_LEN, build_us_keyboard_layout, uc_key_translate,
 };
 
 type Ref = *const c_void;
@@ -101,6 +104,7 @@ unsafe extern "C" {
 
     static __CFConstantStringClassReference: Class;
     static kCFTypeArrayCallBacks: c_void;
+    static kCFBooleanTrue: Ref;
 
     fn CFGetTypeID(cf: Ref) -> CFTypeID;
     fn CFStringGetTypeID() -> CFTypeID;
@@ -191,6 +195,32 @@ impl<T> Global<T> {
 static SECURE_INPUT: Global<SecureEventInput> = Global::new(SecureEventInput::new());
 static HOT_KEYS: Global<HotKeyRegistry> = Global::new(HotKeyRegistry::new());
 static LAYOUT_DATA: Global<Ref> = Global::new(core::ptr::null());
+static CACHED_ID_STR: Global<Ref> = Global::new(core::ptr::null());
+static CACHED_NAME_STR: Global<Ref> = Global::new(core::ptr::null());
+static CACHED_CAT_STR: Global<Ref> = Global::new(core::ptr::null());
+static CACHED_TYPE_STR: Global<Ref> = Global::new(core::ptr::null());
+static CACHED_LANGS_ARR: Global<Ref> = Global::new(core::ptr::null());
+
+fn cached_cf_str(slot: &Global<Ref>, text: &str) -> Ref {
+    // SAFETY: single-threaded v0 lazy init of immutable CFString.
+    let p = unsafe { slot.get() };
+    if p.is_null() {
+        *p = rust_to_cf_str(text);
+    }
+    *p
+}
+
+fn cached_langs_array() -> Ref {
+    // SAFETY: single-threaded v0 lazy init of immutable CFArray.
+    let p = unsafe { CACHED_LANGS_ARR.get() };
+    if p.is_null() {
+        let en = rust_to_cf_str("en");
+        let vals = [en];
+        // SAFETY: valid 1-element array pointing to `en`.
+        *p = unsafe { CFArrayCreate(core::ptr::null(), vals.as_ptr(), 1, &raw const kCFTypeArrayCallBacks) };
+    }
+    *p
+}
 
 fn cf_str_to_rust(cf: Ref) -> Option<String> {
     if cf.is_null() {
@@ -276,14 +306,43 @@ pub extern "C" fn TISCreateASCIICapableInputSourceList() -> Ref {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn TISCreateInputSourceList(_properties: Ref, _include_all_installed: Boolean) -> Ref {
+    TISCreateASCIICapableInputSourceList()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn TISSelectInputSource(input_source: Ref) -> OSStatus {
+    if input_source.is_null() { PARAM_ERR } else { NO_ERR }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn TISRegisterInputSource(_location: Ref) -> OSStatus {
+    NO_ERR
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn TISGetInputSourceProperty(_input_source: Ref, property_key: Ref) -> Ref {
     let Some(key) = cf_str_to_rust(property_key) else {
         return core::ptr::null();
     };
     if key == K_TIS_PROPERTY_INPUT_SOURCE_ID {
-        rust_to_cf_str(K_TIS_INPUT_SOURCE_ID_US)
+        cached_cf_str(&CACHED_ID_STR, K_TIS_INPUT_SOURCE_ID_US)
+    } else if key == K_TIS_PROPERTY_LOCALIZED_NAME {
+        cached_cf_str(&CACHED_NAME_STR, K_TIS_LOCALIZED_NAME_US)
+    } else if key == K_TIS_PROPERTY_INPUT_SOURCE_CATEGORY {
+        cached_cf_str(&CACHED_CAT_STR, K_TIS_CATEGORY_KEYBOARD_INPUT_SOURCE)
+    } else if key == K_TIS_PROPERTY_INPUT_SOURCE_TYPE {
+        cached_cf_str(&CACHED_TYPE_STR, K_TIS_TYPE_KEYBOARD_LAYOUT)
     } else if key == K_TIS_PROPERTY_UNICODE_KEY_LAYOUT_DATA {
         layout_cf_data()
+    } else if key == K_TIS_PROPERTY_INPUT_SOURCE_IS_ASCII_CAPABLE
+        || key == K_TIS_PROPERTY_INPUT_SOURCE_IS_ENABLE_CAPABLE
+        || key == K_TIS_PROPERTY_INPUT_SOURCE_IS_SELECT_CAPABLE
+    {
+        // SAFETY: reads immortal CoreFoundation boolean constant.
+        unsafe { kCFBooleanTrue }
+    } else if key == K_TIS_PROPERTY_INPUT_SOURCE_LANGUAGES {
+        cached_langs_array()
     } else {
         core::ptr::null()
     }
@@ -292,6 +351,51 @@ pub extern "C" fn TISGetInputSourceProperty(_input_source: Ref, property_key: Re
 // ---------------------------------------------------------------------------
 // UCKeyTranslate & keyboard type queries
 // ---------------------------------------------------------------------------
+
+/// Compute a safe slice length covering all tables referenced by a
+/// `UCKeyboardLayout` header (falling back to `US_KEYBOARD_LAYOUT_BYTE_LEN`).
+unsafe fn layout_slice_len(ptr: *const u8) -> usize {
+    // SAFETY: caller guarantees `ptr` points to a valid `UCKeyboardLayout` header (>= 40 bytes).
+    let read_u32 = |off: usize| -> usize {
+        // SAFETY: within header.
+        let bytes = unsafe { core::slice::from_raw_parts(ptr.add(off), 4) };
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize
+    };
+    let read_u16 = |off: usize| -> usize {
+        // SAFETY: within header.
+        let bytes = unsafe { core::slice::from_raw_parts(ptr.add(off), 2) };
+        u16::from_le_bytes([bytes[0], bytes[1]]) as usize
+    };
+    if read_u16(0) != 1 {
+        return US_KEYBOARD_LAYOUT_BYTE_LEN;
+    }
+    let type_count = read_u32(8).min(64);
+    if type_count == 0 {
+        return US_KEYBOARD_LAYOUT_BYTE_LEN;
+    }
+    let mut max_end = US_KEYBOARD_LAYOUT_BYTE_LEN.min(12 + type_count * 28);
+    for i in 0..type_count {
+        let h_off = 12 + i * 28;
+        let mod_off = read_u32(h_off + 8);
+        let idx_off = read_u32(h_off + 12);
+        if mod_off > 0 && mod_off < 65536 {
+            let mod_cnt = read_u32(mod_off + 4).min(512);
+            max_end = max_end.max(mod_off + 8 + mod_cnt);
+        }
+        if idx_off > 0 && idx_off < 65536 {
+            let tbl_sz = read_u16(idx_off + 2).min(1024);
+            let tbl_cnt = read_u32(idx_off + 4).min(64);
+            max_end = max_end.max(idx_off + 8 + tbl_cnt * 4);
+            for t in 0..tbl_cnt {
+                let t_off = read_u32(idx_off + 8 + t * 4);
+                if t_off < 1_048_576 {
+                    max_end = max_end.max(t_off + tbl_sz * 2);
+                }
+            }
+        }
+    }
+    max_end.min(1_048_576)
+}
 
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
@@ -313,8 +417,10 @@ pub extern "C" fn UCKeyTranslate(
     if max_string_length > 0 && unicode_string.is_null() {
         return PARAM_ERR;
     }
-    // SAFETY: caller provides a valid UCKeyboardLayout buffer (at least 584 bytes for our layout).
-    let layout = unsafe { core::slice::from_raw_parts(key_layout_ptr, 584) };
+    // SAFETY: caller provides a valid UCKeyboardLayout buffer; compute extent from header.
+    let len = unsafe { layout_slice_len(key_layout_ptr) };
+    // SAFETY: `len` bounds all referenced tables inside the caller's UCKeyboardLayout.
+    let layout = unsafe { core::slice::from_raw_parts(key_layout_ptr, len) };
     let out = if max_string_length == 0 {
         &mut [][..]
     } else {
@@ -468,6 +574,16 @@ pub extern "C" fn GetEventKind(_event: Ref) -> u32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn GetEventClass(_event: Ref) -> u32 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn GetEventTime(_event: Ref) -> f64 {
+    0.0
+}
+
+#[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn GetEventParameter(
     _event: Ref,
@@ -496,6 +612,12 @@ pub extern "C" fn EnableSecureEventInput() -> OSStatus {
 pub extern "C" fn DisableSecureEventInput() -> OSStatus {
     // SAFETY: single-threaded v0 runtime.
     unsafe { SECURE_INPUT.get() }.disable()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn IsSecureEventInputEnabled() -> Boolean {
+    // SAFETY: single-threaded v0 runtime.
+    unsafe { SECURE_INPUT.get() }.is_enabled() as Boolean
 }
 
 #[unsafe(no_mangle)]

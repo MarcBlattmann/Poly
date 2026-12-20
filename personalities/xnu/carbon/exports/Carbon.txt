@@ -4,10 +4,13 @@ _DisableSecureEventInput
 _EnableSecureEventInput
 _GetApplicationEventTarget
 _GetCurrentKeyModifiers
+_GetEventClass
 _GetEventDispatcherTarget
 _GetEventKind
 _GetEventParameter
+_GetEventTime
 _InstallEventHandler
+_IsSecureEventInputEnabled
 _LMGetKbdLast
 _LMGetKbdType
 _ReceiveNextEvent
@@ -18,7 +21,10 @@ _TISCopyCurrentASCIICapableKeyboardLayoutInputSource
 _TISCopyCurrentKeyboardInputSource
 _TISCopyCurrentKeyboardLayoutInputSource
 _TISCreateASCIICapableInputSourceList
+_TISCreateInputSourceList
 _TISGetInputSourceProperty
+_TISRegisterInputSource
+_TISSelectInputSource
 _TSMRemoveDocumentProperty
 _TSMSetDocumentProperty
 _UCKeyTranslate

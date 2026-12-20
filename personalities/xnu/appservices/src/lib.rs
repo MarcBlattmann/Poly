@@ -15,12 +15,13 @@ use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_void};
 use core::sync::atomic::{AtomicU64, Ordering};
 use poly_appservices::{
-    AxValueData, ColorSyncProfile, K_AX_ERROR_ACTION_UNSUPPORTED, K_AX_ERROR_ATTRIBUTE_UNSUPPORTED,
-    K_AX_ERROR_CANNOT_COMPLETE, K_AX_ERROR_ILLEGAL_ARGUMENT, K_AX_ERROR_NOTIFICATION_UNSUPPORTED,
-    K_AX_ERROR_PARAMETERIZED_ATTRIBUTE_UNSUPPORTED, K_AX_ERROR_SUCCESS, K_LS_APPLICATION_NOT_FOUND_ERR,
-    K_PM_INVALID_PAGE_FORMAT, K_PM_INVALID_PAPER, K_PM_INVALID_PARAMETER, K_PM_INVALID_PRINT_SESSION,
-    K_PM_INVALID_PRINT_SETTINGS, K_PM_INVALID_PRINTER, K_PM_NO_ERROR, NO_ERR, PMPaperMargins, PMRect, PMResolution,
-    PageFormat, Paper, PrintSessionState, PrintSettings, Printer, ProcessSerialNumber, ProcessState, ProfileKind,
+    AxElementState, AxObserverState, AxTrustState, AxValueData, ColorSyncProfile, K_AX_ERROR_ACTION_UNSUPPORTED,
+    K_AX_ERROR_ATTRIBUTE_UNSUPPORTED, K_AX_ERROR_CANNOT_COMPLETE, K_AX_ERROR_ILLEGAL_ARGUMENT,
+    K_AX_ERROR_INVALID_UI_ELEMENT, K_AX_ERROR_PARAMETERIZED_ATTRIBUTE_UNSUPPORTED, K_AX_ERROR_SUCCESS,
+    K_LS_APPLICATION_NOT_FOUND_ERR, K_PM_INVALID_PAGE_FORMAT, K_PM_INVALID_PAPER, K_PM_INVALID_PARAMETER,
+    K_PM_INVALID_PRINT_SESSION, K_PM_INVALID_PRINT_SETTINGS, K_PM_INVALID_PRINTER, K_PM_NO_ERROR, NO_ERR,
+    PMPaperMargins, PMRect, PMResolution, PageFormat, Paper, PrintSessionState, PrintSettings, Printer,
+    ProcessSerialNumber, ProcessState, ProfileKind,
 };
 
 type Ref = *const c_void;
@@ -105,10 +106,14 @@ unsafe extern "C" {
 
     static __CFConstantStringClassReference: Class;
     static kCFTypeArrayCallBacks: c_void;
+    static kCFBooleanFalse: Ref;
+    static kCFBooleanTrue: Ref;
 
     fn CFRetain(cf: Ref) -> Ref;
     fn CFRelease(cf: Ref);
     fn CFGetTypeID(cf: Ref) -> CFTypeID;
+    fn CFBooleanGetTypeID() -> CFTypeID;
+    fn CFBooleanGetValue(b: Ref) -> Boolean;
     fn CFStringGetTypeID() -> CFTypeID;
     fn CFStringGetLength(s: Ref) -> CFIndex;
     fn CFStringGetMaximumSizeForEncoding(len: CFIndex, enc: u32) -> CFIndex;
@@ -197,6 +202,7 @@ impl<T> Global<T> {
 }
 
 static PROC_STATE: Global<ProcessState> = Global::new(ProcessState::new(0));
+static AX_TRUST: Global<AxTrustState> = Global::new(AxTrustState::new(false));
 
 fn proc_state() -> &'static mut ProcessState {
     // SAFETY: single-threaded v0 runtime.
@@ -234,8 +240,9 @@ fn rust_to_cf_str(s: &str) -> Ref {
 }
 
 fn empty_cf_array() -> Ref {
-    // SAFETY: zero-element CFArray with type callbacks.
-    unsafe { CFArrayCreate(core::ptr::null(), core::ptr::null(), 0, &raw const kCFTypeArrayCallBacks) }
+    let dummy: [Ref; 1] = [core::ptr::null()];
+    // SAFETY: passes non-null pointer with length 0 to satisfy CFArrayCreate.
+    unsafe { CFArrayCreate(core::ptr::null(), dummy.as_ptr(), 0, &raw const kCFTypeArrayCallBacks) }
 }
 
 unsafe fn release_as<T>(cf: Ref) {
@@ -469,13 +476,29 @@ pub extern "C" fn LSGetApplicationForURL(
 #[repr(C)]
 struct AxUIElementObj {
     header: Header,
-    pid: i32,
+    state: AxElementState,
 }
 
 #[repr(C)]
 struct AxObserverObj {
     header: Header,
-    pid: i32,
+    state: AxObserverState,
+}
+
+fn as_ax_element(el: Ref) -> Option<&'static mut AxUIElementObj> {
+    if el.is_null() {
+        return None;
+    }
+    // SAFETY: validates CFTypeID before dereferencing.
+    unsafe { (CFGetTypeID(el) == TYPE_AX_UI_ELEMENT).then(|| &mut *(el as *mut AxUIElementObj)) }
+}
+
+fn as_ax_observer(obs: Ref) -> Option<&'static mut AxObserverObj> {
+    if obs.is_null() {
+        return None;
+    }
+    // SAFETY: validates CFTypeID before dereferencing.
+    unsafe { (CFGetTypeID(obs) == TYPE_AX_OBSERVER).then(|| &mut *(obs as *mut AxObserverObj)) }
 }
 
 #[repr(C)]
@@ -512,12 +535,13 @@ struct AxValueObj {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn AXIsProcessTrusted() -> Boolean {
-    0
+    // SAFETY: single-threaded v0 runtime.
+    unsafe { AX_TRUST.get() }.is_trusted() as Boolean
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn AXIsProcessTrustedWithOptions(_options: Ref) -> Boolean {
-    0
+    AXIsProcessTrusted()
 }
 
 #[unsafe(no_mangle)]
@@ -527,34 +551,160 @@ pub extern "C" fn AXUIElementGetTypeID() -> CFTypeID {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn AXUIElementCreateApplication(pid: i32) -> Ref {
-    Box::into_raw(Box::new(AxUIElementObj { header: Header::new(&AX_ELEM_CLASS, TYPE_AX_UI_ELEMENT), pid })) as Ref
+    Box::into_raw(Box::new(AxUIElementObj {
+        header: Header::new(&AX_ELEM_CLASS, TYPE_AX_UI_ELEMENT),
+        state: AxElementState::application(pid),
+    })) as Ref
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn AXUIElementCopyActionNames(_element: Ref, names: *mut Ref) -> AXError {
-    if !names.is_null() {
-        // SAFETY: validated non-null out pointer.
-        unsafe { *names = empty_cf_array() };
+pub extern "C" fn AXUIElementCreateSystemWide() -> Ref {
+    Box::into_raw(Box::new(AxUIElementObj {
+        header: Header::new(&AX_ELEM_CLASS, TYPE_AX_UI_ELEMENT),
+        state: AxElementState::system_wide(),
+    })) as Ref
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn AXUIElementGetPid(element: Ref, pid: *mut i32) -> AXError {
+    if pid.is_null() {
+        return K_AX_ERROR_ILLEGAL_ARGUMENT;
     }
+    let Some(el) = as_ax_element(element) else {
+        return K_AX_ERROR_INVALID_UI_ELEMENT;
+    };
+    // SAFETY: validated non-null out pointer.
+    unsafe { *pid = el.state.pid };
     K_AX_ERROR_SUCCESS
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn AXUIElementCopyAttributeNames(_element: Ref, names: *mut Ref) -> AXError {
-    if !names.is_null() {
-        // SAFETY: validated non-null out pointer.
-        unsafe { *names = empty_cf_array() };
+pub extern "C" fn AXUIElementSetMessagingTimeout(element: Ref, timeout_in_seconds: f32) -> AXError {
+    let Some(el) = as_ax_element(element) else {
+        return K_AX_ERROR_INVALID_UI_ELEMENT;
+    };
+    el.state.set_messaging_timeout(timeout_in_seconds)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn AXUIElementCopyActionNames(element: Ref, names: *mut Ref) -> AXError {
+    if names.is_null() {
+        return K_AX_ERROR_ILLEGAL_ARGUMENT;
     }
+    if as_ax_element(element).is_none() {
+        // SAFETY: validated non-null out pointer.
+        unsafe { *names = core::ptr::null() };
+        return K_AX_ERROR_INVALID_UI_ELEMENT;
+    }
+    // SAFETY: validated non-null out pointer.
+    unsafe { *names = empty_cf_array() };
     K_AX_ERROR_SUCCESS
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn AXUIElementCopyAttributeValue(_element: Ref, _attribute: Ref, value: *mut Ref) -> AXError {
-    if !value.is_null() {
-        // SAFETY: validated non-null out pointer.
-        unsafe { *value = core::ptr::null() };
+pub extern "C" fn AXUIElementCopyAttributeNames(element: Ref, names: *mut Ref) -> AXError {
+    if names.is_null() {
+        return K_AX_ERROR_ILLEGAL_ARGUMENT;
     }
-    K_AX_ERROR_ATTRIBUTE_UNSUPPORTED
+    let Some(el) = as_ax_element(element) else {
+        // SAFETY: validated non-null out pointer.
+        unsafe { *names = core::ptr::null() };
+        return K_AX_ERROR_INVALID_UI_ELEMENT;
+    };
+    let attr_names = el.state.attribute_names();
+    let mut vals: Vec<Ref> = Vec::with_capacity(attr_names.len());
+    for name in attr_names {
+        let s = rust_to_cf_str(name);
+        if !s.is_null() {
+            vals.push(s);
+        }
+    }
+    // SAFETY: `vals.as_ptr()` is non-null with `vals.len()` valid CFStrings.
+    let arr = unsafe {
+        CFArrayCreate(core::ptr::null(), vals.as_ptr(), vals.len() as CFIndex, &raw const kCFTypeArrayCallBacks)
+    };
+    for s in vals {
+        // SAFETY: array retained each CFString.
+        unsafe { CFRelease(s) };
+    }
+    // SAFETY: validated non-null out pointer.
+    unsafe { *names = arr };
+    K_AX_ERROR_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn AXUIElementCopyAttributeValue(element: Ref, attribute: Ref, value: *mut Ref) -> AXError {
+    if value.is_null() {
+        return K_AX_ERROR_ILLEGAL_ARGUMENT;
+    }
+    // SAFETY: initialize out pointer.
+    unsafe { *value = core::ptr::null() };
+    let Some(el) = as_ax_element(element) else {
+        return K_AX_ERROR_INVALID_UI_ELEMENT;
+    };
+    let Some(attr) = cf_str_to_rust(attribute) else {
+        return K_AX_ERROR_ILLEGAL_ARGUMENT;
+    };
+    let out = match attr.as_str() {
+        "AXRole" => rust_to_cf_str(el.state.role()),
+        "AXRoleDescription" => rust_to_cf_str(el.state.role_description()),
+        "AXTitle" => rust_to_cf_str(&el.state.title),
+        "AXChildren" | "AXWindows" => empty_cf_array(),
+        "AXFocused" => {
+            // SAFETY: reads immortal CoreFoundation boolean constant.
+            unsafe { kCFBooleanFalse }
+        }
+        "AXEnhancedUserInterface" => {
+            // SAFETY: reads immortal CoreFoundation boolean constant.
+            unsafe { if el.state.enhanced_ui { kCFBooleanTrue } else { kCFBooleanFalse } }
+        }
+        _ => return K_AX_ERROR_ATTRIBUTE_UNSUPPORTED,
+    };
+    // SAFETY: validated non-null out pointer.
+    unsafe { *value = out };
+    K_AX_ERROR_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn AXUIElementGetAttributeValueCount(element: Ref, attribute: Ref, count: *mut CFIndex) -> AXError {
+    if count.is_null() {
+        return K_AX_ERROR_ILLEGAL_ARGUMENT;
+    }
+    let Some(el) = as_ax_element(element) else {
+        return K_AX_ERROR_INVALID_UI_ELEMENT;
+    };
+    let Some(attr) = cf_str_to_rust(attribute) else {
+        return K_AX_ERROR_ILLEGAL_ARGUMENT;
+    };
+    match el.state.attribute_value_count(&attr) {
+        Ok(n) => {
+            // SAFETY: validated non-null out pointer.
+            unsafe { *count = n };
+            K_AX_ERROR_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn AXUIElementIsAttributeSettable(element: Ref, attribute: Ref, settable: *mut Boolean) -> AXError {
+    if settable.is_null() {
+        return K_AX_ERROR_ILLEGAL_ARGUMENT;
+    }
+    let Some(el) = as_ax_element(element) else {
+        return K_AX_ERROR_INVALID_UI_ELEMENT;
+    };
+    let Some(attr) = cf_str_to_rust(attribute) else {
+        return K_AX_ERROR_ILLEGAL_ARGUMENT;
+    };
+    match el.state.is_attribute_settable(&attr) {
+        Ok(yes) => {
+            // SAFETY: validated non-null out pointer.
+            unsafe { *settable = yes as Boolean };
+            K_AX_ERROR_SUCCESS
+        }
+        Err(e) => e,
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -586,8 +736,42 @@ pub extern "C" fn AXUIElementPerformAction(_element: Ref, _action: Ref) -> AXErr
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn AXUIElementSetAttributeValue(_element: Ref, _attribute: Ref, _value: Ref) -> AXError {
-    K_AX_ERROR_ATTRIBUTE_UNSUPPORTED
+pub extern "C" fn AXUIElementSetAttributeValue(element: Ref, attribute: Ref, value: Ref) -> AXError {
+    let Some(el) = as_ax_element(element) else {
+        return K_AX_ERROR_INVALID_UI_ELEMENT;
+    };
+    let Some(attr) = cf_str_to_rust(attribute) else {
+        return K_AX_ERROR_ILLEGAL_ARGUMENT;
+    };
+    match attr.as_str() {
+        "AXTitle" => {
+            el.state.title = cf_str_to_rust(value).unwrap_or_default();
+            K_AX_ERROR_SUCCESS
+        }
+        "AXEnhancedUserInterface" => {
+            if !value.is_null()
+                // SAFETY: checks CFBoolean type ID before reading.
+                && unsafe { CFGetTypeID(value) == CFBooleanGetTypeID() }
+            {
+                // SAFETY: verified CFBoolean.
+                el.state.enhanced_ui = unsafe { CFBooleanGetValue(value) != 0 };
+                K_AX_ERROR_SUCCESS
+            } else {
+                K_AX_ERROR_ILLEGAL_ARGUMENT
+            }
+        }
+        _ => K_AX_ERROR_ATTRIBUTE_UNSUPPORTED,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn AXObserverGetTypeID() -> CFTypeID {
+    TYPE_AX_OBSERVER
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn AXObserverCreate(application: i32, callback: Ref, out_observer: *mut Ref) -> AXError {
+    AXObserverCreateWithInfoCallback(application, callback, out_observer)
 }
 
 #[unsafe(no_mangle)]
@@ -601,7 +785,7 @@ pub extern "C" fn AXObserverCreateWithInfoCallback(
     }
     let obj = Box::into_raw(Box::new(AxObserverObj {
         header: Header::new(&AX_OBS_CLASS, TYPE_AX_OBSERVER),
-        pid: application,
+        state: AxObserverState::new(application),
     })) as Ref;
     // SAFETY: validated non-null out pointer.
     unsafe { *out_observer = obj };
@@ -610,12 +794,29 @@ pub extern "C" fn AXObserverCreateWithInfoCallback(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn AXObserverAddNotification(
-    _observer: Ref,
-    _element: Ref,
-    _notification: Ref,
+    observer: Ref,
+    element: Ref,
+    notification: Ref,
     _refcon: *mut c_void,
 ) -> AXError {
-    K_AX_ERROR_NOTIFICATION_UNSUPPORTED
+    let Some(obs) = as_ax_observer(observer) else {
+        return K_AX_ERROR_ILLEGAL_ARGUMENT;
+    };
+    let Some(notif) = cf_str_to_rust(notification) else {
+        return K_AX_ERROR_ILLEGAL_ARGUMENT;
+    };
+    obs.state.add_notification(element as usize, &notif)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn AXObserverRemoveNotification(observer: Ref, element: Ref, notification: Ref) -> AXError {
+    let Some(obs) = as_ax_observer(observer) else {
+        return K_AX_ERROR_ILLEGAL_ARGUMENT;
+    };
+    let Some(notif) = cf_str_to_rust(notification) else {
+        return K_AX_ERROR_ILLEGAL_ARGUMENT;
+    };
+    obs.state.remove_notification(element as usize, &notif)
 }
 
 #[unsafe(no_mangle)]

@@ -34,6 +34,8 @@ pub const K_AX_ERROR_CANNOT_COMPLETE: i32 = -25204;
 pub const K_AX_ERROR_ATTRIBUTE_UNSUPPORTED: i32 = -25205;
 pub const K_AX_ERROR_ACTION_UNSUPPORTED: i32 = -25206;
 pub const K_AX_ERROR_NOTIFICATION_UNSUPPORTED: i32 = -25207;
+pub const K_AX_ERROR_NOTIFICATION_ALREADY_REGISTERED: i32 = -25209;
+pub const K_AX_ERROR_NOTIFICATION_NOT_REGISTERED: i32 = -25210;
 pub const K_AX_ERROR_PARAMETERIZED_ATTRIBUTE_UNSUPPORTED: i32 = -25213;
 
 pub const K_PM_NO_ERROR: i32 = 0;
@@ -309,6 +311,443 @@ impl AxValueData {
         }
         out.copy_from_slice(&self.bytes);
         true
+    }
+}
+
+/// Kind of accessibility UI element root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AxElementKind {
+    Application,
+    SystemWide,
+}
+
+/// Process-wide accessibility trust state (`AXIsProcessTrusted`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AxTrustState {
+    trusted: bool,
+}
+
+impl AxTrustState {
+    pub const fn new(trusted: bool) -> Self {
+        Self { trusted }
+    }
+
+    pub const fn is_trusted(&self) -> bool {
+        self.trusted
+    }
+
+    pub fn set_trusted(&mut self, trusted: bool) {
+        self.trusted = trusted;
+    }
+}
+
+/// Host-testable state for an `AXUIElement`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AxElementState {
+    pub pid: i32,
+    pub kind: AxElementKind,
+    pub title: String,
+    pub enhanced_ui: bool,
+    pub messaging_timeout: f32,
+    pub custom_attributes: BTreeMap<String, String>,
+}
+
+impl AxElementState {
+    pub fn application(pid: i32) -> Self {
+        Self {
+            pid,
+            kind: AxElementKind::Application,
+            title: String::new(),
+            enhanced_ui: false,
+            messaging_timeout: 0.0,
+            custom_attributes: BTreeMap::new(),
+        }
+    }
+
+    pub fn system_wide() -> Self {
+        Self {
+            pid: 0,
+            kind: AxElementKind::SystemWide,
+            title: String::new(),
+            enhanced_ui: false,
+            messaging_timeout: 0.0,
+            custom_attributes: BTreeMap::new(),
+        }
+    }
+
+    pub const fn role(&self) -> &'static str {
+        match self.kind {
+            AxElementKind::Application => "AXApplication",
+            AxElementKind::SystemWide => "AXSystemWide",
+        }
+    }
+
+    pub const fn role_description(&self) -> &'static str {
+        match self.kind {
+            AxElementKind::Application => "application",
+            AxElementKind::SystemWide => "system wide",
+        }
+    }
+
+    pub fn attribute_names(&self) -> Vec<&'static str> {
+        match self.kind {
+            AxElementKind::Application => vec![
+                "AXRole",
+                "AXRoleDescription",
+                "AXTitle",
+                "AXChildren",
+                "AXWindows",
+                "AXFocused",
+                "AXEnhancedUserInterface",
+            ],
+            AxElementKind::SystemWide => vec!["AXRole", "AXRoleDescription", "AXFocusedApplication"],
+        }
+    }
+
+    pub fn is_attribute_settable(&self, name: &str) -> Result<bool, i32> {
+        match (self.kind, name) {
+            (AxElementKind::Application, "AXTitle") | (AxElementKind::Application, "AXEnhancedUserInterface") => {
+                Ok(true)
+            }
+            (AxElementKind::Application, "AXRole")
+            | (AxElementKind::Application, "AXRoleDescription")
+            | (AxElementKind::Application, "AXChildren")
+            | (AxElementKind::Application, "AXWindows")
+            | (AxElementKind::Application, "AXFocused")
+            | (AxElementKind::SystemWide, "AXRole")
+            | (AxElementKind::SystemWide, "AXRoleDescription")
+            | (AxElementKind::SystemWide, "AXFocusedApplication") => Ok(false),
+            _ => Err(K_AX_ERROR_ATTRIBUTE_UNSUPPORTED),
+        }
+    }
+
+    pub fn attribute_value_count(&self, name: &str) -> Result<isize, i32> {
+        match (self.kind, name) {
+            (AxElementKind::Application, "AXChildren") | (AxElementKind::Application, "AXWindows") => Ok(0),
+            _ => Err(K_AX_ERROR_ATTRIBUTE_UNSUPPORTED),
+        }
+    }
+
+    pub fn set_messaging_timeout(&mut self, timeout_seconds: f32) -> i32 {
+        if timeout_seconds.is_nan() || timeout_seconds < 0.0 {
+            return K_AX_ERROR_ILLEGAL_ARGUMENT;
+        }
+        self.messaging_timeout = timeout_seconds;
+        K_AX_ERROR_SUCCESS
+    }
+}
+
+/// Host-testable subscription table for an `AXObserver`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AxObserverState {
+    pub pid: i32,
+    subscriptions: Vec<(usize, String)>,
+}
+
+impl AxObserverState {
+    pub fn new(pid: i32) -> Self {
+        Self { pid, subscriptions: Vec::new() }
+    }
+
+    pub fn add_notification(&mut self, element_ptr: usize, notification: &str) -> i32 {
+        if element_ptr == 0 || notification.is_empty() {
+            return K_AX_ERROR_ILLEGAL_ARGUMENT;
+        }
+        if self.subscriptions.iter().any(|(e, n)| *e == element_ptr && n == notification) {
+            return K_AX_ERROR_NOTIFICATION_ALREADY_REGISTERED;
+        }
+        self.subscriptions.push((element_ptr, notification.to_string()));
+        K_AX_ERROR_SUCCESS
+    }
+
+    pub fn remove_notification(&mut self, element_ptr: usize, notification: &str) -> i32 {
+        if let Some(pos) = self.subscriptions.iter().position(|(e, n)| *e == element_ptr && n == notification) {
+            self.subscriptions.remove(pos);
+            K_AX_ERROR_SUCCESS
+        } else {
+            K_AX_ERROR_NOTIFICATION_NOT_REGISTERED
+        }
+    }
+
+    pub fn subscription_count(&self) -> usize {
+        self.subscriptions.len()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ATSFont & CTFont metadata helpers (host-testable; not exported from the
+// ApplicationServices umbrella dylib unless present in its SDK JSON list)
+// ---------------------------------------------------------------------------
+
+/// `ATSFontRef` numeric identifier (`<ATS/ATSFont.h>`).
+pub type ATSFontRef = u32;
+
+/// Clean-room font metrics normalized in font design units (`units_per_em`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FontMetrics {
+    pub units_per_em: u32,
+    pub ascent: i32,
+    pub descent: i32,
+    pub leading: i32,
+    pub x_height: i32,
+    pub cap_height: i32,
+}
+
+/// Font metrics scaled to a requested point size (`CTFontGetAscent`, etc.).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScaledFontMetrics {
+    pub point_size: f64,
+    pub ascent: f64,
+    pub descent: f64,
+    pub leading: f64,
+    pub x_height: f64,
+    pub cap_height: f64,
+    pub line_height: f64,
+}
+
+/// Clean-room metadata record shared by `ATSFont` and `CTFont` helpers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FontDescriptor {
+    pub ats_ref: ATSFontRef,
+    pub postscript_name: &'static str,
+    pub full_name: &'static str,
+    pub family_name: &'static str,
+    pub is_monospace: bool,
+    pub is_bold: bool,
+    pub is_italic: bool,
+    pub units_per_em: u32,
+    pub ascent: i32,
+    pub descent: i32,
+    pub leading: i32,
+    pub x_height: i32,
+    pub cap_height: i32,
+}
+
+impl FontDescriptor {
+    pub const fn metrics(&self) -> FontMetrics {
+        FontMetrics {
+            units_per_em: self.units_per_em,
+            ascent: self.ascent,
+            descent: self.descent,
+            leading: self.leading,
+            x_height: self.x_height,
+            cap_height: self.cap_height,
+        }
+    }
+
+    pub fn scaled_metrics(&self, point_size: f64) -> ScaledFontMetrics {
+        let size = if point_size > 0.0 && point_size.is_finite() { point_size } else { 12.0 };
+        let scale = size / (self.units_per_em.max(1) as f64);
+        let ascent = (self.ascent as f64) * scale;
+        let descent = (self.descent as f64) * scale;
+        let leading = (self.leading as f64) * scale;
+        let x_height = (self.x_height as f64) * scale;
+        let cap_height = (self.cap_height as f64) * scale;
+        ScaledFontMetrics {
+            point_size: size,
+            ascent,
+            descent,
+            leading,
+            x_height,
+            cap_height,
+            line_height: ascent + descent + leading,
+        }
+    }
+}
+
+/// Built-in clean-room system font metadata table covering standard macOS UI
+/// and web-fallback fonts used by Chrome.
+pub const SYSTEM_FONTS: &[FontDescriptor] = &[
+    FontDescriptor {
+        ats_ref: 1,
+        postscript_name: ".AppleSystemUIFont",
+        full_name: "System Font Regular",
+        family_name: ".AppleSystemUIFont",
+        is_monospace: false,
+        is_bold: false,
+        is_italic: false,
+        units_per_em: 2048,
+        ascent: 1950,
+        descent: 420,
+        leading: 0,
+        x_height: 1080,
+        cap_height: 1443,
+    },
+    FontDescriptor {
+        ats_ref: 2,
+        postscript_name: "Helvetica",
+        full_name: "Helvetica",
+        family_name: "Helvetica",
+        is_monospace: false,
+        is_bold: false,
+        is_italic: false,
+        units_per_em: 2048,
+        ascent: 1577,
+        descent: 471,
+        leading: 0,
+        x_height: 1071,
+        cap_height: 1470,
+    },
+    FontDescriptor {
+        ats_ref: 3,
+        postscript_name: "Helvetica-Bold",
+        full_name: "Helvetica Bold",
+        family_name: "Helvetica",
+        is_monospace: false,
+        is_bold: true,
+        is_italic: false,
+        units_per_em: 2048,
+        ascent: 1577,
+        descent: 471,
+        leading: 0,
+        x_height: 1090,
+        cap_height: 1470,
+    },
+    FontDescriptor {
+        ats_ref: 4,
+        postscript_name: "HelveticaNeue",
+        full_name: "Helvetica Neue",
+        family_name: "Helvetica Neue",
+        is_monospace: false,
+        is_bold: false,
+        is_italic: false,
+        units_per_em: 1000,
+        ascent: 952,
+        descent: 213,
+        leading: 28,
+        x_height: 517,
+        cap_height: 714,
+    },
+    FontDescriptor {
+        ats_ref: 5,
+        postscript_name: "ArialMT",
+        full_name: "Arial",
+        family_name: "Arial",
+        is_monospace: false,
+        is_bold: false,
+        is_italic: false,
+        units_per_em: 2048,
+        ascent: 1854,
+        descent: 434,
+        leading: 67,
+        x_height: 1062,
+        cap_height: 1467,
+    },
+    FontDescriptor {
+        ats_ref: 6,
+        postscript_name: "Menlo-Regular",
+        full_name: "Menlo Regular",
+        family_name: "Menlo",
+        is_monospace: true,
+        is_bold: false,
+        is_italic: false,
+        units_per_em: 2048,
+        ascent: 1901,
+        descent: 483,
+        leading: 0,
+        x_height: 1120,
+        cap_height: 1493,
+    },
+    FontDescriptor {
+        ats_ref: 7,
+        postscript_name: "CourierNewPSMT",
+        full_name: "Courier New",
+        family_name: "Courier New",
+        is_monospace: true,
+        is_bold: false,
+        is_italic: false,
+        units_per_em: 2048,
+        ascent: 1705,
+        descent: 615,
+        leading: 0,
+        x_height: 866,
+        cap_height: 1170,
+    },
+    FontDescriptor {
+        ats_ref: 8,
+        postscript_name: "TimesNewRomanPSMT",
+        full_name: "Times New Roman",
+        family_name: "Times New Roman",
+        is_monospace: false,
+        is_bold: false,
+        is_italic: false,
+        units_per_em: 2048,
+        ascent: 1825,
+        descent: 443,
+        leading: 87,
+        x_height: 916,
+        cap_height: 1356,
+    },
+    FontDescriptor {
+        ats_ref: 9,
+        postscript_name: "Georgia",
+        full_name: "Georgia",
+        family_name: "Georgia",
+        is_monospace: false,
+        is_bold: false,
+        is_italic: false,
+        units_per_em: 2048,
+        ascent: 1878,
+        descent: 449,
+        leading: 0,
+        x_height: 986,
+        cap_height: 1419,
+    },
+];
+
+/// Look up a font by `ATSFontRef`.
+pub fn ats_font_by_ref(font_ref: ATSFontRef) -> Option<&'static FontDescriptor> {
+    SYSTEM_FONTS.iter().find(|f| f.ats_ref == font_ref)
+}
+
+/// Look up a font by full name, family name, or PostScript name (case-insensitive ASCII).
+pub fn ats_font_find_from_name(name: &str) -> Option<&'static FontDescriptor> {
+    SYSTEM_FONTS.iter().find(|f| {
+        f.postscript_name.eq_ignore_ascii_case(name)
+            || f.full_name.eq_ignore_ascii_case(name)
+            || f.family_name.eq_ignore_ascii_case(name)
+    })
+}
+
+/// `ATSFontGetName` equivalent.
+pub fn ats_font_get_name(font_ref: ATSFontRef) -> Option<&'static str> {
+    ats_font_by_ref(font_ref).map(|f| f.full_name)
+}
+
+/// `ATSFontGetPostScriptName` equivalent.
+pub fn ats_font_get_postscript_name(font_ref: ATSFontRef) -> Option<&'static str> {
+    ats_font_by_ref(font_ref).map(|f| f.postscript_name)
+}
+
+/// `CTFont`-style handle combining a resolved descriptor and point size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CtFontMetadata {
+    pub descriptor: &'static FontDescriptor,
+    pub point_size: f64,
+}
+
+impl CtFontMetadata {
+    /// Resolve a `CTFont` by name (falling back to `.AppleSystemUIFont`).
+    pub fn create_with_name(name: &str, size: f64) -> Self {
+        let descriptor = ats_font_find_from_name(name).unwrap_or(&SYSTEM_FONTS[0]);
+        let point_size = if size > 0.0 && size.is_finite() { size } else { 12.0 };
+        Self { descriptor, point_size }
+    }
+
+    pub const fn postscript_name(&self) -> &'static str {
+        self.descriptor.postscript_name
+    }
+
+    pub const fn full_name(&self) -> &'static str {
+        self.descriptor.full_name
+    }
+
+    pub const fn family_name(&self) -> &'static str {
+        self.descriptor.family_name
+    }
+
+    pub fn metrics(&self) -> ScaledFontMetrics {
+        self.descriptor.scaled_metrics(self.point_size)
     }
 }
 
@@ -593,5 +1032,55 @@ mod tests {
         let settings = PrintSettings { copies: 3, collate: true, job_name: String::from("test"), ..Default::default() };
         let decoded_s = PrintSettings::decode(&settings.encode()).unwrap();
         assert_eq!(decoded_s, settings);
+    }
+
+    #[test]
+    fn ax_element_observer_and_trust_lifecycle() {
+        let mut trust = AxTrustState::new(false);
+        assert!(!trust.is_trusted());
+        trust.set_trusted(true);
+        assert!(trust.is_trusted());
+
+        let mut app = AxElementState::application(1234);
+        assert_eq!(app.role(), "AXApplication");
+        assert!(app.attribute_names().contains(&"AXWindows"));
+        assert_eq!(app.is_attribute_settable("AXTitle"), Ok(true));
+        assert_eq!(app.is_attribute_settable("AXRole"), Ok(false));
+        assert_eq!(app.is_attribute_settable("AXBogus"), Err(K_AX_ERROR_ATTRIBUTE_UNSUPPORTED));
+        assert_eq!(app.attribute_value_count("AXChildren"), Ok(0));
+        assert_eq!(app.set_messaging_timeout(1.5), K_AX_ERROR_SUCCESS);
+        assert_eq!(app.set_messaging_timeout(-1.0), K_AX_ERROR_ILLEGAL_ARGUMENT);
+
+        let sys = AxElementState::system_wide();
+        assert_eq!(sys.role(), "AXSystemWide");
+        assert_eq!(sys.pid, 0);
+
+        let mut obs = AxObserverState::new(1234);
+        assert_eq!(obs.add_notification(0x1000, "AXWindowCreated"), K_AX_ERROR_SUCCESS);
+        assert_eq!(obs.add_notification(0x1000, "AXWindowCreated"), K_AX_ERROR_NOTIFICATION_ALREADY_REGISTERED);
+        assert_eq!(obs.subscription_count(), 1);
+        assert_eq!(obs.remove_notification(0x1000, "AXWindowCreated"), K_AX_ERROR_SUCCESS);
+        assert_eq!(obs.remove_notification(0x1000, "AXWindowCreated"), K_AX_ERROR_NOTIFICATION_NOT_REGISTERED);
+    }
+
+    #[test]
+    fn ats_and_ct_font_metadata_helpers() {
+        let f = ats_font_find_from_name("Menlo").unwrap();
+        assert!(f.is_monospace);
+        assert_eq!(ats_font_get_name(f.ats_ref), Some("Menlo Regular"));
+        assert_eq!(ats_font_get_postscript_name(f.ats_ref), Some("Menlo-Regular"));
+        assert!(ats_font_find_from_name("NoSuchFont").is_none());
+
+        let ct = CtFontMetadata::create_with_name("HelveticaNeue", 16.0);
+        assert_eq!(ct.postscript_name(), "HelveticaNeue");
+        assert_eq!(ct.family_name(), "Helvetica Neue");
+        let m = ct.metrics();
+        assert_eq!(m.point_size, 16.0);
+        assert!(m.ascent > 14.0 && m.ascent < 16.0);
+        assert!(m.line_height > m.ascent + m.descent);
+
+        let fallback = CtFontMetadata::create_with_name("UnknownFontXYZ", 0.0);
+        assert_eq!(fallback.postscript_name(), ".AppleSystemUIFont");
+        assert_eq!(fallback.point_size, 12.0);
     }
 }
