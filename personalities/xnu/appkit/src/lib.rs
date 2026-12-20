@@ -10,9 +10,13 @@
 
 extern crate alloc;
 
+mod ax;
+mod extra;
+
 use alloc::collections::BTreeMap;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use poly_appkit::accessibility::AccessibilityLog;
 use poly_appkit::appearance::{
     APPEARANCE_NAME_ACCESSIBILITY_HIGH_CONTRAST_AQUA, APPEARANCE_NAME_ACCESSIBILITY_HIGH_CONTRAST_DARK_AQUA,
     APPEARANCE_NAME_AQUA, APPEARANCE_NAME_DARK_AQUA, AppearanceStore,
@@ -20,10 +24,11 @@ use poly_appkit::appearance::{
 use poly_appkit::application::Application;
 use poly_appkit::color::Color;
 use poly_appkit::event::{
-    Event, PASTEBOARD_NAME_DRAG, PASTEBOARD_NAME_FIND, PASTEBOARD_NAME_GENERAL, PASTEBOARD_TYPE_FILE_URL,
-    PASTEBOARD_TYPE_HTML, PASTEBOARD_TYPE_PNG, PASTEBOARD_TYPE_RTF, PASTEBOARD_TYPE_STRING, PASTEBOARD_TYPE_TIFF,
-    PASTEBOARD_TYPE_URL,
+    CursorKind, CursorStack, Event, PASTEBOARD_NAME_DRAG, PASTEBOARD_NAME_FIND, PASTEBOARD_NAME_GENERAL,
+    PASTEBOARD_TYPE_FILE_URL, PASTEBOARD_TYPE_HTML, PASTEBOARD_TYPE_PNG, PASTEBOARD_TYPE_RTF, PASTEBOARD_TYPE_STRING,
+    PASTEBOARD_TYPE_TIFF, PASTEBOARD_TYPE_URL, Pasteboard,
 };
+use poly_appkit::kill_ring::KillRing;
 use poly_appkit::font::{
     FONT_WEIGHT_BLACK, FONT_WEIGHT_BOLD, FONT_WEIGHT_HEAVY, FONT_WEIGHT_LIGHT, FONT_WEIGHT_MEDIUM, FONT_WEIGHT_REGULAR,
     FONT_WEIGHT_SEMIBOLD, FONT_WEIGHT_THIN, FONT_WEIGHT_ULTRA_LIGHT, LABEL_FONT_SIZE, SMALL_SYSTEM_FONT_SIZE,
@@ -47,11 +52,11 @@ unsafe extern "C" {
     fn abort() -> !;
     static __CFConstantStringClassReference: u8;
     #[link_name = "OBJC_CLASS_$_NSObject"]
-    static OBJC_CLASS_NSOBJECT: ClassObj;
+    pub(crate) static OBJC_CLASS_NSOBJECT: ClassObj;
     #[link_name = "OBJC_METACLASS_$_NSObject"]
-    static OBJC_METACLASS_NSOBJECT: ClassObj;
+    pub(crate) static OBJC_METACLASS_NSOBJECT: ClassObj;
     #[link_name = "_objc_empty_cache"]
-    static OBJC_EMPTY_CACHE: u64;
+    pub(crate) static OBJC_EMPTY_CACHE: u64;
 }
 
 struct Malloc;
@@ -316,6 +321,18 @@ struct AppKitState {
     views: ViewTree,
     obj_to_view: BTreeMap<u64, ViewId>,
     colors: BTreeMap<u64, Color>,
+    ax_log: AccessibilityLog,
+    kill_ring: KillRing,
+    pasteboards: BTreeMap<u64, Pasteboard>,
+    general_pb_obj: u64,
+    cursors: CursorStack,
+    cursor_objs: BTreeMap<u64, CursorKind>,
+    workspace_obj: u64,
+    running_app_obj: u64,
+    status_bar_obj: u64,
+    print_info_obj: u64,
+    spell_checker_obj: u64,
+    text_input_context_obj: u64,
 }
 
 static LOCKED: AtomicBool = AtomicBool::new(false);
@@ -324,7 +341,7 @@ struct StateCell(core::cell::UnsafeCell<Option<AppKitState>>);
 unsafe impl Sync for StateCell {}
 static STATE: StateCell = StateCell(core::cell::UnsafeCell::new(None));
 
-struct Guard;
+pub(crate) struct Guard;
 impl core::ops::Deref for Guard {
     type Target = AppKitState;
     fn deref(&self) -> &AppKitState {
@@ -344,7 +361,7 @@ impl Drop for Guard {
     }
 }
 
-fn lock() -> Guard {
+pub(crate) fn lock() -> Guard {
     while LOCKED.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         core::hint::spin_loop();
     }
@@ -369,13 +386,25 @@ fn lock() -> Guard {
                 views: ViewTree::new(),
                 obj_to_view: BTreeMap::new(),
                 colors: BTreeMap::new(),
+                ax_log: AccessibilityLog::new(),
+                kill_ring: KillRing::default(),
+                pasteboards: BTreeMap::new(),
+                general_pb_obj: 0,
+                cursors: CursorStack::default(),
+                cursor_objs: BTreeMap::new(),
+                workspace_obj: 0,
+                running_app_obj: 0,
+                status_bar_obj: 0,
+                print_info_obj: 0,
+                spell_checker_obj: 0,
+                text_input_context_obj: 0,
             });
         }
     }
     Guard
 }
 
-fn alloc_obj(cls: &ClassObj) -> u64 {
+pub(crate) fn alloc_obj(cls: &ClassObj) -> u64 {
     // SAFETY: allocates an 8-byte ObjC instance header pointing to `cls`.
     unsafe {
         let p = calloc(1, 8) as *mut *const ClassObj;
@@ -847,6 +876,114 @@ extern "C" fn font_label_size(_cls: u64, _cmd: u64) -> f64 {
     LABEL_FONT_SIZE
 }
 
+// NSPasteboard
+extern "C" fn pb_general(_cls: u64, _cmd: u64) -> u64 {
+    let mut st = lock();
+    if st.general_pb_obj == 0 {
+        let obj = alloc_obj(&NSPASTEBOARD_CLASS.0);
+        st.general_pb_obj = obj;
+        st.pasteboards.insert(obj, Pasteboard::general());
+    }
+    st.general_pb_obj
+}
+extern "C" fn pb_with_name(_cls: u64, _cmd: u64, name: *const c_void) -> u64 {
+    let name_s = ax::cfstring_to_rust(name).unwrap_or_else(|| alloc::string::String::from(PASTEBOARD_NAME_GENERAL));
+    if name_s == PASTEBOARD_NAME_GENERAL {
+        return pb_general(_cls, _cmd);
+    }
+    let mut st = lock();
+    let obj = alloc_obj(&NSPASTEBOARD_CLASS.0);
+    st.pasteboards.insert(obj, Pasteboard::with_name(&name_s));
+    obj
+}
+extern "C" fn pb_clear_contents(this: u64, _cmd: u64) -> i64 {
+    let mut st = lock();
+    st.pasteboards.get_mut(&this).map_or(0, Pasteboard::clear_contents)
+}
+extern "C" fn pb_change_count(this: u64, _cmd: u64) -> i64 {
+    lock().pasteboards.get(&this).map_or(0, |pb| pb.change_count)
+}
+extern "C" fn pb_set_string(this: u64, _cmd: u64, text: *const c_void, ptype: *const c_void) -> i8 {
+    let (Some(text_s), Some(type_s)) = (ax::cfstring_to_rust(text), ax::cfstring_to_rust(ptype)) else {
+        return 0;
+    };
+    let mut st = lock();
+    i8::from(st.pasteboards.get_mut(&this).is_some_and(|pb| pb.set_string(&text_s, &type_s)))
+}
+extern "C" fn pb_string_for_type(this: u64, _cmd: u64, ptype: *const c_void) -> *const c_void {
+    let Some(type_s) = ax::cfstring_to_rust(ptype) else {
+        return core::ptr::null();
+    };
+    let st = lock();
+    match st.pasteboards.get(&this).and_then(|pb| pb.string_for_type(&type_s)) {
+        Some(text) => ax::rust_to_cfstring(text),
+        None => core::ptr::null(),
+    }
+}
+
+// NSCursor
+fn make_cursor(kind: CursorKind) -> u64 {
+    let obj = alloc_obj(&NSCURSOR_CLASS.0);
+    lock().cursor_objs.insert(obj, kind);
+    obj
+}
+extern "C" fn cursor_arrow(_cls: u64, _cmd: u64) -> u64 {
+    make_cursor(CursorKind::Arrow)
+}
+extern "C" fn cursor_ibeam(_cls: u64, _cmd: u64) -> u64 {
+    make_cursor(CursorKind::IBeam)
+}
+extern "C" fn cursor_pointing_hand(_cls: u64, _cmd: u64) -> u64 {
+    make_cursor(CursorKind::PointingHand)
+}
+extern "C" fn cursor_crosshair(_cls: u64, _cmd: u64) -> u64 {
+    make_cursor(CursorKind::Crosshair)
+}
+extern "C" fn cursor_open_hand(_cls: u64, _cmd: u64) -> u64 {
+    make_cursor(CursorKind::OpenHand)
+}
+extern "C" fn cursor_closed_hand(_cls: u64, _cmd: u64) -> u64 {
+    make_cursor(CursorKind::ClosedHand)
+}
+extern "C" fn cursor_hide(_cls: u64, _cmd: u64) {
+    lock().cursors.hide();
+}
+extern "C" fn cursor_unhide(_cls: u64, _cmd: u64) {
+    lock().cursors.unhide();
+}
+extern "C" fn cursor_pop(_cls: u64, _cmd: u64) {
+    lock().cursors.pop();
+}
+extern "C" fn cursor_set(this: u64, _cmd: u64) {
+    let mut st = lock();
+    let kind = st.cursor_objs.get(&this).copied().unwrap_or(CursorKind::Arrow);
+    st.cursors.set(kind);
+}
+extern "C" fn cursor_push(this: u64, _cmd: u64) {
+    let mut st = lock();
+    let kind = st.cursor_objs.get(&this).copied().unwrap_or(CursorKind::Arrow);
+    st.cursors.push(kind);
+}
+
+// NSWorkspace & NSRunningApplication
+extern "C" fn ws_shared(_cls: u64, _cmd: u64) -> u64 {
+    let mut st = lock();
+    if st.workspace_obj == 0 {
+        st.workspace_obj = alloc_obj(&NSWORKSPACE_CLASS.0);
+    }
+    st.workspace_obj
+}
+extern "C" fn running_app_current(_cls: u64, _cmd: u64) -> u64 {
+    let mut st = lock();
+    if st.running_app_obj == 0 {
+        st.running_app_obj = alloc_obj(&NSRUNNINGAPPLICATION_CLASS.0);
+    }
+    st.running_app_obj
+}
+extern "C" fn running_app_is_active(_this: u64, _cmd: u64) -> i8 {
+    i8::from(lock().app.is_active)
+}
+
 // Method tables
 macro_rules! m {
     ($name:literal, $types:literal, $f:expr) => {
@@ -981,6 +1118,50 @@ static NSFONT_CLS_METHODS: Shared<List<3>> = Shared(List {
         m!("labelFontSize", "d16@0:8", font_label_size),
     ],
 });
+static NSPB_CLS_METHODS: Shared<List<2>> = Shared(List {
+    entsize: 24,
+    count: 2,
+    entries: [
+        m!("generalPasteboard", "@16@0:8", pb_general),
+        m!("pasteboardWithName:", "@24@0:8@16", pb_with_name),
+    ],
+});
+static NSPB_INST_METHODS: Shared<List<4>> = Shared(List {
+    entsize: 24,
+    count: 4,
+    entries: [
+        m!("clearContents", "q16@0:8", pb_clear_contents),
+        m!("changeCount", "q16@0:8", pb_change_count),
+        m!("setString:forType:", "c32@0:8@16@24", pb_set_string),
+        m!("stringForType:", "@24@0:8@16", pb_string_for_type),
+    ],
+});
+static NSCURSOR_CLS_METHODS: Shared<List<9>> = Shared(List {
+    entsize: 24,
+    count: 9,
+    entries: [
+        m!("arrowCursor", "@16@0:8", cursor_arrow),
+        m!("IBeamCursor", "@16@0:8", cursor_ibeam),
+        m!("pointingHandCursor", "@16@0:8", cursor_pointing_hand),
+        m!("crosshairCursor", "@16@0:8", cursor_crosshair),
+        m!("openHandCursor", "@16@0:8", cursor_open_hand),
+        m!("closedHandCursor", "@16@0:8", cursor_closed_hand),
+        m!("hide", "v16@0:8", cursor_hide),
+        m!("unhide", "v16@0:8", cursor_unhide),
+        m!("pop", "v16@0:8", cursor_pop),
+    ],
+});
+static NSCURSOR_INST_METHODS: Shared<List<2>> = Shared(List {
+    entsize: 24,
+    count: 2,
+    entries: [m!("set", "v16@0:8", cursor_set), m!("push", "v16@0:8", cursor_push)],
+});
+static NSWS_CLS_METHODS: Shared<List<1>> =
+    Shared(List { entsize: 24, count: 1, entries: [m!("sharedWorkspace", "@16@0:8", ws_shared)] });
+static NSRA_CLS_METHODS: Shared<List<1>> =
+    Shared(List { entsize: 24, count: 1, entries: [m!("currentApplication", "@16@0:8", running_app_current)] });
+static NSRA_INST_METHODS: Shared<List<1>> =
+    Shared(List { entsize: 24, count: 1, entries: [m!("isActive", "c16@0:8", running_app_is_active)] });
 
 macro_rules! define_class {
     ($name:literal, $cls_sym:ident, $meta_sym:ident, $cls_ro:ident, $meta_ro:ident,
@@ -1295,14 +1476,16 @@ stub_class!(
     &raw const OBJC_CLASS_NSOBJECT,
     &raw const OBJC_METACLASS_NSOBJECT
 );
-stub_class!(
+define_class!(
     "NSPasteboard",
     NSPASTEBOARD_CLASS,
     NSPASTEBOARD_META,
     NSPASTEBOARD_RO,
     NSPASTEBOARD_META_RO,
     &raw const OBJC_CLASS_NSOBJECT,
-    &raw const OBJC_METACLASS_NSOBJECT
+    &raw const OBJC_METACLASS_NSOBJECT,
+    &raw const NSPB_INST_METHODS.0 as *const u8,
+    &raw const NSPB_CLS_METHODS.0 as *const u8
 );
 stub_class!(
     "NSPasteboardItem",
@@ -1313,14 +1496,16 @@ stub_class!(
     &raw const OBJC_CLASS_NSOBJECT,
     &raw const OBJC_METACLASS_NSOBJECT
 );
-stub_class!(
+define_class!(
     "NSCursor",
     NSCURSOR_CLASS,
     NSCURSOR_META,
     NSCURSOR_RO,
     NSCURSOR_META_RO,
     &raw const OBJC_CLASS_NSOBJECT,
-    &raw const OBJC_METACLASS_NSOBJECT
+    &raw const OBJC_METACLASS_NSOBJECT,
+    &raw const NSCURSOR_INST_METHODS.0 as *const u8,
+    &raw const NSCURSOR_CLS_METHODS.0 as *const u8
 );
 stub_class!(
     "NSGraphicsContext",
@@ -1349,23 +1534,27 @@ stub_class!(
     &raw const OBJC_CLASS_NSOBJECT,
     &raw const OBJC_METACLASS_NSOBJECT
 );
-stub_class!(
+define_class!(
     "NSWorkspace",
     NSWORKSPACE_CLASS,
     NSWORKSPACE_META,
     NSWORKSPACE_RO,
     NSWORKSPACE_META_RO,
     &raw const OBJC_CLASS_NSOBJECT,
-    &raw const OBJC_METACLASS_NSOBJECT
+    &raw const OBJC_METACLASS_NSOBJECT,
+    core::ptr::null(),
+    &raw const NSWS_CLS_METHODS.0 as *const u8
 );
-stub_class!(
+define_class!(
     "NSRunningApplication",
     NSRUNNINGAPPLICATION_CLASS,
     NSRUNNINGAPPLICATION_META,
     NSRUNNINGAPPLICATION_RO,
     NSRUNNINGAPPLICATION_META_RO,
     &raw const OBJC_CLASS_NSOBJECT,
-    &raw const OBJC_METACLASS_NSOBJECT
+    &raw const OBJC_METACLASS_NSOBJECT,
+    &raw const NSRA_INST_METHODS.0 as *const u8,
+    &raw const NSRA_CLS_METHODS.0 as *const u8
 );
 stub_class!(
     "NSAlert",

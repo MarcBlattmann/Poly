@@ -189,6 +189,7 @@ mod macfw_av;
 mod macfw_extra;
 mod macfw_media;
 mod macfw_net;
+mod macfw_sys;
 mod macho;
 mod macho_a64;
 mod macho_specs;
@@ -334,6 +335,7 @@ const COMMANDS: &[&str] = &[
     "macfw-net",
     "macfw-av",
     "macfw-extra",
+    "macfw-sys",
     "ntdll",
     "win32",
     "wow64",
@@ -393,6 +395,7 @@ fn dispatch(args: &[String]) -> Result {
         Some("macfw-net") => macfw_net::command(rest),
         Some("macfw-av") => macfw_av::command(rest),
         Some("macfw-extra") => macfw_extra::command(rest),
+        Some("macfw-sys") => macfw_sys::command(rest),
         Some("ntdll") => ntdll::command(rest),
         Some("win32") => win32::command(rest),
         Some("wow64") => wow64::command(rest),

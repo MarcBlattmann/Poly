@@ -14,6 +14,7 @@
 
 extern crate alloc;
 
+pub mod accessibility;
 pub mod appearance;
 pub mod application;
 pub mod carbon;
@@ -21,8 +22,10 @@ pub mod color;
 pub mod event;
 pub mod font;
 pub mod geometry;
+pub mod kill_ring;
 pub mod quartzcore;
 pub mod screen;
+pub mod text_attrs;
 pub mod view;
 pub mod window;
 pub mod window_server;
