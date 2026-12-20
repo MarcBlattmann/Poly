@@ -5,7 +5,7 @@ use super::busy;
 use super::frame::{CORNER_RADIUS, Glyph, PhysFrame, glyph_covers};
 use super::paint::{self, Radii, ShadowCache};
 use super::scene::{Backdrop, Content, CursorLook, Placed, Scene, Window, WindowId};
-use super::{CURSOR_SIZE, Framebuffer, Layer, Rect, SCALE_UNIT, Scale, over, with_alpha};
+use super::{CURSOR_SIZE, Framebuffer, Layer, Rect, SCALE_UNIT, Scale, over_opaque, with_alpha};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
@@ -123,14 +123,9 @@ fn draw_xcursor(fb: &mut dyn Framebuffer, area: Rect, x: i32, y: i32, img: &supe
             let d = &mut row[px as usize];
             if a == 255 {
                 *d = OPAQUE | (p & 0x00ff_ffff);
-                continue;
+            } else {
+                *d = over_opaque(p, *d);
             }
-            // Premultiplied: out = src + dst * (255 - a) / 255, per colour.
-            let blend = |shift: u32| {
-                let (sc, dc) = ((p >> shift) & 0xff, (*d >> shift) & 0xff);
-                ((sc + (dc * (255 - a) + 127) / 255).min(255)) << shift
-            };
-            *d = OPAQUE | blend(16) | blend(8) | blend(0);
         }
     }
 }
@@ -291,7 +286,7 @@ fn draw_title(scene: &Scene, fb: &mut dyn Framebuffer, clip: Rect, f: &PhysFrame
                 let cov = font.coverage_at(c, (x - pen) as u32, gy, s);
                 if cov != 0 {
                     let px = &mut row[x as usize];
-                    *px = over(with_alpha(rgb, cov), *px) | OPAQUE;
+                    *px = over_opaque(with_alpha(rgb, cov), *px);
                 }
             }
         }
@@ -333,12 +328,54 @@ fn draw_image(fb: &mut dyn Framebuffer, clip: Rect, c: &Content, dest: Rect, sho
         return;
     }
     if !c.view.is_identity() {
-        for y in area.y..area.bottom() {
-            let row = fb.row_mut(y as u32);
+        let cs = i64::from(c.scale.max(1));
+        let (tw_u, th_u) = c.transformed_size();
+        let (tw, th) = (i64::from(tw_u), i64::from(th_u));
+        if tw == 0 || th == 0 {
+            return;
+        }
+        let (sx, sy, sw, sh) = match c.view.source {
+            Some((x, y, w, h)) => (i64::from(x), i64::from(y), i64::from(w), i64::from(h)),
+            None => (0, 0, tw * 256 / cs, th * 256 / cs),
+        };
+        let (dw, dh) = (i64::from(dest.width.max(1)), i64::from(dest.height.max(1)));
+        let one_to_one = cs == 1 && c.view.source.is_none() && (tw - dw).abs() <= 1 && (th - dh).abs() <= 1;
+        let width = c.width as usize;
+        if c.view.transform == 0 {
+            let mut ux: Vec<usize> = Vec::with_capacity(area.width as usize);
             for x in area.x..area.right() {
-                let p = c.sample(x - dest.x, y - dest.y, dest.width, dest.height);
-                let dst = &mut row[x as usize];
-                *dst = over(p, *dst) | OPAQUE;
+                let lx = i64::from(x - dest.x);
+                let u = if one_to_one {
+                    lx.clamp(0, tw - 1) as usize
+                } else {
+                    let su = sx + (2 * lx + 1) * sw / (2 * dw);
+                    (su * cs / 256).clamp(0, tw - 1) as usize
+                };
+                ux.push(u);
+            }
+            for y in area.y..area.bottom() {
+                let ly = i64::from(y - dest.y);
+                let v = if one_to_one {
+                    ly.clamp(0, th - 1) as usize
+                } else {
+                    let sv = sy + (2 * ly + 1) * sh / (2 * dh);
+                    (sv * cs / 256).clamp(0, th - 1) as usize
+                };
+                let src_row = &c.pixels[v * width..(v + 1) * width];
+                let dst_row = &mut fb.row_mut(y as u32)[area.x as usize..area.right() as usize];
+                for (dst, &u) in dst_row.iter_mut().zip(&ux) {
+                    let p = src_row[u];
+                    *dst = over_opaque(p, *dst);
+                }
+            }
+        } else {
+            for y in area.y..area.bottom() {
+                let row = fb.row_mut(y as u32);
+                for x in area.x..area.right() {
+                    let p = c.sample(x - dest.x, y - dest.y, dest.width, dest.height);
+                    let dst = &mut row[x as usize];
+                    *dst = over_opaque(p, *dst);
+                }
             }
         }
         return;
@@ -363,15 +400,11 @@ fn draw_image(fb: &mut dyn Framebuffer, clip: Rect, c: &Content, dest: Rect, sho
         // copied rather than drawn again.
         let si = s.ceil() as i32;
         let x0 = area.x - dest.x;
-        let mut last: Option<(i32, i32)> = None;
+        let mut last_sy: i32 = -1;
         let mut line: Vec<u32> = Vec::new();
         for y in area.y..area.bottom() {
             let sy = (y - dest.y) / si;
-            if let Some((ly, lsy)) = last
-                && lsy == sy
-            {
-                line.clear();
-                line.extend_from_slice(&fb.row_mut(ly as u32)[area.x as usize..area.right() as usize]);
+            if last_sy == sy {
                 fb.row_mut(y as u32)[area.x as usize..area.right() as usize].copy_from_slice(&line);
                 continue;
             }
@@ -381,14 +414,20 @@ fn draw_image(fb: &mut dyn Framebuffer, clip: Rect, c: &Content, dest: Rect, sho
             let (mut sx, mut k) = ((x0 / si) as usize, x0 % si);
             for dst in row.iter_mut() {
                 let p = src[sx];
-                opaque &= p >> 24 == 0xff;
-                *dst = over(p, *dst) | OPAQUE;
+                opaque &= p >= 0xff00_0000;
+                *dst = over_opaque(p, *dst);
                 k += 1;
                 if k == si {
                     (sx, k) = (sx + 1, 0);
                 }
             }
-            last = opaque.then_some((y, sy));
+            if opaque {
+                line.clear();
+                line.extend_from_slice(row);
+                last_sy = sy;
+            } else {
+                last_sy = -1;
+            }
         }
     } else if s.is_integer() {
         let si = s.ceil() as i32;
@@ -399,7 +438,7 @@ fn draw_image(fb: &mut dyn Framebuffer, clip: Rect, c: &Content, dest: Rect, sho
             for x in area.x..area.right() {
                 let p = src[((x - dest.x) * bs / si) as usize];
                 let dst = &mut row[x as usize];
-                *dst = over(p, *dst) | OPAQUE;
+                *dst = over_opaque(p, *dst);
             }
         }
     } else {
@@ -423,18 +462,34 @@ pub(super) fn over_row(dst: &mut [u32], src: &[u32]) {
             dst[start..i].copy_from_slice(&src[start..i]);
         }
         while i < n && src[i] < 0xff00_0000 {
-            dst[i] = over(src[i], dst[i]) | OPAQUE;
+            let p = src[i];
+            if p == 0 {
+                dst[i] |= OPAQUE;
+            } else {
+                dst[i] = over_opaque(p, dst[i]);
+            }
             i += 1;
         }
     }
 }
 
 /// `(3 a + b) / 4` in each of the four 8-bit channels, rounded.
+#[inline(always)]
 fn mix31(a: u32, b: u32) -> u32 {
     const LO: u32 = 0x00ff_00ff;
     let lo = ((a & LO) * 3 + (b & LO) + 0x0002_0002) >> 2 & LO;
     let hi = (((a >> 8) & LO) * 3 + ((b >> 8) & LO) + 0x0002_0002) >> 2 & LO;
     lo | hi << 8
+}
+
+/// Linear interpolation `(a * (256 - w) + b * w) >> 8` on all 4 channels in parallel.
+#[inline(always)]
+fn lerp_px(a: u32, b: u32, w: u32) -> u32 {
+    const LO: u32 = 0x00ff_00ff;
+    let w0 = 256 - w;
+    let lo = (((a & LO) * w0 + (b & LO) * w) >> 8) & LO;
+    let hi = ((((a >> 8) & LO) * w0 + ((b >> 8) & LO) * w) >> 8) & LO;
+    lo | (hi << 8)
 }
 
 /// [`draw_image`] smoothed for a scale-1 buffer at exactly 200 % (ADR 0219): the bilinear filter
@@ -447,34 +502,31 @@ fn draw_double(fb: &mut dyn Framebuffer, c: &Content, dest: Rect, area: Rect) {
         return;
     }
     let (x0, n) = (area.x - dest.x, area.width as usize);
-    // Buffer row `k` widened to the area's output columns: column 2i is three quarters of buffer
-    // column i and a quarter of i - 1, column 2i + 1 the same with i + 1. Each buffer row serves
-    // up to four output rows, so the last three widened rows are kept.
     let widen = |k: i32, out: &mut Vec<u32>| {
         let src = &c.pixels[(k * w) as usize..((k + 1) * w) as usize];
         let at = |i: i32| src[i.clamp(0, w - 1) as usize];
-        // Every buffer column the area touches, both output columns it gives, then the area's
-        // part of them.
         let (first, last) = (x0 >> 1, (x0 + n as i32 - 1) >> 1);
         out.clear();
+        out.reserve(n);
         let mut prev = at(first - 1);
         let mut here = at(first);
+        let skip_first = (x0 & 1) != 0;
         for i in first..=last {
             let next = at(i + 1);
-            out.push(mix31(here, prev));
-            out.push(mix31(here, next));
+            if !(skip_first && i == first) {
+                out.push(mix31(here, prev));
+            }
+            if out.len() < n {
+                out.push(mix31(here, next));
+            }
             (prev, here) = (here, next);
         }
-        let skip = (x0 & 1) as usize;
-        out.drain(..skip);
-        out.truncate(n);
     };
     let mut kept: [(i32, Vec<u32>); 3] = [(-1, Vec::new()), (-1, Vec::new()), (-1, Vec::new())];
     let slot = |k: i32, kept: &mut [(i32, Vec<u32>); 3]| -> usize {
         if let Some(i) = kept.iter().position(|e| e.0 == k) {
             return i;
         }
-        // Rows are asked for top to bottom: the lowest kept row is done with.
         let i = (0..3).min_by_key(|&i| kept[i].0).unwrap_or(0);
         widen(k, &mut kept[i].1);
         kept[i].0 = k;
@@ -495,9 +547,7 @@ fn draw_double(fb: &mut dyn Framebuffer, c: &Content, dest: Rect, area: Rect) {
         if alpha == 0xff00_0000 {
             row.copy_from_slice(&line);
         } else {
-            for (dst, &p) in row.iter_mut().zip(&line) {
-                *dst = over(p, *dst) | OPAQUE;
-            }
+            over_row(row, &line);
         }
     }
 }
@@ -506,31 +556,80 @@ fn draw_double(fb: &mut dyn Framebuffer, c: &Content, dest: Rect, area: Rect) {
 /// per output pixel: each output pixel takes the four buffer pixels around
 /// its centre, weighted by distance (premultiplied channels, so edges stay
 /// clean).
+///
+/// Exploits separability of bilinear filtering: horizontal interpolation is
+/// computed once per distinct source row and kept in a 2-row cache, while the
+/// vertical blend runs over two contiguous slices (with a direct-write fast
+/// path whenever both source rows are fully opaque).
 fn draw_smooth(fb: &mut dyn Framebuffer, c: &Content, dest: Rect, area: Rect, bs: i32, s: Scale) {
     let (w, h) = (i64::from(c.width), i64::from(c.height));
     if w == 0 || h == 0 {
         return;
     }
-    // Buffer pixels per output pixel, 16.16.
     let step = ((i64::from(bs) * i64::from(SCALE_UNIT)) << 16) / i64::from(s.as_120ths());
-    // The buffer coordinate of an output pixel's centre, less half a buffer
-    // pixel, 16.16: the position among the buffer pixels' centres.
     let at = |o: i32| (i64::from(o) * step + step / 2 - 0x8000).max(0);
     let pick = |f: i64, len: i64| {
         let i = (f >> 16).min(len - 1);
         (i, (i + 1).min(len - 1), ((f & 0xffff) >> 8) as u32)
     };
+
+    let n = area.width as usize;
+    let mut xs: Vec<(usize, usize, u32)> = Vec::with_capacity(n);
+    for x in area.x..area.right() {
+        let (x0, x1, wx) = pick(at(x - dest.x), w);
+        xs.push((x0 as usize, x1 as usize, wx));
+    }
+
+    let stride = c.width as usize;
+    let mut hcache: [(i64, Vec<u32>, bool); 2] = [(-1, Vec::new(), false), (-1, Vec::new(), false)];
+    let fill_hrow = |sy: i64, buf: &mut Vec<u32>| -> bool {
+        let src = &c.pixels[(sy as usize) * stride..(sy as usize + 1) * stride];
+        buf.clear();
+        buf.reserve(n);
+        let mut alpha = 0xff00_0000u32;
+        for &(x0, x1, wx) in &xs {
+            let p = lerp_px(src[x0], src[x1], wx);
+            alpha &= p;
+            buf.push(p);
+        }
+        alpha == 0xff00_0000
+    };
+    let get_hrow = |sy: i64, keep: i64, cache: &mut [(i64, Vec<u32>, bool); 2]| -> usize {
+        if cache[0].0 == sy {
+            return 0;
+        }
+        if cache[1].0 == sy {
+            return 1;
+        }
+        let slot = if cache[0].0 == keep { 1 } else { 0 };
+        cache[slot].2 = fill_hrow(sy, &mut cache[slot].1);
+        cache[slot].0 = sy;
+        slot
+    };
+
     for y in area.y..area.bottom() {
         let (y0, y1, wy) = pick(at(y - dest.y), h);
-        let line = |i: i64| &c.pixels[(i * w) as usize..((i + 1) * w) as usize];
-        let (r0, r1) = (line(y0), line(y1));
-        let row = fb.row_mut(y as u32);
-        for x in area.x..area.right() {
-            let (x0, x1, wx) = pick(at(x - dest.x), w);
-            let (x0, x1) = (x0 as usize, x1 as usize);
-            let p = blend4(r0[x0], r0[x1], r1[x0], r1[x1], wx, wy);
-            let dst = &mut row[x as usize];
-            *dst = over(p, *dst) | OPAQUE;
+        let s0 = get_hrow(y0, y1, &mut hcache);
+        let s1 = get_hrow(y1, y0, &mut hcache);
+        let row = &mut fb.row_mut(y as u32)[area.x as usize..area.right() as usize];
+        let all_opaque = hcache[s0].2 && hcache[s1].2;
+        let top = &hcache[s0].1;
+        let bot = &hcache[s1].1;
+        if all_opaque {
+            if wy == 0 || s0 == s1 {
+                row.copy_from_slice(top);
+            } else {
+                for ((dst, &t), &b) in row.iter_mut().zip(top).zip(bot) {
+                    *dst = lerp_px(t, b, wy) | OPAQUE;
+                }
+            }
+        } else if wy == 0 || s0 == s1 {
+            over_row(row, top);
+        } else {
+            for ((dst, &t), &b) in row.iter_mut().zip(top).zip(bot) {
+                let p = lerp_px(t, b, wy);
+                *dst = over_opaque(p, *dst);
+            }
         }
     }
 }
@@ -538,19 +637,14 @@ fn draw_smooth(fb: &mut dyn Framebuffer, c: &Content, dest: Rect, area: Rect, bs
 /// The bilinear mix of four premultiplied pixels (top left, top right,
 /// bottom left, bottom right); `wx` and `wy` are 0 to 255, the weights of
 /// the right and bottom ones.
-fn blend4(p00: u32, p10: u32, p01: u32, p11: u32, wx: u32, wy: u32) -> u32 {
-    let lerp = |a: u32, b: u32, w: u32| (a * (256 - w) + b * w) >> 8;
-    let channel = |shift: u32| {
-        let ch = |p: u32| (p >> shift) & 0xff;
-        let top = lerp(ch(p00), ch(p10), wx);
-        let bottom = lerp(ch(p01), ch(p11), wx);
-        lerp(top, bottom, wy) << shift
-    };
-    channel(24) | channel(16) | channel(8) | channel(0)
+#[cfg(test)]
+pub(super) fn blend4(p00: u32, p10: u32, p01: u32, p11: u32, wx: u32, wy: u32) -> u32 {
+    lerp_px(lerp_px(p00, p10, wx), lerp_px(p01, p11, wx), wy)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::over;
     use super::*;
     use alloc::vec;
 
@@ -567,5 +661,78 @@ mod tests {
         let mut row = vec![7u32; 4];
         over_row(&mut row, &[0xff00_0001]);
         assert_eq!(row, vec![0xff00_0001, 7, 7, 7]);
+    }
+
+    /// SWAR division-free `over`, `over_opaque`, `with_alpha`, `paint::mix`, and `blend4`
+    /// match the reference scalar `/ 255` and channel-wise formulas bit-for-bit.
+    #[test]
+    fn swar_blending_and_blend4_match_reference_bit_for_bit() {
+        let ref_over = |src: u32, dst: u32| -> u32 {
+            let a = src >> 24;
+            if a == 0xff {
+                return src;
+            }
+            if src == 0 {
+                return dst;
+            }
+            let inv = 255 - a;
+            let ch = |sh: u32| {
+                let s = (src >> sh) & 0xff;
+                let d = (dst >> sh) & 0xff;
+                (s + (d * inv + 127) / 255).min(255) << sh
+            };
+            ch(24) | ch(16) | ch(8) | ch(0)
+        };
+        let ref_with_alpha = |rgb: u32, alpha: u8| -> u32 {
+            let a = u32::from(alpha);
+            let ch = |sh: u32| ((((rgb >> sh) & 0xff) * a + 127) / 255) << sh;
+            (a << 24) | ch(16) | ch(8) | ch(0)
+        };
+        let ref_mix = |dst: u32, src: u32, a: u32| -> u32 {
+            if a >= 255 {
+                return src | 0xff00_0000;
+            }
+            if a == 0 {
+                return dst | 0xff00_0000;
+            }
+            let ch = |sh: u32| ((((src >> sh) & 0xff) * a + ((dst >> sh) & 0xff) * (255 - a) + 127) / 255) << sh;
+            0xff00_0000 | ch(16) | ch(8) | ch(0)
+        };
+        let ref_blend4 = |p00: u32, p10: u32, p01: u32, p11: u32, wx: u32, wy: u32| -> u32 {
+            let lerp = |a: u32, b: u32, w: u32| (a * (256 - w) + b * w) >> 8;
+            let ch = |sh: u32| {
+                let c = |p: u32| (p >> sh) & 0xff;
+                lerp(lerp(c(p00), c(p10), wx), lerp(c(p01), c(p11), wx), wy) << sh
+            };
+            ch(24) | ch(16) | ch(8) | ch(0)
+        };
+
+        let mut x = 0x1234_5678_9abc_def0u64;
+        let mut next = || -> u32 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u32
+        };
+        // Exhaustive check on edge / saturation inputs + 4096 pseudo-random cases.
+        let edges = [0x0000_0000, 0x00ff_ffff, 0x01ff_ffff, 0x7f7f_7f7f, 0x80ff_00ff, 0xfeff_ffff, 0xffff_ffff];
+        for &s in &edges {
+            for &d in &edges {
+                let want = ref_over(s, d);
+                assert_eq!(over(s, d), want);
+                assert_eq!(over_opaque(s, d), want | OPAQUE);
+            }
+        }
+        for _ in 0..4096 {
+            let (s, d, p01, p11) = (next(), next(), next(), next());
+            let want = ref_over(s, d);
+            assert_eq!(over(s, d), want);
+            assert_eq!(over_opaque(s, d), want | OPAQUE);
+            let a = (next() & 0xff) as u8;
+            assert_eq!(with_alpha(s & 0x00ff_ffff, a), ref_with_alpha(s & 0x00ff_ffff, a));
+            assert_eq!(paint::mix(d, s & 0x00ff_ffff, u32::from(a)), ref_mix(d, s & 0x00ff_ffff, u32::from(a)));
+            let (wx, wy) = (next() & 0xff, next() & 0xff);
+            assert_eq!(blend4(s, d, p01, p11, wx, wy), ref_blend4(s, d, p01, p11, wx, wy));
+        }
     }
 }

@@ -143,6 +143,20 @@ pub struct Mount {
     /// that inode, whatever happens to its names (a namespace file of
     /// procfs keeps its namespace alive, as `ip netns add` relies on).
     pub(crate) pins_root: AtomicBool,
+    /// 64-bit bloom filter of inode numbers on this mount that currently
+    /// have an attached non-beneath mount covering them. Lets `follow_mounts`
+    /// skip locking `Vfs::mounts` on the 99.9% non-mountpoint fast path.
+    covering_bloom: AtomicU64,
+    /// True only while this mount belongs to a detached subtree that keeps
+    /// child mounts in `top.subtree`. Lets `follow_mounts` skip
+    /// `detached_covering` for all attached or single mounts.
+    in_detached_tree: AtomicBool,
+}
+
+/// 64-bit bloom bit for inode `ino` in [`Mount::covering_bloom`].
+#[inline]
+pub(crate) const fn covering_bloom_bit(ino: Ino) -> u64 {
+    1u64 << ((ino.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as u32)
 }
 
 impl Drop for Mount {
@@ -330,6 +344,13 @@ impl Mount {
     }
 
     pub(crate) fn set_subtree(&self, mounts: Vec<Arc<Mount>>) {
+        let non_empty = !mounts.is_empty();
+        if non_empty {
+            self.in_detached_tree.store(true, Ordering::Release);
+            for m in &mounts {
+                m.in_detached_tree.store(true, Ordering::Release);
+            }
+        }
         *self.subtree.lock() = mounts;
     }
 
@@ -337,7 +358,9 @@ impl Mount {
     /// their links to their parents strong, as in the table.
     pub(crate) fn take_subtree(&self) -> Vec<Arc<Mount>> {
         let mounts = core::mem::take(&mut *self.subtree.lock());
+        self.in_detached_tree.store(false, Ordering::Release);
         for m in &mounts {
+            m.in_detached_tree.store(false, Ordering::Release);
             let mut link = m.parent.lock();
             if let Some((l, ino)) = link.clone()
                 && let Some(p) = l.get()
@@ -348,9 +371,21 @@ impl Mount {
         mounts
     }
 
+    /// Fast lock-free check: whether `(self, ino)` *might* have a covering
+    /// mount (either attached or in a detached subtree). When `false`,
+    /// `follow_mounts` can return immediately without acquiring `Vfs::mounts`.
+    #[inline]
+    pub(crate) fn may_have_covering(&self, ino: Ino) -> bool {
+        (self.covering_bloom.load(Ordering::Acquire) & covering_bloom_bit(ino)) != 0
+            || self.in_detached_tree.load(Ordering::Acquire)
+    }
+
     /// The topmost mount on `(self, ino)` among the mounts a detached
     /// tree keeps (the table does not know them).
     pub(crate) fn detached_covering(self: &Arc<Self>, ino: Ino) -> Option<Arc<Mount>> {
+        if !self.in_detached_tree.load(Ordering::Acquire) {
+            return None;
+        }
         let top = self.top();
         let kept = top.subtree.lock();
         kept.iter().rev().find(|m| m.is_on(self.id, Some(ino))).cloned()
@@ -688,39 +723,118 @@ impl Superblock {
     }
 }
 
-/// Positive lookups only (a missing name is asked again), bounded: when
-/// full it starts over, which is crude but never wrong.
+/// Positive lookups only (a missing name is asked again), bounded open-addressed
+/// hash table: O(1) lookup without nested `BTreeMap` traversals.
 struct NameCache {
-    dirs: BTreeMap<Ino, BTreeMap<Box<[u8]>, Ino>>,
+    slots: Vec<Option<NameSlot>>,
     entries: usize,
+}
+
+struct NameSlot {
+    hash: u64,
+    dir: Ino,
+    name: Box<[u8]>,
+    ino: Ino,
 }
 
 /// Entries the lookup cache holds before it is cleared.
 const NAME_CACHE_ENTRIES: usize = 4096;
+/// Power-of-two table size (~50% max load factor).
+const NAME_CACHE_SLOTS: usize = 8192;
+const NAME_CACHE_MASK: usize = NAME_CACHE_SLOTS - 1;
+
+#[inline]
+fn hash_dir_name(dir: Ino, name: &[u8]) -> u64 {
+    let mut h = dir.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xcbf2_9ce4_8422_2325;
+    for &b in name {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h ^ (h >> 32)
+}
 
 impl NameCache {
+    fn new() -> NameCache {
+        NameCache { slots: Vec::new(), entries: 0 }
+    }
+
+    #[inline]
     fn get(&self, dir: Ino, name: &[u8]) -> Option<Ino> {
-        self.dirs.get(&dir)?.get(name).copied()
+        if self.slots.is_empty() {
+            return None;
+        }
+        let h = hash_dir_name(dir, name);
+        let mut idx = (h as usize) & NAME_CACHE_MASK;
+        loop {
+            let slot = self.slots[idx].as_ref()?;
+            if slot.hash == h && slot.dir == dir && &*slot.name == name {
+                return Some(slot.ino);
+            }
+            idx = (idx + 1) & NAME_CACHE_MASK;
+        }
     }
 
     fn insert(&mut self, dir: Ino, name: &[u8], ino: Ino) {
         if self.entries >= NAME_CACHE_ENTRIES {
-            self.dirs.clear();
+            for s in &mut self.slots {
+                *s = None;
+            }
             self.entries = 0;
         }
-        if self.dirs.entry(dir).or_default().insert(name.into(), ino).is_none() {
-            self.entries += 1;
+        if self.slots.is_empty() {
+            self.slots.resize_with(NAME_CACHE_SLOTS, || None);
+        }
+        let h = hash_dir_name(dir, name);
+        let mut idx = (h as usize) & NAME_CACHE_MASK;
+        loop {
+            match &mut self.slots[idx] {
+                Some(slot) => {
+                    if slot.hash == h && slot.dir == dir && &*slot.name == name {
+                        slot.ino = ino;
+                        return;
+                    }
+                    idx = (idx + 1) & NAME_CACHE_MASK;
+                }
+                slot @ None => {
+                    *slot = Some(NameSlot { hash: h, dir, name: name.into(), ino });
+                    self.entries += 1;
+                    return;
+                }
+            }
         }
     }
 
     fn remove(&mut self, dir: Ino, name: &[u8]) {
-        if let Some(names) = self.dirs.get_mut(&dir) {
-            if names.remove(name).is_some() {
-                self.entries -= 1;
+        if self.slots.is_empty() {
+            return;
+        }
+        let h = hash_dir_name(dir, name);
+        let mut idx = (h as usize) & NAME_CACHE_MASK;
+        loop {
+            match &self.slots[idx] {
+                Some(slot) => {
+                    if slot.hash == h && slot.dir == dir && &*slot.name == name {
+                        break;
+                    }
+                    idx = (idx + 1) & NAME_CACHE_MASK;
+                }
+                None => return,
             }
-            if names.is_empty() {
-                self.dirs.remove(&dir);
+        }
+        // Backward-shift deletion preserves linear-probing chains without tombstones.
+        self.slots[idx] = None;
+        self.entries -= 1;
+        let mut hole = idx;
+        let mut cur = (idx + 1) & NAME_CACHE_MASK;
+        while let Some(slot) = &self.slots[cur] {
+            let home = (slot.hash as usize) & NAME_CACHE_MASK;
+            let dist_cur = cur.wrapping_sub(home) & NAME_CACHE_MASK;
+            let dist_hole = hole.wrapping_sub(home) & NAME_CACHE_MASK;
+            if dist_hole < dist_cur {
+                self.slots[hole] = self.slots[cur].take();
+                hole = cur;
             }
+            cur = (cur + 1) & NAME_CACHE_MASK;
         }
     }
 }
@@ -790,7 +904,7 @@ impl MountTable {
         // Anonymous device numbers, major 0, as Linux gives memory file systems.
         let dev = DeviceId::new(0, self.next_anon_minor);
         self.next_anon_minor += 1;
-        let cache = info.cache_lookups.then(|| SpinMutex::new(NameCache { dirs: BTreeMap::new(), entries: 0 }));
+        let cache = info.cache_lookups.then(|| SpinMutex::new(NameCache::new()));
         let sb = Arc::new(Superblock {
             fs,
             info,
@@ -818,7 +932,25 @@ impl MountTable {
     ) -> Arc<Mount> {
         let m = self.new_mount(sb, root, parent, flags);
         self.mounts.push(m.clone());
+        self.sync_covering_hints();
         m
+    }
+
+    /// Recomputes each mount's [`Mount::covering_bloom`] mask from the
+    /// current attached mount table. Called on mount/umount/move/pivot
+    /// (rare) so `follow_mounts` can be lock-free on the hot path.
+    pub(crate) fn sync_covering_hints(&self) {
+        let mut bits: BTreeMap<MountId, u64> = BTreeMap::new();
+        for m in &self.mounts {
+            if !m.is_beneath()
+                && let Some((p, ino)) = m.parent()
+            {
+                *bits.entry(p.id).or_insert(0) |= covering_bloom_bit(ino);
+            }
+        }
+        for m in &self.mounts {
+            m.covering_bloom.store(bits.get(&m.id).copied().unwrap_or(0), Ordering::Release);
+        }
     }
 
     /// A mount with the next id, in no list yet.
@@ -845,6 +977,8 @@ impl MountTable {
             writers: AtomicU32::new(0),
             expire: AtomicU64::new(0),
             pins_root: AtomicBool::new(false),
+            covering_bloom: AtomicU64::new(0),
+            in_detached_tree: AtomicBool::new(false),
         });
         self.next_id += 1;
         m
@@ -951,8 +1085,48 @@ impl MountTable {
             doomed.extend(self.mounts.iter().filter(|m| m.is_on(d, None)).map(|m| m.id));
             i += 1;
         }
-        let removed = self.mounts.iter().filter(|m| doomed.contains(&m.id)).cloned().collect();
+        let removed: Vec<Arc<Mount>> = self.mounts.iter().filter(|m| doomed.contains(&m.id)).cloned().collect();
         self.mounts.retain(|m| !doomed.contains(&m.id));
+        for m in &removed {
+            m.covering_bloom.store(0, Ordering::Release);
+        }
+        self.sync_covering_hints();
         Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn name_cache_backward_shift_delete_preserves_probe_chains() {
+        let mut cache = NameCache::new();
+        for i in 0..500u64 {
+            let name = alloc::format!("entry_{i:04}");
+            cache.insert(1, name.as_bytes(), i + 10);
+        }
+        for i in 0..500u64 {
+            let name = alloc::format!("entry_{i:04}");
+            assert_eq!(cache.get(1, name.as_bytes()), Some(i + 10));
+        }
+        // Delete every even entry and verify all odd entries remain reachable.
+        for i in (0..500u64).step_by(2) {
+            let name = alloc::format!("entry_{i:04}");
+            cache.remove(1, name.as_bytes());
+            assert_eq!(cache.get(1, name.as_bytes()), None);
+        }
+        for i in (1..500u64).step_by(2) {
+            let name = alloc::format!("entry_{i:04}");
+            assert_eq!(cache.get(1, name.as_bytes()), Some(i + 10));
+        }
+        // Overwrite an existing entry and verify entries in another directory stay isolated.
+        cache.insert(1, b"entry_0001", 777);
+        cache.insert(2, b"entry_0001", 999);
+        assert_eq!(cache.get(1, b"entry_0001"), Some(777));
+        assert_eq!(cache.get(2, b"entry_0001"), Some(999));
+        cache.remove(1, b"entry_0001");
+        assert_eq!(cache.get(1, b"entry_0001"), None);
+        assert_eq!(cache.get(2, b"entry_0001"), Some(999));
     }
 }

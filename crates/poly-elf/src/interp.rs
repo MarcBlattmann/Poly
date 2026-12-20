@@ -45,13 +45,9 @@ impl Footprint {
     /// from the first one's address rounded down to [`align`](Self::align)
     /// (which is where [`LoadPlan`](crate::LoadPlan) puts the base).
     pub fn of(elf: &Elf<'_>) -> Result<Footprint, Error> {
-        let align = elf.load_segments().map(|ph| ph.align).fold(PAGE_SIZE, u64::max);
-        let mut loads = elf.load_segments().filter(|ph| ph.memsz != 0);
-        let first = loads.next().ok_or(Error::NoLoadableSegments)?;
-        // Parsing sorted the segments and checked that their ends round up.
-        let last = loads.last().unwrap_or(first);
-        let end = align_up(last.mem_end(), PAGE_SIZE).ok_or(Error::AddressOverflow)?;
-        let size = end.checked_sub(align_down(first.vaddr, align)).ok_or(Error::AddressOverflow)?;
+        let align = elf.max_load_align();
+        let end = align_up(elf.last_load_mem_end(), PAGE_SIZE).ok_or(Error::AddressOverflow)?;
+        let size = end.checked_sub(align_down(elf.first_load_vaddr(), align)).ok_or(Error::AddressOverflow)?;
         Ok(Footprint { size, align })
     }
 

@@ -205,9 +205,10 @@ fn read_addr(k: &mut dyn LinuxKernel, ptr: UserPtr, len: i32) -> Result<SockAddr
     if len < 0 || len as usize > abi::SOCKADDR_MAX {
         return Err(Errno::EINVAL);
     }
-    let mut b = vec![0u8; len as usize];
-    k.copy_from_user(ptr, &mut b)?;
-    SockAddr::decode(&b)
+    let len = len as usize;
+    let mut b = [0u8; abi::SOCKADDR_MAX];
+    k.copy_from_user(ptr, &mut b[..len])?;
+    SockAddr::decode(&b[..len])
 }
 
 /// Store `addr` at `ptr` (at most the `*len_ptr` bytes the caller has
@@ -670,8 +671,17 @@ fn recv_data(
         RecvKind { unix: false, datagram: false }
     };
     let req = recv_req(flags, max_rights, kind)?;
-    let mut buf = bounce((total as usize).min(MAX_MESSAGE))?;
-    let r = net(k)?.recv(fd, &mut buf, &req);
+    const STACK_RECV: usize = 512;
+    let cap = (total as usize).min(MAX_MESSAGE);
+    let mut stack_buf = [0u8; STACK_RECV];
+    let mut heap_buf: Vec<u8>;
+    let buf: &mut [u8] = if cap <= STACK_RECV {
+        &mut stack_buf[..cap]
+    } else {
+        heap_buf = bounce(cap)?;
+        &mut heap_buf
+    };
+    let r = net(k)?.recv(fd, buf, &req);
     let got = r.map_err(|e| interrupted(k, fd, false, e))?;
     let stream = got.from.is_none() && got.full_len == got.len;
     // MSG_TRUNC on a stream discards the data (tcp(7)); on a datagram it

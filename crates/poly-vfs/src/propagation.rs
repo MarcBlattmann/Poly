@@ -220,6 +220,7 @@ impl Vfs {
                 copies.insert(m.id, c);
             }
         }
+        table.sync_covering_hints();
     }
 
     /// Mount `m`, on directory `ino` of `pm`, goes: the copies of it that

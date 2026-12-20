@@ -61,7 +61,7 @@ use crate::sync::SpinMutex;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use poly_vfs::poll::{PollEvents, WaitQueue};
 use poly_vfs::{Access, At, Cred, DeviceId, FileObject, FileType, FsContext, OpenFile, Vfs};
 
@@ -196,19 +196,121 @@ pub enum Shutdown {
     Both,
 }
 
-/// One message in a receive queue.
+/// Return type of `UnixSocket::recv_locked`: received message, optional peer to wake,
+/// and datagram senders waiting for receive space.
+type RecvLocked = (Received, Option<Arc<UnixSocket>>, Vec<Weak<UnixSocket>>);
+
+/// One datagram or sequenced-packet message in a receive queue.
 struct Packet {
     data: Vec<u8>,
-    /// Bytes of `data` a stream receive has taken already.
-    off: usize,
     from: Address,
     creds: Credentials,
     rights: Vec<Arc<OpenFile>>,
 }
 
-impl Packet {
-    fn left(&self) -> usize {
-        self.data.len() - self.off
+/// Sideband metadata for a contiguous byte span in `State::stream_buf`.
+/// Plain stream writes with matching `(from, creds)` and no `SCM_RIGHTS`
+/// coalesce into the tail entry, so streaming IPC does zero heap allocs.
+struct StreamMeta {
+    len: usize,
+    from: Address,
+    creds: Credentials,
+    rights: Vec<Arc<OpenFile>>,
+}
+
+#[inline]
+fn count_unix_rights(rights: &[Arc<OpenFile>]) -> usize {
+    let mut n = 0;
+    for f in rights {
+        if f.object_as::<UnixFile>().is_some() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Power-of-two byte ring buffer using `copy_from_slice` (SIMD `memcpy`)
+/// on both writes and reads instead of `VecDeque::extend`'s byte-by-byte loop.
+#[derive(Default)]
+struct ByteRing {
+    buf: Vec<u8>,
+    head: usize,
+    len: usize,
+}
+
+impl ByteRing {
+    #[inline]
+    fn ensure_room(&mut self, extra: usize) {
+        let need = self.len + extra;
+        if need <= self.buf.len() {
+            return;
+        }
+        let new_cap = need.next_power_of_two().max(4096);
+        let mut next = alloc::vec![0u8; new_cap];
+        if self.len > 0 {
+            let cap = self.buf.len();
+            let first = (cap - self.head).min(self.len);
+            next[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
+            if first < self.len {
+                next[first..self.len].copy_from_slice(&self.buf[..self.len - first]);
+            }
+        }
+        self.buf = next;
+        self.head = 0;
+    }
+
+    #[inline]
+    fn push_slice(&mut self, src: &[u8]) {
+        if src.is_empty() {
+            return;
+        }
+        self.ensure_room(src.len());
+        let cap = self.buf.len();
+        let mask = cap - 1;
+        let tail = (self.head + self.len) & mask;
+        let first = (cap - tail).min(src.len());
+        self.buf[tail..tail + first].copy_from_slice(&src[..first]);
+        if first < src.len() {
+            self.buf[..src.len() - first].copy_from_slice(&src[first..]);
+        }
+        self.len += src.len();
+    }
+
+    #[inline]
+    fn copy_at(&self, skip: usize, dst: &mut [u8]) {
+        let len = dst.len();
+        if len == 0 {
+            return;
+        }
+        let cap = self.buf.len();
+        let mask = cap - 1;
+        let start = (self.head + skip) & mask;
+        let first = (cap - start).min(len);
+        dst[..first].copy_from_slice(&self.buf[start..start + first]);
+        if first < len {
+            dst[first..].copy_from_slice(&self.buf[..len - first]);
+        }
+    }
+
+    #[inline]
+    fn pop_into(&mut self, dst: &mut [u8]) {
+        let n = dst.len();
+        if n == 0 {
+            return;
+        }
+        self.copy_at(0, dst);
+        self.len -= n;
+        if self.len == 0 {
+            self.head = 0;
+        } else {
+            self.head = (self.head + n) & (self.buf.len() - 1);
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
     }
 }
 
@@ -240,7 +342,12 @@ struct State {
     dgram_peer: Option<Weak<UnixSocket>>,
     name: Address,
     peer_name: Address,
+    /// Receive queue for `Datagram` / `SeqPacket` sockets.
     rx: VecDeque<Packet>,
+    /// Contiguous byte ring buffer for `Stream` sockets (zero per-message allocs).
+    stream_buf: ByteRing,
+    /// Sideband metadata spans matching `stream_buf` (coalesced when no rights).
+    stream_meta: VecDeque<StreamMeta>,
     rx_bytes: usize,
     /// This side's shutdowns.
     rd_shut: bool,
@@ -282,6 +389,11 @@ pub struct UnixSocket {
     kind: SocketType,
     queue: Arc<WaitQueue>,
     state: SpinMutex<State>,
+    /// Atomic mirrors of peer-visible queue state so `poll()` checks peer
+    /// writability without acquiring `peer.state.lock()`.
+    rx_bytes_atomic: AtomicUsize,
+    rx_packets_atomic: AtomicUsize,
+    closed_atomic: AtomicBool,
     /// `SO_RCVTIMEO` / `SO_SNDTIMEO` in nanoseconds; 0: none.
     rcv_timeout: AtomicU64,
     snd_timeout: AtomicU64,
@@ -305,8 +417,8 @@ type PathKey = (u32, u32, u64);
 
 #[derive(Default)]
 struct Names {
-    /// By scope (the network namespace) and name.
-    abstract_names: BTreeMap<(u32, Vec<u8>), Weak<UnixSocket>>,
+    /// By scope (the network namespace), then name (borrowed `&[u8]` lookups).
+    abstract_names: BTreeMap<u32, BTreeMap<Vec<u8>, Weak<UnixSocket>>>,
     paths: BTreeMap<PathKey, Weak<UnixSocket>>,
     next_auto: u32,
 }
@@ -324,6 +436,8 @@ pub struct Namespace {
     holding: SpinMutex<Vec<Weak<UnixSocket>>>,
     /// Open files in flight.
     in_flight: AtomicUsize,
+    /// `UnixFile` descriptors in flight (only these can form GC cycles).
+    unix_in_flight: AtomicUsize,
     /// One collection at a time.
     collecting: SpinMutex<()>,
 }
@@ -339,17 +453,31 @@ fn key_of(st: &poly_vfs::Stat) -> PathKey {
 }
 
 /// Readiness may have changed: these queues get these events once every
-/// lock is released.
+/// lock is released. Inline capacity for 2 avoids heap allocation on
+/// common 1–2 socket wakes (`connect`, `accept`, `shutdown`, `close`).
 #[derive(Default)]
-struct Wakes(Vec<(Arc<WaitQueue>, PollEvents)>);
+struct Wakes {
+    inline: [Option<(Arc<WaitQueue>, PollEvents)>; 2],
+    extra: Vec<(Arc<WaitQueue>, PollEvents)>,
+}
 
 impl Wakes {
     fn add(&mut self, sock: &UnixSocket, events: PollEvents) {
-        self.0.push((Arc::clone(&sock.queue), events));
+        let entry = (Arc::clone(&sock.queue), events);
+        for slot in &mut self.inline {
+            if slot.is_none() {
+                *slot = Some(entry);
+                return;
+            }
+        }
+        self.extra.push(entry);
     }
 
     fn run(self) {
-        for (q, e) in self.0 {
+        for (q, e) in self.inline.into_iter().flatten() {
+            q.notify(e);
+        }
+        for (q, e) in self.extra {
             q.notify(e);
         }
     }
@@ -370,6 +498,28 @@ impl Namespace {
         Arc::new(Namespace::default())
     }
 
+    #[inline]
+    fn add_in_flight(&self, rights: &[Arc<OpenFile>]) {
+        if !rights.is_empty() {
+            let unix = count_unix_rights(rights);
+            self.in_flight.fetch_add(rights.len(), Ordering::AcqRel);
+            if unix > 0 {
+                self.unix_in_flight.fetch_add(unix, Ordering::AcqRel);
+            }
+        }
+    }
+
+    #[inline]
+    fn sub_in_flight(&self, rights: &[Arc<OpenFile>]) {
+        if !rights.is_empty() {
+            let unix = count_unix_rights(rights);
+            self.in_flight.fetch_sub(rights.len(), Ordering::AcqRel);
+            if unix > 0 {
+                self.unix_in_flight.fetch_sub(unix, Ordering::AcqRel);
+            }
+        }
+    }
+
     /// The socket bound to abstract name `name` in scope 0, if one is.
     pub fn lookup_abstract(&self, name: &[u8]) -> Option<Arc<UnixSocket>> {
         self.lookup_abstract_in(0, name)
@@ -377,7 +527,7 @@ impl Namespace {
 
     /// The socket bound to abstract name `name` in `scope`, if one is.
     pub fn lookup_abstract_in(&self, scope: u32, name: &[u8]) -> Option<Arc<UnixSocket>> {
-        self.names.lock().abstract_names.get(&(scope, name.to_vec())).and_then(Weak::upgrade)
+        self.names.lock().abstract_names.get(&scope).and_then(|m| m.get(name)).and_then(Weak::upgrade)
     }
 
     /// The socket a path names, for `connect` and `sendto`: `ENOENT` and
@@ -403,13 +553,13 @@ impl Namespace {
 
     /// Open files in flight (sent and not yet received or dropped).
     pub fn in_flight(&self) -> usize {
-        self.in_flight.load(Ordering::SeqCst)
+        self.in_flight.load(Ordering::Acquire)
     }
 
     /// Bound names (both namespaces), for tests and diagnostics.
     pub fn bound_names(&self) -> usize {
         let n = self.names.lock();
-        n.abstract_names.values().filter(|w| w.strong_count() > 0).count()
+        n.abstract_names.values().flat_map(|m| m.values()).filter(|w| w.strong_count() > 0).count()
             + n.paths.values().filter(|w| w.strong_count() > 0).count()
     }
 
@@ -422,9 +572,13 @@ impl Namespace {
         let is_me = |w: &Weak<UnixSocket>| w.upgrade().is_none_or(|s| core::ptr::eq(&*s, sock));
         match name {
             Address::Abstract(a) => {
-                let key = (sock.scope, a.clone());
-                if n.abstract_names.get(&key).is_some_and(is_me) {
-                    n.abstract_names.remove(&key);
+                if let Some(map) = n.abstract_names.get_mut(&sock.scope) {
+                    if map.get(a.as_slice()).is_some_and(is_me) {
+                        map.remove(a.as_slice());
+                    }
+                    if map.is_empty() {
+                        n.abstract_names.remove(&sock.scope);
+                    }
                 }
             }
             Address::Path(_) => {
@@ -461,6 +615,8 @@ impl UnixSocket {
                 name: Address::Unnamed,
                 peer_name: Address::Unnamed,
                 rx: VecDeque::new(),
+                stream_buf: ByteRing::default(),
+                stream_meta: VecDeque::new(),
                 rx_bytes: 0,
                 rd_shut: false,
                 wr_shut: false,
@@ -478,6 +634,9 @@ impl UnixSocket {
                 holds_rights: false,
                 path_key: None,
             }),
+            rx_bytes_atomic: AtomicUsize::new(0),
+            rx_packets_atomic: AtomicUsize::new(0),
+            closed_atomic: AtomicBool::new(false),
             rcv_timeout: AtomicU64::new(0),
             snd_timeout: AtomicU64::new(0),
             options: SpinMutex::new(SocketOptions { rcv_lowat: 1, ..SocketOptions::default() }),
@@ -543,8 +702,9 @@ impl UnixSocket {
     /// if this socket has a name already; a taken name is reported first:
     /// bind's spec sheet).
     pub fn bind_abstract(self: &Arc<Self>, name: &[u8]) -> Result<()> {
-        let key = (self.scope, name.to_vec());
-        let taken = |n: &Names| n.abstract_names.get(&key).is_some_and(|w| w.strong_count() > 0);
+        let taken = |n: &Names| {
+            n.abstract_names.get(&self.scope).and_then(|m| m.get(name)).is_some_and(|w| w.strong_count() > 0)
+        };
         if taken(&self.ns.names.lock()) {
             return Err(Errno::EADDRINUSE);
         }
@@ -554,7 +714,7 @@ impl UnixSocket {
             if taken(&n) {
                 return Err(Errno::EADDRINUSE);
             }
-            n.abstract_names.insert(key, Arc::downgrade(self));
+            n.abstract_names.entry(self.scope).or_default().insert(name.to_vec(), Arc::downgrade(self));
         }
         self.set_name(Address::Abstract(name.to_vec()))
     }
@@ -569,17 +729,23 @@ impl UnixSocket {
             for _ in 0..(1u32 << 20) {
                 let v = n.next_auto & 0xf_ffff;
                 n.next_auto = n.next_auto.wrapping_add(1);
-                let mut name = Vec::with_capacity(5);
-                for shift in (0..5).rev() {
-                    name.push(b"0123456789abcdef"[((v >> (shift * 4)) & 0xf) as usize]);
+                let mut buf = [0u8; 5];
+                for shift in 0..5 {
+                    buf[4 - shift] = b"0123456789abcdef"[((v >> (shift * 4)) & 0xf) as usize];
                 }
-                if !n.abstract_names.get(&(self.scope, name.clone())).is_some_and(|w| w.strong_count() > 0) {
-                    found = Some(name);
+                let exists = n
+                    .abstract_names
+                    .get(&self.scope)
+                    .and_then(|m| m.get(buf.as_slice()))
+                    .is_some_and(|w| w.strong_count() > 0);
+                if !exists {
+                    found = Some(buf);
                     break;
                 }
             }
-            let name = found.ok_or(Errno::EADDRINUSE)?;
-            n.abstract_names.insert((self.scope, name.clone()), Arc::downgrade(self));
+            let buf = found.ok_or(Errno::EADDRINUSE)?;
+            let name = buf.to_vec();
+            n.abstract_names.entry(self.scope).or_default().insert(name.clone(), Arc::downgrade(self));
             name
         };
         self.set_name(Address::Abstract(name))
@@ -861,15 +1027,30 @@ impl UnixSocket {
             }
             let rights = anc.rights;
             let held = !rights.is_empty();
-            self.ns.in_flight.fetch_add(rights.len(), Ordering::SeqCst);
+            self.ns.add_in_flight(&rights);
             p.rx_bytes += n;
-            p.rx.push_back(Packet {
-                data: data[..n].to_vec(),
-                off: 0,
-                from,
-                creds: anc.creds.unwrap_or(creds),
-                rights,
-            });
+            peer.rx_bytes_atomic.store(p.rx_bytes, Ordering::Release);
+            let pkt_creds = anc.creds.unwrap_or(creds);
+            if self.kind == SocketType::Stream {
+                p.stream_buf.push_slice(&data[..n]);
+                let coalesced = if !held
+                    && let Some(back) = p.stream_meta.back_mut()
+                    && back.rights.is_empty()
+                    && back.creds == pkt_creds
+                    && back.from == from
+                {
+                    back.len += n;
+                    true
+                } else {
+                    false
+                };
+                if !coalesced {
+                    p.stream_meta.push_back(StreamMeta { len: n, from, creds: pkt_creds, rights });
+                }
+            } else {
+                p.rx.push_back(Packet { data: data[..n].to_vec(), from, creds: pkt_creds, rights });
+                peer.rx_packets_atomic.store(p.rx.len(), Ordering::Release);
+            }
             let note = held && !p.holds_rights;
             if note {
                 p.holds_rights = true;
@@ -912,6 +1093,7 @@ impl UnixSocket {
             return Err(Errno::EMSGSIZE);
         }
         let from = if passcred_unnamed && self.autobind().is_ok() { self.local_name() } else { from };
+        let payload = data.to_vec();
         {
             let mut d = dest.state.lock();
             if d.closed {
@@ -934,9 +1116,11 @@ impl UnixSocket {
             }
             let rights = anc.rights;
             let held = !rights.is_empty();
-            self.ns.in_flight.fetch_add(rights.len(), Ordering::SeqCst);
+            self.ns.add_in_flight(&rights);
             d.rx_bytes += data.len();
-            d.rx.push_back(Packet { data: data.to_vec(), off: 0, from, creds: anc.creds.unwrap_or(creds), rights });
+            dest.rx_bytes_atomic.store(d.rx_bytes, Ordering::Release);
+            d.rx.push_back(Packet { data: payload, from, creds: anc.creds.unwrap_or(creds), rights });
+            dest.rx_packets_atomic.store(d.rx.len(), Ordering::Release);
             let note = held && !d.holds_rights;
             if note {
                 d.holds_rights = true;
@@ -955,17 +1139,17 @@ impl UnixSocket {
     /// file: `len` 0), `EINVAL` on a listening socket, `ENOTCONN` on an
     /// unconnected stream, a pending `ECONNRESET` once the queue is empty.
     pub fn recv(&self, buf: &mut [u8], peek: bool) -> Result<Received> {
-        let r = self.recv_locked(buf, peek);
-        if let Ok(got) = &r
-            && !peek
-            && got.full_len > 0
-        {
-            self.after_read();
+        let (r, peer_wake, senders_wake) = self.recv_locked(buf, peek)?;
+        if let Some(p) = peer_wake {
+            p.queue.notify(OUT);
         }
-        r
+        for snd in senders_wake.iter().filter_map(Weak::upgrade) {
+            snd.queue.notify(OUT);
+        }
+        Ok(r)
     }
 
-    fn recv_locked(&self, buf: &mut [u8], peek: bool) -> Result<Received> {
+    fn recv_locked(&self, buf: &mut [u8], peek: bool) -> Result<RecvLocked> {
         let mut s = self.state.lock();
         if let Some(e) = s.kept.take() {
             return Err(e);
@@ -973,7 +1157,8 @@ impl UnixSocket {
         if let Conn::Listening(_) = s.conn {
             return Err(Errno::EINVAL);
         }
-        if s.rx.is_empty() {
+        let empty = if self.kind == SocketType::Stream { s.stream_meta.is_empty() } else { s.rx.is_empty() };
+        if empty {
             if let Some(e) = s.error.take() {
                 return Err(e);
             }
@@ -982,7 +1167,11 @@ impl UnixSocket {
                 return Err(Errno::ENOTCONN);
             }
             if eof || (!self.kind.connected_kind() && s.rd_shut) {
-                return Ok(Received { len: 0, full_len: 0, from: Address::Unnamed, rights: Vec::new(), creds: None });
+                return Ok((
+                    Received { len: 0, full_len: 0, from: Address::Unnamed, rights: Vec::new(), creds: None },
+                    None,
+                    Vec::new(),
+                ));
             }
             return Err(Errno::EAGAIN);
         }
@@ -994,79 +1183,97 @@ impl UnixSocket {
             let full_len = p.data.len();
             let from = p.from.clone();
             let creds = passcred.then_some(p.creds);
-            let rights = if peek {
-                p.rights.clone()
+            let mut dropped_pkt = None;
+            let (rights, peer_wake, senders_wake) = if peek {
+                (p.rights.clone(), None, Vec::new())
             } else {
-                let p = s.rx.pop_front().expect("not empty");
+                let mut p = s.rx.pop_front().expect("not empty");
                 s.rx_bytes -= p.data.len();
-                // The descriptors are the receiver's now.
-                self.ns.in_flight.fetch_sub(p.rights.len(), Ordering::SeqCst);
-                p.rights
+                self.rx_bytes_atomic.store(s.rx_bytes, Ordering::Release);
+                self.rx_packets_atomic.store(s.rx.len(), Ordering::Release);
+                let rights = core::mem::take(&mut p.rights);
+                self.ns.sub_in_flight(&rights);
+                dropped_pkt = Some(p);
+                let wake_peer = if full_len > 0 { s.peer.clone() } else { None };
+                let wake_senders = if full_len > 0 { core::mem::take(&mut s.blocked_senders) } else { Vec::new() };
+                (rights, wake_peer, wake_senders)
             };
-            return Ok(Received { len: n, full_len, from, rights, creds });
+            drop(s);
+            drop(dropped_pkt);
+            return Ok((Received { len: n, full_len, from, rights, creds }, peer_wake, senders_wake));
         }
-        // A stream: bytes across packets, up to the ancillary barriers.
+        // A stream: copy bytes directly from the ring buffer up to any
+        // ancillary (`SCM_RIGHTS`) barrier or `SO_PASSCRED` boundary.
         let mut copied = 0;
         let mut rights = Vec::new();
         let mut first_creds = None;
         let mut from = Address::Unnamed;
-        let mut index = 0;
+        if peek {
+            let mut index = 0;
+            while copied < buf.len() {
+                let Some(m) = s.stream_meta.get(index) else { break };
+                if let Some(c) = first_creds
+                    && passcred
+                    && c != m.creds
+                {
+                    break;
+                }
+                if index == 0 {
+                    first_creds = Some(m.creds);
+                    from = m.from.clone();
+                }
+                let n = m.len.min(buf.len() - copied);
+                s.stream_buf.copy_at(copied, &mut buf[copied..copied + n]);
+                copied += n;
+                if !m.rights.is_empty() {
+                    rights = m.rights.clone();
+                    break;
+                }
+                index += 1;
+            }
+            let creds = if passcred { first_creds } else { None };
+            return Ok((Received { len: copied, full_len: copied, from, rights, creds }, None, Vec::new()));
+        }
+        let mut first = true;
         while copied < buf.len() {
-            let Some(p) = s.rx.get(index) else { break };
+            let Some(m) = s.stream_meta.front_mut() else { break };
             if let Some(c) = first_creds
                 && passcred
-                && c != p.creds
+                && c != m.creds
             {
                 break;
             }
-            if index == 0 {
-                first_creds = Some(p.creds);
-                from = p.from.clone();
+            if first {
+                first = false;
+                first_creds = Some(m.creds);
+                if m.from != Address::Unnamed {
+                    from = m.from.clone();
+                }
             }
-            let n = p.left().min(buf.len() - copied);
-            buf[copied..copied + n].copy_from_slice(&p.data[p.off..p.off + n]);
+            let n = m.len.min(buf.len() - copied);
+            m.len -= n;
             copied += n;
-            let barrier = !p.rights.is_empty();
-            if peek {
-                if barrier {
-                    rights = p.rights.clone();
-                }
-                index += 1;
-            } else {
-                let p = s.rx.front_mut().expect("present");
-                p.off += n;
-                if barrier {
-                    rights = core::mem::take(&mut p.rights);
-                    self.ns.in_flight.fetch_sub(rights.len(), Ordering::SeqCst);
-                }
-                if p.left() == 0 {
-                    s.rx.pop_front();
-                }
-                s.rx_bytes -= n;
+            let barrier = !m.rights.is_empty();
+            if barrier {
+                rights = core::mem::take(&mut m.rights);
+                self.ns.sub_in_flight(&rights);
+            }
+            if m.len == 0 {
+                s.stream_meta.pop_front();
             }
             if barrier {
                 break;
             }
         }
+        if copied > 0 {
+            s.stream_buf.pop_into(&mut buf[..copied]);
+            s.rx_bytes -= copied;
+            self.rx_bytes_atomic.store(s.rx_bytes, Ordering::Release);
+        }
+        let peer_wake = if copied > 0 { s.peer.clone() } else { None };
         let creds = if passcred { first_creds } else { None };
-        Ok(Received { len: copied, full_len: copied, from, rights, creds })
-    }
-
-    /// After a receive took data: the peer (stream) or blocked senders
-    /// (datagrams) may write again.
-    fn after_read(&self) {
-        let (peer, senders) = {
-            let mut s = self.state.lock();
-            (s.peer.clone(), core::mem::take(&mut s.blocked_senders))
-        };
-        let mut w = Wakes::default();
-        if let Some(p) = peer {
-            w.add(&p, OUT);
-        }
-        for snd in senders.iter().filter_map(Weak::upgrade) {
-            w.add(&snd, OUT);
-        }
-        w.run();
+        drop(s);
+        Ok((Received { len: copied, full_len: copied, from, rights, creds }, peer_wake, Vec::new()))
     }
 
     /// Bytes a read would return (`FIONREAD`): everything queued for a
@@ -1126,15 +1333,20 @@ impl UnixSocket {
     /// descriptor): drop the name, the queue (and the descriptors in it)
     /// and pending connections, and tell the peer.
     pub fn close(&self) {
-        let (peer, queue, pending, name, key, connectors, senders, had_data) = {
+        let (peer, queue, stream_meta, pending, name, key, connectors, senders, had_data) = {
             let mut s = self.state.lock();
             if s.closed {
                 return;
             }
             s.closed = true;
-            let had_data = !s.rx.is_empty();
+            self.closed_atomic.store(true, Ordering::Release);
+            let had_data = !s.rx.is_empty() || !s.stream_meta.is_empty();
             let queue = core::mem::take(&mut s.rx);
+            let stream_meta = core::mem::take(&mut s.stream_meta);
+            s.stream_buf.clear();
             s.rx_bytes = 0;
+            self.rx_bytes_atomic.store(0, Ordering::Release);
+            self.rx_packets_atomic.store(0, Ordering::Release);
             let (pending, connectors) = match core::mem::replace(&mut s.conn, Conn::Disconnected) {
                 Conn::Listening(l) => (l.pending, l.connectors),
                 _ => (VecDeque::new(), Vec::new()),
@@ -1143,6 +1355,7 @@ impl UnixSocket {
             (
                 s.peer.take(),
                 queue,
+                stream_meta,
                 pending,
                 s.name.clone(),
                 key,
@@ -1181,84 +1394,84 @@ impl UnixSocket {
             }
             e.close();
         }
-        let released: usize = queue.iter().map(|p| p.rights.len()).sum();
-        self.ns.in_flight.fetch_sub(released, Ordering::SeqCst);
+        for p in &queue {
+            self.ns.sub_in_flight(&p.rights);
+        }
+        for m in &stream_meta {
+            self.ns.sub_in_flight(&m.rights);
+        }
         drop(peer);
         // The queued descriptors go now, with no lock held (closing one may
         // close sockets in turn).
         drop(queue);
+        drop(stream_meta);
         drop(pending);
         w.run();
     }
 
     /// Whether the socket was closed.
     pub fn is_closed(&self) -> bool {
-        self.state.lock().closed
+        self.closed_atomic.load(Ordering::Acquire)
     }
 
     // ---- readiness and options -------------------------------------------------
 
     /// What the socket is ready for (poll(2), socket(7)'s table).
     pub fn poll(&self) -> PollEvents {
-        let (s_peer, mut e) = {
-            let s = self.state.lock();
-            let mut e = PollEvents::NONE;
-            if s.error.is_some() {
-                e = e | PollEvents::ERR;
-            }
-            match &s.conn {
-                Conn::Listening(l) => {
-                    if !l.pending.is_empty() {
-                        e = e | IN;
-                    }
-                    return e;
+        let s = self.state.lock();
+        let mut e = PollEvents::NONE;
+        if s.error.is_some() {
+            e = e | PollEvents::ERR;
+        }
+        match &s.conn {
+            Conn::Listening(l) => {
+                if !l.pending.is_empty() {
+                    e = e | IN;
                 }
-                Conn::Fresh if self.kind.connected_kind() => {
-                    // Never connected: nothing to read or write.
-                    return e | PollEvents::HUP | OUT;
+                return e;
+            }
+            Conn::Fresh if self.kind.connected_kind() => {
+                // Never connected: nothing to read or write.
+                return e | PollEvents::HUP | OUT;
+            }
+            _ => {}
+        }
+        let has_rx = if self.kind == SocketType::Stream { !s.stream_meta.is_empty() } else { !s.rx.is_empty() };
+        if has_rx || s.rd_shut || s.peer_done || s.error.is_some() || s.kept.is_some() {
+            e = e | IN;
+        }
+        if s.rd_shut || s.peer_done {
+            e = e | PollEvents::RDHUP;
+        }
+        let both = (s.rd_shut || s.peer_done) && (s.wr_shut || s.peer_gone);
+        if both || matches!(s.conn, Conn::Disconnected) {
+            e = e | PollEvents::HUP;
+        }
+        if s.wr_shut || s.peer_gone {
+            // A write would not block: it fails at once.
+            return e | OUT;
+        }
+        // Check peer writability lock-free via atomic mirrors (no peer lock,
+        // no `Arc<UnixSocket>` refcount churn on connected sockets).
+        let writable = if self.kind.connected_kind() {
+            match &s.peer {
+                None => false,
+                Some(p) => {
+                    p.closed_atomic.load(Ordering::Acquire) || p.rx_bytes_atomic.load(Ordering::Acquire) < s.sndbuf
                 }
-                _ => {}
             }
-            if !s.rx.is_empty() || s.rd_shut || s.peer_done || s.error.is_some() || s.kept.is_some() {
-                e = e | IN;
-            }
-            if s.rd_shut || s.peer_done {
-                e = e | PollEvents::RDHUP;
-            }
-            let both = (s.rd_shut || s.peer_done) && (s.wr_shut || s.peer_gone);
-            if both || matches!(s.conn, Conn::Disconnected) {
-                e = e | PollEvents::HUP;
-            }
-            let peer = if self.kind.connected_kind() {
-                s.peer.clone().map(|p| (p, s.sndbuf))
-            } else {
-                s.dgram_peer.as_ref().and_then(Weak::upgrade).map(|p| (p, 0))
-            };
-            if s.wr_shut || s.peer_gone {
-                // A write would not block: it fails at once.
-                e = e | OUT;
-                (None, e)
-            } else {
-                (Some(peer), e)
+        } else {
+            match s.dgram_peer.as_ref().and_then(Weak::upgrade) {
+                None => true,
+                Some(p) => {
+                    p.closed_atomic.load(Ordering::Acquire)
+                        || (p.rx_packets_atomic.load(Ordering::Acquire) < MAX_DGRAM_QUEUE
+                            && p.rx_bytes_atomic.load(Ordering::Acquire) < DEFAULT_BUFFER)
+                }
             }
         };
-        if let Some(peer) = s_peer {
-            let writable = match peer {
-                None => !self.kind.connected_kind(),
-                Some((p, limit)) => {
-                    let ps = p.state.lock();
-                    if ps.closed {
-                        true
-                    } else if self.kind.connected_kind() {
-                        ps.rx_bytes < limit
-                    } else {
-                        ps.rx.len() < MAX_DGRAM_QUEUE && ps.rx_bytes < DEFAULT_BUFFER
-                    }
-                }
-            };
-            if writable {
-                e = e | OUT;
-            }
+        if writable {
+            e = e | OUT;
         }
         e
     }
@@ -1340,8 +1553,12 @@ impl Drop for UnixSocket {
         // listener is gone without closing it, a test's socket): its
         // queued descriptors leave the in-flight count with it.
         let s = self.state.get_mut();
-        let held: usize = s.rx.iter().map(|p| p.rights.len()).sum();
-        self.ns.in_flight.fetch_sub(held, Ordering::SeqCst);
+        for p in &s.rx {
+            self.ns.sub_in_flight(&p.rights);
+        }
+        for m in &s.stream_meta {
+            self.ns.sub_in_flight(&m.rights);
+        }
     }
 }
 
@@ -1403,5 +1620,46 @@ impl FileObject for UnixFile {
     fn timeouts(&self) -> (Option<u64>, Option<u64>) {
         let (r, w) = self.sock.timeouts();
         (nonzero(r), nonzero(w))
+    }
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use super::*;
+
+    #[test]
+    fn byte_ring_wraparound_and_peek_parity() {
+        let mut ring = ByteRing::default();
+        let mut model = VecDeque::new();
+        let mut seq = 0u8;
+        for step in 0..200 {
+            let push_len = ((step * 37) % 193) + 1;
+            let mut chunk = Vec::with_capacity(push_len);
+            for _ in 0..push_len {
+                chunk.push(seq);
+                seq = seq.wrapping_add(1);
+            }
+            ring.push_slice(&chunk);
+            model.extend(&chunk);
+            assert_eq!(ring.len, model.len());
+
+            // Verify peek at an arbitrary offset across wrap boundaries.
+            let skip = (step * 13) % ring.len;
+            let peek_len = ((step * 29) % (ring.len - skip)).min(97);
+            let mut peeked = alloc::vec![0u8; peek_len];
+            ring.copy_at(skip, &mut peeked);
+            let expected_peek: Vec<u8> = model.iter().skip(skip).take(peek_len).copied().collect();
+            assert_eq!(peeked, expected_peek);
+
+            // Pop a varying slice.
+            let pop_len = ((step * 53) % ring.len).max(1);
+            let mut got = alloc::vec![0u8; pop_len];
+            ring.pop_into(&mut got);
+            let expected: Vec<u8> = model.drain(..pop_len).collect();
+            assert_eq!(got, expected);
+            assert_eq!(ring.len, model.len());
+        }
+        ring.clear();
+        assert_eq!(ring.len, 0);
     }
 }
