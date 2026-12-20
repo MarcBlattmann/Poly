@@ -1,5 +1,6 @@
 //! Poly's own `AudioToolbox.framework`: thin Mach-O dylib shim over
-//! `poly-coreaudio`, exporting all 13 symbols imported by Chrome for macOS.
+//! `poly-coreaudio`, exporting all 13 symbols imported by Chrome for macOS,
+//! plus `AudioConverterConvertBuffer` and the `AudioQueue*` playback API.
 
 #![no_std]
 #![allow(non_snake_case, clippy::not_unsafe_ptr_arg_deref)]
@@ -10,10 +11,9 @@ use alloc::boxed::Box;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::c_void;
 use poly_coreaudio::{
-    AudioConverterState, AudioFileState, AudioStreamBasicDescription,
+    AudioConverterState, AudioFileState, AudioQueueState, AudioStreamBasicDescription,
     K_AUDIO_FORMAT_PROPERTY_FORMAT_INFO, K_AUDIO_FORMAT_PROPERTY_FORMAT_IS_EXTERNALLY_FRAMED,
-    K_AUDIO_FORMAT_UNSUPPORTED_PROPERTY_ERROR, NO_ERR, OSStatus, PARAM_ERR,
-    audio_format_property_info,
+    K_AUDIO_FORMAT_UNSUPPORTED_PROPERTY_ERROR, NO_ERR, OSStatus, PARAM_ERR, audio_format_property_info,
 };
 
 unsafe extern "C" {
@@ -72,6 +72,18 @@ pub struct AudioBuffer {
 pub struct AudioBufferList {
     pub number_buffers: u32,
     pub buffers: [AudioBuffer; 1],
+}
+
+/// Public `AudioQueueBuffer` ABI (`AudioToolbox/AudioQueue.h`).
+#[repr(C)]
+pub struct AudioQueueBuffer {
+    pub audio_data_bytes_capacity: u32,
+    pub audio_data: *mut c_void,
+    pub audio_data_byte_size: u32,
+    pub user_data: *mut c_void,
+    pub packet_description_capacity: u32,
+    pub packet_descriptions: *mut c_void,
+    pub packet_description_count: u32,
 }
 
 type AudioConverterComplexInputDataProc = extern "C" fn(
@@ -202,6 +214,38 @@ pub extern "C" fn AudioConverterSetProperty(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn AudioConverterConvertBuffer(
+    in_audio_converter: *mut c_void,
+    in_input_data_size: u32,
+    in_input_data: *const c_void,
+    io_output_data_size: *mut u32,
+    out_output_data: *mut c_void,
+) -> OSStatus {
+    if in_audio_converter.is_null() || io_output_data_size.is_null() || out_output_data.is_null() {
+        return PARAM_ERR;
+    }
+    if in_input_data_size > 0 && in_input_data.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: handle created by `AudioConverterNew`, pointers validated above.
+    let conv = unsafe { &*in_audio_converter.cast::<AudioConverterState>() };
+    let src = if in_input_data_size == 0 {
+        &[][..]
+    } else {
+        // SAFETY: caller provides readable buffer of `in_input_data_size` bytes.
+        unsafe { core::slice::from_raw_parts(in_input_data.cast::<u8>(), in_input_data_size as usize) }
+    };
+    // SAFETY: checked non-null `io_output_data_size`.
+    let cap = unsafe { *io_output_data_size } as usize;
+    // SAFETY: caller provides writable buffer of `cap` bytes.
+    let dst = unsafe { core::slice::from_raw_parts_mut(out_output_data.cast::<u8>(), cap) };
+    let (_consumed, written) = conv.convert_pcm(src, dst);
+    // SAFETY: checked non-null `io_output_data_size`.
+    unsafe { *io_output_data_size = (written * conv.output.bytes_per_frame as usize) as u32 };
+    NO_ERR
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn AudioConverterFillComplexBuffer(
     in_audio_converter: *mut c_void,
     in_input_data_proc: AudioConverterComplexInputDataProc,
@@ -266,6 +310,168 @@ pub extern "C" fn AudioConverterFillComplexBuffer(
     unsafe { *io_output_data_packet_size = written as u32 };
     NO_ERR
 }
+
+// ---------------------------------------------------------------------------
+// AudioQueue playback API
+// ---------------------------------------------------------------------------
+
+#[unsafe(no_mangle)]
+pub extern "C" fn AudioQueueNewOutput(
+    in_format: *const AudioStreamBasicDescription,
+    _in_callback_proc: *const c_void,
+    _in_user_data: *mut c_void,
+    _in_callback_run_loop: *mut c_void,
+    _in_callback_run_loop_mode: *const c_void,
+    _in_flags: u32,
+    out_aq: *mut *mut c_void,
+) -> OSStatus {
+    if in_format.is_null() || out_aq.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: caller provides valid ASBD pointer.
+    let fmt = unsafe { *in_format };
+    match AudioQueueState::new(fmt) {
+        Ok(state) => {
+            // SAFETY: checked non-null out pointer.
+            unsafe { *out_aq = Box::into_raw(Box::new(state)).cast() };
+            NO_ERR
+        }
+        Err(e) => {
+            // SAFETY: checked non-null out pointer.
+            unsafe { *out_aq = core::ptr::null_mut() };
+            e
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn AudioQueueDispose(in_aq: *mut c_void, _in_immediate: u8) -> OSStatus {
+    if in_aq.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: handle created by `AudioQueueNewOutput`.
+    unsafe { drop(Box::from_raw(in_aq.cast::<AudioQueueState>())) };
+    NO_ERR
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn AudioQueueStart(in_aq: *mut c_void, _in_start_time: *const c_void) -> OSStatus {
+    if in_aq.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: handle created by `AudioQueueNewOutput`.
+    unsafe { (*in_aq.cast::<AudioQueueState>()).start() }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn AudioQueueStop(in_aq: *mut c_void, in_immediate: u8) -> OSStatus {
+    if in_aq.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: handle created by `AudioQueueNewOutput`.
+    unsafe { (*in_aq.cast::<AudioQueueState>()).stop(in_immediate != 0) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn AudioQueuePause(in_aq: *mut c_void) -> OSStatus {
+    if in_aq.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: handle created by `AudioQueueNewOutput`.
+    unsafe { (*in_aq.cast::<AudioQueueState>()).pause() }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn AudioQueueFlush(in_aq: *mut c_void) -> OSStatus {
+    if in_aq.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: handle created by `AudioQueueNewOutput`.
+    unsafe { (*in_aq.cast::<AudioQueueState>()).flush() }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn AudioQueueReset(in_aq: *mut c_void) -> OSStatus {
+    if in_aq.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: handle created by `AudioQueueNewOutput`.
+    unsafe { (*in_aq.cast::<AudioQueueState>()).reset() }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn AudioQueueAllocateBuffer(
+    in_aq: *mut c_void,
+    in_buffer_byte_size: u32,
+    out_buffer: *mut *mut AudioQueueBuffer,
+) -> OSStatus {
+    if in_aq.is_null() || out_buffer.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: allocates backing PCM buffer via libSystem malloc.
+    let data = unsafe { malloc((in_buffer_byte_size as usize).max(1)) };
+    if data.is_null() {
+        // SAFETY: checked non-null out pointer.
+        unsafe { *out_buffer = core::ptr::null_mut() };
+        return PARAM_ERR;
+    }
+    // SAFETY: handle created by `AudioQueueNewOutput`.
+    let aq = unsafe { &mut *in_aq.cast::<AudioQueueState>() };
+    let _id = aq.allocate_buffer(in_buffer_byte_size as usize);
+    let buf = Box::new(AudioQueueBuffer {
+        audio_data_bytes_capacity: in_buffer_byte_size,
+        audio_data: data,
+        audio_data_byte_size: 0,
+        user_data: core::ptr::null_mut(),
+        packet_description_capacity: 0,
+        packet_descriptions: core::ptr::null_mut(),
+        packet_description_count: 0,
+    });
+    // SAFETY: checked non-null out pointer.
+    unsafe { *out_buffer = Box::into_raw(buf) };
+    NO_ERR
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn AudioQueueFreeBuffer(in_aq: *mut c_void, in_buffer: *mut AudioQueueBuffer) -> OSStatus {
+    if in_aq.is_null() || in_buffer.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: `in_buffer` was allocated by `AudioQueueAllocateBuffer`.
+    let buf = unsafe { Box::from_raw(in_buffer) };
+    if !buf.audio_data.is_null() {
+        // SAFETY: `audio_data` came from `malloc`.
+        unsafe { free(buf.audio_data) };
+    }
+    NO_ERR
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn AudioQueueEnqueueBuffer(
+    in_aq: *mut c_void,
+    in_buffer: *const AudioQueueBuffer,
+    _in_num_packet_descs: u32,
+    _in_packet_descs: *const c_void,
+) -> OSStatus {
+    if in_aq.is_null() || in_buffer.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: handle created by `AudioQueueNewOutput`, buffer by `AudioQueueAllocateBuffer`.
+    let (aq, buf) = unsafe { (&mut *in_aq.cast::<AudioQueueState>(), &*in_buffer) };
+    if buf.audio_data.is_null() || buf.audio_data_byte_size == 0 {
+        return NO_ERR;
+    }
+    // SAFETY: caller populated `audio_data_byte_size` readable bytes in `audio_data`.
+    let bytes = unsafe { core::slice::from_raw_parts(buf.audio_data.cast::<u8>(), buf.audio_data_byte_size as usize) };
+    match aq.enqueue_bytes(0, bytes) {
+        Ok(_) => NO_ERR,
+        Err(e) => e,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AudioFile & AudioFormat APIs
+// ---------------------------------------------------------------------------
 
 #[unsafe(no_mangle)]
 pub extern "C" fn AudioFileInitializeWithCallbacks(

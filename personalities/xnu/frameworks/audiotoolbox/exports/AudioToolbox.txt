@@ -1,3 +1,4 @@
+_AudioConverterConvertBuffer
 _AudioConverterDispose
 _AudioConverterFillComplexBuffer
 _AudioConverterGetProperty
@@ -11,3 +12,13 @@ _AudioFileSetProperty
 _AudioFileWritePackets
 _AudioFormatGetProperty
 _AudioFormatGetPropertyInfo
+_AudioQueueAllocateBuffer
+_AudioQueueDispose
+_AudioQueueEnqueueBuffer
+_AudioQueueFlush
+_AudioQueueFreeBuffer
+_AudioQueueNewOutput
+_AudioQueuePause
+_AudioQueueReset
+_AudioQueueStart
+_AudioQueueStop

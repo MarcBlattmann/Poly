@@ -9,7 +9,11 @@ extern crate alloc;
 use alloc::boxed::Box;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::c_void;
-use poly_coreaudio::{AudioComponentDescription, AudioUnitState, NO_ERR, OSStatus, PARAM_ERR};
+use poly_coreaudio::{
+    AudioComponentDescription, AudioUnitState, K_AUDIO_UNIT_ERR_UNINITIALIZED, K_AUDIO_UNIT_MANUFACTURER_APPLE,
+    K_AUDIO_UNIT_SUBTYPE_DEFAULT_OUTPUT, K_AUDIO_UNIT_SUBTYPE_HAL_OUTPUT, K_AUDIO_UNIT_TYPE_OUTPUT, NO_ERR, OSStatus,
+    PARAM_ERR,
+};
 
 unsafe extern "C" {
     fn malloc(n: usize) -> *mut c_void;
@@ -56,21 +60,37 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     }
 }
 
+static DEFAULT_OUTPUT_COMPONENT: AudioComponentDescription = AudioComponentDescription {
+    component_type: K_AUDIO_UNIT_TYPE_OUTPUT,
+    component_sub_type: K_AUDIO_UNIT_SUBTYPE_DEFAULT_OUTPUT,
+    component_manufacturer: K_AUDIO_UNIT_MANUFACTURER_APPLE,
+    component_flags: 0,
+    component_flags_mask: 0,
+};
+
 #[unsafe(no_mangle)]
 pub extern "C" fn AudioComponentFindNext(
-    _in_component: *const c_void,
-    _in_desc: *const AudioComponentDescription,
+    in_component: *const c_void,
+    in_desc: *const AudioComponentDescription,
 ) -> *const c_void {
-    // No hardware audio devices are attached; returning NULL prevents callers
-    // from attempting to open a non-existent HAL output unit.
-    core::ptr::null()
+    if !in_component.is_null() {
+        return core::ptr::null();
+    }
+    if in_desc.is_null() {
+        return (&raw const DEFAULT_OUTPUT_COMPONENT).cast();
+    }
+    // SAFETY: caller provides a valid `AudioComponentDescription`.
+    let desc = unsafe { *in_desc };
+    let type_ok = desc.component_type == 0 || desc.component_type == K_AUDIO_UNIT_TYPE_OUTPUT;
+    let subtype_ok = desc.component_sub_type == 0
+        || desc.component_sub_type == K_AUDIO_UNIT_SUBTYPE_DEFAULT_OUTPUT
+        || desc.component_sub_type == K_AUDIO_UNIT_SUBTYPE_HAL_OUTPUT;
+    let mfr_ok = desc.component_manufacturer == 0 || desc.component_manufacturer == K_AUDIO_UNIT_MANUFACTURER_APPLE;
+    if type_ok && subtype_ok && mfr_ok { (&raw const DEFAULT_OUTPUT_COMPONENT).cast() } else { core::ptr::null() }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn AudioComponentInstanceNew(
-    in_component: *const c_void,
-    out_instance: *mut *mut c_void,
-) -> OSStatus {
+pub extern "C" fn AudioComponentInstanceNew(in_component: *const c_void, out_instance: *mut *mut c_void) -> OSStatus {
     if out_instance.is_null() {
         return PARAM_ERR;
     }
@@ -79,7 +99,7 @@ pub extern "C" fn AudioComponentInstanceNew(
         unsafe { *out_instance = core::ptr::null_mut() };
         return PARAM_ERR;
     }
-    let unit = Box::new(AudioUnitState::new(AudioComponentDescription::default()));
+    let unit = Box::new(AudioUnitState::new(DEFAULT_OUTPUT_COMPONENT));
     // SAFETY: checked non-null.
     unsafe { *out_instance = Box::into_raw(unit).cast() };
     NO_ERR
@@ -234,17 +254,38 @@ pub struct AudioBufferList {
     pub buffers: [AudioBuffer; 1],
 }
 
+type AURenderCallback = extern "C" fn(
+    in_ref_con: *mut c_void,
+    io_action_flags: *mut u32,
+    in_time_stamp: *const c_void,
+    in_bus_number: u32,
+    in_number_frames: u32,
+    io_data: *mut AudioBufferList,
+) -> OSStatus;
+
 #[unsafe(no_mangle)]
 pub extern "C" fn AudioUnitRender(
     in_unit: *mut c_void,
-    _io_action_flags: *mut u32,
-    _in_time_stamp: *const c_void,
-    _in_output_bus_number: u32,
-    _in_number_frames: u32,
+    io_action_flags: *mut u32,
+    in_time_stamp: *const c_void,
+    in_output_bus_number: u32,
+    in_number_frames: u32,
     io_data: *mut AudioBufferList,
 ) -> OSStatus {
     if in_unit.is_null() || io_data.is_null() {
         return PARAM_ERR;
+    }
+    // SAFETY: handle was created by `AudioComponentInstanceNew`.
+    let unit = unsafe { &mut *in_unit.cast::<AudioUnitState>() };
+    if !unit.initialized {
+        return K_AUDIO_UNIT_ERR_UNINITIALIZED;
+    }
+    if let Some(cb) = unit.render_callback {
+        // SAFETY: caller registered a valid `AURenderCallback` function pointer via
+        // `kAudioUnitProperty_SetRenderCallback`.
+        let proc_fn: AURenderCallback = unsafe { core::mem::transmute(cb.input_proc) };
+        let ref_con: *mut c_void = core::ptr::without_provenance_mut(cb.input_proc_ref_con);
+        return proc_fn(ref_con, io_action_flags, in_time_stamp, in_output_bus_number, in_number_frames, io_data);
     }
     // SAFETY: caller provides a valid AudioBufferList with `number_buffers` entries.
     unsafe {
@@ -253,7 +294,12 @@ pub extern "C" fn AudioUnitRender(
         for i in 0..count {
             let buf = &mut *ptr.add(i);
             if !buf.data.is_null() && buf.data_byte_size > 0 {
-                core::ptr::write_bytes(buf.data.cast::<u8>(), 0, buf.data_byte_size as usize);
+                let slice = core::slice::from_raw_parts_mut(buf.data.cast::<u8>(), buf.data_byte_size as usize);
+                if i == 0 && count == 1 {
+                    let _pulled = unit.pull_render_bytes_f32(slice);
+                } else {
+                    slice.fill(0);
+                }
             }
         }
     }
