@@ -258,6 +258,12 @@ _CFURLGetString
 _CFURLGetTypeID
 _CFURLHasDirectoryPath
 _CFUUIDGetTypeID
+_NSDefaultRunLoopMode
+_NSGenericException
+_NSInvalidArgumentException
+_NSRangeException
+_NSRunLoopCommonModes
+__CFRuntimeBridgeClasses
 ___CFConstantStringClassReference
 _kCFAbsoluteTimeIntervalSince1904
 _kCFAbsoluteTimeIntervalSince1970

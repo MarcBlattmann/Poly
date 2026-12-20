@@ -289,3 +289,27 @@ extern "C" fn pthread_setspecific(key: usize, value: usize) -> i32 {
 extern "C" fn pthread_atfork(_prepare: usize, _parent: usize, _child: usize) -> i32 {
     0
 }
+
+/// Current thread QoS class (defaults to `QOS_CLASS_USER_INTERACTIVE` = 0x21).
+static CURRENT_QOS: AtomicU32 = AtomicU32::new(0x21);
+
+#[unsafe(no_mangle)]
+extern "C" fn qos_class_main() -> u32 {
+    0x21
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn qos_class_self() -> u32 {
+    CURRENT_QOS.load(Ordering::Relaxed)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_threadid_np(_thread: usize, thread_id: *mut u64) -> i32 {
+    if thread_id.is_null() {
+        return EINVAL;
+    }
+    let tid = crate::raw3(372, 0, 0, 0).unwrap_or(1).max(1);
+    // SAFETY: caller passed a valid out pointer for `uint64_t`.
+    unsafe { *thread_id = tid };
+    0
+}

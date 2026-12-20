@@ -17,10 +17,11 @@
 //! `__CFConstantStringClassReference`): its class word is the address of
 //! `__CFConstantStringClassReference`, and that is how it is recognised.
 
-use crate::string;
+use crate::string::{self, ConstStr, cfstr};
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub type Ref = *const c_void;
 pub type CFIndex = isize;
@@ -95,27 +96,99 @@ impl Class {
     }
 }
 
+/// Objective-C `class_ro_t` for `__CFConstantStringClassReference` so
+/// `libobjc` maps it automatically from `__DATA,__objc_classlist`.
+#[repr(C)]
+struct ObjcRo {
+    flags: u32,
+    instance_start: u32,
+    instance_size: u32,
+    reserved: u32,
+    ivar_layout: usize,
+    name: *const u8,
+    methods: usize,
+    protocols: usize,
+    ivars: usize,
+    weak_ivar_layout: usize,
+    properties: usize,
+}
+
+#[repr(C)]
+struct ObjcClassRecord {
+    isa: *const ObjcClassRecord,
+    superclass: *const ObjcClassRecord,
+    cache: *const u64,
+    vtable: usize,
+    data: *const ObjcRo,
+    extra: [usize; 5],
+    type_id: usize,
+}
+
+// SAFETY: read-only ObjC metadata tables written only by the linker/dyld.
+unsafe impl Sync for ObjcRo {}
+// SAFETY: read-only ObjC class metadata written only by the linker/dyld.
+unsafe impl Sync for ObjcClassRecord {}
+
+static CONST_STR_NAME: &[u8] = b"__NSCFConstantString\0";
+static CONST_STR_CACHE: [u64; 2] = [0; 2];
+
+static CONST_STR_RO: ObjcRo = ObjcRo {
+    flags: 0,
+    instance_start: 8,
+    instance_size: 32,
+    reserved: 0,
+    ivar_layout: 0,
+    name: CONST_STR_NAME.as_ptr(),
+    methods: 0,
+    protocols: 0,
+    ivars: 0,
+    weak_ivar_layout: 0,
+    properties: 0,
+};
+
+static CONST_STR_META_RO: ObjcRo = ObjcRo {
+    flags: 1,
+    instance_start: 40,
+    instance_size: 40,
+    reserved: 0,
+    ivar_layout: 0,
+    name: CONST_STR_NAME.as_ptr(),
+    methods: 0,
+    protocols: 0,
+    ivars: 0,
+    weak_ivar_layout: 0,
+    properties: 0,
+};
+
+static CONST_STR_META: ObjcClassRecord = ObjcClassRecord {
+    isa: &raw const CONST_STR_META,
+    superclass: core::ptr::null(),
+    cache: CONST_STR_CACHE.as_ptr(),
+    vtable: 0,
+    data: &raw const CONST_STR_META_RO,
+    extra: [0; 5],
+    type_id: id::STRING,
+};
+
 macro_rules! classes {
     ($($name:ident = $id:expr;)*) => {
         $(pub static $name: Class = Class::new($id);)*
-        /// The class record of a type.
-        pub fn class_of(t: usize) -> *const Class {
-            match t {
-                $(x if x == $id => &$name,)*
-                _ => &OTHER_CLASS,
-            }
-        }
     };
 }
 
 classes! {
     ALLOCATOR_CLASS = id::ALLOCATOR;
     STRING_CLASS = id::STRING;
+    MUTABLE_STRING_CLASS = id::STRING;
     NULL_CLASS = id::NULL;
     SET_CLASS = id::SET;
+    MUTABLE_SET_CLASS = id::SET;
     DICTIONARY_CLASS = id::DICTIONARY;
+    MUTABLE_DICTIONARY_CLASS = id::DICTIONARY;
     ARRAY_CLASS = id::ARRAY;
+    MUTABLE_ARRAY_CLASS = id::ARRAY;
     DATA_CLASS = id::DATA;
+    MUTABLE_DATA_CLASS = id::DATA;
     BOOLEAN_CLASS = id::BOOLEAN;
     NUMBER_CLASS = id::NUMBER;
     URL_CLASS = id::URL;
@@ -128,10 +201,106 @@ classes! {
 }
 static OTHER_CLASS: Class = Class::new(0);
 
+/// Bridged Objective-C class pointers installed by Foundation via
+/// `_CFRuntimeBridgeClasses`, indexed by [`bridge_slot`]. Zero means not yet
+/// bridged (fall back to CoreFoundation's static `*_CLASS`).
+static BRIDGED_ISA: [AtomicUsize; 15] = [const { AtomicUsize::new(0) }; 15];
+
+fn bridge_slot(t: usize, mutable: bool) -> Option<usize> {
+    match (t, mutable) {
+        (id::STRING, false) => Some(0),
+        (id::STRING, true) => Some(1),
+        (id::ARRAY, false) => Some(2),
+        (id::ARRAY, true) => Some(3),
+        (id::DICTIONARY, false) => Some(4),
+        (id::DICTIONARY, true) => Some(5),
+        (id::DATA, false) => Some(6),
+        (id::DATA, true) => Some(7),
+        (id::SET, false) => Some(8),
+        (id::SET, true) => Some(9),
+        (id::NUMBER, _) => Some(10),
+        (id::BOOLEAN, _) => Some(11),
+        (id::NULL, _) => Some(12),
+        (id::DATE, _) => Some(13),
+        (id::URL, _) => Some(14),
+        _ => None,
+    }
+}
+
+/// The class record of a type (using Foundation's bridged Objective-C class
+/// once registered).
+pub fn class_of(t: usize, mutable: bool) -> *const Class {
+    if let Some(slot) = bridge_slot(t, mutable) {
+        let bridged = BRIDGED_ISA[slot].load(Ordering::Acquire);
+        if bridged != 0 {
+            return bridged as *const Class;
+        }
+    }
+    match (t, mutable) {
+        (id::ALLOCATOR, _) => &ALLOCATOR_CLASS,
+        (id::STRING, false) => &STRING_CLASS,
+        (id::STRING, true) => &MUTABLE_STRING_CLASS,
+        (id::NULL, _) => &NULL_CLASS,
+        (id::SET, false) => &SET_CLASS,
+        (id::SET, true) => &MUTABLE_SET_CLASS,
+        (id::DICTIONARY, false) => &DICTIONARY_CLASS,
+        (id::DICTIONARY, true) => &MUTABLE_DICTIONARY_CLASS,
+        (id::ARRAY, false) => &ARRAY_CLASS,
+        (id::ARRAY, true) => &MUTABLE_ARRAY_CLASS,
+        (id::DATA, false) => &DATA_CLASS,
+        (id::DATA, true) => &MUTABLE_DATA_CLASS,
+        (id::BOOLEAN, _) => &BOOLEAN_CLASS,
+        (id::NUMBER, _) => &NUMBER_CLASS,
+        (id::URL, _) => &URL_CLASS,
+        (id::BUNDLE, _) => &BUNDLE_CLASS,
+        (id::DATE, _) => &DATE_CLASS,
+        (id::RUN_LOOP, _) => &RUN_LOOP_CLASS,
+        (id::OBSERVER, _) => &OBSERVER_CLASS,
+        (id::SOURCE, _) => &SOURCE_CLASS,
+        (id::TIMER, _) => &TIMER_CLASS,
+        _ => &OTHER_CLASS,
+    }
+}
+
 /// The class every `CFSTR` constant points to (exported data; the compiler
-/// emits a reference to it in each constant string).
+/// emits a reference to it in each constant string). Laid out as an Objective-C
+/// class record and listed in `__DATA,__objc_classlist` so `libobjc` maps it.
 #[unsafe(no_mangle)]
-pub static __CFConstantStringClassReference: Class = Class::new(id::STRING);
+static __CFConstantStringClassReference: ObjcClassRecord = ObjcClassRecord {
+    isa: &raw const CONST_STR_META,
+    superclass: core::ptr::null(),
+    cache: CONST_STR_CACHE.as_ptr(),
+    vtable: 0,
+    data: &raw const CONST_STR_RO,
+    extra: [0; 5],
+    type_id: id::STRING,
+};
+
+#[repr(transparent)]
+struct ClassList([*const ObjcClassRecord; 1]);
+// SAFETY: read-only pointer table mapped by dyld/libobjc.
+unsafe impl Sync for ClassList {}
+
+#[used]
+#[unsafe(link_section = "__DATA,__objc_classlist,regular,no_dead_strip")]
+static CF_CLASS_LIST: ClassList = ClassList([&raw const __CFConstantStringClassReference]);
+
+/// Address of `__CFConstantStringClassReference` as a `*const Class` for `ConstStr`.
+pub const fn constant_string_class() -> *const Class {
+    (&raw const __CFConstantStringClassReference) as *const Class
+}
+
+/// Standard Foundation exception name constants exported by CoreFoundation.
+static GENERIC_EXCEPTION: ConstStr = cfstr!("NSGenericException");
+static RANGE_EXCEPTION: ConstStr = cfstr!("NSRangeException");
+static INVALID_ARG_EXCEPTION: ConstStr = cfstr!("NSInvalidArgumentException");
+
+#[unsafe(no_mangle)]
+pub static NSGenericException: Shared<ConstStr> = Shared(&GENERIC_EXCEPTION);
+#[unsafe(no_mangle)]
+pub static NSRangeException: Shared<ConstStr> = Shared(&RANGE_EXCEPTION);
+#[unsafe(no_mangle)]
+pub static NSInvalidArgumentException: Shared<ConstStr> = Shared(&INVALID_ARG_EXCEPTION);
 
 pub const IMMORTAL: u64 = 1 << 16;
 pub const MUTABLE: u64 = 1 << 17;
@@ -141,20 +310,36 @@ pub const IMMORTAL_COUNT: CFIndex = 0x0FFF_FFFF_FFFF_FFFF;
 /// The header of every object made here.
 #[repr(C)]
 pub struct Header {
-    pub isa: *const Class,
+    pub isa: UnsafeCell<*const Class>,
     pub info: u64,
     pub rc: AtomicU64,
     pub alloc: Ref,
 }
 
-// SAFETY: statics of these are immortal and immutable but for the atomic
-// count, which they never use.
+// SAFETY: statics of these are immortal and immutable after optional
+// single-threaded Foundation bridging during startup.
 unsafe impl Sync for Header {}
 
 impl Header {
     /// The header of a static object that is never counted or freed.
     pub const fn immortal(class: &'static Class, t: usize) -> Header {
-        Header { isa: class, info: t as u64 | IMMORTAL, rc: AtomicU64::new(1), alloc: core::ptr::null() }
+        Header {
+            isa: UnsafeCell::new(class),
+            info: t as u64 | IMMORTAL,
+            rc: AtomicU64::new(1),
+            alloc: core::ptr::null(),
+        }
+    }
+
+    /// Update the `isa` word of a static immortal singleton when Foundation
+    /// installs its bridged Objective-C class at startup.
+    ///
+    /// # Safety
+    /// Called once during single-threaded image initialization before any
+    /// concurrent access.
+    pub unsafe fn patch_isa(&self, cls: *const Class) {
+        // SAFETY: caller ensures single-threaded initialization.
+        unsafe { *self.isa.get() = cls };
     }
 }
 
@@ -187,7 +372,7 @@ pub fn raise(name: &str, reason: &str) -> ! {
 
 pub fn is_constant_string(cf: Ref) -> bool {
     // SAFETY: every CF object starts with its class word.
-    !cf.is_null() && unsafe { *(cf as *const *const Class) } == &raw const __CFConstantStringClassReference
+    !cf.is_null() && unsafe { *(cf as *const *const Class) } == constant_string_class()
 }
 
 /// The header of an object made here (not a `CFSTR` constant).
@@ -226,7 +411,7 @@ pub fn make<T>(alloc: Ref, t: usize, mutable: bool, build: impl FnOnce(Header) -
         crash("out of memory");
     }
     let h = Header {
-        isa: class_of(t),
+        isa: UnsafeCell::new(class_of(t, mutable)),
         info: t as u64 | if mutable { MUTABLE } else { 0 },
         rc: AtomicU64::new(1),
         alloc: crate::allocator::retain_for_object(alloc),
@@ -524,6 +709,32 @@ pub extern "C" fn CFShow(cf: Ref) {
     }
     out.push(b'\n');
     crate::sys::stderr(&out);
+}
+
+/// Install a bridged Objective-C class pointer for a CoreFoundation type.
+/// `type_and_flags`: low 16 bits are the `CFTypeID`, bit 17 (`MUTABLE`) selects
+/// the mutable class variant. Also updates immortal singletons (`kCFBoolean*`,
+/// `kCFNull`, `kCFNumberNaN`, infinities) so they immediately respond to ObjC
+/// messages.
+#[unsafe(no_mangle)]
+pub extern "C" fn _CFRuntimeBridgeClasses(type_and_flags: usize, objc_class: *const c_void) {
+    let t = type_and_flags & 0xffff;
+    let mutable = (type_and_flags as u64) & MUTABLE != 0;
+    if let Some(slot) = bridge_slot(t, mutable) {
+        BRIDGED_ISA[slot].store(objc_class as usize, Ordering::Release);
+    }
+    if !objc_class.is_null() {
+        let cls = objc_class as *const Class;
+        // SAFETY: called once during Foundation's image initialization.
+        unsafe {
+            match t {
+                id::NUMBER => crate::number::bridge_numbers(cls),
+                id::BOOLEAN => crate::number::bridge_booleans(cls),
+                id::NULL => crate::number::bridge_null(cls),
+                _ => {}
+            }
+        }
+    }
 }
 
 // The type identifiers of classes v0 makes no objects of yet.

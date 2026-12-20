@@ -52,6 +52,7 @@ _getc
 _getchar
 _getenv
 _getprogname
+_gettimeofday
 _memchr
 _memcmp
 _memcpy

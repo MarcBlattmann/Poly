@@ -64,6 +64,42 @@ pub fn boolean(v: bool) -> Ref {
     (if v { &TRUE } else { &FALSE }) as *const BooleanObj as Ref
 }
 
+/// Update immortal `CFNumber` singletons' `isa` when Foundation bridges `NSNumber`.
+///
+/// # Safety
+/// Called once during Foundation image initialization.
+pub unsafe fn bridge_numbers(cls: *const base::Class) {
+    // SAFETY: single-threaded startup initialization.
+    unsafe {
+        NAN.h.patch_isa(cls);
+        POS_INF.h.patch_isa(cls);
+        NEG_INF.h.patch_isa(cls);
+    }
+}
+
+/// Update immortal `CFBoolean` singletons' `isa` when Foundation bridges `NSNumber`.
+///
+/// # Safety
+/// Called once during Foundation image initialization.
+pub unsafe fn bridge_booleans(cls: *const base::Class) {
+    // SAFETY: single-threaded startup initialization.
+    unsafe {
+        TRUE.h.patch_isa(cls);
+        FALSE.h.patch_isa(cls);
+    }
+}
+
+/// Update immortal `kCFNull`'s `isa` when Foundation bridges `NSNull`.
+///
+/// # Safety
+/// Called once during Foundation image initialization.
+pub unsafe fn bridge_null(cls: *const base::Class) {
+    // SAFETY: single-threaded startup initialization.
+    unsafe {
+        NULL.h.patch_isa(cls);
+    }
+}
+
 fn get<'a>(cf: Ref) -> &'a Number {
     if base::type_of(cf) != id::NUMBER {
         base::crash("not a CFNumber");

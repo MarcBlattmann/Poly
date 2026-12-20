@@ -33,10 +33,14 @@ pub struct Plan {
     pub wintrace: bool,
     /// Poly's libSystem crate (fmt and clippy for its Darwin target).
     pub libsystem: bool,
+    /// Poly's libdispatch crate (fmt and clippy for its Darwin target).
+    pub libdispatch: bool,
     /// Poly's libobjc crate (fmt and clippy for its Darwin target).
     pub libobjc: bool,
     /// Poly's CoreFoundation crate (fmt and clippy for its Darwin target).
     pub corefoundation: bool,
+    /// Poly's Foundation crate (fmt and clippy for its Darwin target).
+    pub foundation: bool,
 }
 
 impl Plan {
@@ -54,8 +58,10 @@ impl Plan {
             win32: true,
             wintrace: true,
             libsystem: true,
+            libdispatch: true,
             libobjc: true,
             corefoundation: true,
+            foundation: true,
         }
     }
 
@@ -76,8 +82,10 @@ impl Plan {
             (self.win32, "win32 (fmt)"),
             (self.wintrace, "wintrace (fmt)"),
             (self.libsystem, "libsystem"),
+            (self.libdispatch, "libdispatch"),
             (self.libobjc, "libobjc"),
             (self.corefoundation, "corefoundation"),
+            (self.foundation, "foundation"),
         ] {
             if on {
                 units.push(name.into());
@@ -116,15 +124,25 @@ pub fn plan(changed: &[String], members: &[(String, String)]) -> std::result::Re
             plan.wintrace = true;
         } else if under(file, "personalities/xnu/libsystem") {
             plan.libsystem = true;
+        } else if under(file, "personalities/xnu/libdispatch") {
+            plan.libdispatch = true;
         } else if under(file, "personalities/xnu/libobjc") {
             plan.libobjc = true;
         } else if under(file, "personalities/xnu/corefoundation") {
             plan.corefoundation = true;
+        } else if under(file, "personalities/xnu/foundation") {
+            plan.foundation = true;
         } else if let Some((_, package)) =
             members.iter().filter(|(dir, _)| under(file, dir)).max_by_key(|(dir, _)| dir.len())
         {
             if package == "poly-objc" {
                 plan.libobjc = true;
+            }
+            if package == "poly-dispatch" {
+                plan.libdispatch = true;
+            }
+            if package == "poly-foundation" {
+                plan.foundation = true;
             }
             if !plan.packages.contains(package) {
                 plan.packages.push(package.clone());
@@ -306,8 +324,10 @@ mod tests {
                 win32: true,
                 wintrace: true,
                 libsystem: true,
+                libdispatch: false,
                 libobjc: false,
                 corefoundation: true,
+                foundation: false,
             }
         );
         assert!(p.describe().starts_with("poly-nt, xtask, xtask for Windows, the kernel"));

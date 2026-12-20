@@ -16,3 +16,6 @@ _pthread_mutexattr_settype
 _pthread_once
 _pthread_self
 _pthread_setspecific
+_pthread_threadid_np
+_qos_class_main
+_qos_class_self

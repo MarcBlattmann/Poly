@@ -63,12 +63,17 @@ bsd! {
     "open" = 5, "open$NOCANCEL" = 5, "__open_nocancel" = 5,
     "close" = 6, "close$NOCANCEL" = 6,
     "wait4" = 7,
+    "unlink" = 10,
     "chdir" = 12,
+    "chmod" = 15,
     "getpid" = 20,
+    "getuid" = 24,
+    "geteuid" = 25,
     "kill" = 37,
     "sigprocmask" = 48,
     "sigpending" = 52,
     "ioctl" = 54,
+    "symlink" = 57,
     "execve" = 59,
     "msync" = 65,
     "munmap" = 73,
@@ -79,6 +84,8 @@ bsd! {
     "fcntl" = 92,
     "sigsuspend" = 111,
     "rename" = 128,
+    "mkdir" = 136,
+    "rmdir" = 137,
     "csops" = 169,
     "waitid" = 173,
     "mmap" = 197,
@@ -256,6 +263,37 @@ unsafe extern "C" {
 extern "C" fn poly_cerror(errno: u64) -> i64 {
     crate::set_errno(errno as i32);
     -1
+}
+
+/// `mach_absolute_time`: monotonic ticks in nanoseconds (matching x86-64's
+/// 1/1 `mach_timebase_info`), derived from BSD `gettimeofday` (116) with a
+/// monotonic floor so it never returns 0 or goes backwards.
+static LAST_ABS_TIME: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+#[unsafe(no_mangle)]
+extern "C" fn mach_absolute_time() -> u64 {
+    let mut tv = [0u8; 16];
+    let sample = match crate::raw3(116, tv.as_mut_ptr() as u64, 0, 0) {
+        Ok(_) => {
+            let sec = u64::from_le_bytes([tv[0], tv[1], tv[2], tv[3], tv[4], tv[5], tv[6], tv[7]]);
+            let usec = u32::from_le_bytes([tv[8], tv[9], tv[10], tv[11]]) as u64;
+            sec.saturating_mul(1_000_000_000).saturating_add(usec.saturating_mul(1_000)).max(1)
+        }
+        Err(_) => 1,
+    };
+    let mut prev = LAST_ABS_TIME.load(core::sync::atomic::Ordering::Relaxed);
+    loop {
+        let next = sample.max(prev);
+        match LAST_ABS_TIME.compare_exchange_weak(
+            prev,
+            next,
+            core::sync::atomic::Ordering::Relaxed,
+            core::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(cur) => prev = cur,
+        }
+    }
 }
 
 /// `mach_task_self_`: the task's own port name, read once at start.

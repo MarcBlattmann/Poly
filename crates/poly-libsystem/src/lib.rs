@@ -13,6 +13,7 @@
 extern crate alloc;
 
 pub mod atexit;
+pub mod blocks;
 pub mod cstr;
 pub mod heap;
 pub mod printf;

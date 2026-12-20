@@ -158,6 +158,7 @@ mod ext2disk;
 mod ext4disk;
 mod font;
 mod fonts;
+mod foundation;
 mod gitwin;
 mod hostaudio;
 mod hostfs;
@@ -167,6 +168,7 @@ mod input;
 mod installer;
 mod installer2;
 mod ktest;
+mod libdispatch;
 mod libobjc;
 mod libsearch;
 mod libsystem;
@@ -298,8 +300,10 @@ const COMMANDS: &[&str] = &[
     "nls-tables",
     "system-messages",
     "libsystem",
+    "libdispatch",
     "libobjc",
     "corefoundation",
+    "foundation",
     "ntdll",
     "win32",
     "wow64",
@@ -341,8 +345,10 @@ fn dispatch(args: &[String]) -> Result {
         Some("fonts") => fonts::command(rest),
         Some("wayland") => wayland::run(&root(), rest),
         Some("libsystem") => libsystem::command(rest),
+        Some("libdispatch") => libdispatch::command(rest),
         Some("libobjc") => libobjc::command(rest),
         Some("corefoundation") => corefoundation::command(rest),
+        Some("foundation") => foundation::command(rest),
         Some("ntdll") => ntdll::command(rest),
         Some("win32") => win32::command(rest),
         Some("wow64") => wow64::command(rest),
@@ -1725,6 +1731,8 @@ const BOOT_GROUPS: &[BootGroup] = &[
     // An SDK-linked C program with Poly's own libSystem.B.dylib (libsystem.rs,
     // ADR 0258).
     ("libsystem", libsystem::boot_test),
+    // A dynamically linked program exercising Poly's own libdispatch.dylib (GCD).
+    ("libdispatch", libdispatch::boot_test),
     // An Objective-C program with Poly's own libobjc.A.dylib (libobjc.rs,
     // ADR 0261).
     ("objc", libobjc::boot_test),
@@ -1733,6 +1741,9 @@ const BOOT_GROUPS: &[BootGroup] = &[
     // CoreFoundation's spec tests and a C program with Poly's own
     // CoreFoundation.framework (corefoundation.rs, ADR 0260).
     ("corefoundation", corefoundation::boot_test),
+    // A dynamically linked Objective-C/Foundation smoke test with Poly's own
+    // Foundation.framework.
+    ("foundation", foundation::boot_test),
     // BusyBox as init, its shell typed into on the serial console (busybox.rs).
     ("busybox", busybox::boot_test),
     // bash, coreutils, Python and gcc from the persistent ext4 root disk
@@ -1897,9 +1908,11 @@ const CI_BOOT_SHARDS: [(&str, &[&str]); 19] = [
             "macho-mach",
             "macho-a64",
             "libsystem",
+            "libdispatch",
             "objc",
             "objc-spec",
             "corefoundation",
+            "foundation",
             "busybox",
             "rootdisk",
             "toolkits",
@@ -2256,6 +2269,14 @@ fn fmt_checks(plan: &quicklint::Plan) -> Result {
                 .arg(root().join("personalities/xnu/libsystem/Cargo.toml")),
         )?;
     }
+    if plan.libdispatch {
+        step(
+            "fmt (libdispatch)",
+            cargo()
+                .args(["fmt", "--check", "--manifest-path"])
+                .arg(root().join("personalities/xnu/libdispatch/Cargo.toml")),
+        )?;
+    }
     if plan.libobjc {
         step(
             "fmt (libobjc)",
@@ -2270,6 +2291,14 @@ fn fmt_checks(plan: &quicklint::Plan) -> Result {
             cargo()
                 .args(["fmt", "--check", "--manifest-path"])
                 .arg(root().join("personalities/xnu/corefoundation/Cargo.toml")),
+        )?;
+    }
+    if plan.foundation {
+        step(
+            "fmt (foundation)",
+            cargo()
+                .args(["fmt", "--check", "--manifest-path"])
+                .arg(root().join("personalities/xnu/foundation/Cargo.toml")),
         )?;
     }
     if plan.win32 {
@@ -2395,6 +2424,10 @@ fn lint_units(plan: &quicklint::Plan) -> Result {
     if plan.libsystem {
         libsystem::lint()?;
     }
+    // Poly's libdispatch, for its Darwin target.
+    if plan.libdispatch {
+        libdispatch::lint()?;
+    }
     // Poly's libobjc, for its Darwin target (ADR 0261).
     if plan.libobjc {
         libobjc::lint()?;
@@ -2402,6 +2435,10 @@ fn lint_units(plan: &quicklint::Plan) -> Result {
     // Poly's CoreFoundation, for its Darwin target (ADR 0260).
     if plan.corefoundation {
         corefoundation::lint()?;
+    }
+    // Poly's Foundation, for its Darwin target.
+    if plan.foundation {
+        foundation::lint()?;
     }
     Ok(())
 }

@@ -895,6 +895,17 @@ unsafe extern "C" fn atoll(s: *const u8) -> i64 {
 // ---------------------------------------------- environment and program
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn gettimeofday(tv: *mut u8, tz: *mut u8) -> i32 {
+    match crate::raw3(116, tv as u64, tz as u64, 0) {
+        Ok(_) => 0,
+        Err(e) => {
+            crate::set_errno(e as i32);
+            -1
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn getenv(name: *const u8) -> *const u8 {
     // SAFETY: `environ` is libdyld's, set from dyld's envp.
     unsafe { cstr::getenv(environ as *const *const u8, name) }
