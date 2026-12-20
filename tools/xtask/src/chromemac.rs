@@ -1,0 +1,1474 @@
+//! Black-box runner and Mach-O stub framework generator for Chrome for
+//! Testing (`mac-x64`, pinned version [`VERSION`]).
+//!
+//! Nothing of Chrome is disassembled or read to learn how macOS behaves
+//! (CLEAN_ROOM.md): only Mach-O load commands and import *names* (via
+//! `poly-macho` / `docs/macos/chrome-mac-imports.md`) are used, and Chrome
+//! runs on Poly as a black box.
+//!
+//! - `cargo xtask chrome-mac fetch`: download, verify SHA-256 and size, and
+//!   unpack `chrome-mac-x64.zip` into `<main checkout>/target/chrome-mac/<version>/`
+//!   (pure Rust ZIP extraction, recording symlinks and POSIX modes in
+//!   manifests so both Windows and Linux hosts behave identically).
+//! - `cargo xtask chrome-mac stubs [--out DIR]`: stage Poly's real macOS
+//!   dylibs (`libSystem.B.dylib`, `libobjc.A.dylib`, `CoreFoundation`) and
+//!   generate clean x86_64 Mach-O stub dylibs (compiled via `llc` and linked
+//!   via `rust-lld -flavor darwin`, no Mac required) for the remaining
+//!   frameworks and missing symbols listed in `docs/macos/chrome-mac-imports.md`.
+//! - `cargo xtask chrome-mac disk [--fresh-disk]`: build the ext4 disk image
+//!   `target/poly-chrome-mac-disk.img` containing Chrome `.app` and the
+//!   staged `/usr/lib` + `/System/Library/Frameworks`.
+//! - `cargo xtask chrome-mac run [--headless] [--args "..."] [--seconds N]
+//!   [--fresh-disk] [--release] [--memory=SIZE] [--cpus=N]`: boot Poly in
+//!   QEMU, launch `Google Chrome for Testing`, capture serial output, `stub:`
+//!   hits, loader errors, faults and exit code, and print a diagnostic summary.
+
+use crate::Result;
+use poly_macho::MachO;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Chrome for Testing, stable channel (mac-x64).
+pub const VERSION: &str = "157.0.8103.38";
+/// The archive URL (same pin as `macimports.rs` / `docs/macos/chrome-mac-imports.md`).
+pub const URL: &str =
+    "https://storage.googleapis.com/chrome-for-testing-public/157.0.8103.38/mac-x64/chrome-mac-x64.zip";
+pub const FILE: &str = "chrome-mac-x64.zip";
+pub const SIZE: u64 = 207_117_913;
+pub const SHA256: &str = "c6fcc2869b0d5a421e880d7bcdabe96e4261c4100e125fc4e4daf6346474efa6";
+/// Top-level directory inside the archive.
+pub const TOP: &str = "chrome-mac-x64";
+/// App bundle directory inside [`TOP`].
+pub const APP_BUNDLE: &str = "Google Chrome for Testing.app";
+/// Executable path inside [`APP_BUNDLE`].
+pub const APP_EXE_REL: &str = "Contents/MacOS/Google Chrome for Testing";
+/// Path to the generated import report.
+pub const IMPORTS_DOC: &str = "docs/macos/chrome-mac-imports.md";
+/// Ext4 disk image written by `chrome-mac disk`.
+pub const DISK_FILE: &str = "poly-chrome-mac-disk.img";
+/// Where the app bundle is mounted inside the guest.
+pub const APP_ON_DISK: &str = "Applications/Google Chrome for Testing.app";
+/// Convenience symlink with no spaces so `poly.init=` can launch Chrome.
+pub const INIT_SYMLINK: &str = "bin/chrome-mac";
+/// Default Chrome command-line args for `--headless`.
+pub const DEFAULT_HEADLESS_ARGS: &[&str] =
+    &["--headless", "--disable-gpu", "--no-sandbox", "--dump-dom", "about:blank"];
+/// Default guest memory and virtual CPUs.
+pub const MEMORY: &str = "4G";
+pub const CPUS: u32 = 4;
+/// Default timeout in seconds for `chrome-mac run`.
+pub const DEFAULT_SECONDS: u64 = 120;
+/// Manifest file recording symlink entries `(rel, target)` on all hosts.
+const SYMLINKS_FILE: &str = ".symlinks";
+/// Manifest file recording POSIX modes `(octal, rel)` on all hosts.
+const MODES_FILE: &str = ".modes";
+
+/// LLVM IR triple and Mach-O link flags for stub dylibs.
+const LLVM_TRIPLE: &str = "x86_64-apple-macosx13.0.0";
+const LLVM_DATALAYOUT: &str = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
+const MIN_MACOS: &str = "13.0";
+const STUB_LINK_FLAGS: &[&str] = &["-flavor", "darwin", "-arch", "x86_64", "-dylib", "-fixup_chains"];
+
+/// `<main checkout>/target/chrome-mac/<version>/`, shared by worktrees and
+/// matching `macimports.rs`.
+pub fn cache_dir() -> PathBuf {
+    let ntdll = crate::ntdll::cache_dir(&crate::root());
+    ntdll.parent().map_or_else(|| crate::root().join("target"), Path::to_path_buf).join("chrome-mac").join(VERSION)
+}
+
+/// Directory containing the unpacked package (`Google Chrome for Testing.app` is inside it).
+pub fn app_dir() -> PathBuf {
+    cache_dir().join(TOP)
+}
+
+fn matches_zip(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.len() == SIZE) && crate::sha256::file(path).as_deref() == Some(SHA256)
+}
+
+/// Whether the package is downloaded and unpacked.
+pub fn fetched() -> bool {
+    cache_dir().join(".unpacked").is_file() && app_dir().join(APP_BUNDLE).join(APP_EXE_REL).is_file()
+}
+
+/// Validate a zip member relative path inside [`TOP`].
+pub fn validate_member_rel(name: &str) -> Result<&str> {
+    let rel = name.strip_prefix(&format!("{TOP}/")).ok_or_else(|| format!("{name}: outside {TOP}/"))?;
+    let rel = rel.trim_end_matches('/');
+    if rel.is_empty() {
+        return Ok("");
+    }
+    if rel.split('/').any(|c| c.is_empty() || c == ".." || c.contains(':') || c.contains('\\')) {
+        return Err(format!("{name}: an unsafe name"));
+    }
+    Ok(rel)
+}
+
+/// Download, verify, and unpack `chrome-mac-x64.zip` into [`cache_dir`].
+pub fn fetch() -> Result<PathBuf> {
+    let dir = cache_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if fetched() {
+        return Ok(app_dir());
+    }
+    let zip = dir.join(FILE);
+    if !matches_zip(&zip) {
+        eprintln!("==> downloading {URL}");
+        let partial = dir.join(format!("{FILE}.part"));
+        let got = Command::new("curl")
+            .args(["-fsSL", "--proto", "=https", "--tlsv1.2", "--retry", "3", "-o"])
+            .arg(&partial)
+            .arg(URL)
+            .status();
+        if !got.is_ok_and(|s| s.success()) {
+            let _ = std::fs::remove_file(&partial);
+            return Err(format!("downloading {URL} failed (needs `curl`)"));
+        }
+        std::fs::rename(&partial, &zip).map_err(|e| e.to_string())?;
+    }
+    if !matches_zip(&zip) {
+        let got = crate::sha256::file(&zip).unwrap_or_default();
+        let _ = std::fs::remove_file(&zip);
+        return Err(format!("{FILE} is not the pinned file (SHA-256 {SHA256}, got {got}); removed"));
+    }
+    let bytes = std::fs::read(&zip).map_err(|e| format!("{}: {e}", zip.display()))?;
+    let out = app_dir();
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    eprintln!("==> unpacking {} ({} MiB)", zip.display(), bytes.len() >> 20);
+    let started = std::time::Instant::now();
+    let members = crate::unzip::members(&bytes)?;
+    let mut files = 0usize;
+    let mut symlinks = Vec::new();
+    let mut modes = Vec::new();
+    for m in &members {
+        if m.name.ends_with('/') {
+            let rel = validate_member_rel(&m.name)?;
+            if !rel.is_empty() {
+                let d = out.join(rel);
+                std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+            }
+            continue;
+        }
+        let rel = validate_member_rel(&m.name)?;
+        if rel.is_empty() {
+            continue;
+        }
+        let data = crate::unzip::read(&bytes, m)?;
+        if m.is_symlink() {
+            let target = String::from_utf8(data).map_err(|_| format!("{rel}: non-UTF-8 symlink target"))?;
+            symlinks.push((rel.to_string(), target));
+            continue;
+        }
+        let path = out.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        std::fs::write(&path, &data).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mode = if m.mode != 0 { m.mode & 0o7777 } else { 0o644 };
+        let _ = crate::hostfs::set_mode(&path, mode);
+        modes.push((mode, rel.to_string()));
+        files += 1;
+    }
+    let sym_text: String = symlinks.iter().fold(String::new(), |mut s, (rel, target)| {
+        let _ = writeln!(s, "{rel}\t{target}");
+        s
+    });
+    let mode_text: String = modes.iter().fold(String::new(), |mut s, (mode, rel)| {
+        let _ = writeln!(s, "{mode:o}\t{rel}");
+        s
+    });
+    std::fs::write(dir.join(SYMLINKS_FILE), sym_text).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join(MODES_FILE), mode_text).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join(".unpacked"), format!("{files} files, {} symlinks\n", symlinks.len()))
+        .map_err(|e| e.to_string())?;
+    eprintln!("==> {files} files, {} symlinks in {} ({:.0?})", symlinks.len(), out.display(), started.elapsed());
+    Ok(out)
+}
+
+/// Read the recorded `(rel, target)` symlink manifest from [`cache_dir`].
+fn read_symlinks(dir: &Path) -> Result<Vec<(String, String)>> {
+    let path = dir.join(SYMLINKS_FILE);
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some((rel, target)) = line.split_once('\t') {
+            out.push((rel.to_string(), target.to_string()));
+        }
+    }
+    Ok(out)
+}
+
+/// Read the recorded `rel -> mode` POSIX permission manifest from [`cache_dir`].
+fn read_modes(dir: &Path) -> Result<BTreeMap<String, u16>> {
+    let path = dir.join(MODES_FILE);
+    if !path.is_file() {
+        return Ok(BTreeMap::new());
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut out = BTreeMap::new();
+    for line in text.lines() {
+        if let Some((oct, rel)) = line.split_once('\t')
+            && let Ok(mode) = u16::from_str_radix(oct, 8)
+        {
+            out.insert(rel.to_string(), mode);
+        }
+    }
+    Ok(out)
+}
+
+// ---- parsing docs/macos/chrome-mac-imports.md -----------------------------
+
+/// One system library required by `chrome-x64`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibSpec {
+    /// Install name (e.g. `/System/Library/Frameworks/CoreMIDI.framework/Versions/A/CoreMIDI`).
+    pub install_name: String,
+    /// Whether it is linked via `LC_LOAD_WEAK_DYLIB`.
+    pub weak: bool,
+    /// All distinct Mach-O symbol names imported from it (with leading `_`).
+    pub symbols: BTreeSet<String>,
+}
+
+/// Parse all `chrome-x64` system libraries and their imported symbol names from
+/// the markdown report (`docs/macos/chrome-mac-imports.md`).
+pub fn parse_imports_doc(md: &str) -> Result<BTreeMap<String, LibSpec>> {
+    let mut libs: BTreeMap<String, LibSpec> = BTreeMap::new();
+    let x64_start = md.find("## chrome-x64 (").ok_or("chrome-mac-imports.md: missing `## chrome-x64 (` section")?;
+    let x64_body = &md[x64_start..];
+    let x64_end = x64_body.find("\n## chrome-arm64 (").unwrap_or(x64_body.len());
+    let x64_section = &x64_body[..x64_end];
+
+    // 1. Parse the system libraries table.
+    let table_start = x64_section
+        .find("### System libraries and frameworks")
+        .ok_or("chrome-mac-imports.md: missing system libraries table")?;
+    for line in x64_section[table_start..].lines().skip(1) {
+        if line.starts_with("### ") {
+            break;
+        }
+        let line = line.trim();
+        if !line.starts_with("| `/") {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('|').map(str::trim).collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let install_name = cols[1].trim_matches('`').to_string();
+        let weak = cols[2] == "weak";
+        libs.entry(install_name.clone()).or_insert(LibSpec { install_name, weak, symbols: BTreeSet::new() });
+    }
+
+    // 2. Parse the symbol lists for `chrome-x64`.
+    let sym_header = "## The symbols, by area and library (chrome-x64 (";
+    let sym_start = md.find(sym_header).ok_or("chrome-mac-imports.md: missing chrome-x64 symbol lists")?;
+    let sym_body = &md[sym_start..];
+    let sym_end = sym_body.find("\n## chrome-arm64 (").unwrap_or(sym_body.len());
+    let mut current_lib: Option<String> = None;
+    for line in sym_body[..sym_end].lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("<details><summary><code>")
+            && let Some((lib, _)) = rest.split_once("</code>")
+        {
+            current_lib = Some(lib.to_string());
+            libs.entry(lib.to_string()).or_insert(LibSpec {
+                install_name: lib.to_string(),
+                weak: false,
+                symbols: BTreeSet::new(),
+            });
+            continue;
+        }
+        if trimmed == "</details>" {
+            current_lib = None;
+            continue;
+        }
+        if let Some(lib) = &current_lib
+            && let Some(rest) = trimmed.strip_prefix("- `")
+            && let Some((sym, _)) = rest.split_once('`')
+            && !sym.is_empty()
+            && let Some(spec) = libs.get_mut(lib)
+        {
+            spec.symbols.insert(sym.to_string());
+        }
+    }
+
+    if libs.is_empty() {
+        return Err("chrome-mac-imports.md: parsed 0 system libraries".into());
+    }
+    Ok(libs)
+}
+
+/// Short human-readable library/framework name for `stub: <framework>: <symbol>`.
+pub fn short_lib_name(install_name: &str) -> String {
+    if let Some(i) = install_name.find(".framework/") {
+        let start = install_name[..i].rfind('/').map_or(0, |s| s + 1);
+        return install_name[start..i].to_string();
+    }
+    let file = install_name.rsplit('/').next().unwrap_or(install_name);
+    file.strip_suffix(".dylib").unwrap_or(file).to_string()
+}
+
+/// Classify obvious Mach-O data symbols so they are emitted in `__DATA` rather
+/// than as executable code stubs.
+pub fn is_data_symbol(sym: &str) -> bool {
+    const DATA_PREFIXES: &[&str] = &[
+        "_OBJC_CLASS_$_",
+        "_OBJC_METACLASS_$_",
+        "_OBJC_EHTYPE_$_",
+        "_OBJC_IVAR_$_",
+        "_kCF",
+        "_kCG",
+        "_kCI",
+        "_kCA",
+        "_kCM",
+        "_kCV",
+        "_kCT",
+        "_kVT",
+        "_kIO",
+        "_kSC",
+        "_kSec",
+        "_kUT",
+        "_kNW",
+        "_kOD",
+        "_kDA",
+        "_kAX",
+        "_kLS",
+        "_kMD",
+        "_kML",
+        "_kMA",
+        "_kAV",
+        "_kAudio",
+        "_kMIDI",
+        "_kGC",
+        "_kUN",
+        "_kCH",
+        "_VNBarcodeSymbology",
+        "_APP_SANDBOX_",
+        "__DefaultRuneLocale",
+        "__NSConcreteGlobalBlock",
+        "__NSConcreteStackBlock",
+        "__dispatch_main_q",
+        "__dispatch_source_type_",
+        "__os_log_default",
+        "___stack_chk_guard",
+        "___stderrp",
+        "___stdinp",
+        "___stdoutp",
+        "_daylight",
+        "_environ",
+        "_in6addr_",
+        "_optarg",
+        "_optind",
+        "_NDR_record",
+    ];
+    if DATA_PREFIXES.iter().any(|p| sym.starts_with(p)) {
+        return true;
+    }
+    if sym.starts_with("_NS") && sym.ends_with("Notification") {
+        return true;
+    }
+    false
+}
+
+/// Escape bytes for an LLVM IR string literal (`c"..."`).
+fn llvm_escape(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            b'\\' => out.push_str("\\5C"),
+            b'"' => out.push_str("\\22"),
+            0x20..=0x7E => out.push(b as char),
+            _ => {
+                let _ = write!(out, "\\{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// Emit LLVM IR (`x86_64-apple-macosx13.0.0`) for a stub dylib exporting
+/// `symbols` under framework name `framework`.
+///
+/// Function stubs log `stub: <framework>: <symbol>\n` once (guarded by an
+/// atomic flag) via the raw Darwin `write(2, msg, len)` syscall (so stub
+/// dylibs have zero runtime dependency on `libSystem.B.dylib`) and return 0.
+/// Obvious data symbols are emitted as zero-initialized globals in `__DATA`.
+pub fn generate_stub_ir(framework: &str, symbols: &[String]) -> String {
+    let mut ir = String::new();
+    let _ = writeln!(ir, "target datalayout = \"{LLVM_DATALAYOUT}\"");
+    let _ = writeln!(ir, "target triple = \"{LLVM_TRIPLE}\"");
+    let _ = writeln!(ir);
+
+    let has_fn = symbols.iter().any(|s| !is_data_symbol(s));
+    if has_fn {
+        // Darwin x86_64 SYS_write = 0x2000000 | 4 = 33554436.
+        let _ = writeln!(
+            ir,
+            "define internal void @poly_stub_log(ptr %msg, i64 %len) {{\n\
+               %r = call {{ i64, i64, i64, i64 }} asm sideeffect \"syscall\", \
+                 \"={{rax}},={{rdi}},={{rsi}},={{rdx}},{{rax}},{{rdi}},{{rsi}},{{rdx}},~{{rcx}},~{{r11}},~{{cc}},~{{memory}}\"\
+                 (i64 33554436, i64 2, ptr %msg, i64 %len)\n\
+               ret void\n\
+             }}\n"
+        );
+    }
+
+    for (idx, sym) in symbols.iter().enumerate() {
+        let escaped_sym = llvm_escape(sym.as_bytes());
+        if is_data_symbol(sym) {
+            let _ = writeln!(ir, "@\"\\01{escaped_sym}\" = global [64 x i8] zeroinitializer, align 8");
+            continue;
+        }
+        let msg = format!("stub: {framework}: {sym}\n");
+        let msg_len = msg.len();
+        let msg_esc = llvm_escape(msg.as_bytes());
+        let _ = writeln!(ir, "@logged_{idx} = internal global i8 0");
+        let _ = writeln!(ir, "@msg_{idx} = private unnamed_addr constant [{msg_len} x i8] c\"{msg_esc}\"");
+        let _ = writeln!(
+            ir,
+            "define i64 @\"\\01{escaped_sym}\"(...) {{\n\
+             entry:\n\
+               %was = atomicrmw xchg ptr @logged_{idx}, i8 1 seq_cst\n\
+               %first = icmp eq i8 %was, 0\n\
+               br i1 %first, label %log, label %done\n\
+             log:\n\
+               call void @poly_stub_log(ptr @msg_{idx}, i64 {msg_len})\n\
+               br label %done\n\
+             done:\n\
+               ret i64 0\n\
+             }}\n"
+        );
+    }
+
+    ir
+}
+
+/// Locate a tool (`rust-lld` or `llc`) shipped inside the active Rust toolchain.
+fn rust_tool(base: &str) -> Result<PathBuf> {
+    let rustc = |arg: &str| -> Result<String> {
+        let o = Command::new("rustc").args(arg.split(' ')).output().map_err(|e| format!("rustc: {e}"))?;
+        if !o.status.success() {
+            return Err(format!("rustc {arg} failed"));
+        }
+        Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let sysroot = rustc("--print sysroot")?.trim().to_string();
+    let host =
+        rustc("-vV")?.lines().find_map(|l| l.strip_prefix("host: ").map(str::to_string)).ok_or("rustc -vV: no host")?;
+    let exe = if cfg!(windows) { format!("{base}.exe") } else { base.to_string() };
+    let path = PathBuf::from(sysroot).join("lib/rustlib").join(host).join("bin").join(&exe);
+    if !path.is_file() {
+        return Err(format!("{} not found (expected in the Rust toolchain bin directory)", path.display()));
+    }
+    Ok(path)
+}
+
+/// Toolchain binaries and scratch directory used to build stub dylibs.
+struct StubTools<'a> {
+    llc: &'a Path,
+    lld: &'a Path,
+    work_dir: &'a Path,
+}
+
+/// Compile LLVM IR to an x86_64 Mach-O object file with `llc` and link it into
+/// a Mach-O dylib with `rust-lld -flavor darwin`.
+fn compile_and_link_stub(
+    tools: &StubTools<'_>,
+    stem: &str,
+    install_name: &str,
+    symbols: &[String],
+    reexports: &[PathBuf],
+    out_path: &Path,
+) -> Result {
+    let framework = short_lib_name(install_name);
+    let ir = generate_stub_ir(&framework, symbols);
+    let ll = tools.work_dir.join(format!("{stem}.ll"));
+    let obj = tools.work_dir.join(format!("{stem}.o"));
+    std::fs::write(&ll, ir).map_err(|e| format!("{}: {e}", ll.display()))?;
+
+    let llc_out = Command::new(tools.llc)
+        .args(["-filetype=obj", "-mtriple", LLVM_TRIPLE, "-mcpu=x86-64"])
+        .arg(&ll)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .map_err(|e| format!("llc: {e}"))?;
+    if !llc_out.status.success() {
+        return Err(format!("llc failed for {install_name}: {}", String::from_utf8_lossy(&llc_out.stderr).trim()));
+    }
+
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let mut cmd = Command::new(tools.lld);
+    cmd.args(STUB_LINK_FLAGS)
+        .args(["-platform_version", "macos", MIN_MACOS, MIN_MACOS])
+        .args(["-install_name", install_name])
+        .args(["-compatibility_version", "1", "-current_version", "1"])
+        .arg(&obj);
+    for r in reexports {
+        cmd.arg("-reexport_library").arg(r);
+    }
+    cmd.arg("-o").arg(out_path);
+    let lld_out = cmd.output().map_err(|e| format!("rust-lld: {e}"))?;
+    if !lld_out.status.success() {
+        return Err(format!("rust-lld failed for {install_name}: {}", String::from_utf8_lossy(&lld_out.stderr).trim()));
+    }
+    Ok(())
+}
+
+/// Collect all exported symbol names of a Mach-O dylib (following re-exports
+/// within `by_install_name`).
+fn exported_symbols_of(bytes: &[u8]) -> Result<BTreeSet<String>> {
+    let m = MachO::parse(bytes).map_err(|e| format!("not a Mach-O file: {e:?}"))?;
+    let mut out = BTreeSet::new();
+    if let Some(ex) = m.exports().map_err(|e| format!("exports: {e:?}"))? {
+        ex.walk(|name, _| {
+            out.insert(String::from_utf8_lossy(name).into_owned());
+            ControlFlow::Continue(())
+        })
+        .map_err(|e| format!("export trie: {e:?}"))?;
+    }
+    Ok(out)
+}
+
+/// Patch the `LC_ID_DYLIB` install name in a thin 64-bit Mach-O binary in
+/// place, provided `new_name.len() <= old_name.len()`.
+pub fn patch_install_name(bytes: &mut [u8], new_name: &str) -> Result {
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const LC_ID_DYLIB: u32 = 0x0d;
+    if bytes.len() < 32 {
+        return Err("Mach-O too short".into());
+    }
+    let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    if magic != MH_MAGIC_64 {
+        return Err(format!("expected MH_MAGIC_64, got {magic:#x}"));
+    }
+    let ncmds = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+    let sizeofcmds = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
+    let mut off = 32usize;
+    let end = off.checked_add(sizeofcmds).filter(|&e| e <= bytes.len()).ok_or("load commands out of bounds")?;
+    for _ in 0..ncmds {
+        if off + 8 > end {
+            return Err("truncated load command".into());
+        }
+        let cmd = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let cmdsize = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+        if cmdsize < 8 || off + cmdsize > end {
+            return Err("invalid load command size".into());
+        }
+        if cmd == LC_ID_DYLIB {
+            if cmdsize < 24 {
+                return Err("truncated LC_ID_DYLIB".into());
+            }
+            let name_off = u32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap()) as usize;
+            if name_off >= cmdsize {
+                return Err("LC_ID_DYLIB name offset out of range".into());
+            }
+            let field = &mut bytes[off + name_off..off + cmdsize];
+            let old_len = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+            if new_name.len() > old_len {
+                return Err(format!("new install name {new_name:?} ({} B) exceeds slot ({old_len} B)", new_name.len()));
+            }
+            field.fill(0);
+            field[..new_name.len()].copy_from_slice(new_name.as_bytes());
+            return Ok(());
+        }
+        off += cmdsize;
+    }
+    Err("no LC_ID_DYLIB found".into())
+}
+
+/// A staged macOS system library or framework.
+#[derive(Clone, Debug)]
+pub struct StagedLib {
+    /// Guest path without leading `/` (e.g. `usr/lib/libSystem.B.dylib`).
+    pub path: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Result of staging Poly's real dylibs + generated Mach-O stub dylibs.
+pub struct StagedSystem {
+    pub files: Vec<StagedLib>,
+    pub symlinks: Vec<(String, String)>,
+    pub real_libs: usize,
+    pub stub_libs: usize,
+    pub wrapped_libs: usize,
+    pub stub_symbols: usize,
+}
+
+/// Stage Poly's real macOS dylibs and generate Mach-O stub dylibs for all
+/// remaining libraries and missing symbols in `docs/macos/chrome-mac-imports.md`.
+pub fn stage_system(work_dir: &Path) -> Result<StagedSystem> {
+    let md_path = crate::root().join(IMPORTS_DOC);
+    let md = std::fs::read_to_string(&md_path).map_err(|e| format!("{}: {e}", md_path.display()))?;
+    let specs = parse_imports_doc(&md)?;
+    stage_system_for(&specs, work_dir)
+}
+
+/// Stage real dylibs and generate stubs for an explicit `LibSpec` map.
+pub fn stage_system_for(specs: &BTreeMap<String, LibSpec>, work_dir: &Path) -> Result<StagedSystem> {
+    let llc = rust_tool("llc")?;
+    let lld = rust_tool("rust-lld")?;
+    let _ = std::fs::remove_dir_all(work_dir);
+    std::fs::create_dir_all(work_dir).map_err(|e| format!("{}: {e}", work_dir.display()))?;
+    let sysroot = work_dir.join("sysroot");
+    std::fs::create_dir_all(&sysroot).map_err(|e| format!("{}: {e}", sysroot.display()))?;
+
+    let mut files: Vec<StagedLib> = Vec::new();
+    let mut symlinks: Vec<(String, String)> = Vec::new();
+    let mut seen_fw_links = BTreeSet::new();
+    let mut real_libs = 0usize;
+    let mut stub_libs = 0usize;
+    let mut wrapped_libs = 0usize;
+    let mut stub_symbols = 0usize;
+
+    // 1. Gather Poly's real libSystem (all 6 sub-libraries + umbrella).
+    let libsys = crate::libsystem::tree_files()?;
+    let mut libsys_sub_paths = Vec::new();
+    let mut libsys_exports = BTreeSet::new();
+    for (rel, bytes) in &libsys {
+        let dest = sysroot.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        std::fs::write(&dest, bytes).map_err(|e| format!("{}: {e}", dest.display()))?;
+        if rel != "usr/lib/libSystem.B.dylib" {
+            libsys_sub_paths.push(dest);
+            libsys_exports.extend(exported_symbols_of(bytes)?);
+            files.push(StagedLib { path: rel.clone(), bytes: bytes.clone() });
+        }
+    }
+    real_libs += 1;
+
+    // 2. Real libobjc.A.dylib and CoreFoundation.
+    let (objc_rel, objc_bytes) = crate::libobjc::tree_file()?;
+    let objc_exports = exported_symbols_of(&objc_bytes)?;
+    real_libs += 1;
+
+    let (cf_rel, cf_bytes) = crate::corefoundation::tree_file()?;
+    let cf_exports = exported_symbols_of(&cf_bytes)?;
+    real_libs += 1;
+
+    let mut add_framework_symlinks = |install_name: &str| {
+        if let Some((fw_dir, rest)) = install_name.trim_start_matches('/').split_once(".framework/Versions/")
+            && let Some((ver, name)) = rest.split_once('/')
+            && seen_fw_links.insert(fw_dir.to_string())
+        {
+            symlinks.push((format!("{fw_dir}.framework/Versions/Current"), ver.to_string()));
+            symlinks.push((format!("{fw_dir}.framework/{name}"), format!("Versions/Current/{name}")));
+        }
+    };
+
+    let tools = StubTools { llc: &llc, lld: &lld, work_dir };
+    for (idx, (install, spec)) in specs.iter().enumerate() {
+        let rel = install.trim_start_matches('/');
+        add_framework_symlinks(install);
+
+        if install == "/usr/lib/libSystem.B.dylib" {
+            let missing: Vec<String> = spec.symbols.iter().filter(|s| !libsys_exports.contains(*s)).cloned().collect();
+            if missing.is_empty() {
+                if let Some((_, b)) = libsys.iter().find(|(p, _)| p == "usr/lib/libSystem.B.dylib") {
+                    files.push(StagedLib { path: rel.to_string(), bytes: b.clone() });
+                }
+            } else {
+                let out = sysroot.join(rel);
+                compile_and_link_stub(&tools, "wrap_libSystem", install, &missing, &libsys_sub_paths, &out)?;
+                let bytes = std::fs::read(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+                files.push(StagedLib { path: rel.to_string(), bytes });
+                wrapped_libs += 1;
+                stub_symbols += missing.len();
+            }
+            continue;
+        }
+
+        if install == "/usr/lib/libobjc.A.dylib" {
+            let missing: Vec<String> = spec.symbols.iter().filter(|s| !objc_exports.contains(*s)).cloned().collect();
+            if missing.is_empty() {
+                files.push(StagedLib { path: rel.to_string(), bytes: objc_bytes.clone() });
+            } else {
+                let real_install = "/usr/lib/libobjc.R.dylib";
+                let mut patched = objc_bytes.clone();
+                patch_install_name(&mut patched, real_install)?;
+                let real_rel = real_install.trim_start_matches('/');
+                let real_path = sysroot.join(real_rel);
+                if let Some(p) = real_path.parent() {
+                    std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+                }
+                std::fs::write(&real_path, &patched).map_err(|e| format!("{}: {e}", real_path.display()))?;
+                files.push(StagedLib { path: real_rel.to_string(), bytes: patched });
+
+                let out = sysroot.join(rel);
+                compile_and_link_stub(&tools, "wrap_libobjc", install, &missing, &[real_path], &out)?;
+                let bytes = std::fs::read(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+                files.push(StagedLib { path: rel.to_string(), bytes });
+                wrapped_libs += 1;
+                stub_symbols += missing.len();
+            }
+            continue;
+        }
+
+        if install == crate::corefoundation::INSTALL {
+            let missing: Vec<String> = spec.symbols.iter().filter(|s| !cf_exports.contains(*s)).cloned().collect();
+            if missing.is_empty() {
+                files.push(StagedLib { path: cf_rel.clone(), bytes: cf_bytes.clone() });
+            } else {
+                let real_install = "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CFReal";
+                let mut patched = cf_bytes.clone();
+                patch_install_name(&mut patched, real_install)?;
+                let real_rel = real_install.trim_start_matches('/');
+                let real_path = sysroot.join(real_rel);
+                if let Some(p) = real_path.parent() {
+                    std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+                }
+                std::fs::write(&real_path, &patched).map_err(|e| format!("{}: {e}", real_path.display()))?;
+                files.push(StagedLib { path: real_rel.to_string(), bytes: patched });
+
+                let out = sysroot.join(rel);
+                compile_and_link_stub(&tools, "wrap_CoreFoundation", install, &missing, &[real_path], &out)?;
+                let bytes = std::fs::read(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+                files.push(StagedLib { path: rel.to_string(), bytes });
+                wrapped_libs += 1;
+                stub_symbols += missing.len();
+            }
+            continue;
+        }
+
+        // Pure stub dylib for every remaining framework / system library.
+        let symbols: Vec<String> = spec.symbols.iter().cloned().collect();
+        let out = sysroot.join(rel);
+        let stem = format!("stub_{idx:02}_{}", short_lib_name(install));
+        compile_and_link_stub(&tools, &stem, install, &symbols, &[], &out)?;
+        let bytes = std::fs::read(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+        files.push(StagedLib { path: rel.to_string(), bytes });
+        stub_libs += 1;
+        stub_symbols += symbols.len();
+    }
+
+    // Also include real libobjc if it wasn't in `specs` (e.g. partial unit test).
+    if !specs.contains_key("/usr/lib/libobjc.A.dylib") {
+        files.push(StagedLib { path: objc_rel, bytes: objc_bytes });
+    }
+    if !specs.contains_key(crate::corefoundation::INSTALL) {
+        files.push(StagedLib { path: cf_rel, bytes: cf_bytes });
+    }
+
+    Ok(StagedSystem { files, symlinks, real_libs, stub_libs, wrapped_libs, stub_symbols })
+}
+
+/// Write a staged system tree to a host directory (`chrome-mac stubs --out DIR`).
+fn write_staged_to_dir(staged: &StagedSystem, out: &Path) -> Result {
+    for lib in &staged.files {
+        let dest = out.join(&lib.path);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        std::fs::write(&dest, &lib.bytes).map_err(|e| format!("{}: {e}", dest.display()))?;
+        let _ = crate::hostfs::set_mode(&dest, 0o755);
+    }
+    Ok(())
+}
+
+// ---- disk assembly --------------------------------------------------------
+
+/// Build the `RootTree` containing Chrome `.app`, staged system dylibs and
+/// frameworks, standard directories, and a space-free `bin/chrome-mac` symlink.
+pub fn build_tree(staged: &StagedSystem) -> Result<crate::rootdisk::RootTree> {
+    let app = fetch()?;
+    let cache = cache_dir();
+    let symlinks = read_symlinks(&cache)?;
+    let modes = read_modes(&cache)?;
+
+    let mut tree = crate::rootdisk::RootTree::default();
+    for dir in ["bin", "etc", "tmp", "var/tmp", "Users/poly", "Applications", "usr/lib", "System/Library/Frameworks"] {
+        tree.dir(dir, 0o755);
+    }
+    tree.dir("tmp", 0o1777);
+
+    // Stage Chrome `.app` files with their recorded POSIX modes.
+    let bundle_dir = app.join(APP_BUNDLE);
+    for (rel, path) in crate::chromewin::walk(&bundle_dir)? {
+        let manifest_rel = format!("{APP_BUNDLE}/{rel}");
+        let mode = modes.get(&manifest_rel).copied().unwrap_or(0o644);
+        let meta = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        tree.host_file(&format!("{APP_ON_DISK}/{rel}"), mode, &path, crate::hostfs::mtime(&meta));
+    }
+
+    // Preserve all bundle symlinks from the archive manifest.
+    let prefix = format!("{APP_BUNDLE}/");
+    for (rel, target) in symlinks {
+        if let Some(inner) = rel.strip_prefix(&prefix) {
+            tree.symlink(&format!("{APP_ON_DISK}/{inner}"), &target);
+        }
+    }
+
+    // Space-free convenience symlink for `poly.init=`.
+    tree.symlink(INIT_SYMLINK, &format!("/{APP_ON_DISK}/{APP_EXE_REL}"));
+
+    // Stage system dylibs and frameworks.
+    for lib in &staged.files {
+        tree.file(&lib.path, 0o755, &lib.bytes);
+    }
+    for (link, target) in &staged.symlinks {
+        tree.symlink(link, target);
+    }
+
+    Ok(tree)
+}
+
+/// Build (or reuse) `target/poly-chrome-mac-disk.img`.
+pub fn disk(fresh: bool) -> Result<PathBuf> {
+    let image = crate::root().join("target").join(DISK_FILE);
+    let stamp = image.with_extension("stamp");
+    let work_dir = crate::root().join("target").join("chrome-mac-stubs");
+    let staged = stage_system(&work_dir)?;
+    eprintln!(
+        "==> staged macOS system: {} real, {} wrapped (+{} stub syms), {} stub-only libraries",
+        staged.real_libs, staged.wrapped_libs, staged.stub_symbols, staged.stub_libs
+    );
+    let mut parts: Vec<&[u8]> = vec![VERSION.as_bytes()];
+    for f in &staged.files {
+        parts.push(f.path.as_bytes());
+        parts.push(&f.bytes);
+    }
+    let print = crate::chromewin::fingerprint(&parts);
+    if !fresh && image.exists() && std::fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == print) {
+        return Ok(image);
+    }
+    let tree = build_tree(&staged)?;
+    let started = std::time::Instant::now();
+    crate::rootdisk::write_image_poly_ext2(&tree, &image)?;
+    std::fs::write(&stamp, &print).map_err(|e| format!("{}: {e}", stamp.display()))?;
+    eprintln!("==> chrome-mac disk {} ({} entries, {:.0?})", image.display(), tree.entries.len(), started.elapsed());
+    Ok(image)
+}
+
+// ---- serial log summary ---------------------------------------------------
+
+/// Parsed diagnostics from a `chrome-mac run` serial log.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RunSummary {
+    /// Unique `stub: <framework>: <symbol>` hits in order of first appearance.
+    pub stubs: Vec<String>,
+    /// Dyld / loader errors (`init: cannot run`, `LibraryNotFound`, `SymbolNotFound`, etc.).
+    pub loader_errors: Vec<String>,
+    /// Kernel faults / panics / unimplemented syscall lines.
+    pub faults: Vec<String>,
+    /// `POLY-EXIT:` line if the process ended.
+    pub exit: Option<String>,
+    /// Whether `POLY-EXIT:` appeared.
+    pub done: bool,
+}
+
+impl RunSummary {
+    pub fn parse(log: &str) -> Self {
+        let mut s = Self::default();
+        for raw in log.lines() {
+            let line = crate::console::strip_ansi(raw);
+            let line = line.trim_end_matches('\r');
+            if let Some(at) = line.find("stub: ") {
+                let hit = line[at + 6..].trim().to_string();
+                if !s.stubs.contains(&hit) {
+                    s.stubs.push(hit);
+                }
+            }
+            if line.contains("init: cannot run")
+                || line.contains("LibraryNotFound")
+                || line.contains("SymbolNotFound")
+                || line.contains("dyld:")
+                || line.contains("not found in")
+            {
+                s.loader_errors.push(line.to_string());
+            }
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("panic")
+                || lower.contains("page fault")
+                || lower.contains("general protection")
+                || lower.contains("not implemented")
+                || lower.contains("unimplemented")
+            {
+                s.faults.push(line.to_string());
+            }
+            if let Some(at) = line.find("POLY-EXIT:") {
+                s.done = true;
+                s.exit = Some(line[at..].trim().to_string());
+            }
+        }
+        s
+    }
+
+    pub fn print(&self, log: &Path, elapsed: std::time::Duration, timed_out: bool) {
+        println!("chrome-mac run: {:.1?}{}", elapsed, if timed_out { ", TIMED OUT" } else { "" });
+        println!("serial log: {}", log.display());
+        if !self.loader_errors.is_empty() {
+            println!("loader errors ({}):", self.loader_errors.len());
+            for e in &self.loader_errors {
+                println!("  {e}");
+            }
+        }
+        if !self.stubs.is_empty() {
+            println!("stub hits ({}):", self.stubs.len());
+            for h in &self.stubs {
+                println!("  stub: {h}");
+            }
+        }
+        if !self.faults.is_empty() {
+            println!("faults / unimplemented ({}):", self.faults.len());
+            for f in self.faults.iter().take(40) {
+                println!("  {f}");
+            }
+            if self.faults.len() > 40 {
+                println!("  ... ({} more in log)", self.faults.len() - 40);
+            }
+        }
+        println!("exit: {} (done={})", self.exit.as_deref().unwrap_or("none"), self.done);
+    }
+}
+
+// ---- CLI ------------------------------------------------------------------
+
+/// Parsed arguments for `cargo xtask chrome-mac run`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunArgs {
+    pub headless: bool,
+    pub extra_args: Vec<String>,
+    pub seconds: u64,
+    pub fresh_disk: bool,
+    pub release: bool,
+    pub resource_args: Vec<String>,
+}
+
+/// Parse CLI arguments after `chrome-mac run`.
+pub fn parse_run_args(args: &[String]) -> Result<RunArgs> {
+    let mut out = RunArgs {
+        headless: false,
+        extra_args: Vec::new(),
+        seconds: DEFAULT_SECONDS,
+        fresh_disk: false,
+        release: false,
+        resource_args: Vec::new(),
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--headless" => out.headless = true,
+            "--fresh-disk" => out.fresh_disk = true,
+            "--release" => out.release = true,
+            "--args" => {
+                let raw = it.next().ok_or("--args needs a value")?;
+                out.extra_args.extend(raw.split_ascii_whitespace().map(str::to_string));
+            }
+            "--seconds" => {
+                out.seconds =
+                    it.next().ok_or("--seconds needs a number")?.parse().map_err(|e| format!("--seconds: {e}"))?;
+            }
+            flag if crate::resources::is_flag(flag) => out.resource_args.push(flag.to_string()),
+            other => return Err(format!("chrome-mac run: unknown argument {other}")),
+        }
+    }
+    Ok(out)
+}
+
+/// Build the kernel command line for booting Chrome for Testing.
+pub fn kernel_cmdline(opts: &RunArgs) -> String {
+    let mut append = format!(
+        "poly.mount=virtio0:/mnt/root poly.init=/mnt/root/{INIT_SYMLINK} poly.qemu_exit console=ttyS0 \
+         poly.terminal=off poly.net=qemu"
+    );
+    let chrome_args: Vec<&str> = if opts.headless && opts.extra_args.is_empty() {
+        DEFAULT_HEADLESS_ARGS.to_vec()
+    } else if opts.headless {
+        let mut v = vec!["--headless"];
+        v.extend(opts.extra_args.iter().map(String::as_str));
+        v
+    } else {
+        opts.extra_args.iter().map(String::as_str).collect()
+    };
+    for a in chrome_args {
+        append.push_str(" poly.init.arg=");
+        append.push_str(a);
+    }
+    append
+}
+
+fn run_command(args: &[String]) -> Result {
+    let opts = parse_run_args(args)?;
+    let image = disk(opts.fresh_disk)?;
+    let kernel = crate::build_kernel(opts.release)?;
+    let work = crate::root().join("target/chrome-mac-run");
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let run_image = work.join(DISK_FILE);
+    std::fs::copy(&image, &run_image).map_err(|e| format!("{}: {e}", run_image.display()))?;
+    let log = work.join("chrome-mac.serial.log");
+    let _ = std::fs::remove_file(&log);
+
+    let res = crate::resources::Resources::from_args(&opts.resource_args)?;
+    eprintln!("{}", res.describe(MEMORY, CPUS));
+    let append = kernel_cmdline(&opts);
+    let mut cmd = crate::qemu_with(
+        &kernel,
+        &res.memory(MEMORY),
+        res.cpus_or(CPUS),
+        &append,
+        crate::Devices::None,
+        &format!("file:{}", log.display()),
+    );
+    cmd.args(crate::rootdisk::drive_args(&run_image));
+    cmd.args(crate::net::nic_args(None, false));
+    cmd.args(["-display", "none"]).stdin(std::process::Stdio::null());
+
+    let started = std::time::Instant::now();
+    let mut child = cmd.spawn().map_err(|e| format!("qemu-system-x86_64 not available or failed to start: {e}"))?;
+    let limit = std::time::Duration::from_secs(opts.seconds);
+    let mut timed_out = false;
+    loop {
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            break;
+        }
+        if started.elapsed() > limit {
+            timed_out = true;
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    let summary = RunSummary::parse(&text);
+    summary.print(&log, started.elapsed(), timed_out);
+    Ok(())
+}
+
+// ---- link verification against real Chrome Mach-O images ----------------
+
+/// Normalize a POSIX path (`.` / `..` / repeated slashes).
+fn normalize_posix(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for c in path.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => match parts.last() {
+                Some(&p) if p != ".." => {
+                    parts.pop();
+                }
+                _ if absolute => {}
+                _ => parts.push(".."),
+            },
+            c => parts.push(c),
+        }
+    }
+    let mut out = String::new();
+    if absolute {
+        out.push('/');
+    }
+    out.push_str(&parts.join("/"));
+    if out.is_empty() { ".".into() } else { out }
+}
+
+/// Resolve a POSIX path through a manifest of `(link_path, target)` symlinks.
+fn resolve_symlinks(path: &str, links: &BTreeMap<String, String>) -> String {
+    let mut cur = normalize_posix(path);
+    for _ in 0..16 {
+        let mut changed = false;
+        let parts: Vec<&str> = cur.trim_start_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+        for len in 1..=parts.len() {
+            let prefix = format!("/{}", parts[..len].join("/"));
+            if let Some(target) = links.get(&prefix) {
+                let rest = if len < parts.len() { format!("/{}", parts[len..].join("/")) } else { String::new() };
+                cur = if target.starts_with('/') {
+                    normalize_posix(&format!("{target}{rest}"))
+                } else {
+                    let parent = if len > 1 { format!("/{}", parts[..len - 1].join("/")) } else { "/".into() };
+                    normalize_posix(&format!("{parent}/{target}{rest}"))
+                };
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    cur
+}
+
+fn dir_of(p: &str) -> &str {
+    p.rsplit_once('/').map_or("/", |(d, _)| if d.is_empty() { "/" } else { d })
+}
+
+/// Expand `@executable_path` / `@loader_path` for a dependency load command.
+fn expand_dep(name: &str, exe_path: &str, loader_path: &str, rpaths: &[String]) -> Vec<String> {
+    if let Some(rest) = name.strip_prefix("@executable_path/") {
+        return vec![normalize_posix(&format!("{}/{rest}", dir_of(exe_path)))];
+    }
+    if let Some(rest) = name.strip_prefix("@loader_path/") {
+        return vec![normalize_posix(&format!("{}/{rest}", dir_of(loader_path)))];
+    }
+    if let Some(rest) = name.strip_prefix("@rpath/") {
+        return rpaths.iter().flat_map(|rp| expand_dep(&format!("{rp}/{rest}"), exe_path, loader_path, &[])).collect();
+    }
+    vec![normalize_posix(name)]
+}
+
+struct ImageExports {
+    exports: BTreeSet<String>,
+    reexports: Vec<String>,
+}
+
+fn has_symbol(map: &BTreeMap<String, ImageExports>, lib: &str, sym: &str, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let Some(entry) = map.get(lib) else { return false };
+    if entry.exports.contains(sym) {
+        return true;
+    }
+    entry.reexports.iter().any(|r| has_symbol(map, r, sym, depth + 1))
+}
+
+/// Verify all 17 Mach-O images of Chrome for Testing resolve every dependency
+/// and non-weak import against the staged system libraries and bundle symlinks
+/// (reads only headers, load commands, export tries, and import names).
+pub fn check_link() -> Result {
+    let app = fetch()?;
+    let cache = cache_dir();
+    let work = crate::root().join("target").join("chrome-mac-stubs");
+    let staged = stage_system(&work)?;
+
+    let mut links: BTreeMap<String, String> = BTreeMap::new();
+    let prefix = format!("{APP_BUNDLE}/");
+    for (rel, target) in read_symlinks(&cache)? {
+        if let Some(inner) = rel.strip_prefix(&prefix) {
+            links.insert(format!("/{APP_ON_DISK}/{inner}"), target);
+        }
+    }
+    for (link, target) in &staged.symlinks {
+        links.insert(format!("/{link}"), target.clone());
+    }
+
+    let mut by_key: BTreeMap<String, ImageExports> = BTreeMap::new();
+    let mut load_index = |guest_path: &str, bytes: &[u8]| -> Result {
+        let m = MachO::parse(bytes).map_err(|e| format!("{guest_path}: {e:?}"))?;
+        let exports = exported_symbols_of(bytes)?;
+        let reexports: Vec<String> =
+            m.dylibs().filter(|d| d.kind == poly_macho::DylibKind::Reexport).map(|d| d.name.to_string()).collect();
+        let entry = ImageExports { exports, reexports };
+        if let Some(id) = m.dylib_id() {
+            by_key.insert(
+                id.name.to_string(),
+                ImageExports { exports: entry.exports.clone(), reexports: entry.reexports.clone() },
+            );
+        }
+        by_key.insert(guest_path.to_string(), entry);
+        Ok(())
+    };
+
+    for lib in &staged.files {
+        load_index(&format!("/{}", lib.path), &lib.bytes)?;
+    }
+
+    // Collect all Mach-O files in the unpacked Chrome bundle.
+    let bundle_dir = app.join(APP_BUNDLE);
+    let mut machos: Vec<(String, Vec<u8>)> = Vec::new();
+    for (rel, path) in crate::chromewin::walk(&bundle_dir)? {
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        if poly_macho::FileKind::detect(&bytes).is_ok() {
+            let guest = format!("/{APP_ON_DISK}/{rel}");
+            load_index(&guest, &bytes)?;
+            machos.push((guest, bytes));
+        }
+    }
+
+    let mut missing_deps = Vec::new();
+    let mut missing_syms = Vec::new();
+    let mut weak_missing = 0usize;
+    println!("checked {} staged libs + {} Chrome Mach-O images:", staged.files.len(), machos.len());
+    for (guest, bytes) in &machos {
+        let m = MachO::parse(bytes).map_err(|e| format!("{guest}: {e:?}"))?;
+        let rpaths: Vec<String> = m.rpaths().map(str::to_string).collect();
+        let mut resolved: Vec<Option<String>> = Vec::new();
+        let mut dep_ok = 0usize;
+        for d in m.dylibs() {
+            let found = if by_key.contains_key(d.name) {
+                Some(d.name.to_string())
+            } else {
+                expand_dep(d.name, guest, guest, &rpaths)
+                    .into_iter()
+                    .map(|c| resolve_symlinks(&c, &links))
+                    .find(|c| by_key.contains_key(c))
+            };
+            if found.is_some() {
+                dep_ok += 1;
+            } else if d.kind != poly_macho::DylibKind::Weak {
+                missing_deps.push(format!("{guest}: missing {} ({:?})", d.name, d.kind));
+            }
+            resolved.push(found);
+        }
+
+        let mut sym_ok = 0usize;
+        let mut sym_miss = 0usize;
+        let mut check_imp = |ordinal: i32, name: &[u8], weak: bool| {
+            if name == b"dyld_stub_binder" {
+                sym_ok += 1;
+                return;
+            }
+            let sym = String::from_utf8_lossy(name);
+            let ok = match ordinal {
+                poly_macho::BIND_SPECIAL_DYLIB_SELF => has_symbol(&by_key, guest, &sym, 0),
+                poly_macho::BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE => true,
+                poly_macho::BIND_SPECIAL_DYLIB_FLAT_LOOKUP | poly_macho::BIND_SPECIAL_DYLIB_WEAK_LOOKUP => true,
+                o if o > 0 => match resolved.get(o as usize - 1).and_then(Option::as_deref) {
+                    Some(target) => has_symbol(&by_key, target, &sym, 0),
+                    None => weak,
+                },
+                _ => false,
+            };
+            if ok {
+                sym_ok += 1;
+            } else if weak {
+                weak_missing += 1;
+            } else {
+                sym_miss += 1;
+                let dep_name = if ordinal > 0 {
+                    m.dylib_by_ordinal(ordinal as u32).map(|d| d.name).unwrap_or("?")
+                } else {
+                    "special"
+                };
+                missing_syms.push(format!("{guest}: {sym} from {dep_name}"));
+            }
+        };
+
+        if let Some(cf) = m.chained_fixups().map_err(|e| format!("{guest}: {e:?}"))? {
+            for imp in cf.imports() {
+                let imp = imp.map_err(|e| format!("{guest}: {e:?}"))?;
+                check_imp(imp.lib_ordinal, imp.name, imp.weak_import);
+            }
+        }
+        if let Some(info) = m.dyld_info().map_err(|e| format!("{guest}: {e:?}"))? {
+            for b in info.binds().chain(info.lazy_binds()) {
+                let b = b.map_err(|e| format!("{guest}: {e:?}"))?;
+                check_imp(b.ordinal, b.symbol, b.is_weak_import());
+            }
+        }
+
+        let short = guest.rsplit('/').next().unwrap_or(guest);
+        println!("  {short:<58} deps {dep_ok:>2}/{:<2}  syms ok={sym_ok:>4} miss={sym_miss}", resolved.len());
+    }
+
+    if weak_missing > 0 {
+        println!("weak imports allowed missing: {weak_missing}");
+    }
+    if !missing_deps.is_empty() || !missing_syms.is_empty() {
+        for d in &missing_deps {
+            eprintln!("MISSING DEP: {d}");
+        }
+        for s in missing_syms.iter().take(40) {
+            eprintln!("MISSING SYM: {s}");
+        }
+        return Err(format!("{} missing deps, {} missing non-weak symbols", missing_deps.len(), missing_syms.len()));
+    }
+    println!("link check passed: all 17 Mach-O images resolve 100% of dependencies and non-weak imports");
+    Ok(())
+}
+
+/// `cargo xtask chrome-mac <fetch | stubs [--out DIR] | check-link | disk [--fresh-disk] | run ...>`.
+pub fn command(args: &[String]) -> Result {
+    match args.first().map(String::as_str) {
+        Some("fetch") => fetch().map(|dir| println!("{}", dir.display())),
+        Some("stubs") => {
+            let work = crate::root().join("target").join("chrome-mac-stubs");
+            let staged = stage_system(&work)?;
+            if let Some(out) = args[1..].windows(2).find(|w| w[0] == "--out").map(|w| PathBuf::from(&w[1])) {
+                write_staged_to_dir(&staged, &out)?;
+                eprintln!("==> wrote staged system tree to {}", out.display());
+            }
+            println!(
+                "staged: {} real, {} wrapped ({} stub symbols), {} stub-only libraries, {} files total",
+                staged.real_libs,
+                staged.wrapped_libs,
+                staged.stub_symbols,
+                staged.stub_libs,
+                staged.files.len()
+            );
+            Ok(())
+        }
+        Some("check-link") => check_link(),
+        Some("disk") => disk(args.iter().any(|a| a == "--fresh-disk")).map(|p| println!("{}", p.display())),
+        Some("run") => run_command(&args[1..]),
+        _ => Err("usage: cargo xtask chrome-mac <fetch | stubs [--out DIR] | check-link | disk [--fresh-disk] | \
+             run [--headless] [--args \"...\"] [--seconds N] [--fresh-disk] [--release] [--memory=SIZE] [--cpus=N]>"
+            .into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_chrome_x64_libraries_and_symbols() {
+        let md = std::fs::read_to_string(crate::root().join(IMPORTS_DOC)).unwrap();
+        let specs = parse_imports_doc(&md).unwrap();
+        assert_eq!(specs.len(), 66, "expected 66 system libraries");
+        let total: usize = specs.values().map(|s| s.symbols.len()).sum();
+        assert_eq!(total, 2751, "expected 2751 distinct symbols");
+        assert!(specs["/System/Library/Frameworks/ScreenCaptureKit.framework/Versions/A/ScreenCaptureKit"].weak);
+        assert!(specs["/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight"].weak);
+        assert!(!specs["/usr/lib/libSystem.B.dylib"].weak);
+        // Merged across libSystem / BSD (619) and Mach / XPC (85) = 704.
+        assert_eq!(specs["/usr/lib/libSystem.B.dylib"].symbols.len(), 704);
+        assert_eq!(specs["/System/Library/Frameworks/Cocoa.framework/Versions/A/Cocoa"].symbols.len(), 0);
+        assert_eq!(specs["/usr/lib/libobjc.A.dylib"].symbols.len(), 61);
+        assert_eq!(specs[crate::corefoundation::INSTALL].symbols.len(), 219);
+    }
+
+    #[test]
+    fn short_names_and_data_classification() {
+        assert_eq!(short_lib_name("/System/Library/Frameworks/CoreMIDI.framework/Versions/A/CoreMIDI"), "CoreMIDI");
+        assert_eq!(short_lib_name("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"), "AppKit");
+        assert_eq!(short_lib_name("/usr/lib/libcups.2.dylib"), "libcups.2");
+        assert!(is_data_symbol("_OBJC_CLASS_$_NSObject"));
+        assert!(is_data_symbol("_kVTCompressionPropertyKey_RealTime"));
+        assert!(is_data_symbol("_NSApplicationDidFinishLaunchingNotification"));
+        assert!(is_data_symbol("___stack_chk_guard"));
+        assert!(!is_data_symbol("_MIDIClientCreate"));
+        assert!(!is_data_symbol("_cupsGetDests"));
+        assert!(!is_data_symbol("_malloc"));
+    }
+
+    #[test]
+    fn generates_valid_macho_stub_dylib_with_rust_lld() {
+        let llc = rust_tool("llc").expect("llc in toolchain");
+        let lld = rust_tool("rust-lld").expect("rust-lld in toolchain");
+        let work = crate::root().join("target/test-chromemac-stub");
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        let install = "/System/Library/Frameworks/PolyStubTest.framework/Versions/A/PolyStubTest";
+        let syms = vec![
+            "_OBJC_CLASS_$_FakeClass".to_string(),
+            "_PolyTestFunc".to_string(),
+            "_kPolyTestKey".to_string(),
+            "_select$1050".to_string(),
+        ];
+        let out = work.join("PolyStubTest");
+        let tools = StubTools { llc: &llc, lld: &lld, work_dir: &work };
+        compile_and_link_stub(&tools, "unit", install, &syms, &[], &out).unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        let m = MachO::parse(&bytes).expect("valid Mach-O");
+        let id = m.dylib_id().expect("LC_ID_DYLIB");
+        assert_eq!(id.name, install);
+        let exported = exported_symbols_of(&bytes).unwrap();
+        for s in &syms {
+            assert!(exported.contains(s), "missing export {s} in {exported:?}");
+        }
+        assert_eq!(exported.len(), syms.len());
+        // Verify zero runtime dependency on libSystem.
+        assert_eq!(m.dylibs().count(), 0);
+        // Verify patch_install_name works in place.
+        let mut patched = bytes;
+        let shorter = "/System/Library/Frameworks/PolyStubTest.framework/Versions/A/PSTest";
+        patch_install_name(&mut patched, shorter).unwrap();
+        let m2 = MachO::parse(&patched).unwrap();
+        assert_eq!(m2.dylib_id().unwrap().name, shorter);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn stub_ir_logs_once_via_darwin_write_syscall() {
+        let ir = generate_stub_ir("CoreMIDI", &["_MIDIClientCreate".into(), "_OBJC_CLASS_$_Foo".into()]);
+        assert!(ir.contains("stub: CoreMIDI: _MIDIClientCreate\\0A"));
+        assert!(ir.contains("atomicrmw xchg"));
+        assert!(ir.contains("33554436")); // 0x2000000 | SYS_write(4)
+        assert!(ir.contains("define i64 @\"\\01_MIDIClientCreate\""));
+        assert!(ir.contains("@\"\\01_OBJC_CLASS_$_Foo\" = global [64 x i8] zeroinitializer"));
+    }
+
+    #[test]
+    fn cli_and_cmdline_parsing() {
+        let a = parse_run_args(&[
+            "--headless".into(),
+            "--seconds".into(),
+            "45".into(),
+            "--args".into(),
+            "--dump-dom https://example.com".into(),
+            "--memory=2G".into(),
+            "--cpus=2".into(),
+            "--fresh-disk".into(),
+            "--release".into(),
+        ])
+        .unwrap();
+        assert!(a.headless && a.fresh_disk && a.release);
+        assert_eq!(a.seconds, 45);
+        assert_eq!(a.extra_args, ["--dump-dom", "https://example.com"]);
+        assert_eq!(a.resource_args, ["--memory=2G", "--cpus=2"]);
+        let cmdline = kernel_cmdline(&a);
+        assert!(cmdline.contains("poly.init=/mnt/root/bin/chrome-mac"));
+        assert!(cmdline.contains("poly.init.arg=--headless"));
+        assert!(cmdline.contains("poly.init.arg=--dump-dom"));
+        assert!(cmdline.contains("poly.init.arg=https://example.com"));
+
+        let default_hl = parse_run_args(&["--headless".into()]).unwrap();
+        let def_cmd = kernel_cmdline(&default_hl);
+        assert!(def_cmd.contains("poly.init.arg=--disable-gpu"));
+        assert!(def_cmd.contains("poly.init.arg=--no-sandbox"));
+        assert!(def_cmd.contains("poly.init.arg=about:blank"));
+
+        assert!(parse_run_args(&["--bogus".into()]).is_err());
+        assert!(validate_member_rel("chrome-mac-x64/../evil").is_err());
+        assert_eq!(validate_member_rel("chrome-mac-x64/Google Chrome for Testing.app/").unwrap(), APP_BUNDLE);
+    }
+
+    #[test]
+    fn summary_parses_stubs_errors_faults_and_exit() {
+        let log = "init: running /mnt/root/bin/chrome-mac\n\
+                   stub: CoreMIDI: _MIDIClientCreate\r\n\
+                   stub: CoreMIDI: _MIDIClientCreate\n\
+                   stub: Security: _SecItemCopyMatching\n\
+                   init: cannot run /mnt/root/bin/chrome-mac: SymbolNotFound\n\
+                   kernel panic: boom\n\
+                   POLY-EXIT: pid=2 code=1\n";
+        let s = RunSummary::parse(log);
+        assert_eq!(s.stubs, ["CoreMIDI: _MIDIClientCreate", "Security: _SecItemCopyMatching"]);
+        assert_eq!(s.loader_errors.len(), 1);
+        assert_eq!(s.faults.len(), 1);
+        assert!(s.done);
+        assert_eq!(s.exit.as_deref(), Some("POLY-EXIT: pid=2 code=1"));
+    }
+
+    #[test]
+    fn symlink_and_dep_path_resolution() {
+        let mut links = BTreeMap::new();
+        links.insert(
+            "/Applications/Google Chrome for Testing.app/Contents/Frameworks/Google Chrome for Testing Framework.framework/Versions/Current".into(),
+            "157.0.8103.38".into(),
+        );
+        links.insert(
+            "/Applications/Google Chrome for Testing.app/Contents/Frameworks/Google Chrome for Testing Framework.framework/Google Chrome for Testing Framework".into(),
+            "Versions/Current/Google Chrome for Testing Framework".into(),
+        );
+        let helper = "/Applications/Google Chrome for Testing.app/Contents/Frameworks/Google Chrome for Testing Framework.framework/Versions/157.0.8103.38/Helpers/web_app_shortcut_copier";
+        let deps = expand_dep("@executable_path/../Google Chrome for Testing Framework", helper, helper, &[]);
+        assert_eq!(
+            deps,
+            [
+                "/Applications/Google Chrome for Testing.app/Contents/Frameworks/Google Chrome for Testing Framework.framework/Versions/157.0.8103.38/Google Chrome for Testing Framework"
+            ]
+        );
+        let fw_link = "/Applications/Google Chrome for Testing.app/Contents/Frameworks/Google Chrome for Testing Framework.framework/Google Chrome for Testing Framework";
+        assert_eq!(
+            resolve_symlinks(fw_link, &links),
+            "/Applications/Google Chrome for Testing.app/Contents/Frameworks/Google Chrome for Testing Framework.framework/Versions/157.0.8103.38/Google Chrome for Testing Framework"
+        );
+        assert_eq!(normalize_posix("/a/b/../c//./d"), "/a/c/d");
+        let rpath_deps =
+            expand_dep("@rpath/libfoo.dylib", "/app/MacOS/exe", "/app/MacOS/exe", &["@executable_path/../lib".into()]);
+        assert_eq!(rpath_deps, ["/app/lib/libfoo.dylib"]);
+    }
+}

@@ -83,6 +83,9 @@
 //!                       it says so and succeeds); not part of `ci`
 //!   macos fetch-chrome [x64|arm64]
 //!                       download the pinned Chrome for Testing for macOS into the cache (macimports.rs)
+//!   chrome-mac <fetch|stubs|disk|run>
+//!                       download Chrome for Testing (mac-x64), generate x86_64 Mach-O stub frameworks,
+//!                       build target/poly-chrome-mac-disk.img, and run it in QEMU (chromemac.rs)
 //!   macos imports <app|zip|file|chrome-x64|chrome-arm64>... [--report <file.md>]
 //!                       what a macOS app's Mach-O files link and import, by name, against the
 //!                       SDK framework map in coverage/macos (ADR 0157; docs/macos/chrome-mac-imports.md)
@@ -141,6 +144,7 @@ mod accel;
 mod asmlabels;
 mod busybox;
 mod chromecalls;
+mod chromemac;
 mod chrometrace;
 mod chrometry;
 mod chromewin;
@@ -312,6 +316,7 @@ const COMMANDS: &[&str] = &[
     "toolkits",
     "chromium",
     "a64-diff",
+    "chrome-mac",
     "chrome-win",
     "win-app",
     "macos",
@@ -355,6 +360,7 @@ fn dispatch(args: &[String]) -> Result {
         Some("toolkits") => toolkits::command(rest),
         Some("chromium") => chromium::command(rest),
         Some("a64-diff") => a64_diff(rest),
+        Some("chrome-mac") => chromemac::command(rest),
         Some("chrome-win") => chromewin::command(rest),
         Some("win-app") => winapps::command(rest),
         Some("macos") => macimports::command(rest),
