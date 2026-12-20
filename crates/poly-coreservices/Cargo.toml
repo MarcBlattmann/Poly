@@ -1,0 +1,13 @@
+[package]
+name = "poly-coreservices"
+description = "The logic of Poly's CoreServices.framework: AppleEvents, FSEvents, LaunchServices shared file lists, Metadata items, UCKeyTranslate and UTType basics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
