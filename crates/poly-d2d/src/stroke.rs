@@ -135,10 +135,19 @@ pub fn dash_polyline(pts: &[Point2F], closed: bool, width: f32, style: &StrokeSt
     let mut remaining = pat[0];
 
     let mut off = style.dash_offset * scale;
-    while off < 0.0 {
-        off += total_pat;
+    let cycles = off / total_pat;
+    if !off.is_finite() || !(-1.0e7..=1.0e7).contains(&cycles) {
+        off = 0.0;
+    } else {
+        // Compute Euclidean remainder without calling libm `fmodf` (unavailable in no_std DLLs).
+        off -= (cycles as i32 as f32) * total_pat;
+        if off < 0.0 {
+            off += total_pat;
+        }
+        if off >= total_pat {
+            off = 0.0;
+        }
     }
-    off %= total_pat;
     while off > 0.0 && off >= remaining {
         off -= remaining;
         pat_idx = (pat_idx + 1) % pat.len();
