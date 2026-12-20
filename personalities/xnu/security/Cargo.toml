@@ -1,0 +1,34 @@
+# Poly's own Security.framework: a real Mach-O dylib with Apple's install name,
+# built from Rust for x86_64-apple-darwin with -Zbuild-std and linked by
+# rust-lld's Mach-O flavour against Poly's CoreFoundation and libSystem.
+# Its own workspace, like corefoundation's. The logic lives in
+# crates/poly-mac-security. No third-party crates.
+[workspace]
+
+[package]
+name = "security"
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "security"
+crate-type = ["staticlib"]
+
+[dependencies]
+poly-crypto = { path = "../../../crates/poly-crypto" }
+poly-mac-security = { path = "../../../crates/poly-mac-security" }
+poly-x509 = { path = "../../../crates/poly-x509" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+codegen-units = 1
+debug = false
+
+[profile.dev]
+panic = "abort"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

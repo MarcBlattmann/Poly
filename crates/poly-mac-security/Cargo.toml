@@ -1,0 +1,16 @@
+[package]
+name = "poly-mac-security"
+description = "The logic of Poly's Security.framework: error codes, in-memory keychain, certificates/trust over poly-x509, keys, code signing and authorization models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+poly-crypto = { workspace = true }
+poly-random = { workspace = true }
+poly-x509 = { workspace = true }
+
+[lints]
+workspace = true
