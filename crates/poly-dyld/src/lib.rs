@@ -1,15 +1,18 @@
 //! Poly's own `dyld`: loading Mach-O programs and their libraries
 //! (ADR 0237).
 //!
-//! [`link`] reads a program through a [`FileSystem`], finds every library it
-//! needs (`@executable_path`, `@loader_path`, `@rpath`, re-exports, weak
-//! libraries; [`path`]), places every image (the program at its preferred
-//! address or a chosen one, libraries one after another), and works out
-//! each image's initializers and thread-local variables. The result, a
-//! [`Program`], says what to map ([`Segment`]) and, through
-//! [`Program::fixups`], every pointer to write: chained fixups (the 64-bit
-//! and arm64e pointer formats; arm64e signatures are not applied) and the
-//! classic rebase, bind, lazy bind and weak bind opcodes. Lazy binds are
+//! [`link`] opens a program and every library it needs through a
+//! [`FileSystem`] (reading only headers, load commands and the `__LINKEDIT`
+//! export/fixup tables rather than the whole file), finds every dependency
+//! (`@executable_path`, `@loader_path`, `@rpath`, re-exports, weak libraries,
+//! bundle symlinks; [`path`]), places every image (the program at its
+//! preferred address or a chosen one, libraries one after another), and works
+//! out each image's initializers and thread-local variables. The result, a
+//! [`Program`], describes every segment's file-backed / zero-fill mapping
+//! ([`Segment::plan`]) and, through [`Program::fixups`] or the page-batched
+//! [`Program::apply_fixups`], every pointer to write: chained fixups (the
+//! 64-bit and arm64e pointer formats; arm64e signatures are not applied) and
+//! the classic rebase, bind, lazy bind and weak bind opcodes. Lazy binds are
 //! bound at load, as `DYLD_BIND_AT_LAUNCH` would. Symbols are looked up in
 //! export tries with the two-level namespace, flat lookups and weak
 //! coalescing.

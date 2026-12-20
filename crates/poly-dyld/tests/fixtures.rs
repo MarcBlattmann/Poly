@@ -24,7 +24,9 @@ impl Files {
 }
 
 impl FileSystem for Files {
-    fn read(&mut self, path: &str) -> Option<Vec<u8>> {
+    type File = Vec<u8>;
+
+    fn open(&mut self, path: &str) -> Option<Vec<u8>> {
         self.0.get(path).cloned()
     }
 }
@@ -276,6 +278,7 @@ fn corrupt_files_never_panic() {
         fs.0.insert("/usr/lib/libSystem.B.dylib".into(), sys.clone());
         if let Ok(p) = link(&mut fs, "/bin/hello", &Options::X86_64) {
             let _ = p.fixups(&mut |_, _| {});
+            let _ = p.apply_fixups(&mut |_, _| {});
             let _ = p.exit_function();
         }
     }
