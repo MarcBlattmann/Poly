@@ -1,16 +1,36 @@
-//! The state of the common controls of comctl32 5.82 and the rules their basic messages follow
-//! (`specs/windows/comctl32.dll/InitCommonControlsEx.yaml`, `messages_5_82`; Learn, "Common
-//! Controls"): the status bar's parts and texts, the progress bar, the trackbar, the up-down
-//! control, the tab control, the list view's columns and items, the tree view's items and the
-//! counts of the header, toolbar and rebar. No window handling is here: `comctl32.dll` decodes
-//! the messages (their numbers and structures are from `commctrl.h`) and calls these.
+//! The state of the common controls of comctl32 5.82 and version 6 progress additions
+//! (`specs/windows/comctl32.dll/*.yaml`, `specs/windows/comctl32_v6.dll/msctls_progress32.yaml`;
+//! Learn, "Common Controls"). No window handling is here: `comctl32.dll` decodes the messages
+//! (their numbers and structures are from `commctrl.h`) and calls these models.
 
 #![no_std]
 
 extern crate alloc;
 
-use alloc::vec;
 use alloc::vec::Vec;
+
+pub mod listview;
+pub mod status;
+pub mod toolbar;
+pub mod treeview;
+
+pub use listview::{
+    CLR_NONE, Column, I_IMAGECALLBACK, ItemText, LVHT_NOWHERE, LVHT_ONITEMLABEL, LVIF_IMAGE, LVIF_INDENT, LVIF_PARAM,
+    LVIF_STATE, LVIF_TEXT, LVIR_BOUNDS, LVIR_ICON, LVIR_LABEL, LVIR_SELECTBOUNDS, LVIS_FOCUSED, LVIS_SELECTED,
+    LVNI_ABOVE, LVNI_ALL, LVNI_BELOW, LVNI_FOCUSED, LVNI_SELECTED, ListView, LvChange, LvItem,
+};
+pub use status::{BORDERS as SB_BORDERS, SB_SIMPLEID, StatusBar};
+pub use toolbar::{
+    TBSTATE_CHECKED, TBSTATE_ENABLED, TBSTATE_HIDDEN, TBSTATE_INDETERMINATE, TBSTATE_PRESSED, TBSTYLE_BUTTON,
+    TBSTYLE_CHECK, TBSTYLE_CHECKGROUP, TBSTYLE_GROUP, TBSTYLE_SEP, TbButton, Toolbar, ToolbarClick,
+};
+pub use treeview::{
+    CLR_DEFAULT_TREE, I_CHILDRENCALLBACK, TVE_COLLAPSE, TVE_COLLAPSERESET, TVE_EXPAND, TVE_TOGGLE, TVGN_CARET,
+    TVGN_CHILD, TVGN_DROPHILITE, TVGN_FIRSTVISIBLE, TVGN_LASTVISIBLE, TVGN_NEXT, TVGN_NEXTVISIBLE, TVGN_PARENT,
+    TVGN_PREVIOUS, TVGN_PREVIOUSVISIBLE, TVGN_ROOT, TVHT_ABOVE, TVHT_NOWHERE, TVHT_ONITEMBUTTON, TVHT_ONITEMLABEL,
+    TVHT_ONITEMRIGHT, TVHT_TOLEFT, TVI_FIRST, TVI_LAST, TVI_ROOT, TVI_SORT, TVIS_DROPHILITED, TVIS_EXPANDED,
+    TVIS_EXPANDEDONCE, TVIS_SELECTED, TreeItem, TreeNode, TreeView,
+};
 
 /// The class names of the controls the DLL registers, with what a window of each class starts as.
 pub mod class {
@@ -82,7 +102,7 @@ pub mod class {
         Some(match *n {
             "ToolbarWindow32" => Make { add_style: CCS_TOP, text: Some(""), size: Size::TopBar(28), ..plain() },
             "ReBarWindow32" => Make { add_style: CCS_TOP, text: Some(""), size: Size::TopBar(0), ..plain() },
-            "msctls_statusbar32" => Make { size: Size::BottomBar(23), ..plain() },
+            "msctls_statusbar32" => Make { size: Size::BottomBar(22), ..plain() },
             "SysTabControl32" => Make { add_style: WS_CLIPSIBLINGS, ..plain() },
             "msctls_updown32" => Make { size: Size::ScrollWidth, ..plain() },
             "tooltips_class32" => {
@@ -148,18 +168,42 @@ impl Tooltip {
     }
 }
 
-/// The progress bar (`msctls_progress32`).
+/// Progress bar states (`commctrl.h`).
+pub const PBST_NORMAL: i32 = 1;
+pub const PBST_ERROR: i32 = 2;
+pub const PBST_PAUSED: i32 = 3;
+/// `CLR_DEFAULT` (`commctrl.h`).
+pub const CLR_DEFAULT: u32 = 0xFF00_0000;
+/// `PBS_MARQUEE` (`commctrl.h`).
+pub const PBS_MARQUEE: u32 = 0x08;
+
+/// The progress bar (`msctls_progress32`), including version 6 state, colors, and marquee.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Progress {
     pub lo: i32,
     pub hi: i32,
     pub pos: i32,
     pub step: i32,
+    pub state: i32,
+    pub bar_color: u32,
+    pub bk_color: u32,
+    pub marquee: bool,
+    pub style: u32,
 }
 
 impl Default for Progress {
     fn default() -> Self {
-        Progress { lo: 0, hi: 100, pos: 0, step: 10 }
+        Progress {
+            lo: 0,
+            hi: 100,
+            pos: 0,
+            step: 10,
+            state: PBST_NORMAL,
+            bar_color: CLR_DEFAULT,
+            bk_color: CLR_DEFAULT,
+            marquee: false,
+            style: 0,
+        }
     }
 }
 
@@ -174,7 +218,11 @@ impl Progress {
     }
 
     /// `PBM_SETPOS`: the old position; the new one stays inside the range.
+    /// With `PBS_MARQUEE`, returns 0 and leaves `pos` unchanged.
     pub fn set_pos(&mut self, pos: i32) -> i32 {
+        if self.style & PBS_MARQUEE != 0 {
+            return 0;
+        }
         let old = self.pos;
         self.pos = pos.clamp(self.lo.min(self.hi), self.hi.max(self.lo));
         old
@@ -196,6 +244,30 @@ impl Progress {
         let next = self.pos.saturating_add(self.step);
         self.pos = if next > self.hi { self.lo } else { next.max(self.lo) };
         old
+    }
+
+    /// `PBM_SETSTATE`: returns old state for `PBST_NORMAL`/`PBST_ERROR`/`PBST_PAUSED`, else 0.
+    pub fn set_state(&mut self, state: i32) -> i32 {
+        if !matches!(state, PBST_NORMAL | PBST_ERROR | PBST_PAUSED) {
+            return 0;
+        }
+        core::mem::replace(&mut self.state, state)
+    }
+
+    /// `PBM_SETBARCOLOR`: returns previous color.
+    pub fn set_bar_color(&mut self, color: u32) -> u32 {
+        core::mem::replace(&mut self.bar_color, color)
+    }
+
+    /// `PBM_SETBKCOLOR`: returns previous color.
+    pub fn set_bk_color(&mut self, color: u32) -> u32 {
+        core::mem::replace(&mut self.bk_color, color)
+    }
+
+    /// `PBM_SETMARQUEE`: sets marquee mode, always returns 1.
+    pub fn set_marquee(&mut self, on: bool) -> i32 {
+        self.marquee = on;
+        1
     }
 }
 
@@ -331,290 +403,6 @@ impl Tabs {
     }
 }
 
-/// The status bar (`msctls_statusbar32`): the right edge of each part (-1: to the end) and its text and type.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StatusBar {
-    pub edges: Vec<i32>,
-    pub texts: Vec<(Vec<u16>, u32)>,
-    pub simple: bool,
-}
-
-impl Default for StatusBar {
-    fn default() -> Self {
-        StatusBar { edges: vec![-1], texts: vec![(Vec::new(), 0)], simple: false }
-    }
-}
-
-impl StatusBar {
-    /// `SB_SETPARTS`: up to 256 parts.
-    pub fn set_parts(&mut self, edges: &[i32]) -> bool {
-        if edges.is_empty() || edges.len() > 256 {
-            return false;
-        }
-        self.edges = edges.to_vec();
-        self.texts.resize(edges.len(), (Vec::new(), 0));
-        true
-    }
-
-    /// `SB_SETTEXT`: `part` and `kind` as the message packs them (`SBT_*` in the high byte).
-    pub fn set_text(&mut self, part: usize, kind: u32, text: &[u16]) -> bool {
-        match self.texts.get_mut(part) {
-            Some(t) => {
-                *t = (text.to_vec(), kind & !0xFF);
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// `SB_GETTEXT`: the text and its type.
-    pub fn text(&self, part: usize) -> Option<&(Vec<u16>, u32)> {
-        self.texts.get(part)
-    }
-}
-
-/// A list view column.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Column {
-    pub text: Vec<u16>,
-    pub width: i32,
-}
-
-/// The list view (`SysListView32`): columns and, per item, the text of each sub item.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ListView {
-    pub columns: Vec<Column>,
-    pub items: Vec<Vec<Vec<u16>>>,
-}
-
-impl ListView {
-    /// `LVM_INSERTCOLUMN`: the index (one past the end appends), -1 for a negative one.
-    pub fn insert_column(&mut self, index: i32, col: Column) -> i32 {
-        if index < 0 {
-            return -1;
-        }
-        let at = (index as usize).min(self.columns.len());
-        self.columns.insert(at, col);
-        at as i32
-    }
-
-    /// `LVM_INSERTITEM`: an item at `index` (pushing the others down; past the end appends).
-    pub fn insert_item(&mut self, index: i32, text: &[u16]) -> i32 {
-        if index < 0 {
-            return -1;
-        }
-        let at = (index as usize).min(self.items.len());
-        self.items.insert(at, vec![text.to_vec()]);
-        at as i32
-    }
-
-    /// `LVM_SETITEMTEXT`: the text of a sub item (a column beyond the last one fails).
-    pub fn set_text(&mut self, item: i32, sub: i32, text: &[u16]) -> bool {
-        let (Ok(i), Ok(s)) = (usize::try_from(item), usize::try_from(sub)) else { return false };
-        let Some(row) = self.items.get_mut(i) else { return false };
-        if s > 255 {
-            return false;
-        }
-        if row.len() <= s {
-            row.resize(s + 1, Vec::new());
-        }
-        row[s] = text.to_vec();
-        true
-    }
-
-    /// `LVM_GETITEMTEXT`: the text of a sub item (empty for one never set); `None` for no such item.
-    pub fn text(&self, item: i32, sub: i32) -> Option<&[u16]> {
-        let row = self.items.get(usize::try_from(item).ok()?)?;
-        let s = usize::try_from(sub).ok()?;
-        Some(row.get(s).map_or(&[][..], |t| t.as_slice()))
-    }
-
-    /// `LVM_DELETEITEM`.
-    pub fn delete(&mut self, item: i32) -> bool {
-        match usize::try_from(item) {
-            Ok(i) if i < self.items.len() => {
-                self.items.remove(i);
-                true
-            }
-            _ => false,
-        }
-    }
-}
-
-/// A tree view item's handle (never 0).
-pub type TreeItem = u32;
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Node {
-    id: TreeItem,
-    parent: TreeItem,
-    text: Vec<u16>,
-}
-
-/// `TVGN_*` (`commctrl.h`).
-pub const TVGN_ROOT: u32 = 0;
-pub const TVGN_NEXT: u32 = 1;
-pub const TVGN_PREVIOUS: u32 = 2;
-pub const TVGN_PARENT: u32 = 3;
-pub const TVGN_CHILD: u32 = 4;
-pub const TVGN_CARET: u32 = 9;
-/// `TVI_ROOT` (`(HTREEITEM)-0x10000`) and the insert positions `TVI_FIRST`, `TVI_LAST`, `TVI_SORT`.
-pub const TVI_ROOT: u64 = 0xFFFF_FFFF_FFFF_0000;
-pub const TVI_FIRST: u64 = 0xFFFF_FFFF_FFFF_0001;
-pub const TVI_LAST: u64 = 0xFFFF_FFFF_FFFF_0002;
-
-/// The tree view (`SysTreeView32`): items in display order, each with its parent; a handle is
-/// made once and never reused.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TreeView {
-    nodes: Vec<Node>,
-    next: TreeItem,
-    caret: TreeItem,
-}
-
-impl TreeView {
-    fn siblings(&self, parent: TreeItem) -> Vec<TreeItem> {
-        self.nodes.iter().filter(|n| n.parent == parent).map(|n| n.id).collect()
-    }
-
-    fn position(&self, id: TreeItem) -> Option<usize> {
-        self.nodes.iter().position(|n| n.id == id)
-    }
-
-    /// `TVM_INSERTITEM`: under `parent` (0: the root) after `after` (`TVI_FIRST`, `TVI_LAST`, a sibling).
-    pub fn insert(&mut self, parent: TreeItem, after: u64, text: &[u16]) -> TreeItem {
-        if parent != 0 && self.position(parent).is_none() {
-            return 0;
-        }
-        self.next += 1;
-        let id = self.next;
-        let sibs = self.siblings(parent);
-        // Where among the siblings.
-        let before: Option<TreeItem> = match after {
-            TVI_FIRST => sibs.first().copied(),
-            TVI_LAST => None,
-            a => match sibs.iter().position(|&s| u64::from(s) == a) {
-                Some(p) => sibs.get(p + 1).copied(),
-                None => None,
-            },
-        };
-        let at = match before {
-            Some(b) => self.position(b).unwrap_or(self.nodes.len()),
-            None => {
-                // After the last sibling and all its descendants.
-                match sibs.last() {
-                    Some(&last) => self.end_of(last),
-                    None => match parent {
-                        0 => self.nodes.len(),
-                        p => self.end_of(p),
-                    },
-                }
-            }
-        };
-        self.nodes.insert(at, Node { id, parent, text: text.to_vec() });
-        if self.caret == 0 && self.nodes.len() == 1 {
-            // The caret stays unset until something selects.
-        }
-        id
-    }
-
-    /// The index after the item and all that hangs below it.
-    fn end_of(&self, id: TreeItem) -> usize {
-        let Some(p) = self.position(id) else { return self.nodes.len() };
-        let mut end = p + 1;
-        let mut family = vec![id];
-        while end < self.nodes.len() && family.contains(&self.nodes[end].parent) {
-            family.push(self.nodes[end].id);
-            end += 1;
-        }
-        end
-    }
-
-    /// `TVM_GETCOUNT`.
-    pub fn count(&self) -> usize {
-        self.nodes.len()
-    }
-
-    /// `TVM_GETNEXTITEM`: 0 for none.
-    pub fn next_item(&self, kind: u32, item: TreeItem) -> TreeItem {
-        match kind {
-            TVGN_ROOT => self.siblings(0).first().copied().unwrap_or(0),
-            TVGN_CHILD => {
-                let p = if item as u64 == TVI_ROOT { 0 } else { item };
-                self.siblings(p).first().copied().unwrap_or(0)
-            }
-            TVGN_PARENT => self.position(item).map_or(0, |i| self.nodes[i].parent),
-            TVGN_NEXT | TVGN_PREVIOUS => {
-                let Some(i) = self.position(item) else { return 0 };
-                let sibs = self.siblings(self.nodes[i].parent);
-                let at = sibs.iter().position(|&s| s == item).unwrap_or(0);
-                if kind == TVGN_NEXT {
-                    sibs.get(at + 1).copied().unwrap_or(0)
-                } else {
-                    at.checked_sub(1).map_or(0, |p| sibs[p])
-                }
-            }
-            TVGN_CARET => self.caret,
-            _ => 0,
-        }
-    }
-
-    /// `TVM_SELECTITEM` with `TVGN_CARET`.
-    pub fn select(&mut self, item: TreeItem) -> bool {
-        if item != 0 && self.position(item).is_none() {
-            return false;
-        }
-        self.caret = item;
-        true
-    }
-
-    /// `TVM_DELETEITEM`: the item and what hangs below it (`TVI_ROOT`: everything).
-    pub fn delete(&mut self, item: u64) -> bool {
-        if item == TVI_ROOT {
-            self.nodes.clear();
-            self.caret = 0;
-            return true;
-        }
-        let Some(p) = u32::try_from(item).ok().and_then(|i| self.position(i)) else { return false };
-        let end = self.end_of(self.nodes[p].id);
-        let gone: Vec<TreeItem> = self.nodes[p..end].iter().map(|n| n.id).collect();
-        self.nodes.drain(p..end);
-        if gone.contains(&self.caret) {
-            self.caret = 0;
-        }
-        true
-    }
-
-    /// The text of an item.
-    pub fn text(&self, item: TreeItem) -> Option<&[u16]> {
-        self.position(item).map(|i| self.nodes[i].text.as_slice())
-    }
-}
-
-#[cfg(test)]
-mod tooltip_tests {
-    use super::Tooltip;
-
-    /// tooltips_class32.yaml `tool_size`, `delete`.
-    #[test]
-    fn tools_are_taken_up_to_the_5_82_size() {
-        let mut t = Tooltip::default();
-        assert!(!t.add(72, 8, 1, 1));
-        assert_eq!(t.count(), 0);
-        for (n, size) in [64u32, 48, 40, 0].into_iter().enumerate() {
-            assert!(t.add(size, 8, 1, n as u64));
-            assert_eq!(t.count(), n + 1);
-        }
-        t.delete(1, 64);
-        assert_eq!(t.count(), 4, "no such tool");
-        t.delete(1, 2);
-        assert_eq!(t.count(), 3);
-        // A 32-bit process: the same structure is 44 bytes.
-        assert_eq!(Tooltip::max_tool_size(4), 44);
-        assert!(Tooltip::window_size(3).0 > 5 && Tooltip::window_size(3).1 > 5);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,9 +423,27 @@ mod tests {
     }
 
     #[test]
-    fn progress_rules() {
+    fn tools_are_taken_up_to_the_5_82_size() {
+        let mut t = Tooltip::default();
+        assert!(!t.add(72, 8, 1, 1));
+        assert_eq!(t.count(), 0);
+        for (n, size) in [64u32, 48, 40, 0].into_iter().enumerate() {
+            assert!(t.add(size, 8, 1, n as u64));
+            assert_eq!(t.count(), n + 1);
+        }
+        t.delete(1, 64);
+        assert_eq!(t.count(), 4, "no such tool");
+        t.delete(1, 2);
+        assert_eq!(t.count(), 3);
+        assert_eq!(Tooltip::max_tool_size(4), 44);
+        assert!(Tooltip::window_size(3).0 > 5 && Tooltip::window_size(3).1 > 5);
+    }
+
+    #[test]
+    fn progress_v5_and_v6_rules() {
         let mut p = Progress::default();
-        assert_eq!((p.lo, p.hi, p.step), (0, 100, 10));
+        assert_eq!((p.lo, p.hi, p.step, p.state), (0, 100, 10, PBST_NORMAL));
+        assert_eq!((p.bar_color, p.bk_color), (CLR_DEFAULT, CLR_DEFAULT));
         assert_eq!(p.set_pos(150), 0);
         assert_eq!(p.pos, 100);
         assert_eq!(p.set_range(0, 50), 100 << 16);
@@ -650,6 +456,24 @@ mod tests {
         p.set_pos(48);
         p.step_it();
         assert_eq!(p.pos, 0, "past the top the bar starts again");
+
+        // v6 state, colors, marquee.
+        assert_eq!(p.set_state(PBST_ERROR), PBST_NORMAL);
+        assert_eq!(p.state, PBST_ERROR);
+        assert_eq!(p.set_state(0), 0);
+        assert_eq!(p.set_state(4), 0);
+        assert_eq!(p.state, PBST_ERROR);
+        assert_eq!(p.set_state(PBST_PAUSED), PBST_ERROR);
+        assert_eq!(p.set_bar_color(0x00FF00), CLR_DEFAULT);
+        assert_eq!(p.set_bk_color(0x0000FF), CLR_DEFAULT);
+        assert_eq!(p.set_bar_color(CLR_DEFAULT), 0x00FF00);
+        assert_eq!(p.bk_color, 0x0000FF);
+        assert_eq!(p.set_marquee(true), 1);
+
+        let mut m = Progress { style: PBS_MARQUEE, ..Default::default() };
+        assert_eq!(m.set_pos(50), 0);
+        assert_eq!(m.pos, 0);
+        assert_eq!(m.set_marquee(true), 1);
     }
 
     #[test]
@@ -685,56 +509,5 @@ mod tests {
         assert!(!t.delete(5));
         t.delete_all();
         assert_eq!((t.items.len(), t.cur), (0, -1));
-    }
-
-    #[test]
-    fn status_bar_parts_and_texts() {
-        let mut s = StatusBar::default();
-        assert_eq!(s.edges, [-1]);
-        assert!(s.set_parts(&[50, 100, -1]));
-        assert_eq!(s.texts.len(), 3);
-        assert!(s.set_text(1, 0x100, &w("mid")));
-        assert_eq!(s.text(1).unwrap().1, 0x100);
-        assert!(!s.set_text(3, 0, &w("x")));
-        assert!(!s.set_parts(&[]));
-    }
-
-    #[test]
-    fn list_view_items_and_sub_items() {
-        let mut l = ListView::default();
-        assert_eq!(l.insert_column(0, Column { text: w("Name"), width: 100 }), 0);
-        assert_eq!(l.insert_item(0, &w("one")), 0);
-        assert_eq!(l.insert_item(0, &w("zero")), 0);
-        assert_eq!(l.text(1, 0).unwrap(), w("one").as_slice());
-        assert!(l.set_text(1, 1, &w("sub")));
-        assert_eq!(l.text(1, 1).unwrap(), w("sub").as_slice());
-        assert_eq!(l.text(0, 3).unwrap(), &[] as &[u16]);
-        assert!(l.text(5, 0).is_none());
-        assert!(l.delete(0));
-        assert_eq!(l.items.len(), 1);
-    }
-
-    #[test]
-    fn tree_view_navigation() {
-        let mut t = TreeView::default();
-        let a = t.insert(0, TVI_LAST, &w("a"));
-        let b = t.insert(0, TVI_LAST, &w("b"));
-        let a1 = t.insert(a, TVI_LAST, &w("a1"));
-        let a2 = t.insert(a, TVI_LAST, &w("a2"));
-        assert_eq!(t.count(), 4);
-        assert_eq!(t.next_item(TVGN_ROOT, 0), a);
-        assert_eq!(t.next_item(TVGN_NEXT, a), b);
-        assert_eq!(t.next_item(TVGN_CHILD, a), a1);
-        assert_eq!(t.next_item(TVGN_NEXT, a1), a2);
-        assert_eq!(t.next_item(TVGN_PARENT, a2), a);
-        assert_eq!(t.next_item(TVGN_PREVIOUS, b), a);
-        assert!(t.select(a2));
-        assert_eq!(t.next_item(TVGN_CARET, 0), a2);
-        let first = t.insert(0, TVI_FIRST, &w("first"));
-        assert_eq!(t.next_item(TVGN_ROOT, 0), first);
-        assert!(t.delete(u64::from(a)));
-        assert_eq!(t.count(), 2, "a root takes its children");
-        assert_eq!(t.next_item(TVGN_CARET, 0), 0);
-        assert!(!t.delete(u64::from(a)));
     }
 }

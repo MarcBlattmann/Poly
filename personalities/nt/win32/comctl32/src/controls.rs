@@ -1,16 +1,21 @@
-//! The common control window classes of comctl32 5.82 (`InitCommonControlsEx.yaml`
-//! `classes_5_82`, `messages_5_82`): `InitCommonControls*` registers them, one window procedure
-//! serves all and keeps each window's state (`poly_comctl`); what this file does is decode the
-//! messages (numbers and structures from `commctrl.h`, x64 layouts) and call the models.
+//! The common control window classes of comctl32 5.82 and version 6 progress additions
+//! (`InitCommonControlsEx.yaml`, `msctls_statusbar32.yaml`, `ToolbarWindow32.yaml`,
+//! `SysListView32.yaml`, `SysTreeView32.yaml`, `CreateStatusWindowW.yaml`,
+//! `CreateToolbarEx.yaml`, `tooltips_class32.yaml`, `comctl32_v6.dll/msctls_progress32.yaml`):
+//! `InitCommonControls*` registers them, one window procedure serves all and keeps each
+//! window's model in `CTLS` (`poly_comctl`); control-specific decoding and painting live in
+//! `controls_status`, `controls_toolbar`, `controls_list`, and `controls_tree`.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use poly_comctl::{
-    Column, ListView, Progress, StatusBar, Tab, Tabs, Tooltip, Trackbar, TreeView, UpDown, class, class::Size,
+    ListView, Progress, StatusBar, Tab, Tabs, Toolbar, Tooltip, Trackbar, TreeView, UpDown, class, class::Size,
 };
 use poly_win32_gui::SpinLock;
+
+use super::{controls_list, controls_status, controls_toolbar, controls_tree};
 
 #[cfg_attr(target_arch = "x86", link(name = "user32", kind = "raw-dylib", import_name_type = "undecorated"))]
 #[cfg_attr(not(target_arch = "x86"), link(name = "user32", kind = "raw-dylib"))]
@@ -21,13 +26,20 @@ unsafe extern "system" {
     fn GetWindowLongW(hwnd: usize, index: i32) -> i32;
     fn SetWindowLongW(hwnd: usize, index: i32, value: i32) -> i32;
     fn GetParent(hwnd: usize) -> usize;
+    fn GetDlgCtrlID(hwnd: usize) -> i32;
+    fn GetFocus() -> usize;
     fn GetClientRect(hwnd: usize, rect: *mut i32) -> i32;
     fn GetWindowRect(hwnd: usize, rect: *mut i32) -> i32;
+    fn MapWindowPoints(from: usize, to: usize, pts: *mut i32, count: u32) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
+    fn GetSysColor(index: i32) -> u32;
+    fn FillRect(hdc: usize, rect: *const i32, brush: usize) -> i32;
+    fn BeginPaint(hwnd: usize, ps: *mut u8) -> usize;
+    fn EndPaint(hwnd: usize, ps: *const u8) -> i32;
     fn SetWindowPos(hwnd: usize, after: usize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn ShowWindow(hwnd: usize, cmd: i32) -> i32;
     fn LoadCursorW(instance: usize, name: *const u16) -> usize;
-    fn CreateWindowExW(
+    pub(super) fn CreateWindowExW(
         ex: u32,
         class: *const u16,
         name: *const u16,
@@ -41,28 +53,51 @@ unsafe extern "system" {
         instance: usize,
         param: usize,
     ) -> usize;
-    fn SendMessageW(hwnd: usize, msg: u32, w: usize, l: isize) -> isize;
+    pub(super) fn SendMessageW(hwnd: usize, msg: u32, w: usize, l: isize) -> isize;
+}
+
+#[cfg_attr(target_arch = "x86", link(name = "gdi32", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "gdi32", kind = "raw-dylib"))]
+unsafe extern "system" {
+    fn CreateSolidBrush(color: u32) -> usize;
+    fn DeleteObject(obj: usize) -> i32;
 }
 
 #[cfg_attr(target_arch = "x86", link(name = "kernel32", kind = "raw-dylib", import_name_type = "undecorated"))]
 #[cfg_attr(not(target_arch = "x86"), link(name = "kernel32", kind = "raw-dylib"))]
 unsafe extern "system" {
-    fn GetModuleHandleW(name: *const u16) -> usize;
+    pub(super) fn GetModuleHandleW(name: *const u16) -> usize;
     fn GetLocalTime(st: *mut u16);
 }
 
 const GWL_STYLE: i32 = -16;
-const WM_NCCREATE: u32 = 0x0081;
 const WM_CREATE: u32 = 0x0001;
+const WM_SIZE: u32 = 0x0005;
+pub(super) const WM_SETTEXT: u32 = 0x000C;
+pub(super) const WM_GETTEXT: u32 = 0x000D;
+pub(super) const WM_GETTEXTLENGTH: u32 = 0x000E;
+const WM_PAINT: u32 = 0x000F;
+const WM_NOTIFY: u32 = 0x004E;
+const WM_NCCREATE: u32 = 0x0081;
 const WM_NCDESTROY: u32 = 0x0082;
-const WM_SETTEXT: u32 = 0x000C;
-const WM_GETTEXT: u32 = 0x000D;
-const WM_GETTEXTLENGTH: u32 = 0x000E;
+pub(super) const WM_COMMAND: u32 = 0x0111;
+const WM_PRINT: u32 = 0x0317;
+const WM_PRINTCLIENT: u32 = 0x0318;
 const CCS_NORESIZE: u32 = 0x0004;
 const CCS_NOPARENTALIGN: u32 = 0x0008;
+const WS_CHILD: u32 = 0x4000_0000;
+
+/// `NMHDR` (`commctrl.h`): matches both x64 (24 bytes) and x86 (12 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct NmHdr {
+    pub hwnd_from: usize,
+    pub id_from: usize,
+    pub code: u32,
+}
 
 /// What a window of each class keeps.
-enum Model {
+pub(super) enum Model {
     Plain,
     Status(StatusBar),
     Progress(Progress),
@@ -71,7 +106,8 @@ enum Model {
     Tabs(Tabs),
     List(ListView),
     Tree(TreeView),
-    /// The header and toolbar start with no items; this counts them.
+    Toolbar(Toolbar),
+    /// The header starts with no items; this counts them.
     Count(i32),
     /// The rebar's bands.
     Rebar(i32),
@@ -79,7 +115,7 @@ enum Model {
     Tip(Tooltip),
 }
 
-static CTLS: SpinLock<BTreeMap<usize, Model>> = SpinLock::new(BTreeMap::new());
+pub(super) static CTLS: SpinLock<BTreeMap<usize, Model>> = SpinLock::new(BTreeMap::new());
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 
 /// Registers the classes (once per process): called by `InitCommonControls` and `InitCommonControlsEx`.
@@ -87,8 +123,7 @@ pub fn register_all() {
     if REGISTERED.swap(true, Ordering::AcqRel) {
         return;
     }
-    /// `WNDCLASSEXW` (`winuser.h`) in this process's layout: 80 bytes on x64, 48 in a 32-bit
-    /// process (an x64-sized one is refused there, and no control class would exist).
+    /// `WNDCLASSEXW` (`winuser.h`) in this process's layout: 80 bytes on x64, 48 on x86.
     #[repr(C)]
     #[derive(Default)]
     struct WndClassEx {
@@ -110,15 +145,14 @@ pub fn register_all() {
         let module = GetModuleHandleW(core::ptr::null());
         let cursor = LoadCursorW(0, 32512usize as *const u16);
         for name in class::NAMES {
-            let mut wide: Vec<u16> = name.encode_utf16().collect();
-            wide.push(0);
+            let wide = wz(name);
             let wc = WndClassEx {
                 size: core::mem::size_of::<WndClassEx>() as u32,
                 // CS_GLOBALCLASS | CS_DBLCLKS
                 style: 0x4008,
-                wndproc: control_proc as usize,
-                instance: module as usize,
-                cursor: cursor as usize,
+                wndproc: control_proc as *const () as usize,
+                instance: module,
+                cursor,
                 class_name: wide.as_ptr() as usize,
                 ..Default::default()
             };
@@ -136,7 +170,8 @@ fn model_for(name: &str) -> Model {
         "systabcontrol32" => Model::Tabs(Tabs::default()),
         "syslistview32" => Model::List(ListView::default()),
         "systreeview32" => Model::Tree(TreeView::default()),
-        "sysheader32" | "toolbarwindow32" => Model::Count(0),
+        "toolbarwindow32" => Model::Toolbar(Toolbar::default()),
+        "sysheader32" => Model::Count(0),
         "rebarwindow32" => Model::Rebar(0),
         "tooltips_class32" => Model::Tip(Tooltip::default()),
         _ => Model::Plain,
@@ -152,75 +187,119 @@ fn class_name(hwnd: usize) -> String {
 
 /// The bytes of a pointer in this process.
 const P: usize = core::mem::size_of::<usize>();
-/// Offsets in the item structures of `commctrl.h`, in the process's width (pointers are aligned to
-/// their size, so the fields after the first pointer sit 4 bytes earlier in a 32-bit process than
-/// on x64; the x64 offsets read text pointers from the wrong place there).
-/// `TCITEMW`: mask, dwState, dwStateMask, pszText, cchTextMax, iImage, lParam (x64: 16, 24, 28, 32).
+/// `TCITEMW` offsets in this process's width (x64: 16, 24, 28, 32).
 const TC_TEXT: usize = 12usize.next_multiple_of(P);
 const TC_CCH: usize = TC_TEXT + P;
 const TC_IMAGE: usize = TC_CCH + 4;
 const TC_PARAM: usize = (TC_IMAGE + 4).next_multiple_of(P);
-/// `LVITEMW`: mask, iItem, iSubItem, state, stateMask, pszText, cchTextMax (x64: 24, 32).
-const LV_TEXT: usize = 20usize.next_multiple_of(P);
-const LV_CCH: usize = LV_TEXT + P;
-/// `LVCOLUMNW`: mask, fmt, cx, pszText (x64: 16).
-const LVC_TEXT: usize = 12usize.next_multiple_of(P);
-/// `TVITEMW`: mask, hItem, state, stateMask, pszText, cchTextMax (x64: 8, 16, 20, 24, 32).
-const TV_ITEM: usize = 4usize.next_multiple_of(P);
-const TV_TEXT: usize = (TV_ITEM + P + 8).next_multiple_of(P);
-const TV_CCH: usize = TV_TEXT + P;
-/// `TVINSERTSTRUCTW`: hParent, hInsertAfter, then the item (x64: 0, 8, 16).
-const TVI_ITEM: usize = 2 * P;
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(
-    TC_TEXT == 16
-        && TC_CCH == 24
-        && TC_IMAGE == 28
-        && TC_PARAM == 32
-        && LV_TEXT == 24
-        && LV_CCH == 32
-        && LVC_TEXT == 16
-        && TV_ITEM == 8
-        && TV_TEXT == 24
-        && TV_CCH == 32
-        && TVI_ITEM == 16
-);
+const _: () = assert!(TC_TEXT == 16 && TC_CCH == 24 && TC_IMAGE == 28 && TC_PARAM == 32);
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(
-    TC_TEXT == 12
-        && TC_CCH == 16
-        && TC_IMAGE == 20
-        && TC_PARAM == 24
-        && LV_TEXT == 20
-        && LV_CCH == 24
-        && LVC_TEXT == 12
-        && TV_ITEM == 4
-        && TV_TEXT == 16
-        && TV_CCH == 20
-        && TVI_ITEM == 8
-);
+const _: () = assert!(TC_TEXT == 12 && TC_CCH == 16 && TC_IMAGE == 20 && TC_PARAM == 24);
+
+// --- Shared window/GDI/memory helpers for control submodules ---
+
+pub(super) fn get_parent(hwnd: usize) -> usize {
+    // SAFETY: plain user32 query.
+    unsafe { GetParent(hwnd) }
+}
+
+pub(super) fn get_dlg_ctrl_id(hwnd: usize) -> i32 {
+    // SAFETY: plain user32 query.
+    unsafe { GetDlgCtrlID(hwnd) }
+}
+
+pub(super) fn get_focus() -> usize {
+    // SAFETY: plain user32 query.
+    unsafe { GetFocus() }
+}
+
+pub(super) fn get_style(hwnd: usize) -> u32 {
+    // SAFETY: plain user32 query.
+    unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 }
+}
+
+pub(super) fn set_style(hwnd: usize, style: u32) {
+    // SAFETY: plain user32 style update.
+    unsafe { SetWindowLongW(hwnd, GWL_STYLE, style as i32) };
+}
+
+pub(super) fn get_sys_color(index: i32) -> u32 {
+    // SAFETY: plain user32 query.
+    unsafe { GetSysColor(index) }
+}
+
+pub(super) fn get_client_rect(hwnd: usize) -> [i32; 4] {
+    let mut r = [0i32; 4];
+    // SAFETY: writable 16-byte RECT.
+    unsafe { GetClientRect(hwnd, r.as_mut_ptr()) };
+    r
+}
+
+pub(super) fn get_window_rect(hwnd: usize) -> [i32; 4] {
+    let mut r = [0i32; 4];
+    // SAFETY: writable 16-byte RECT.
+    unsafe { GetWindowRect(hwnd, r.as_mut_ptr()) };
+    r
+}
+
+pub(super) fn map_screen_to_parent(parent: usize, x: i32, y: i32) -> (i32, i32) {
+    let mut pt = [x, y];
+    // SAFETY: writable POINT (8 bytes).
+    unsafe { MapWindowPoints(0, parent, pt.as_mut_ptr(), 1) };
+    (pt[0], pt[1])
+}
+
+pub(super) fn set_window_pos(hwnd: usize, after: usize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) {
+    // SAFETY: plain user32 window placement call.
+    unsafe { SetWindowPos(hwnd, after, x, y, cx, cy, flags) };
+}
+
+pub(super) fn fill_rect(hdc: usize, rect: [i32; 4], color: u32) {
+    if rect[2] <= rect[0] || rect[3] <= rect[1] {
+        return;
+    }
+    // SAFETY: creates a temporary brush, fills the rectangle, and deletes the brush.
+    unsafe {
+        let brush = CreateSolidBrush(color);
+        if brush != 0 {
+            FillRect(hdc, rect.as_ptr(), brush);
+            DeleteObject(brush);
+        }
+    }
+}
+
+pub(super) fn send_notify_hdr(hwnd: usize, code: u32) {
+    let parent = get_parent(hwnd);
+    if parent == 0 {
+        return;
+    }
+    let id = get_dlg_ctrl_id(hwnd) as usize;
+    let nm = NmHdr { hwnd_from: hwnd, id_from: id, code };
+    // SAFETY: synchronous `WM_NOTIFY` with a stack `NmHdr`.
+    unsafe { SendMessageW(parent, WM_NOTIFY, id, (&raw const nm) as isize) };
+}
 
 /// A handle-sized field as the 64-bit value Poly keeps (sign-extended: `TVI_ROOT` is
 /// `(HTREEITEM)-0x10000` in both widths).
-unsafe fn rd_handle(p: usize, off: usize) -> u64 {
+pub(super) unsafe fn rd_handle(p: usize, off: usize) -> u64 {
     // SAFETY: inside a structure of the caller's.
     unsafe { rd::<isize>(p, off) as i64 as u64 }
 }
 
-unsafe fn rd<T: Copy>(p: usize, off: usize) -> T {
+pub(super) unsafe fn rd<T: Copy>(p: usize, off: usize) -> T {
     // SAFETY: inside a structure of the caller's.
     unsafe { ((p + off) as *const T).read_unaligned() }
 }
 
-unsafe fn wr<T: Copy>(p: usize, off: usize, v: T) {
+pub(super) unsafe fn wr<T: Copy>(p: usize, off: usize, v: T) {
     // SAFETY: inside a structure of the caller's.
     unsafe { ((p + off) as *mut T).write_unaligned(v) }
 }
 
 /// A NUL-terminated wide string.
-unsafe fn wide_at(p: usize) -> Vec<u16> {
-    // 0 is no text and LPSTR_TEXTCALLBACK (-1) says the control asks its owner for the text.
+pub(super) unsafe fn wide_at(p: usize) -> Vec<u16> {
     if p == 0 || p == usize::MAX {
         return Vec::new();
     }
@@ -229,7 +308,7 @@ unsafe fn wide_at(p: usize) -> Vec<u16> {
 }
 
 /// A NUL-terminated ANSI string widened (code page 1252).
-unsafe fn wide_of_ansi(p: usize) -> Vec<u16> {
+pub(super) unsafe fn wide_of_ansi(p: usize) -> Vec<u16> {
     if p == 0 || p == usize::MAX {
         return Vec::new();
     }
@@ -246,7 +325,7 @@ unsafe fn wide_of_ansi(p: usize) -> Vec<u16> {
 }
 
 /// Copies `text` into the caller's buffer of `cap` units (a NUL after it); the units copied.
-unsafe fn put(buf: usize, cap: usize, text: &[u16]) -> usize {
+pub(super) unsafe fn put(buf: usize, cap: usize, text: &[u16]) -> usize {
     if buf == 0 || cap == 0 {
         return 0;
     }
@@ -259,11 +338,32 @@ unsafe fn put(buf: usize, cap: usize, text: &[u16]) -> usize {
     n
 }
 
+pub(super) fn wz(s: &str) -> Vec<u16> {
+    let mut v: Vec<u16> = s.encode_utf16().collect();
+    v.push(0);
+    v
+}
+
+pub(super) fn lo(v: isize) -> i32 {
+    v as i16 as i32
+}
+
+pub(super) fn hi(v: isize) -> i32 {
+    (v >> 16) as i16 as i32
+}
+
 fn today() -> Vec<u16> {
     let mut st = [0u16; 8];
     // SAFETY: a SYSTEMTIME of 16 bytes.
     unsafe { GetLocalTime(st.as_mut_ptr()) };
     alloc::format!("{}.{}.{}", st[3], st[1], st[0]).encode_utf16().collect()
+}
+
+fn paint_hwnd(hwnd: usize, hdc: usize) {
+    controls_status::paint(hwnd, hdc);
+    controls_toolbar::paint(hwnd, hdc);
+    controls_list::paint(hwnd, hdc);
+    controls_tree::paint(hwnd, hdc);
 }
 
 /// The window procedure of every common control class.
@@ -272,19 +372,27 @@ pub unsafe extern "system" fn control_proc(hwnd: usize, msg: u32, w: usize, l: i
         WM_NCCREATE => {
             let name = class_name(hwnd);
             let make = class::make(&name);
-            CTLS.with(|m| m.insert(hwnd, model_for(&name)));
+            let mut model = model_for(&name);
+            if let Model::Progress(p) = &mut model {
+                p.style = get_style(hwnd);
+            }
+            CTLS.with(|m| m.insert(hwnd, model));
             if let Some(mk) = make {
-                // SAFETY: plain window calls on the window being made.
-                unsafe {
-                    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-                    let new = (style | mk.add_style) & !mk.drop_style;
-                    if new != style {
-                        SetWindowLongW(hwnd, GWL_STYLE, new as i32);
-                    }
-                    // The tooltip window is a tool window (tooltips_class32.yaml `window_styles`).
-                    if name.eq_ignore_ascii_case("tooltips_class32") {
-                        const GWL_EXSTYLE: i32 = -20;
-                        const WS_EX_TOOLWINDOW: u32 = 0x80;
+                let style = get_style(hwnd);
+                let add = if name.eq_ignore_ascii_case("toolbarwindow32") && style & 0x3 != 0 {
+                    mk.add_style & !0x3
+                } else {
+                    mk.add_style
+                };
+                let new = (style | add) & !mk.drop_style;
+                if new != style {
+                    set_style(hwnd, new);
+                }
+                if name.eq_ignore_ascii_case("tooltips_class32") {
+                    const GWL_EXSTYLE: i32 = -20;
+                    const WS_EX_TOOLWINDOW: u32 = 0x80;
+                    // SAFETY: plain window ex-style update on the tooltip being made.
+                    unsafe {
                         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
                         SetWindowLongW(hwnd, GWL_EXSTYLE, (ex | WS_EX_TOOLWINDOW) as i32);
                     }
@@ -308,15 +416,40 @@ pub unsafe extern "system" fn control_proc(hwnd: usize, msg: u32, w: usize, l: i
             if let Some(mk) = class::make(&name) {
                 size_on_create(hwnd, mk.size);
             }
-            // The status bar's first part has the text the window was made with.
-            // SAFETY: the structure is the CREATESTRUCTW of the message: four pointers, cy, cx, y, x,
-            // style, then lpszName aligned (56 on x64, 36 in a 32-bit process).
+            // SAFETY: CREATESTRUCTW holds lpszName at offset (4*P + 20) aligned to P.
             let text = unsafe { wide_at(rd::<usize>(l as usize, (4 * P + 20).next_multiple_of(P))) };
             CTLS.with(|m| {
                 if let Some(Model::Status(s)) = m.get_mut(&hwnd) {
                     s.set_text(0, 0, &text);
                 }
             });
+            if name.eq_ignore_ascii_case("syslistview32") {
+                controls_list::on_create(hwnd);
+            }
+            0
+        }
+        WM_SIZE => {
+            if let Some(r) = controls_status::on_size(hwnd) {
+                return r;
+            }
+            // SAFETY: default procedure for other control classes.
+            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        }
+        WM_PAINT => {
+            let mut ps = [0u8; 72];
+            // SAFETY: standard BeginPaint / EndPaint pair on this window.
+            let hdc = unsafe { BeginPaint(hwnd, ps.as_mut_ptr()) };
+            if hdc != 0 {
+                paint_hwnd(hwnd, hdc);
+            }
+            // SAFETY: matches BeginPaint above.
+            unsafe { EndPaint(hwnd, ps.as_ptr()) };
+            0
+        }
+        WM_PRINT | WM_PRINTCLIENT => {
+            if w != 0 {
+                paint_hwnd(hwnd, w);
+            }
             0
         }
         WM_NCDESTROY => {
@@ -326,6 +459,18 @@ pub unsafe extern "system" fn control_proc(hwnd: usize, msg: u32, w: usize, l: i
         }
         _ => {
             if let Some(r) = tooltip(hwnd, msg, w, l) {
+                return r;
+            }
+            if let Some(r) = controls_status::dispatch(hwnd, msg, w, l) {
+                return r;
+            }
+            if let Some(r) = controls_toolbar::dispatch(hwnd, msg, w, l) {
+                return r;
+            }
+            if let Some(r) = controls_list::dispatch(hwnd, msg, w, l) {
+                return r;
+            }
+            if let Some(r) = controls_tree::dispatch(hwnd, msg, w, l) {
                 return r;
             }
             if let Some(r) = CTLS.with(|m| m.get_mut(&hwnd).and_then(|model| handle(model, msg, w, l))) {
@@ -340,141 +485,40 @@ pub unsafe extern "system" fn control_proc(hwnd: usize, msg: u32, w: usize, l: i
 /// What the control does to its size at creation (toolbar and rebar across the top, status bar
 /// along the bottom, ...).
 fn size_on_create(hwnd: usize, size: Size) {
-    // SAFETY: plain window calls on the window being made.
-    unsafe {
-        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        let mut cr = [0i32; 4];
-        let parent = GetParent(hwnd);
-        if parent != 0 {
-            GetClientRect(parent, cr.as_mut_ptr());
+    let style = get_style(hwnd);
+    let parent = get_parent(hwnd);
+    let cr = if parent != 0 { get_client_rect(parent) } else { [0; 4] };
+    let (pw, ph) = (cr[2] - cr[0], cr[3] - cr[1]);
+    let wr = get_window_rect(hwnd);
+    let (cw, ch) = (wr[2] - wr[0], wr[3] - wr[1]);
+    let aligned = style & (CCS_NORESIZE | CCS_NOPARENTALIGN) == 0;
+    match size {
+        Size::TopBar(h) if aligned => set_window_pos(hwnd, 0, 0, 0, pw, h, 0x14),
+        Size::BottomBar(h) if aligned => set_window_pos(hwnd, 0, 0, ph - h, pw, h, 0x14),
+        Size::ScrollWidth => {
+            // SAFETY: plain user32 metric query.
+            let sw = unsafe { GetSystemMetrics(2) };
+            set_window_pos(hwnd, 0, 0, 0, sw, ch, 0x16);
         }
-        let (pw, ph) = (cr[2] - cr[0], cr[3] - cr[1]);
-        let mut r = [0i32; 4];
-        GetWindowRect(hwnd, r.as_mut_ptr());
-        let (cw, ch) = (r[2] - r[0], r[3] - r[1]);
-        let aligned = style & (CCS_NORESIZE | CCS_NOPARENTALIGN) == 0;
-        match size {
-            Size::TopBar(h) if aligned => {
-                SetWindowPos(hwnd, 0, 0, 0, pw, h, 0x14);
-            }
-            Size::BottomBar(h) if aligned => {
-                SetWindowPos(hwnd, 0, 0, ph - h, pw, h, 0x14);
-            }
-            Size::ScrollWidth => {
-                SetWindowPos(hwnd, 0, 0, 0, GetSystemMetrics(2), ch, 0x16);
-            }
-            Size::Height(h) => {
-                SetWindowPos(hwnd, 0, 0, 0, cw, h, 0x16);
-            }
-            _ => {}
-        }
+        Size::Height(h) => set_window_pos(hwnd, 0, 0, 0, cw, h, 0x16),
+        _ => {}
     }
 }
 
-fn lo(v: isize) -> i32 {
-    v as i16 as i32
-}
-
-fn hi(v: isize) -> i32 {
-    (v >> 16) as i16 as i32
-}
-
-/// The messages of the models; `None` leaves a message to the default procedure.
+/// The messages of the remaining compact models; `None` leaves a message to `DefWindowProcW`.
 fn handle(model: &mut Model, msg: u32, w: usize, l: isize) -> Option<isize> {
-    // SAFETY: the pointers in the messages are the caller's structures (commctrl.h).
+    // SAFETY: caller pointers follow `commctrl.h`.
     unsafe {
         match model {
-            Model::Status(s) => status(s, msg, w, l),
             Model::Progress(p) => progress(p, msg, w, l),
             Model::Track(t) => track(t, msg, w, l),
             Model::UpDown(u) => updown(u, msg, w, l),
             Model::Tabs(t) => tabs(t, msg, w, l),
-            Model::List(v) => list(v, msg, w, l),
-            Model::Tree(t) => tree(t, msg, w, l),
-            Model::Count(n) => count(n, msg, w, l),
+            Model::Count(n) => count(n, msg, w),
             Model::Rebar(n) => rebar(n, msg, w),
-            Model::Tip(_) | Model::Plain => None,
+            _ => None,
         }
     }
-}
-
-unsafe fn status(s: &mut StatusBar, msg: u32, w: usize, l: isize) -> Option<isize> {
-    const SB_SETTEXTA: u32 = 0x401;
-    const SB_GETTEXTA: u32 = 0x402;
-    const SB_GETTEXTLENGTHA: u32 = 0x403;
-    const SB_SETPARTS: u32 = 0x404;
-    const SB_GETPARTS: u32 = 0x406;
-    const SB_SIMPLE: u32 = 0x409;
-    const SB_SETTEXTW: u32 = 0x40B;
-    const SB_GETTEXTLENGTHW: u32 = 0x40C;
-    const SB_GETTEXTW: u32 = 0x40D;
-    const SB_ISSIMPLE: u32 = 0x40E;
-    let text_len = |s: &StatusBar, part: usize| -> isize {
-        s.text(part).map_or(0, |(t, ty)| (t.len() as u32 | ty << 16) as isize)
-    };
-    Some(match msg {
-        SB_SETPARTS => {
-            let n = w.min(256);
-            let mut edges = Vec::with_capacity(n);
-            for i in 0..n {
-                // SAFETY: `w` integers.
-                edges.push(unsafe { rd::<i32>(l as usize, 4 * i) });
-            }
-            isize::from(l != 0 && s.set_parts(&edges))
-        }
-        SB_GETPARTS => {
-            if l != 0 {
-                for (i, e) in s.edges.iter().enumerate().take(w) {
-                    // SAFETY: `w` integers.
-                    unsafe { wr(l as usize, 4 * i, *e) };
-                }
-            }
-            s.edges.len() as isize
-        }
-        SB_SETTEXTA | SB_SETTEXTW => {
-            // SAFETY: a NUL-terminated string.
-            let t =
-                if msg == SB_SETTEXTW { unsafe { wide_at(l as usize) } } else { unsafe { wide_of_ansi(l as usize) } };
-            isize::from(s.set_text(w & 0xFF, (w as u32) & !0xFF, &t))
-        }
-        SB_GETTEXTLENGTHA | SB_GETTEXTLENGTHW => text_len(s, w & 0xFF),
-        SB_GETTEXTA | SB_GETTEXTW => {
-            let part = w & 0xFF;
-            let Some((t, ty)) = s.text(part).cloned() else { return Some(0) };
-            if l != 0 {
-                if msg == SB_GETTEXTW {
-                    // SAFETY: the caller's buffer holds the text.
-                    unsafe { put(l as usize, t.len() + 1, &t) };
-                } else {
-                    let a = poly_kernelbase::text::to_ansi(&t);
-                    // SAFETY: the caller's buffer holds the text.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(a.as_ptr(), l as *mut u8, a.len());
-                        *(l as *mut u8).add(a.len()) = 0;
-                    }
-                }
-            }
-            (t.len() as u32 | ty << 16) as isize
-        }
-        SB_SIMPLE => {
-            s.simple = w != 0;
-            1
-        }
-        SB_ISSIMPLE => isize::from(s.simple),
-        WM_SETTEXT => {
-            // SAFETY: a NUL-terminated string.
-            let t = unsafe { wide_at(l as usize) };
-            s.set_text(0, 0, &t);
-            return None;
-        }
-        WM_GETTEXT => {
-            let t = s.text(0).map(|x| x.0.clone()).unwrap_or_default();
-            // SAFETY: the caller's buffer of `w` units.
-            unsafe { put(l as usize, w, &t) as isize }
-        }
-        WM_GETTEXTLENGTH => s.text(0).map_or(0, |x| x.0.len() as isize),
-        _ => return None,
-    })
 }
 
 unsafe fn progress(p: &mut Progress, msg: u32, w: usize, l: isize) -> Option<isize> {
@@ -486,14 +530,30 @@ unsafe fn progress(p: &mut Progress, msg: u32, w: usize, l: isize) -> Option<isi
     const PBM_SETRANGE32: u32 = 0x406;
     const PBM_GETRANGE: u32 = 0x407;
     const PBM_GETPOS: u32 = 0x408;
+    const PBM_SETBARCOLOR: u32 = 0x409;
+    const PBM_SETMARQUEE: u32 = 0x40A;
+    const PBM_GETSTEP: u32 = 0x40D;
+    const PBM_GETBKCOLOR: u32 = 0x40E;
+    const PBM_GETBARCOLOR: u32 = 0x40F;
+    const PBM_SETSTATE: u32 = 0x410;
+    const PBM_GETSTATE: u32 = 0x411;
+    const PBM_SETBKCOLOR: u32 = 0x2001;
     Some(match msg {
         PBM_SETRANGE => p.set_range(l as u16 as i32, (l >> 16) as u16 as i32) as isize,
         PBM_SETRANGE32 => p.set_range(w as i32, l as i32) as isize,
         PBM_SETPOS => p.set_pos(w as i32) as isize,
         PBM_DELTAPOS => p.delta_pos(w as i32) as isize,
         PBM_SETSTEP => p.set_step(w as i32) as isize,
+        PBM_GETSTEP => p.step as isize,
         PBM_STEPIT => p.step_it() as isize,
         PBM_GETPOS => p.pos as isize,
+        PBM_SETSTATE => p.set_state(w as i32) as isize,
+        PBM_GETSTATE => p.state as isize,
+        PBM_SETBARCOLOR => p.set_bar_color(l as u32) as isize,
+        PBM_GETBARCOLOR => p.bar_color as isize,
+        PBM_SETBKCOLOR => p.set_bk_color(l as u32) as isize,
+        PBM_GETBKCOLOR => p.bk_color as isize,
+        PBM_SETMARQUEE => p.set_marquee(w != 0) as isize,
         PBM_GETRANGE => {
             if l != 0 {
                 // SAFETY: a PBRANGE (two integers).
@@ -563,7 +623,6 @@ unsafe fn updown(u: &mut UpDown, msg: u32, w: usize, l: isize) -> Option<isize> 
     const UDM_SETPOS32: u32 = 0x471;
     const UDM_GETPOS32: u32 = 0x472;
     Some(match msg {
-        // MAKELONG(upper, lower)
         UDM_SETRANGE => {
             u.set_range(l as i16 as i32, (l >> 16) as i16 as i32);
             0
@@ -626,7 +685,7 @@ unsafe fn tabs(t: &mut Tabs, msg: u32, w: usize, l: isize) -> Option<isize> {
             if l == 0 {
                 return Some(-1);
             }
-            // SAFETY: a TCITEM (mask 0, pszText, iImage, lParam at TC_TEXT, TC_IMAGE, TC_PARAM).
+            // SAFETY: a TCITEM.
             let (mask, text, image, param) = unsafe {
                 (
                     rd::<u32>(l as usize, 0),
@@ -666,7 +725,7 @@ unsafe fn tabs(t: &mut Tabs, msg: u32, w: usize, l: isize) -> Option<isize> {
             let mask = unsafe { rd::<u32>(l as usize, 0) };
             if msg == TCM_GETITEMW {
                 if mask & TCIF_TEXT != 0 {
-                    // SAFETY: the caller's buffer.
+                    // SAFETY: caller's buffer.
                     unsafe {
                         put(rd::<usize>(l as usize, TC_TEXT), rd::<i32>(l as usize, TC_CCH).max(0) as usize, &tab.text)
                     };
@@ -699,197 +758,18 @@ unsafe fn tabs(t: &mut Tabs, msg: u32, w: usize, l: isize) -> Option<isize> {
     })
 }
 
-unsafe fn list(v: &mut ListView, msg: u32, w: usize, l: isize) -> Option<isize> {
-    const LVM_GETITEMCOUNT: u32 = 0x1004;
-    const LVM_DELETEITEM: u32 = 0x1008;
-    const LVM_DELETEALLITEMS: u32 = 0x1009;
-    const LVM_GETHEADER: u32 = 0x101F;
-    const LVM_GETITEMW: u32 = 0x104B;
-    const LVM_SETITEMW: u32 = 0x104C;
-    const LVM_INSERTITEMW: u32 = 0x104D;
-    const LVM_INSERTCOLUMNW: u32 = 0x1061;
-    const LVM_GETITEMTEXTW: u32 = 0x1073;
-    const LVM_SETITEMTEXTW: u32 = 0x1074;
-    const LVIF_TEXT: u32 = 1;
-    const LVCF_WIDTH: u32 = 2;
-    const LVCF_TEXT: u32 = 4;
-    Some(match msg {
-        LVM_GETITEMCOUNT => v.items.len() as isize,
-        LVM_GETHEADER => 0,
-        LVM_INSERTCOLUMNW => {
-            if l == 0 {
-                return Some(-1);
-            }
-            // SAFETY: an LVCOLUMN (mask 0, cx 8, pszText at LVC_TEXT).
-            let (mask, cx, text) =
-                unsafe { (rd::<u32>(l as usize, 0), rd::<i32>(l as usize, 8), rd::<usize>(l as usize, LVC_TEXT)) };
-            let col = Column {
-                // SAFETY: a NUL-terminated string.
-                text: if mask & LVCF_TEXT != 0 { unsafe { wide_at(text) } } else { Vec::new() },
-                width: if mask & LVCF_WIDTH != 0 { cx } else { 0 },
-            };
-            v.insert_column(w as i32, col) as isize
-        }
-        LVM_INSERTITEMW => {
-            if l == 0 {
-                return Some(-1);
-            }
-            // SAFETY: an LVITEM (mask 0, iItem 4, pszText at LV_TEXT).
-            let (mask, item, text) =
-                unsafe { (rd::<u32>(l as usize, 0), rd::<i32>(l as usize, 4), rd::<usize>(l as usize, LV_TEXT)) };
-            // SAFETY: a NUL-terminated string.
-            let t = if mask & LVIF_TEXT != 0 { unsafe { wide_at(text) } } else { Vec::new() };
-            v.insert_item(item, &t) as isize
-        }
-        LVM_SETITEMTEXTW | LVM_SETITEMW => {
-            if l == 0 {
-                return Some(0);
-            }
-            // SAFETY: an LVITEM (mask 0, iItem 4, iSubItem 8, pszText at LV_TEXT).
-            let (mask, item, sub, text) = unsafe {
-                (
-                    rd::<u32>(l as usize, 0),
-                    rd::<i32>(l as usize, 4),
-                    rd::<i32>(l as usize, 8),
-                    rd::<usize>(l as usize, LV_TEXT),
-                )
-            };
-            let item = if msg == LVM_SETITEMTEXTW { w as i32 } else { item };
-            if msg == LVM_SETITEMW && mask & LVIF_TEXT == 0 {
-                return Some(isize::from((item as usize) < v.items.len()));
-            }
-            // SAFETY: a NUL-terminated string.
-            let t = unsafe { wide_at(text) };
-            isize::from(v.set_text(item, sub, &t))
-        }
-        LVM_GETITEMTEXTW | LVM_GETITEMW => {
-            if l == 0 {
-                return Some(0);
-            }
-            // SAFETY: an LVITEM (mask 0, iItem 4, iSubItem 8, pszText and cchTextMax at LV_TEXT, LV_CCH).
-            let (mask, item, sub, buf, cap) = unsafe {
-                (
-                    rd::<u32>(l as usize, 0),
-                    rd::<i32>(l as usize, 4),
-                    rd::<i32>(l as usize, 8),
-                    rd::<usize>(l as usize, LV_TEXT),
-                    rd::<i32>(l as usize, LV_CCH).max(0) as usize,
-                )
-            };
-            let item = if msg == LVM_GETITEMTEXTW { w as i32 } else { item };
-            if msg == LVM_GETITEMW && mask & LVIF_TEXT == 0 {
-                return Some(isize::from((item as usize) < v.items.len()));
-            }
-            match v.text(item, sub) {
-                // SAFETY: the caller's buffer of `cap` units.
-                Some(t) => {
-                    let n = unsafe { put(buf, cap, t) };
-                    if msg == LVM_GETITEMW { 1 } else { n as isize }
-                }
-                None => 0,
-            }
-        }
-        LVM_DELETEITEM => isize::from(v.delete(w as i32)),
-        LVM_DELETEALLITEMS => {
-            v.items.clear();
-            1
-        }
-        _ => return None,
-    })
-}
-
-unsafe fn tree(t: &mut TreeView, msg: u32, w: usize, l: isize) -> Option<isize> {
-    const TVM_INSERTITEMA: u32 = 0x1100;
-    const TVM_DELETEITEM: u32 = 0x1101;
-    const TVM_GETCOUNT: u32 = 0x1105;
-    const TVM_GETNEXTITEM: u32 = 0x110A;
-    const TVM_SELECTITEM: u32 = 0x110B;
-    const TVM_INSERTITEMW: u32 = 0x1132;
-    const TVM_GETITEMW: u32 = 0x113E;
-    const TVIF_TEXT: u32 = 1;
-    Some(match msg {
-        TVM_GETCOUNT => t.count() as isize,
-        TVM_INSERTITEMW | TVM_INSERTITEMA => {
-            if l == 0 {
-                return Some(0);
-            }
-            // SAFETY: a TVINSERTSTRUCT (hParent 0, hInsertAfter P, the item at TVI_ITEM: mask, pszText).
-            let (parent, after, mask, text) = unsafe {
-                (
-                    rd_handle(l as usize, 0),
-                    rd_handle(l as usize, P),
-                    rd::<u32>(l as usize, TVI_ITEM),
-                    rd::<usize>(l as usize, TVI_ITEM + TV_TEXT),
-                )
-            };
-            let parent = if parent == poly_comctl::TVI_ROOT { 0 } else { parent as u32 };
-            let txt = if mask & TVIF_TEXT != 0 {
-                // SAFETY: a NUL-terminated string.
-                if msg == TVM_INSERTITEMW { unsafe { wide_at(text) } } else { unsafe { wide_of_ansi(text) } }
-            } else {
-                Vec::new()
-            };
-            t.insert(parent, after, &txt) as isize
-        }
-        TVM_GETNEXTITEM => t.next_item(w as u32, l as u32) as isize,
-        TVM_SELECTITEM => {
-            if w as u32 == poly_comctl::TVGN_CARET {
-                isize::from(t.select(l as u32))
-            } else {
-                1
-            }
-        }
-        TVM_DELETEITEM => isize::from(t.delete(l as u64)),
-        TVM_GETITEMW => {
-            if l == 0 {
-                return Some(0);
-            }
-            // SAFETY: a TVITEM (mask 0, hItem, pszText, cchTextMax at TV_ITEM, TV_TEXT, TV_CCH).
-            let (mask, item, buf, cap) = unsafe {
-                (
-                    rd::<u32>(l as usize, 0),
-                    rd_handle(l as usize, TV_ITEM),
-                    rd::<usize>(l as usize, TV_TEXT),
-                    rd::<i32>(l as usize, TV_CCH).max(0) as usize,
-                )
-            };
-            let Some(txt) = t.text(item as u32) else { return Some(0) };
-            if mask & TVIF_TEXT != 0 {
-                // SAFETY: the caller's buffer.
-                unsafe { put(buf, cap, txt) };
-            }
-            1
-        }
-        _ => return None,
-    })
-}
-
-unsafe fn count(n: &mut i32, msg: u32, w: usize, l: isize) -> Option<isize> {
-    // The header's, the toolbar's and the rebar's messages that change how many items there are
-    // (they are told apart by their numbers: the toolbar's and rebar's are in the user range).
+fn count(n: &mut i32, msg: u32, w: usize) -> Option<isize> {
     const HDM_GETITEMCOUNT: u32 = 0x1200;
     const HDM_DELETEITEM: u32 = 0x1202;
     const HDM_INSERTITEMW: u32 = 0x120A;
-    const TB_ADDBITMAP: u32 = 0x413;
-    const TB_ADDBUTTONSA: u32 = 0x414;
-    const TB_DELETEBUTTON: u32 = 0x416;
-    const TB_BUTTONCOUNT: u32 = 0x418;
-    const TB_BUTTONSTRUCTSIZE: u32 = 0x41E;
-    const TB_AUTOSIZE: u32 = 0x421;
-    const TB_ADDBUTTONSW: u32 = 0x444;
     Some(match msg {
-        HDM_GETITEMCOUNT | TB_BUTTONCOUNT => *n as isize,
+        HDM_GETITEMCOUNT => *n as isize,
         HDM_INSERTITEMW => {
             let at = w as i32;
             *n += 1;
             at.clamp(0, *n - 1) as isize
         }
-        TB_ADDBITMAP => 0,
-        TB_ADDBUTTONSA | TB_ADDBUTTONSW => {
-            *n += w as i32;
-            1
-        }
-        HDM_DELETEITEM | TB_DELETEBUTTON => {
+        HDM_DELETEITEM => {
             if (w as i32) < *n {
                 *n -= 1;
                 1
@@ -897,19 +777,10 @@ unsafe fn count(n: &mut i32, msg: u32, w: usize, l: isize) -> Option<isize> {
                 0
             }
         }
-        TB_BUTTONSTRUCTSIZE | TB_AUTOSIZE => {
-            let _ = l;
-            0
-        }
         _ => return None,
     })
 }
 
-/// The tooltip's messages a tracking tooltip needs (tooltips_class32.yaml): the tools
-/// (`TTM_ADDTOOLW`, `TTM_DELTOOLW`, `TTM_GETTOOLCOUNT`), and with `TTF_TRACK | TTF_ABSOLUTE`
-/// the window placed at `TTM_TRACKPOSITION` and shown and hidden by `TTM_TRACKACTIVATE`. It is
-/// an ordinary popup for the pointer (the default hit test: `HTCLIENT` inside it). The window
-/// calls run outside the lock of the models.
 fn tooltip(hwnd: usize, msg: u32, w: usize, l: isize) -> Option<isize> {
     const TTM_TRACKACTIVATE: u32 = 0x411;
     const TTM_TRACKPOSITION: u32 = 0x412;
@@ -936,7 +807,6 @@ fn tooltip(hwnd: usize, msg: u32, w: usize, l: isize) -> Option<isize> {
     ) {
         return None;
     }
-    // TTTOOLINFOW (commctrl.h): cbSize, uFlags, hwnd, uId, rect, hinst, lpszText, ...
     let tool = |l: isize| -> (u32, u64, u64, usize) {
         if l == 0 {
             return (u32::MAX, 0, 0, 0);
@@ -974,7 +844,6 @@ fn tooltip(hwnd: usize, msg: u32, w: usize, l: isize) -> Option<isize> {
                 t.active = w != 0;
                 if t.active {
                     let (_, _, _, text) = tool(l);
-                    // LPSTR_TEXTCALLBACK (-1) and resource ids have no characters here.
                     let chars = if text > 0xFFFF && text != usize::MAX && msg == TTM_TRACKACTIVATE {
                         // SAFETY: the tool's NUL-terminated text.
                         unsafe { wide_at(text).len() }
@@ -1007,7 +876,7 @@ fn tooltip(hwnd: usize, msg: u32, w: usize, l: isize) -> Option<isize> {
     Some(0)
 }
 
-unsafe fn rebar(n: &mut i32, msg: u32, w: usize) -> Option<isize> {
+fn rebar(n: &mut i32, msg: u32, w: usize) -> Option<isize> {
     const RB_DELETEBAND: u32 = 0x402;
     const RB_INSERTBANDW: u32 = 0x40A;
     const RB_GETBANDCOUNT: u32 = 0x40C;
@@ -1029,15 +898,13 @@ unsafe fn rebar(n: &mut i32, msg: u32, w: usize) -> Option<isize> {
     })
 }
 
-fn wz(s: &str) -> Vec<u16> {
-    let mut v: Vec<u16> = s.encode_utf16().collect();
-    v.push(0);
-    v
-}
-
 /// `CreateStatusWindowW(style, text, parent, id)`: a status bar made with the style given.
+/// Fails with NULL when `parent` is NULL or `WS_CHILD` is missing.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn CreateStatusWindowW(style: u32, text: *const u16, parent: usize, id: usize) -> usize {
+    if parent == 0 || style & WS_CHILD == 0 {
+        return 0;
+    }
     register_all();
     let class = wz("msctls_statusbar32");
     // SAFETY: plain calls with a NUL-terminated class name.
@@ -1047,7 +914,8 @@ pub unsafe extern "system" fn CreateStatusWindowW(style: u32, text: *const u16, 
 }
 
 /// `CreateToolbarEx(...)`: a toolbar with `iNumButtons` buttons from `lpButtons` (`TBBUTTON`s of
-/// `uStructSize` bytes). The bitmaps are not kept.
+/// `uStructSize` bytes). Adds `CCS_TOP` only when no `CCS_` position is given; returns NULL for a
+/// NULL parent.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "system" fn CreateToolbarEx(
@@ -1055,25 +923,29 @@ pub unsafe extern "system" fn CreateToolbarEx(
     style: u32,
     id: usize,
     n_bitmaps: i32,
-    _bm_inst: usize,
-    _bm_id: usize,
+    bm_inst: usize,
+    bm_id: usize,
     buttons: usize,
     n_buttons: i32,
-    _dx_button: i32,
-    _dy_button: i32,
-    _dx_bitmap: i32,
-    _dy_bitmap: i32,
+    dx_button: i32,
+    dy_button: i32,
+    dx_bitmap: i32,
+    dy_bitmap: i32,
     struct_size: u32,
 ) -> usize {
+    if parent == 0 {
+        return 0;
+    }
     register_all();
     let class = wz("ToolbarWindow32");
+    let final_style = Toolbar::create_style(style);
     // SAFETY: plain calls with a NUL-terminated class name.
     unsafe {
         let h = CreateWindowExW(
             0,
             class.as_ptr(),
             core::ptr::null(),
-            style,
+            final_style,
             0,
             0,
             0,
@@ -1086,11 +958,13 @@ pub unsafe extern "system" fn CreateToolbarEx(
         if h == 0 {
             return 0;
         }
+        controls_toolbar::apply_create_sizes(h, dx_button, dy_button, dx_bitmap, dy_bitmap);
         SendMessageW(h, 0x41E, struct_size as usize, 0);
         if n_bitmaps > 0 {
-            SendMessageW(h, 0x413, n_bitmaps as usize, 0);
+            let ab: [usize; 2] = [bm_inst, bm_id];
+            SendMessageW(h, 0x413, n_bitmaps as usize, ab.as_ptr() as isize);
         }
-        if n_buttons > 0 && buttons != 0 {
+        if struct_size > 0 && n_buttons > 0 && buttons != 0 {
             SendMessageW(h, 0x414, n_buttons as usize, buttons as isize);
         }
         h
