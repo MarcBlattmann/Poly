@@ -218,6 +218,86 @@ pub fn float_to_u8(v: f32) -> u8 {
     (clamp01(v) * 255.0 + 0.5) as u8
 }
 
+/// Exact rounded `(x + 127) / 255` for `0 <= x <= 65025`.
+#[inline(always)]
+pub(crate) fn div255(x: u32) -> u32 {
+    let t = x + 128;
+    (t + (t >> 8)) >> 8
+}
+
+/// Exact rounded `(c * f + 127) / 255` for two 8-bit channels packed in bits `0..8` and `16..24`.
+#[inline(always)]
+pub(crate) fn mul_div255_pair(pair: u32, factor: u32) -> u32 {
+    let prod = pair * factor + 0x0080_0080;
+    ((prod + ((prod >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF
+}
+
+/// Saturating add of two 8-bit channels packed in bits `0..8` and `16..24`.
+#[inline(always)]
+pub(crate) fn sat_add_pair(a: u32, b: u32) -> u32 {
+    let sum = a + b;
+    let carry = sum & 0x0100_0100;
+    let mask = carry - (carry >> 8);
+    (sum | mask) & 0x00FF_00FF
+}
+
+/// Scale all four 8-bit channels of a packed BGRA8 `u32` by `factor` (`0..=255`).
+#[inline(always)]
+pub(crate) fn scale_bgra_u32(px: u32, factor: u32) -> u32 {
+    let rb = mul_div255_pair(px & 0x00FF_00FF, factor);
+    let ag = mul_div255_pair((px >> 8) & 0x00FF_00FF, factor);
+    rb | (ag << 8)
+}
+
+/// Branchless premultiplied source-over blend of packed BGRA8 `src` onto packed BGRA8 `dst`
+/// (exact for `sa == 0`, `sa == 255`, and all intermediate alpha; auto-vectorizable).
+#[inline(always)]
+pub(crate) fn blend_premul_u32_branchless(dst: u32, src: u32) -> u32 {
+    let inv_a = 255 - (src >> 24);
+    let d_rb = mul_div255_pair(dst & 0x00FF_00FF, inv_a);
+    let d_ag = mul_div255_pair((dst >> 8) & 0x00FF_00FF, inv_a);
+    let rb = sat_add_pair(src & 0x00FF_00FF, d_rb);
+    let ag = sat_add_pair((src >> 8) & 0x00FF_00FF, d_ag);
+    rb | (ag << 8)
+}
+
+/// Premultiplied source-over blend of packed BGRA8 `src` onto packed BGRA8 `dst`.
+#[inline(always)]
+pub(crate) fn blend_premul_u32(dst: u32, src: u32) -> u32 {
+    let sa = src >> 24;
+    if sa == 0 {
+        return dst;
+    }
+    if sa == 255 {
+        return src;
+    }
+    let inv_a = 255 - sa;
+    let d_rb = mul_div255_pair(dst & 0x00FF_00FF, inv_a);
+    let d_ag = mul_div255_pair((dst >> 8) & 0x00FF_00FF, inv_a);
+    let rb = sat_add_pair(src & 0x00FF_00FF, d_rb);
+    let ag = sat_add_pair((src >> 8) & 0x00FF_00FF, d_ag);
+    rb | (ag << 8)
+}
+
+/// Premultiplied source-over blend where `src_rb`, `src_ag`, and `inv_a` are hoisted out of a span loop.
+/// Caller guarantees `src` is a valid premultiplied color (`b, g, r <= a`), so no lane can overflow 255.
+#[inline(always)]
+pub(crate) fn blend_premul_u32_hoisted(dst: u32, src_rb: u32, src_ag: u32, inv_a: u32) -> u32 {
+    let d_rb = mul_div255_pair(dst & 0x00FF_00FF, inv_a);
+    let d_ag = mul_div255_pair((dst >> 8) & 0x00FF_00FF, inv_a);
+    (src_rb + d_rb) | ((src_ag + d_ag) << 8)
+}
+
+/// Pack premultiplied RGBA floats `[r, g, b, a]` into BGRA8 `u32`.
+#[inline(always)]
+pub(crate) fn premul_f32_to_bgra_u32(rgba: [f32; 4]) -> u32 {
+    let b = u32::from(float_to_u8(rgba[2]));
+    let g = u32::from(float_to_u8(rgba[1]));
+    let r = u32::from(float_to_u8(rgba[0]));
+    let a = u32::from(float_to_u8(rgba[3]));
+    b | (g << 8) | (r << 16) | (a << 24)
+}
+
 /// Source-over blend of premultiplied source RGBA floats `[r, g, b, a]` onto BGRA8 pixel.
 #[inline]
 pub fn blend_premul_bgra8(dst: &mut [u8; 4], src_r: f32, src_g: f32, src_b: f32, src_a: f32) {
