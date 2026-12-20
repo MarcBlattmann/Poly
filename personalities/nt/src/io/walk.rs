@@ -52,14 +52,25 @@ pub struct Resolved {
 
 /// The name in `dir` that `component` finds, without case, if any.
 ///
-/// The exact name is one VFS lookup. Without it, the directory's entries
-/// are compared without case — from a [`FoldCache`] index where the
-/// directory has one, so that making thousands of files in one directory
-/// (each a lookup that finds nothing first) is not quadratic (ADR 0091).
+/// When `dir` already has a fresh [`FoldCache`] index (its per-directory
+/// generation has not moved), the index is checked first so case-mismatched
+/// names and negative probes never trigger an uncached linear filesystem
+/// directory scan (ADR 0091). Otherwise an exact VFS lookup is tried before
+/// indexing the directory.
 pub fn find_child(vr: &VfsRoot, dir: &NodeRef, component: &[u16]) -> Result<Option<Vec<u8>>, NtStatus> {
+    Ok(find_child_node(vr, dir, component)?.map(|(name, _)| name))
+}
+
+/// Like [`find_child`], also returning the `NodeRef` if an exact lookup already
+/// resolved it so [`resolve`] avoids a redundant second `vfs.lookup`.
+fn find_child_node(
+    vr: &VfsRoot,
+    dir: &NodeRef,
+    component: &[u16],
+) -> Result<Option<(Vec<u8>, Option<NodeRef>)>, NtStatus> {
     let found = find_named(vr, dir, component)?;
     if found.is_none() && component.contains(&u16::from(b'~')) {
-        return find_alias(vr, dir, component);
+        return Ok(find_alias(vr, dir, component)?.map(|n| (n, None)));
     }
     Ok(found)
 }
@@ -83,22 +94,54 @@ fn find_alias(vr: &VfsRoot, dir: &NodeRef, component: &[u16]) -> Result<Option<V
     Ok(at.map(|i| names[i].clone()))
 }
 
-/// [`find_child`] without the short names.
-fn find_named(vr: &VfsRoot, dir: &NodeRef, component: &[u16]) -> Result<Option<Vec<u8>>, NtStatus> {
+/// [`find_child_node`] without the short names.
+fn find_named(vr: &VfsRoot, dir: &NodeRef, component: &[u16]) -> Result<Option<(Vec<u8>, Option<NodeRef>)>, NtStatus> {
     let exact = component_to_vfs(component)?;
-    if exists(vr, dir, &exact)? {
-        return Ok(Some(exact));
-    }
     if !FoldCache::may_index(dir) {
-        return scan(vr, dir, component);
+        if let Some(node) = lookup_exact(vr, dir, &exact)? {
+            return Ok(Some((exact, Some(node))));
+        }
+        return Ok(scan(vr, dir, component)?.map(|n| (n, None)));
     }
     let key = NodeKey::of(dir)?;
-    let mut cache = vr.fold.borrow_mut();
-    let found = cache.spellings(vr, dir, key, component)?.into_iter().next();
-    if found.is_none() {
-        cache.pending = Some((dir.clone(), key, exact));
+    let dir_gen = vr.vfs.dir_generation(dir);
+    let folded = fold(component);
+    {
+        let mut cache = vr.fold.borrow_mut();
+        if let Some(found) = cache.try_cached(vr, dir, key, dir_gen, &exact, &folded)? {
+            if found.is_none() {
+                cache.pending = Some((key, dir_gen, exact));
+            }
+            return Ok(found.map(|n| (n, None)));
+        }
     }
-    Ok(found)
+    // Directory is not yet indexed (or its generation moved past any single-entry pending update):
+    // try one exact lookup first so exact-case opens on cold directories avoid `readdir`.
+    if let Some(node) = lookup_exact(vr, dir, &exact)? {
+        return Ok(Some((exact, Some(node))));
+    }
+    // Miss: snapshot the directory into FoldCache (reading generation before `list` so any
+    // concurrent mutation invalidates the snapshot cleanly).
+    let snap_gen = vr.vfs.dir_generation(dir);
+    let mut index = DirIndex::new();
+    for name in list(vr, dir)? {
+        if name != b"." && name != b".." {
+            index.entry(fold(&vfs_to_wide(&name))).or_default().insert(name);
+        }
+    }
+    let mut cache = vr.fold.borrow_mut();
+    let chosen = choose_spelling(index.get(&folded), &exact);
+    cache.insert(key, snap_gen, index);
+    if chosen.is_none() {
+        cache.pending = Some((key, snap_gen, exact));
+    }
+    Ok(chosen.map(|n| (n, None)))
+}
+
+/// Pick the NT spelling from a bucket of case-equal names: exact match wins, else smallest bytes.
+fn choose_spelling(names: Option<&BTreeSet<Vec<u8>>>, exact: &[u8]) -> Option<Vec<u8>> {
+    let names = names?;
+    if names.contains(exact) { Some(exact.to_vec()) } else { names.iter().next().cloned() }
 }
 
 /// Every name in `dir` equal to `component` without case, smallest (as
@@ -114,16 +157,22 @@ pub fn find_all(vr: &VfsRoot, dir: &NodeRef, component: &[u16]) -> Result<Vec<Ve
         return Ok(all);
     }
     let key = NodeKey::of(dir)?;
-    vr.fold.borrow_mut().spellings(vr, dir, key, component)
+    let dir_gen = vr.vfs.dir_generation(dir);
+    vr.fold.borrow_mut().spellings(vr, dir, key, dir_gen, component)
+}
+
+/// Look up `name` exactly in `dir`, returning its `NodeRef` if present.
+fn lookup_exact(vr: &VfsRoot, dir: &NodeRef, name: &[u8]) -> Result<Option<NodeRef>, NtStatus> {
+    match vr.vfs.lookup(&vr.ctx, &vr.cred, At::Node(dir), name, false) {
+        Ok(node) => Ok(Some(node)),
+        Err(Errno::ENOENT) => Ok(None),
+        Err(e) => Err(status_of(e)),
+    }
 }
 
 /// Whether `dir` has an entry spelled exactly `name`.
 fn exists(vr: &VfsRoot, dir: &NodeRef, name: &[u8]) -> Result<bool, NtStatus> {
-    match vr.vfs.lookup(&vr.ctx, &vr.cred, At::Node(dir), name, false) {
-        Ok(_) => Ok(true),
-        Err(Errno::ENOENT) => Ok(false),
-        Err(e) => Err(status_of(e)),
-    }
+    Ok(lookup_exact(vr, dir, name)?.is_some())
 }
 
 /// The smallest name (as bytes) in `dir` equal to `component` without case,
@@ -146,28 +195,37 @@ fn scan(vr: &VfsRoot, dir: &NodeRef, component: &[u16]) -> Result<Option<Vec<u8>
 type DirIndex = BTreeMap<Vec<u16>, BTreeSet<Vec<u8>>>;
 
 /// How many directories a [`FoldCache`] keeps.
-const FOLD_CACHE_DIRS: usize = 8;
+const FOLD_CACHE_DIRS: usize = 128;
 
-/// Case-folded indexes of the directories case-insensitive lookups missed
-/// in last (ADR 0091).
+#[derive(Debug)]
+struct DirEntry {
+    key: NodeKey,
+    /// Per-directory VFS generation when `index` was built or updated.
+    dir_gen: u64,
+    /// True if `index` was incrementally updated via the `pending` fast path
+    /// (e.g., a create or rename in this directory), so matched names are
+    /// re-checked with `exists` in case an old name disappeared in a rename.
+    may_have_stale: bool,
+    index: DirIndex,
+}
+
+/// Case-folded indexes of the directories case-insensitive lookups visited
+/// last (ADR 0091).
 ///
-/// They are right while the VFS's [`namespace_generation`] has not moved
-/// since they were read. One step more is accepted when it is the name
-/// the last lookup missed now being there (a file made where nothing of
-/// that name was: the usual next step after such a lookup), which is added
-/// to its directory's index; any other change drops every index. A name
-/// the index has is checked to exist before it is used, so a rename seen
-/// only as its new name cannot find the old one.
+/// Each cached directory tracks its own per-directory VFS generation
+/// ([`Vfs::dir_generation`]), so mutations in unrelated directories (such as
+/// temp/cache writes) never invalidate hot read-mostly directories like
+/// `C:\Windows\System32`. One step more in the same directory is accepted when
+/// it is the name the last lookup missed now being there (making thousands of
+/// files in one directory stays O(log N) per file).
 ///
-/// [`namespace_generation`]: poly_vfs::Vfs::namespace_generation
+/// [`Vfs::dir_generation`]: poly_vfs::Vfs::dir_generation
 #[derive(Debug, Default)]
 pub struct FoldCache {
-    /// The generation every index is right at.
-    generation: u64,
     /// Most recently used last.
-    dirs: Vec<(NodeKey, DirIndex)>,
-    /// The last lookup that found nothing: the directory and the name.
-    pending: Option<(NodeRef, NodeKey, Vec<u8>)>,
+    dirs: Vec<DirEntry>,
+    /// The last lookup that found nothing: `(dir_key, dir_gen_at_miss, name)`.
+    pending: Option<(NodeKey, u64, Vec<u8>)>,
 }
 
 impl FoldCache {
@@ -180,25 +238,76 @@ impl FoldCache {
         info.cache_lookups || info.name == "tmpfs"
     }
 
-    /// Bring the indexes to the VFS's generation (see the type's docs).
-    fn sync(&mut self, vr: &VfsRoot) {
-        let now = vr.vfs.namespace_generation();
-        if now == self.generation {
-            return;
+    /// Bring `key`'s cached entry (if present) up to `dir_gen`. Returns its
+    /// index in `self.dirs` if fresh, or `None` if missing or invalidated.
+    fn fresh_pos(&mut self, vr: &VfsRoot, dir: &NodeRef, key: NodeKey, dir_gen: u64) -> Option<usize> {
+        let pos = self.dirs.iter().position(|e| e.key == key)?;
+        if self.dirs[pos].dir_gen == dir_gen {
+            return Some(pos);
         }
-        let pending = self.pending.take();
-        if now == self.generation + 1
-            && let Some((dir, key, name)) = pending
-            && exists(vr, &dir, &name).unwrap_or(false)
+        // Single-entry create shortcut in the same directory: accept `dir_gen + 1`
+        // if the previously missed name now exists in `dir`.
+        if self.dirs[pos].dir_gen + 1 == dir_gen
+            && let Some((pkey, pgen, pname)) = self.pending.take()
+            && pkey == key
+            && pgen + 1 == dir_gen
+            && exists(vr, dir, &pname).unwrap_or(false)
         {
-            if let Some((_, index)) = self.dirs.iter_mut().find(|(k, _)| *k == key) {
-                index.entry(fold(&vfs_to_wide(&name))).or_default().insert(name);
-            }
-            self.generation = now;
-            return;
+            self.dirs[pos].index.entry(fold(&vfs_to_wide(&pname))).or_default().insert(pname);
+            self.dirs[pos].dir_gen = dir_gen;
+            self.dirs[pos].may_have_stale = true;
+            return Some(pos);
         }
-        self.dirs.clear();
-        self.generation = now;
+        self.dirs.remove(pos);
+        None
+    }
+
+    fn touch(&mut self, pos: usize) -> usize {
+        let last = self.dirs.len() - 1;
+        if pos != last {
+            let entry = self.dirs.remove(pos);
+            self.dirs.push(entry);
+        }
+        last
+    }
+
+    /// Try to answer a lookup for `(exact, folded)` from an already-cached
+    /// fresh entry for `key`. Returns `Ok(None)` if `key` is not cached fresh;
+    /// `Ok(Some(None))` on a definitive cache negative hit; `Ok(Some(Some(name)))`
+    /// on a cache positive hit.
+    fn try_cached(
+        &mut self,
+        vr: &VfsRoot,
+        dir: &NodeRef,
+        key: NodeKey,
+        dir_gen: u64,
+        exact: &[u8],
+        folded: &[u16],
+    ) -> Result<Option<Option<Vec<u8>>>, NtStatus> {
+        let Some(pos) = self.fresh_pos(vr, dir, key, dir_gen) else {
+            return Ok(None);
+        };
+        let pos = self.touch(pos);
+        let may_have_stale = self.dirs[pos].may_have_stale;
+        let chosen = choose_spelling(self.dirs[pos].index.get(folded), exact);
+        if may_have_stale
+            && let Some(ref name) = chosen
+            && !exists(vr, dir, name)?
+        {
+            // A rename removed an older entry while adding `pending`: drop stale index.
+            self.dirs.remove(pos);
+            return Ok(None);
+        }
+        Ok(Some(chosen))
+    }
+
+    fn insert(&mut self, key: NodeKey, dir_gen: u64, index: DirIndex) {
+        if let Some(pos) = self.dirs.iter().position(|e| e.key == key) {
+            self.dirs.remove(pos);
+        } else if self.dirs.len() >= FOLD_CACHE_DIRS {
+            self.dirs.remove(0);
+        }
+        self.dirs.push(DirEntry { key, dir_gen, may_have_stale: false, index });
     }
 
     /// The names `component` finds in `dir` (key `key`), smallest first,
@@ -208,43 +317,42 @@ impl FoldCache {
         vr: &VfsRoot,
         dir: &NodeRef,
         key: NodeKey,
+        dir_gen: u64,
         component: &[u16],
-    ) -> Result<Vec<Vec<u8>>, NtStatus> {
-        let at = match self.dirs.iter().position(|(k, _)| *k == key) {
-            Some(i) => {
-                let entry = self.dirs.remove(i);
-                self.dirs.push(entry);
-                self.dirs.len() - 1
-            }
+    ) -> Result<(Vec<Vec<u8>>, bool), NtStatus> {
+        let pos = match self.fresh_pos(vr, dir, key, dir_gen) {
+            Some(i) => self.touch(i),
             None => {
+                let snap_gen = vr.vfs.dir_generation(dir);
                 let mut index = DirIndex::new();
                 for name in list(vr, dir)? {
                     if name != b"." && name != b".." {
                         index.entry(fold(&vfs_to_wide(&name))).or_default().insert(name);
                     }
                 }
-                if self.dirs.len() == FOLD_CACHE_DIRS {
-                    self.dirs.remove(0);
-                }
-                self.dirs.push((key, index));
+                self.insert(key, snap_gen, index);
                 self.dirs.len() - 1
             }
         };
-        Ok(self.dirs[at].1.get(&fold(component)).map(|names| names.iter().cloned().collect()).unwrap_or_default())
+        let entry = &self.dirs[pos];
+        let names = entry.index.get(&fold(component)).map(|n| n.iter().cloned().collect()).unwrap_or_default();
+        Ok((names, entry.may_have_stale))
     }
 
     /// The spellings of `component` in `dir` (key `key`), smallest first,
-    /// each checked to exist: the index may hold a name that is gone (a
-    /// rename it saw only as its new name), and then it is read again.
+    /// each checked to exist when the entry used the `pending` shortcut.
     fn spellings(
         &mut self,
         vr: &VfsRoot,
         dir: &NodeRef,
         key: NodeKey,
+        dir_gen: u64,
         component: &[u16],
     ) -> Result<Vec<Vec<u8>>, NtStatus> {
-        self.sync(vr);
-        let names = self.lookup(vr, dir, key, component)?;
+        let (names, may_have_stale) = self.lookup(vr, dir, key, dir_gen, component)?;
+        if !may_have_stale {
+            return Ok(names);
+        }
         let mut all = true;
         for n in &names {
             all &= exists(vr, dir, n)?;
@@ -253,12 +361,13 @@ impl FoldCache {
             return Ok(names);
         }
         self.forget(key);
-        self.lookup(vr, dir, key, component)
+        let dir_gen = vr.vfs.dir_generation(dir);
+        Ok(self.lookup(vr, dir, key, dir_gen, component)?.0)
     }
 
     /// Drop `key`'s index.
     fn forget(&mut self, key: NodeKey) {
-        self.dirs.retain(|(k, _)| *k != key);
+        self.dirs.retain(|e| e.key != key);
     }
 }
 
@@ -293,26 +402,32 @@ pub fn resolve(
     };
     let mut dir = start.clone();
     for comp in middle {
-        let name = find_child(vr, &dir, comp)?.ok_or(STATUS_OBJECT_PATH_NOT_FOUND)?;
-        let next = vr.vfs.lookup(&vr.ctx, &vr.cred, At::Node(&dir), &name, true).map_err(|e| match e {
-            Errno::ENOENT | Errno::ENOTDIR => STATUS_OBJECT_PATH_NOT_FOUND,
-            e => status_of(e),
-        })?;
+        let (name, cached_node) = find_child_node(vr, &dir, comp)?.ok_or(STATUS_OBJECT_PATH_NOT_FOUND)?;
+        let next = match cached_node {
+            Some(n) if n.kind().map_err(status_of)? != FileType::Symlink => n,
+            _ => vr.vfs.lookup(&vr.ctx, &vr.cred, At::Node(&dir), &name, true).map_err(|e| match e {
+                Errno::ENOENT | Errno::ENOTDIR => STATUS_OBJECT_PATH_NOT_FOUND,
+                e => status_of(e),
+            })?,
+        };
         if next.kind().map_err(status_of)? != FileType::Directory {
             return Err(STATUS_OBJECT_PATH_NOT_FOUND);
         }
         push_component(&mut path, &vfs_to_wide(&name));
         dir = next;
     }
-    let found = find_child(vr, &dir, last)?;
+    let found = find_child_node(vr, &dir, last)?;
     let (name, node) = match found {
-        Some(name) => {
-            let node = match vr.vfs.lookup(&vr.ctx, &vr.cred, At::Node(&dir), &name, follow_last) {
-                Ok(n) => Some(n),
-                // A dangling symbolic link, followed: the name exists but
-                // there is nothing to open.
-                Err(Errno::ENOENT) => None,
-                Err(e) => return Err(status_of(e)),
+        Some((name, cached_node)) => {
+            let node = match cached_node {
+                Some(n) if !follow_last || n.kind().map_err(status_of)? != FileType::Symlink => Some(n),
+                _ => match vr.vfs.lookup(&vr.ctx, &vr.cred, At::Node(&dir), &name, follow_last) {
+                    Ok(n) => Some(n),
+                    // A dangling symbolic link, followed: the name exists but
+                    // there is nothing to open.
+                    Err(Errno::ENOENT) => None,
+                    Err(e) => return Err(status_of(e)),
+                },
             };
             push_component(&mut path, &vfs_to_wide(&name));
             (name, node)
@@ -334,4 +449,59 @@ pub fn push_component(path: &mut Vec<u16>, component: &[u16]) {
 /// For messages: the path as a string.
 pub fn show(path: &[u16]) -> alloc::string::String {
     names::display(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::boxed::Box;
+    use alloc::sync::Arc;
+    use poly_vfs::{Clock, Cred, Timespec, Tmpfs, Vfs};
+
+    struct ZeroClock;
+    impl Clock for ZeroClock {
+        fn now(&self) -> Timespec {
+            Timespec::default()
+        }
+    }
+
+    #[test]
+    fn fold_cache_survives_unrelated_directory_mutations_and_handles_same_dir_changes() {
+        let vfs: &'static Vfs = Box::leak(Box::new(Vfs::new(Arc::new(Tmpfs::new(Arc::new(ZeroClock))))));
+        let ctx = vfs.root_context().unwrap();
+        let cred = Cred::root();
+        vfs.mkdir(&ctx, &cred, At::Cwd, b"/sys", 0o755).unwrap();
+        vfs.mkdir(&ctx, &cred, At::Cwd, b"/tmp", 0o755).unwrap();
+        let _ =
+            vfs.open(&ctx, &cred, At::Cwd, b"/sys/Kernel32.dll", OpenFlags::CREAT | OpenFlags::RDWR, 0o644).unwrap();
+        let sys_dir = vfs.lookup(&ctx, &cred, At::Cwd, b"/sys", true).unwrap();
+        let vr = VfsRoot { vfs, ctx: vfs.root_context().unwrap(), cred: Cred::root(), fold: Default::default() };
+
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        // Miss populates FoldCache for /sys and finds case-mismatched entry.
+        assert_eq!(find_child(&vr, &sys_dir, &w("KERNEL32.DLL")).unwrap(), Some(b"Kernel32.dll".to_vec()));
+        assert_eq!(find_child(&vr, &sys_dir, &w("missing.dll")).unwrap(), None);
+        assert_eq!(vr.fold.borrow().dirs.len(), 1);
+        let gen_before = vr.fold.borrow().dirs[0].dir_gen;
+
+        // Mutating /tmp must not evict or invalidate /sys's FoldCache entry.
+        for i in 0..10 {
+            let p = alloc::format!("/tmp/f{i}.tmp");
+            let _ = vfs.open(&ctx, &cred, At::Cwd, p.as_bytes(), OpenFlags::CREAT | OpenFlags::RDWR, 0o644).unwrap();
+        }
+        assert_eq!(find_child(&vr, &sys_dir, &w("kernel32.dll")).unwrap(), Some(b"Kernel32.dll".to_vec()));
+        assert_eq!(find_child(&vr, &sys_dir, &w("missing2.dll")).unwrap(), None);
+        assert_eq!(vr.fold.borrow().dirs[0].dir_gen, gen_before);
+
+        // Creating a file in /sys is immediately visible via pending shortcut and exact match.
+        let _ =
+            vfs.open(&ctx, &cred, At::Cwd, b"/sys/missing2.dll", OpenFlags::CREAT | OpenFlags::RDWR, 0o644).unwrap();
+        assert_eq!(find_child(&vr, &sys_dir, &w("MISSING2.DLL")).unwrap(), Some(b"missing2.dll".to_vec()));
+
+        // Renaming inside /sys drops any stale old name cleanly.
+        vfs.rename(&ctx, &cred, At::Cwd, b"/sys/missing2.dll", At::Cwd, b"/sys/renamed.dll", Default::default())
+            .unwrap();
+        assert_eq!(find_child(&vr, &sys_dir, &w("missing2.dll")).unwrap(), None);
+        assert_eq!(find_child(&vr, &sys_dir, &w("RENAMED.DLL")).unwrap(), Some(b"renamed.dll".to_vec()));
+    }
 }

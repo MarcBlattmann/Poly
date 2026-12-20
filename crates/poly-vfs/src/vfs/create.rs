@@ -296,10 +296,13 @@ impl Vfs {
                     let node = NewNode { kind: FileType::Regular, perm, uid, gid, rdev: DeviceId::default() };
                     // A file system with state per open creates the file open.
                     let fs = &p.dir.mount.sb.fs;
-                    let (ino, made) = self.name_changed(match fs.create_open(p.dir.ino, name, &node, flags)? {
-                        Some((ino, handle)) => Ok((ino, Some(handle))),
-                        None => fs.create(p.dir.ino, name, &node).map(|ino| (ino, None)),
-                    })?;
+                    let (ino, made) = self.name_changed_in(
+                        &p.dir,
+                        match fs.create_open(p.dir.ino, name, &node, flags)? {
+                            Some((ino, handle)) => Ok((ino, Some(handle))),
+                            None => fs.create(p.dir.ino, name, &node).map(|ino| (ino, None)),
+                        },
+                    )?;
                     inotify::entry_event(&p.dir, name, inotify::mask::IN_CREATE, false, 0);
                     let loc = Location { mount: p.dir.mount.clone(), ino };
                     return Ok(((loc, Some((p.dir, name.clone()))), true, made));
@@ -369,7 +372,7 @@ impl Vfs {
         let name = self.new_name(&p)?;
         let dir_attr = self.may_change(cred, &p.dir)?;
         let (uid, gid, perm) = Self::new_owner(cred, &dir_attr, mode & !ctx.umask & 0o1777, true);
-        self.name_changed(p.dir.mount.sb.fs.mkdir(p.dir.ino, name, perm, uid, gid))?;
+        self.name_changed_in(&p.dir, p.dir.mount.sb.fs.mkdir(p.dir.ino, name, perm, uid, gid))?;
         inotify::entry_event(&p.dir, name, inotify::mask::IN_CREATE, true, 0);
         Ok(())
     }
@@ -408,7 +411,10 @@ impl Vfs {
         let (uid, gid, perm) = Self::new_owner(cred, &dir_attr, mode & !ctx.umask, false);
         let rdev =
             if matches!(kind, FileType::CharDevice | FileType::BlockDevice) { rdev } else { DeviceId::default() };
-        self.name_changed(p.dir.mount.sb.fs.create(p.dir.ino, name, &NewNode { kind, perm, uid, gid, rdev }))?;
+        self.name_changed_in(
+            &p.dir,
+            p.dir.mount.sb.fs.create(p.dir.ino, name, &NewNode { kind, perm, uid, gid, rdev }),
+        )?;
         inotify::entry_event(&p.dir, name, inotify::mask::IN_CREATE, false, 0);
         Ok(())
     }
@@ -438,7 +444,7 @@ impl Vfs {
         }
         let dir_attr = self.may_change(cred, &p.dir)?;
         let (uid, gid, _) = Self::new_owner(cred, &dir_attr, 0o777, false);
-        self.name_changed(p.dir.mount.sb.fs.symlink(p.dir.ino, name, target, uid, gid))?;
+        self.name_changed_in(&p.dir, p.dir.mount.sb.fs.symlink(p.dir.ino, name, target, uid, gid))?;
         inotify::entry_event(&p.dir, name, inotify::mask::IN_CREATE, false, 0);
         Ok(())
     }
@@ -522,7 +528,7 @@ impl Vfs {
         if !nameable {
             return Err(Errno::ENOENT);
         }
-        self.name_changed(p.dir.mount.sb.fs.link(p.dir.ino, name, src.ino))?;
+        self.name_changed_in(&p.dir, p.dir.mount.sb.fs.link(p.dir.ino, name, src.ino))?;
         // inotify(7): the link count changed; a new name appeared.
         inotify::self_event(&src, inotify::mask::IN_ATTRIB, false);
         inotify::entry_event(&p.dir, name, inotify::mask::IN_CREATE, false, 0);

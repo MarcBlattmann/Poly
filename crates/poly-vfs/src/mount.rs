@@ -524,12 +524,44 @@ pub struct MountInfo {
     pub flags: MountFlags,
 }
 
+/// Bounded per-directory namespace mutation generations on one [`Superblock`].
+/// Any directory whose generation equals a previously recorded value has not had
+/// an entry created, unlinked, or renamed since then — even when unrelated
+/// directories on the same or other file systems change.
+struct DirGens {
+    next: u64,
+    floor: u64,
+    map: BTreeMap<Ino, u64>,
+}
+
+const DIR_GENS_MAX: usize = 4096;
+
+impl DirGens {
+    fn new() -> Self {
+        Self { next: 0, floor: 0, map: BTreeMap::new() }
+    }
+
+    fn get(&self, dir: Ino) -> u64 {
+        self.map.get(&dir).copied().unwrap_or(self.floor)
+    }
+
+    fn bump(&mut self, dir: Ino) {
+        self.next += 1;
+        if self.map.len() >= DIR_GENS_MAX && !self.map.contains_key(&dir) {
+            self.map.clear();
+            self.floor = self.next;
+        }
+        self.map.insert(dir, self.next);
+    }
+}
+
 /// The state shared by all mounts of one file system.
 pub(crate) struct Superblock {
     pub(crate) fs: Arc<dyn FileSystem>,
     pub(crate) info: FsInfo,
     pub(crate) dev: DeviceId,
     cache: Option<SpinMutex<NameCache>>,
+    dir_gens: SpinMutex<DirGens>,
     /// Inodes running as programs, and how many open files say so
     /// ([`Vfs::open_exec`](crate::Vfs::open_exec)): opening them for
     /// writing or truncating them is `ETXTBSY` (open(2), truncate(2)).
@@ -552,6 +584,16 @@ pub(crate) struct Superblock {
 }
 
 impl Superblock {
+    /// Monotonic generation for entries directly inside directory `dir`.
+    pub(crate) fn dir_generation(&self, dir: Ino) -> u64 {
+        self.dir_gens.lock().get(dir)
+    }
+
+    /// Record a name addition, removal, or rename in directory `dir`.
+    pub(crate) fn bump_dir_generation(&self, dir: Ino) {
+        self.dir_gens.lock().bump(dir);
+    }
+
     /// `fs.lookup`, through the cache when the file system allows one.
     pub(crate) fn lookup(&self, dir: Ino, name: &[u8]) -> Result<Ino> {
         let Some(cache) = &self.cache else { return self.fs.lookup(dir, name) };
@@ -754,6 +796,7 @@ impl MountTable {
             info,
             dev,
             cache,
+            dir_gens: SpinMutex::new(DirGens::new()),
             exec_busy: SpinMutex::new(BTreeMap::new()),
             text_writers: SpinMutex::new(BTreeMap::new()),
             ro: AtomicBool::new(false),
