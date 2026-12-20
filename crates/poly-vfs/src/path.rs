@@ -268,13 +268,15 @@ impl<'a> Walk<'a> {
     /// search), but not the last name's own length
     /// ([`Parent::check_name`]).
     pub(crate) fn dirs(&mut self, start: Location, path: &[u8]) -> Result<Parent> {
-        let mut buf: Vec<u8> = path.to_vec();
+        let mut owned: Option<Vec<u8>> = None;
         let mut pos = 0;
         if path.first() == Some(&b'/') && self.beneath.is_some() {
             return Err(Errno::EXDEV);
         }
         let mut cur = if path.first() == Some(&b'/') { self.root_top.clone() } else { self.vfs.follow_mounts(start) };
+        let mut cur_attr: Option<crate::Attr> = None;
         loop {
+            let buf: &[u8] = owned.as_deref().unwrap_or(path);
             while buf.get(pos) == Some(&b'/') {
                 pos += 1;
             }
@@ -290,7 +292,10 @@ impl<'a> Walk<'a> {
             // directory we may search. That comes before anything about
             // the name itself, its length included: `file/<256 bytes>` is
             // ENOTDIR (the order of path errors, step 3).
-            let attr = cur.mount.sb.fs.walk_attr(cur.ino)?;
+            let attr = match cur_attr.take() {
+                Some(a) => a,
+                None => cur.mount.sb.fs.walk_attr(cur.ino)?,
+            };
             if attr.kind != FileType::Directory {
                 return Err(Errno::ENOTDIR);
             }
@@ -309,13 +314,18 @@ impl<'a> Walk<'a> {
                 return Err(Errno::ENAMETOOLONG);
             }
             match comp {
-                b"." => {}
-                b".." => cur = self.dotdot(cur)?,
+                b"." => {
+                    cur_attr = Some(attr);
+                }
+                b".." => {
+                    cur = self.dotdot(cur)?;
+                }
                 name => {
                     let child = self.child(&cur, name)?;
                     // Only the type matters here (it may be a mount's root,
                     // which the walk goes through without asking for more).
-                    if child.mount.sb.fs.walk_attr(child.ino)?.kind == FileType::Symlink {
+                    let child_attr = child.mount.sb.fs.walk_attr(child.ino)?;
+                    if child_attr.kind == FileType::Symlink {
                         let target = match self.link_target(&child)? {
                             LinkTarget::Path(t) => t,
                             LinkTarget::Jump((loc, _)) => {
@@ -331,11 +341,190 @@ impl<'a> Walk<'a> {
                         if target[0] == b'/' {
                             cur = self.root_top.clone();
                         }
-                        buf = spliced;
+                        owned = Some(spliced);
                         pos = 0;
                         continue;
                     }
                     cur = child;
+                    cur_attr = Some(child_attr);
+                }
+            }
+            pos = next;
+        }
+    }
+
+    /// Advances `cur` to its child `name`, updating `cur.ino` in place
+    /// without cloning `cur.mount` when no mount covers the child.
+    #[inline]
+    fn step_into(&self, cur: &mut Location, name: &[u8]) -> Result<()> {
+        let ino = cur.mount.sb.lookup(cur.ino, name)?;
+        if !cur.mount.may_have_covering(ino) {
+            cur.ino = ino;
+            return Ok(());
+        }
+        let next = self.vfs.follow_mounts(Location { mount: cur.mount.clone(), ino });
+        if self.resolve.contains(Resolve::NO_XDEV) && !Arc::ptr_eq(&next.mount, &cur.mount) {
+            return Err(Errno::EXDEV);
+        }
+        *cur = next;
+        Ok(())
+    }
+
+    /// Resolves `path` completely with zero heap allocations when no symlinks
+    /// are followed, returning the resolved [`Location`] and, when already
+    /// fetched via `getattr`, its [`crate::Attr`].
+    pub(crate) fn resolve_with_attr(
+        &mut self,
+        start: Location,
+        path: &[u8],
+        follow: bool,
+    ) -> Result<(Location, Option<crate::Attr>)> {
+        let mut owned: Option<Vec<u8>> = None;
+        let mut pos = 0;
+        if path.first() == Some(&b'/') && self.beneath.is_some() {
+            return Err(Errno::EXDEV);
+        }
+        let mut cur = if path.first() == Some(&b'/') { self.root_top.clone() } else { self.vfs.follow_mounts(start) };
+        let mut cur_attr: Option<crate::Attr> = None;
+        loop {
+            let buf: &[u8] = owned.as_deref().unwrap_or(path);
+            while buf.get(pos) == Some(&b'/') {
+                pos += 1;
+            }
+            if pos == buf.len() {
+                return Ok((cur, None));
+            }
+            let end = buf[pos..].iter().position(|&c| c == b'/').map_or(buf.len(), |i| pos + i);
+            let mut next = end;
+            while buf.get(next) == Some(&b'/') {
+                next += 1;
+            }
+            let attr = match cur_attr.take() {
+                Some(a) => a,
+                None => cur.mount.sb.fs.walk_attr(cur.ino)?,
+            };
+            if attr.kind != FileType::Directory {
+                return Err(Errno::ENOTDIR);
+            }
+            self.cred.check(&attr, Access::EXEC)?;
+
+            let comp = &buf[pos..end];
+            if next == buf.len() {
+                match comp {
+                    b"." => return Ok((cur, None)),
+                    b".." => return Ok((self.dotdot(cur)?, None)),
+                    name => {
+                        if name.len() > NAME_MAX {
+                            return Err(Errno::ENAMETOOLONG);
+                        }
+                        let trailing_slash = end < buf.len();
+                        let child_ino = cur.mount.sb.lookup(cur.ino, name)?;
+                        let loc = if !cur.mount.may_have_covering(child_ino) {
+                            Location { mount: cur.mount.clone(), ino: child_ino }
+                        } else {
+                            let m = self.vfs.follow_mounts(Location { mount: cur.mount.clone(), ino: child_ino });
+                            if self.resolve.contains(Resolve::NO_XDEV) && !Arc::ptr_eq(&m.mount, &cur.mount) {
+                                return Err(Errno::EXDEV);
+                            }
+                            m
+                        };
+                        let loc_attr = loc.attr()?;
+                        if loc_attr.kind == FileType::Symlink && (follow || trailing_slash) {
+                            let mut target = match self.link_target(&loc)? {
+                                LinkTarget::Path(t) => t,
+                                LinkTarget::Jump((target_loc, _)) => {
+                                    let target_attr = target_loc.attr()?;
+                                    if trailing_slash && target_attr.kind != FileType::Directory {
+                                        return Err(Errno::ENOTDIR);
+                                    }
+                                    return Ok((target_loc, Some(target_attr)));
+                                }
+                            };
+                            if trailing_slash {
+                                target.push(b'/');
+                            }
+                            if target[0] == b'/' {
+                                cur = self.root_top.clone();
+                            }
+                            owned = Some(target);
+                            pos = 0;
+                            continue;
+                        }
+                        if trailing_slash && loc_attr.kind != FileType::Directory {
+                            return Err(Errno::ENOTDIR);
+                        }
+                        return Ok((loc, Some(loc_attr)));
+                    }
+                }
+            }
+            if comp.len() > NAME_MAX {
+                return Err(Errno::ENAMETOOLONG);
+            }
+            match comp {
+                b"." => {
+                    cur_attr = Some(attr);
+                }
+                b".." => {
+                    cur = self.dotdot(cur)?;
+                }
+                name => {
+                    let prev_ino = cur.ino;
+                    let saved_mount = if cur.mount.may_have_covering(prev_ino) { None } else { Some(()) };
+                    let _ = saved_mount;
+                    let child_ino = cur.mount.sb.lookup(cur.ino, name)?;
+                    if !cur.mount.may_have_covering(child_ino) {
+                        let child_attr = cur.mount.sb.fs.walk_attr(child_ino)?;
+                        if child_attr.kind != FileType::Symlink {
+                            cur.ino = child_ino;
+                            cur_attr = Some(child_attr);
+                            pos = next;
+                            continue;
+                        }
+                        let child = Location { mount: cur.mount.clone(), ino: child_ino };
+                        let target = match self.link_target(&child)? {
+                            LinkTarget::Path(t) => t,
+                            LinkTarget::Jump((loc, _)) => {
+                                cur = self.vfs.follow_mounts(loc);
+                                pos = next;
+                                continue;
+                            }
+                        };
+                        let mut spliced = Vec::with_capacity(target.len() + 1 + buf.len() - next);
+                        spliced.extend_from_slice(&target);
+                        spliced.push(b'/');
+                        spliced.extend_from_slice(&buf[next..]);
+                        if target[0] == b'/' {
+                            cur = self.root_top.clone();
+                        }
+                        owned = Some(spliced);
+                        pos = 0;
+                        continue;
+                    }
+                    let mut next_loc = cur.clone();
+                    self.step_into(&mut next_loc, name)?;
+                    let child_attr = next_loc.mount.sb.fs.walk_attr(next_loc.ino)?;
+                    if child_attr.kind == FileType::Symlink {
+                        let target = match self.link_target(&next_loc)? {
+                            LinkTarget::Path(t) => t,
+                            LinkTarget::Jump((loc, _)) => {
+                                cur = self.vfs.follow_mounts(loc);
+                                pos = next;
+                                continue;
+                            }
+                        };
+                        let mut spliced = Vec::with_capacity(target.len() + 1 + buf.len() - next);
+                        spliced.extend_from_slice(&target);
+                        spliced.push(b'/');
+                        spliced.extend_from_slice(&buf[next..]);
+                        if target[0] == b'/' {
+                            cur = self.root_top.clone();
+                        }
+                        owned = Some(spliced);
+                        pos = 0;
+                        continue;
+                    }
+                    cur = next_loc;
+                    cur_attr = Some(child_attr);
                 }
             }
             pos = next;
@@ -345,42 +534,49 @@ impl<'a> Walk<'a> {
     /// Resolves `path` completely. The last component is followed if it is
     /// a symbolic link and `follow` is set or the path ends in a slash.
     pub(crate) fn resolve(&mut self, start: Location, path: &[u8], follow: bool) -> Result<Location> {
-        let p = self.parent(start, path)?;
-        self.finish(p, follow)
-    }
-
-    /// Resolves the last component of a [`Parent`].
-    pub(crate) fn finish(&mut self, p: Parent, follow: bool) -> Result<Location> {
-        self.finish_named(p, follow).map(|(loc, _)| loc)
+        self.resolve_with_attr(start, path, follow).map(|(loc, _)| loc)
     }
 
     /// Resolves `path` completely, like [`resolve`](Self::resolve), and
     /// also returns the directory and name the result was found by.
     pub(crate) fn resolve_named(&mut self, start: Location, path: &[u8], follow: bool) -> Result<Found> {
-        let p = self.parent(start, path)?;
-        self.finish_named(p, follow)
+        self.resolve_named_with_attr(start, path, follow).map(|(found, _)| found)
     }
 
-    /// [`finish`](Self::finish), also returning the directory and name the
-    /// result was looked up by (after following symbolic links); `None`
-    /// when the path ended in `/`, `.` or `..`.
-    pub(crate) fn finish_named(&mut self, mut p: Parent, follow: bool) -> Result<Found> {
+    /// Like [`resolve_named`](Self::resolve_named), also returning the
+    /// final node's `Attr` when already fetched via `getattr`.
+    pub(crate) fn resolve_named_with_attr(
+        &mut self,
+        start: Location,
+        path: &[u8],
+        follow: bool,
+    ) -> Result<(Found, Option<crate::Attr>)> {
+        let p = self.parent(start, path)?;
+        self.finish_named_with_attr(p, follow)
+    }
+
+    pub(crate) fn finish_named_with_attr(
+        &mut self,
+        mut p: Parent,
+        follow: bool,
+    ) -> Result<(Found, Option<crate::Attr>)> {
         loop {
             let name = match p.last {
-                Last::Root | Last::Dot => return Ok((p.dir, None)),
-                Last::DotDot => return Ok((self.dotdot(p.dir)?, None)),
+                Last::Root | Last::Dot => return Ok(((p.dir, None), None)),
+                Last::DotDot => return Ok(((self.dotdot(p.dir)?, None), None)),
                 Last::Name(name) => name,
             };
             let loc = self.child(&p.dir, &name)?;
-            let kind = loc.attr()?.kind;
-            if kind == FileType::Symlink && (follow || p.trailing_slash) {
+            let attr = loc.attr()?;
+            if attr.kind == FileType::Symlink && (follow || p.trailing_slash) {
                 let mut target = match self.link_target(&loc)? {
                     LinkTarget::Path(t) => t,
                     LinkTarget::Jump(found) => {
-                        if p.trailing_slash && found.0.attr()?.kind != FileType::Directory {
+                        let jump_attr = found.0.attr()?;
+                        if p.trailing_slash && jump_attr.kind != FileType::Directory {
                             return Err(Errno::ENOTDIR);
                         }
-                        return Ok(found);
+                        return Ok((found, Some(jump_attr)));
                     }
                 };
                 if p.trailing_slash {
@@ -389,10 +585,10 @@ impl<'a> Walk<'a> {
                 p = self.parent(p.dir, &target)?;
                 continue;
             }
-            if p.trailing_slash && kind != FileType::Directory {
+            if p.trailing_slash && attr.kind != FileType::Directory {
                 return Err(Errno::ENOTDIR);
             }
-            return Ok((loc, Some((p.dir, name))));
+            return Ok(((loc, Some((p.dir, name))), Some(attr)));
         }
     }
 

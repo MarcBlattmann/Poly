@@ -95,6 +95,7 @@ impl Vfs {
             table.mounts.push(m.clone());
             table.mounts.extend(copies);
             self.propagate_mount(&mut table, &dst.mount, dst.ino, &m);
+            table.sync_covering_hints();
             m.id
         };
         self.settle_pins();
@@ -383,6 +384,7 @@ impl Vfs {
                 }
                 copies.insert(m.id, copy);
             }
+            table.sync_covering_hints();
             new_base.ok_or(Errno::EINVAL)?
         };
         self.settle_pins();
@@ -436,6 +438,7 @@ impl Vfs {
             }
             table.mounts.retain(|m| !doomed.iter().any(|d| Arc::ptr_eq(d, m)));
             table.forget_alias(name);
+            table.sync_covering_hints();
             doomed
         };
         drop(doomed);

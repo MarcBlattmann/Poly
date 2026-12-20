@@ -45,6 +45,8 @@ struct Entry {
 pub struct FdTable {
     slots: Vec<Option<Entry>>,
     limit: usize,
+    /// Lower bound on the lowest free descriptor index (amortized O(1) `install`).
+    lowest_free: usize,
 }
 
 impl Default for FdTable {
@@ -59,7 +61,7 @@ impl FdTable {
     }
 
     pub fn with_limit(limit: usize) -> FdTable {
-        FdTable { slots: Vec::new(), limit: limit.min(i32::MAX as usize) }
+        FdTable { slots: Vec::new(), limit: limit.min(i32::MAX as usize), lowest_free: 0 }
     }
 
     /// Descriptors must be below this (`RLIMIT_NOFILE`).
@@ -90,7 +92,8 @@ impl FdTable {
     /// Whether a descriptor below the limit is free (`EMFILE` if not), so
     /// `open(2)` can fail before it looks at its path or creates anything.
     pub fn check_free(&self) -> Result<()> {
-        let free = self.slots.iter().position(Option::is_none).unwrap_or(self.slots.len());
+        let start = self.lowest_free.min(self.slots.len());
+        let free = (start..self.slots.len()).find(|&i| self.slots[i].is_none()).unwrap_or(self.slots.len());
         if free < self.limit { Ok(()) } else { Err(Errno::EMFILE) }
     }
 
@@ -108,11 +111,15 @@ impl FdTable {
         if min >= self.limit {
             return Err(Errno::EINVAL);
         }
-        let free = (min..self.slots.len()).find(|&i| self.slots[i].is_none()).unwrap_or(self.slots.len().max(min));
+        let start = min.max(self.lowest_free).min(self.slots.len());
+        let free = (start..self.slots.len()).find(|&i| self.slots[i].is_none()).unwrap_or(self.slots.len().max(min));
         if free >= self.limit {
             return Err(Errno::EMFILE);
         }
         self.put(free, Entry { file, cloexec });
+        if min <= self.lowest_free && free == self.lowest_free {
+            self.lowest_free = free + 1;
+        }
         Ok(free as Fd)
     }
 
@@ -127,7 +134,11 @@ impl FdTable {
     /// release the file's last reference).
     pub fn close(&mut self, fd: Fd) -> Result<Arc<OpenFile>> {
         self.entry(fd)?;
-        let e = self.slots[fd as usize].take().ok_or(Errno::EBADF)?;
+        let idx = fd as usize;
+        let e = self.slots[idx].take().ok_or(Errno::EBADF)?;
+        if idx < self.lowest_free {
+            self.lowest_free = idx;
+        }
         while matches!(self.slots.last(), Some(None)) {
             self.slots.pop();
         }
@@ -196,9 +207,12 @@ impl FdTable {
 
     /// At `execve`: closes every descriptor marked close-on-exec.
     pub fn close_on_exec(&mut self) {
-        for slot in &mut self.slots {
+        for (i, slot) in self.slots.iter_mut().enumerate() {
             if slot.as_ref().is_some_and(|e| e.cloexec) {
                 *slot = None;
+                if i < self.lowest_free {
+                    self.lowest_free = i;
+                }
             }
         }
         while matches!(self.slots.last(), Some(None)) {
@@ -209,6 +223,7 @@ impl FdTable {
     /// At exit: closes everything.
     pub fn close_all(&mut self) {
         self.slots.clear();
+        self.lowest_free = 0;
     }
 
     /// `close_range(2)`: closes every open descriptor from `first` to
@@ -218,12 +233,15 @@ impl FdTable {
     pub fn close_range(&mut self, first: u32, last: u32, cloexec: bool) -> Vec<Arc<OpenFile>> {
         let mut closed = Vec::new();
         let (first, last) = (first as usize, (last as usize).min(self.slots.len().saturating_sub(1)));
-        for slot in self.slots.iter_mut().take(last + 1).skip(first) {
+        for (i, slot) in self.slots.iter_mut().enumerate().take(last + 1).skip(first) {
             if cloexec {
                 if let Some(e) = slot.as_mut() {
                     e.cloexec = true;
                 }
             } else if let Some(e) = slot.take() {
+                if i < self.lowest_free {
+                    self.lowest_free = i;
+                }
                 closed.push(e.file);
             }
         }

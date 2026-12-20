@@ -5,8 +5,13 @@ use super::*;
 impl Vfs {
     /// `stat(2)` (`follow`) and `lstat(2)`.
     pub fn stat(&self, ctx: &FsContext, cred: &Cred, at: At<'_>, path: &[u8], follow: bool) -> Result<Stat> {
-        let loc = self.resolve(ctx, cred, at, path, follow)?;
-        Ok(Stat::new(loc.mount.dev(), &loc.attr()?))
+        check_path(path)?;
+        let (loc, cached_attr) = self.walk(ctx, cred).resolve_with_attr(Self::start(ctx, at), path, follow)?;
+        let attr = match cached_attr {
+            Some(a) => a,
+            None => loc.attr()?,
+        };
+        Ok(Stat::new(loc.mount.dev(), &attr))
     }
 
     /// `readlink(2)`: `EINVAL` unless `path` names a symbolic link.
