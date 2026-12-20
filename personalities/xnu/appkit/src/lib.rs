@@ -20,7 +20,7 @@ use poly_appkit::appearance::{
 use poly_appkit::application::Application;
 use poly_appkit::color::Color;
 use poly_appkit::event::{
-    PASTEBOARD_NAME_DRAG, PASTEBOARD_NAME_FIND, PASTEBOARD_NAME_GENERAL, PASTEBOARD_TYPE_FILE_URL,
+    Event, PASTEBOARD_NAME_DRAG, PASTEBOARD_NAME_FIND, PASTEBOARD_NAME_GENERAL, PASTEBOARD_TYPE_FILE_URL,
     PASTEBOARD_TYPE_HTML, PASTEBOARD_TYPE_PNG, PASTEBOARD_TYPE_RTF, PASTEBOARD_TYPE_STRING, PASTEBOARD_TYPE_TIFF,
     PASTEBOARD_TYPE_URL,
 };
@@ -36,6 +36,7 @@ use poly_appkit::window::{
     BackingStoreType, Window, WindowId, WindowOrderingMode, WindowStyleMask, content_rect_for_frame_rect,
     frame_rect_for_content_rect,
 };
+use poly_appkit::window_server::{BackingStore, NullTransport, PixelFormat, WindowServerBridge};
 
 unsafe extern "C" {
     fn malloc(n: usize) -> *mut c_void;
@@ -305,7 +306,13 @@ struct AppKitState {
     main_screen: Screen,
     main_screen_obj: u64,
     next_window_num: i64,
-    windows: BTreeMap<u64, Window>,
+    obj_to_window: BTreeMap<u64, WindowId>,
+    windows: BTreeMap<WindowId, Window>,
+    backings: BTreeMap<WindowId, BackingStore>,
+    bridge: WindowServerBridge,
+    transport: NullTransport,
+    events: BTreeMap<u64, Event>,
+    current_event_obj: u64,
     views: ViewTree,
     obj_to_view: BTreeMap<u64, ViewId>,
     colors: BTreeMap<u64, Color>,
@@ -352,7 +359,13 @@ fn lock() -> Guard {
                 main_screen: Screen::main_default(),
                 main_screen_obj: 0,
                 next_window_num: 1,
+                obj_to_window: BTreeMap::new(),
                 windows: BTreeMap::new(),
+                backings: BTreeMap::new(),
+                bridge: WindowServerBridge::new(),
+                transport: NullTransport,
+                events: BTreeMap::new(),
+                current_event_obj: 0,
                 views: ViewTree::new(),
                 obj_to_view: BTreeMap::new(),
                 colors: BTreeMap::new(),
@@ -372,6 +385,15 @@ fn alloc_obj(cls: &ClassObj) -> u64 {
         *p = cls;
         p as u64
     }
+}
+
+fn alloc_backing_for(w: &Window) -> Option<BackingStore> {
+    let cr = w.content_rect_for_frame_rect(w.frame);
+    let scale = w.backing_scale_factor().max(1.0);
+    let pw = (cr.size.width * scale) as u32;
+    let ph = (cr.size.height * scale) as u32;
+    let fmt = if w.opaque { PixelFormat::Bgrx8888 } else { PixelFormat::Bgra8888 };
+    BackingStore::new(pw, ph, fmt)
 }
 
 fn ensure_view(st: &mut AppKitState, obj: u64, frame: Rect) -> ViewId {
@@ -413,10 +435,43 @@ extern "C" fn app_is_hidden(_this: u64, _cmd: u64) -> i8 {
     i8::from(lock().app.is_hidden)
 }
 extern "C" fn app_finish_launching(_this: u64, _cmd: u64) {
-    lock().app.finish_launching();
+    let mut st = lock();
+    st.app.finish_launching();
+    let st = &mut *st;
+    st.bridge.connect(0, &mut st.transport);
 }
 extern "C" fn app_stop(_this: u64, _cmd: u64, _sender: u64) {
     lock().app.stop();
+}
+extern "C" fn app_current_event(_this: u64, _cmd: u64) -> u64 {
+    lock().current_event_obj
+}
+extern "C" fn app_post_event(_this: u64, _cmd: u64, ev_obj: u64, at_start: i8) {
+    let mut st = lock();
+    if let Some(ev) = st.events.get(&ev_obj).cloned() {
+        st.app.post_event(ev, at_start != 0);
+    }
+}
+extern "C" fn app_send_event(_this: u64, _cmd: u64, ev_obj: u64) {
+    let mut st = lock();
+    if let Some(ev) = st.events.get(&ev_obj).cloned() {
+        st.app.current_event = Some(ev);
+        st.current_event_obj = ev_obj;
+    }
+}
+extern "C" fn app_next_event(_this: u64, _cmd: u64, mask: u64, _until_date: u64, _in_mode: u64, dequeue: i8) -> u64 {
+    let mut st = lock();
+    let st = &mut *st;
+    let _ = st.bridge.poll_events(&mut st.app, &mut st.windows, &mut st.transport);
+    let Some(ev) = st.app.next_event_matching_mask(mask, dequeue != 0) else {
+        return 0;
+    };
+    let obj = alloc_obj(&NSEVENT_CLASS.0);
+    if obj != 0 {
+        st.events.insert(obj, ev);
+        st.current_event_obj = obj;
+    }
+    obj
 }
 
 // NSScreen
@@ -450,11 +505,17 @@ extern "C" fn win_cls_frame_for_content(_cls: u64, _cmd: u64, content: Rect, mas
 extern "C" fn win_cls_content_for_frame(_cls: u64, _cmd: u64, frame: Rect, mask: u64) -> Rect {
     content_rect_for_frame_rect(frame, WindowStyleMask::new(mask))
 }
+fn win_of(st: &AppKitState, this: u64) -> Option<&Window> {
+    let id = st.obj_to_window.get(&this)?;
+    st.windows.get(id)
+}
+
 extern "C" fn win_init(this: u64, _cmd: u64, content: Rect, mask: u64, backing: u64, defer: i8) -> u64 {
     if this == 0 {
         return 0;
     }
     let mut st = lock();
+    let st = &mut *st;
     let num = st.next_window_num;
     st.next_window_num += 1;
     let id = WindowId(num);
@@ -465,66 +526,143 @@ extern "C" fn win_init(this: u64, _cmd: u64, content: Rect, mask: u64, backing: 
     };
     let w = Window::new(id, content, WindowStyleMask::new(mask), bs, defer != 0, st.main_screen.clone());
     st.app.register_window(id);
-    st.windows.insert(this, w);
+    if let Some(buf) = alloc_backing_for(&w) {
+        st.backings.insert(id, buf);
+    }
+    st.bridge.create_window(&w, &mut st.transport);
+    st.obj_to_window.insert(this, id);
+    st.windows.insert(id, w);
     this
 }
 extern "C" fn win_frame(this: u64, _cmd: u64) -> Rect {
-    lock().windows.get(&this).map_or(Rect::ZERO, |w| w.frame)
+    win_of(&lock(), this).map_or(Rect::ZERO, |w| w.frame)
 }
 extern "C" fn win_content_layout_rect(this: u64, _cmd: u64) -> Rect {
-    lock().windows.get(&this).map_or(Rect::ZERO, |w| w.content_layout_rect())
+    win_of(&lock(), this).map_or(Rect::ZERO, |w| w.content_layout_rect())
 }
 extern "C" fn win_set_content_size(this: u64, _cmd: u64, size: Size) {
-    if let Some(w) = lock().windows.get_mut(&this) {
+    let mut st = lock();
+    let st = &mut *st;
+    let Some(&id) = st.obj_to_window.get(&this) else { return };
+    if let Some(w) = st.windows.get_mut(&id) {
         w.set_content_size(size);
+        if let Some(buf) = alloc_backing_for(w) {
+            st.backings.insert(id, buf);
+        }
+        st.bridge.update_geometry(w, &mut st.transport);
     }
 }
 extern "C" fn win_set_frame_origin(this: u64, _cmd: u64, origin: Point) {
-    if let Some(w) = lock().windows.get_mut(&this) {
+    let mut st = lock();
+    let st = &mut *st;
+    let Some(&id) = st.obj_to_window.get(&this) else { return };
+    if let Some(w) = st.windows.get_mut(&id) {
         w.set_frame_origin(origin);
+        st.bridge.update_geometry(w, &mut st.transport);
+    }
+}
+extern "C" fn win_set_frame_display(this: u64, _cmd: u64, frame: Rect, display: i8) {
+    let mut st = lock();
+    let st = &mut *st;
+    let Some(&id) = st.obj_to_window.get(&this) else { return };
+    if let Some(w) = st.windows.get_mut(&id) {
+        w.set_frame(frame);
+        if let Some(buf) = alloc_backing_for(w) {
+            st.backings.insert(id, buf);
+        }
+        st.bridge.update_geometry(w, &mut st.transport);
+        if display != 0
+            && let Some(buf) = st.backings.get(&id)
+        {
+            st.bridge.flush_window(w, buf, None, &mut st.transport);
+        }
+    }
+}
+extern "C" fn win_flush_window(this: u64, _cmd: u64) {
+    let mut st = lock();
+    let st = &mut *st;
+    let Some(&id) = st.obj_to_window.get(&this) else { return };
+    if let (Some(w), Some(buf)) = (st.windows.get(&id), st.backings.get(&id)) {
+        st.bridge.flush_window(w, buf, None, &mut st.transport);
+    }
+}
+extern "C" fn win_display_if_needed(this: u64, _cmd: u64) {
+    let mut st = lock();
+    let st = &mut *st;
+    let Some(&id) = st.obj_to_window.get(&this) else { return };
+    if let (Some(w), Some(buf)) = (st.windows.get(&id), st.backings.get(&id)) {
+        if let Some(root_id) = w.content_view_id {
+            let _ = st.bridge.display_if_needed(w, &mut st.views, ViewId(root_id), buf, &mut st.transport);
+        } else {
+            st.bridge.flush_window(w, buf, None, &mut st.transport);
+        }
     }
 }
 extern "C" fn win_number(this: u64, _cmd: u64) -> i64 {
-    lock().windows.get(&this).map_or(0, |w| w.window_number())
+    win_of(&lock(), this).map_or(0, |w| w.window_number())
 }
 extern "C" fn win_backing_scale(this: u64, _cmd: u64) -> f64 {
-    lock().windows.get(&this).map_or(2.0, |w| w.backing_scale_factor())
+    win_of(&lock(), this).map_or(2.0, |w| w.backing_scale_factor())
 }
 extern "C" fn win_style_mask(this: u64, _cmd: u64) -> u64 {
-    lock().windows.get(&this).map_or(0, |w| w.style_mask.0)
+    win_of(&lock(), this).map_or(0, |w| w.style_mask.0)
 }
 extern "C" fn win_is_visible(this: u64, _cmd: u64) -> i8 {
-    i8::from(lock().windows.get(&this).is_some_and(|w| w.visible))
+    i8::from(win_of(&lock(), this).is_some_and(|w| w.visible))
 }
 extern "C" fn win_is_key(this: u64, _cmd: u64) -> i8 {
-    i8::from(lock().windows.get(&this).is_some_and(|w| w.key))
+    i8::from(win_of(&lock(), this).is_some_and(|w| w.key))
 }
 extern "C" fn win_is_main(this: u64, _cmd: u64) -> i8 {
-    i8::from(lock().windows.get(&this).is_some_and(|w| w.main))
+    i8::from(win_of(&lock(), this).is_some_and(|w| w.main))
 }
 extern "C" fn win_can_become_key(this: u64, _cmd: u64) -> i8 {
-    i8::from(lock().windows.get(&this).is_some_and(|w| w.can_become_key_window()))
+    i8::from(win_of(&lock(), this).is_some_and(|w| w.can_become_key_window()))
 }
 extern "C" fn win_make_key_and_order_front(this: u64, _cmd: u64, _sender: u64) {
     let mut st = lock();
+    let st = &mut *st;
     let policy = st.app.activation_policy;
-    if let Some(w) = st.windows.get_mut(&this) {
+    let Some(&id) = st.obj_to_window.get(&this) else { return };
+    if let Some(w) = st.windows.get_mut(&id) {
         w.make_key_and_order_front(policy);
+        if w.key {
+            st.app.key_window = Some(id);
+        }
+        if w.main {
+            st.app.main_window = Some(id);
+        }
+        st.bridge.set_visible(w, true, &mut st.transport);
+        if let Some(buf) = st.backings.get(&id) {
+            st.bridge.flush_window(w, buf, None, &mut st.transport);
+        }
     }
 }
 extern "C" fn win_order_front(this: u64, _cmd: u64, _sender: u64) {
-    if let Some(w) = lock().windows.get_mut(&this) {
+    let mut st = lock();
+    let st = &mut *st;
+    let Some(&id) = st.obj_to_window.get(&this) else { return };
+    if let Some(w) = st.windows.get_mut(&id) {
         w.order_front();
+        st.bridge.set_visible(w, true, &mut st.transport);
     }
 }
 extern "C" fn win_order_back(this: u64, _cmd: u64, _sender: u64) {
-    if let Some(w) = lock().windows.get_mut(&this) {
+    let mut st = lock();
+    let st = &mut *st;
+    let Some(&id) = st.obj_to_window.get(&this) else { return };
+    if let Some(w) = st.windows.get_mut(&id) {
         w.order_back();
+        st.bridge.set_visible(w, true, &mut st.transport);
     }
 }
 extern "C" fn win_order_out(this: u64, _cmd: u64, _sender: u64) {
-    if let Some(w) = lock().windows.get_mut(&this) {
+    let mut st = lock();
+    let st = &mut *st;
+    let Some(&id) = st.obj_to_window.get(&this) else { return };
+    if let Some(w) = st.windows.get_mut(&id) {
         w.order_out();
+        st.bridge.set_visible(w, false, &mut st.transport);
     }
 }
 extern "C" fn win_order_window(this: u64, _cmd: u64, mode: i64, _other: i64) {
@@ -533,13 +671,29 @@ extern "C" fn win_order_window(this: u64, _cmd: u64, mode: i64, _other: i64) {
         1 => WindowOrderingMode::Above,
         _ => WindowOrderingMode::Out,
     };
-    if let Some(w) = lock().windows.get_mut(&this) {
+    let mut st = lock();
+    let st = &mut *st;
+    let Some(&id) = st.obj_to_window.get(&this) else { return };
+    if let Some(w) = st.windows.get_mut(&id) {
         w.order_window(m);
+        st.bridge.set_visible(w, w.visible, &mut st.transport);
     }
 }
 extern "C" fn win_close(this: u64, _cmd: u64) {
-    if let Some(w) = lock().windows.get_mut(&this) {
-        let _ = w.close();
+    let mut st = lock();
+    let st = &mut *st;
+    let Some(&id) = st.obj_to_window.get(&this) else { return };
+    if let Some(w) = st.windows.get_mut(&id)
+        && w.close()
+    {
+        if st.app.key_window == Some(id) {
+            st.app.key_window = None;
+        }
+        if st.app.main_window == Some(id) {
+            st.app.main_window = None;
+        }
+        st.backings.remove(&id);
+        st.bridge.close_window(id, &mut st.transport);
     }
 }
 
@@ -637,6 +791,19 @@ extern "C" fn view_set_tag(this: u64, _cmd: u64, tag: i64) {
         v.tag = tag;
     }
 }
+extern "C" fn view_display_if_needed(this: u64, _cmd: u64) {
+    let mut st = lock();
+    let st = &mut *st;
+    let id = ensure_view(st, this, Rect::ZERO);
+    let win_id = st.views.get(id).and_then(|v| v.window_id);
+    if let Some(wid) = win_id
+        && let (Some(w), Some(buf)) = (st.windows.get(&wid), st.backings.get(&wid))
+    {
+        let _ = st.bridge.display_if_needed(w, &mut st.views, id, buf, &mut st.transport);
+    } else if let Some(v) = st.views.get_mut(id) {
+        let _ = v.display_if_needed();
+    }
+}
 
 // NSColor
 fn make_color(c: Color) -> u64 {
@@ -689,9 +856,9 @@ macro_rules! m {
 
 static NSAPP_CLS_METHODS: Shared<List<1>> =
     Shared(List { entsize: 24, count: 1, entries: [m!("sharedApplication", "@16@0:8", app_shared)] });
-static NSAPP_INST_METHODS: Shared<List<7>> = Shared(List {
+static NSAPP_INST_METHODS: Shared<List<11>> = Shared(List {
     entsize: 24,
-    count: 7,
+    count: 11,
     entries: [
         m!("activationPolicy", "q16@0:8", app_activation_policy),
         m!("setActivationPolicy:", "c24@0:8q16", app_set_activation_policy),
@@ -700,6 +867,10 @@ static NSAPP_INST_METHODS: Shared<List<7>> = Shared(List {
         m!("isHidden", "c16@0:8", app_is_hidden),
         m!("finishLaunching", "v16@0:8", app_finish_launching),
         m!("stop:", "v24@0:8@16", app_stop),
+        m!("currentEvent", "@16@0:8", app_current_event),
+        m!("postEvent:atStart:", "v28@0:8@16c24", app_post_event),
+        m!("sendEvent:", "v24@0:8@16", app_send_event),
+        m!("nextEventMatchingMask:untilDate:inMode:dequeue:", "@44@0:8Q16@24@32c40", app_next_event),
     ],
 });
 static NSSCREEN_CLS_METHODS: Shared<List<1>> =
@@ -735,9 +906,9 @@ static NSWIN_CLS_METHODS: Shared<List<2>> = Shared(List {
         ),
     ],
 });
-static NSWIN_INST_METHODS: Shared<List<18>> = Shared(List {
+static NSWIN_INST_METHODS: Shared<List<21>> = Shared(List {
     entsize: 24,
-    count: 18,
+    count: 21,
     entries: [
         m!(
             "initWithContentRect:styleMask:backing:defer:",
@@ -748,6 +919,9 @@ static NSWIN_INST_METHODS: Shared<List<18>> = Shared(List {
         m!("contentLayoutRect", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", win_content_layout_rect),
         m!("setContentSize:", "v32@0:8{CGSize=dd}16", win_set_content_size),
         m!("setFrameOrigin:", "v32@0:8{CGPoint=dd}16", win_set_frame_origin),
+        m!("setFrame:display:", "v52@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16c48", win_set_frame_display),
+        m!("flushWindow", "v16@0:8", win_flush_window),
+        m!("displayIfNeeded", "v16@0:8", win_display_if_needed),
         m!("windowNumber", "q16@0:8", win_number),
         m!("backingScaleFactor", "d16@0:8", win_backing_scale),
         m!("styleMask", "Q16@0:8", win_style_mask),
@@ -763,9 +937,9 @@ static NSWIN_INST_METHODS: Shared<List<18>> = Shared(List {
         m!("close", "v16@0:8", win_close),
     ],
 });
-static NSVIEW_INST_METHODS: Shared<List<16>> = Shared(List {
+static NSVIEW_INST_METHODS: Shared<List<17>> = Shared(List {
     entsize: 24,
-    count: 16,
+    count: 17,
     entries: [
         m!("init", "@16@0:8", view_init),
         m!("initWithFrame:", "@48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16", view_init_with_frame),
@@ -779,6 +953,7 @@ static NSVIEW_INST_METHODS: Shared<List<16>> = Shared(List {
         m!("needsDisplay", "c16@0:8", view_needs_display),
         m!("setNeedsDisplay:", "v20@0:8c16", view_set_needs_display),
         m!("setNeedsDisplayInRect:", "v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16", view_set_needs_display_in_rect),
+        m!("displayIfNeeded", "v16@0:8", view_display_if_needed),
         m!("wantsLayer", "c16@0:8", view_wants_layer),
         m!("setWantsLayer:", "v20@0:8c16", view_set_wants_layer),
         m!("tag", "q16@0:8", view_tag),
