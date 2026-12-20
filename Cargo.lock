@@ -158,6 +158,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "poly-cfnetwork"
+version = "0.0.1"
+
+[[package]]
 name = "poly-cg"
 version = "0.0.1"
 dependencies = [
@@ -466,6 +470,14 @@ version = "0.0.1"
 dependencies = [
  "poly-vfs",
 ]
+
+[[package]]
+name = "poly-mac-metal"
+version = "0.0.1"
+
+[[package]]
+name = "poly-mac-network"
+version = "0.0.1"
 
 [[package]]
 name = "poly-mac-security"
