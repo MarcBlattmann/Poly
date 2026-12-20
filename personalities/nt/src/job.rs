@@ -114,7 +114,7 @@ const LIMIT_SUBSET_AFFINITY: u32 = 0x4000;
 /// A job that has no scheduling class reads 5 (the sheets: `defaults`).
 const DEFAULT_SCHEDULING_CLASS: u32 = 5;
 /// `JOB_OBJECT_UILIMIT_*`: the bits `HANDLES` to `IME` (`winnt.h`).
-const UI_LIMITS: u32 = 0x1FF;
+const UI_LIMITS: u32 = poly_security::job_policy::JOB_OBJECT_UILIMIT_ALL;
 
 /// The lengths of the query classes that answer all zero bytes for a fresh job.
 const ZERO_CLASSES: &[(u32, &[usize])] = &[
@@ -526,6 +526,16 @@ impl Jobs {
             Some(j) => m.contains(&j),
             None => !m.is_empty(),
         }
+    }
+
+    /// Combined `JOB_OBJECT_UILIMIT_*` restrictions across all jobs `pid` belongs to.
+    pub fn ui_restrictions(&self, pid: ProcessId) -> u32 {
+        self.jobs_of(pid).iter().filter_map(|c| self.jobs.get(c)).fold(0u32, |acc, j| acc | j.ui)
+    }
+
+    /// Whether `pid` is allowed to perform `action` under its jobs' UI restrictions.
+    pub fn ui_allows(&self, pid: ProcessId, action: poly_security::job_policy::UiAction) -> bool {
+        self.ui_restrictions(pid) & action.flag() == 0
     }
 
     fn post(&self, io: &mut crate::io::IoState, om: &mut ObjectManager, job: u64, message: u64, pid: u64) {

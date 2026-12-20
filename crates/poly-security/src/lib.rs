@@ -19,6 +19,9 @@
 //! - [`token`]: the single user's access token and the
 //!   `TOKEN_INFORMATION_CLASS` structures `NtQueryInformationToken`
 //!   returns, laid out at the caller's buffer address.
+//! - [`job_policy`]: `JOBOBJECT_*_LIMIT_INFORMATION` and
+//!   `JOBOBJECT_BASIC_UI_RESTRICTIONS` layouts, validation, nested job
+//!   composition, and sandbox enforcement checks.
 //!
 //! Sources (clean room, CLEAN_ROOM.md): Microsoft Learn's reference pages of
 //! each function and structure named, "SID Strings", "Well-known SIDs",
@@ -42,6 +45,7 @@ pub mod err;
 pub mod error;
 pub mod explicit;
 pub mod inherit;
+pub mod job_policy;
 pub mod sd;
 pub mod sddl;
 pub mod sdops;
