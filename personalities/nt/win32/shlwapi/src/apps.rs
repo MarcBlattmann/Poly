@@ -7,7 +7,7 @@
 poly_win32_rt::fail_exports!(
     "shlwapi",
     hresult,
-    [SHAutoComplete, SHCreateStreamOnFileA, SHCreateStreamOnFileEx, SHCreateStreamOnFileW, SHStrDupW,]
+    [SHAutoComplete, SHCreateStreamOnFileA, SHCreateStreamOnFileEx, SHCreateStreamOnFileW,]
 );
 
 poly_win32_rt::fail_exports!(

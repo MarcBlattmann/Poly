@@ -60,6 +60,29 @@ fn purge_dead_props() {
     }
 }
 
+/// Whether `key` is `shell32::DragAcceptFiles`'s window property (`"ShellAcceptFiles"`, case-folded).
+fn is_accept_files_prop(key: &Key) -> bool {
+    const ACCEPT: &[u16] = &[
+        b's' as u16,
+        b'h' as u16,
+        b'e' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        b'a' as u16,
+        b'c' as u16,
+        b'c' as u16,
+        b'e' as u16,
+        b'p' as u16,
+        b't' as u16,
+        b'f' as u16,
+        b'i' as u16,
+        b'l' as u16,
+        b'e' as u16,
+        b's' as u16,
+    ];
+    matches!(key, Key::Name(n) if n.as_slice() == ACCEPT)
+}
+
 /// `SetPropW`: FALSE with `ERROR_INVALID_WINDOW_HANDLE` for a bad window.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn SetPropW(hwnd: H, name: *const u16, data: usize) -> i32 {
@@ -71,7 +94,11 @@ pub unsafe extern "system" fn SetPropW(hwnd: H, name: *const u16, data: usize) -
     if info(hwnd).is_none() {
         return bad_window();
     }
+    let sync_accept = is_accept_files_prop(&key);
     PROPS.with(|p| p.set(hwnd as u64, key, data));
+    if sync_accept {
+        call(Request::AcceptFiles { hwnd: hwnd as u32, accept: data != 0 });
+    }
     if PROP_SETS.fetch_add(1, Ordering::Relaxed) % 64 == 63 {
         purge_dead_props();
     }
@@ -95,7 +122,12 @@ pub unsafe extern "system" fn GetPropW(hwnd: H, name: *const u16) -> usize {
 pub unsafe extern "system" fn RemovePropW(hwnd: H, name: *const u16) -> usize {
     // SAFETY: the caller's name.
     let Some(key) = (unsafe { prop_key(name) }) else { return 0 };
-    PROPS.with(|p| p.remove(hwnd as u64, &key))
+    let sync_accept = is_accept_files_prop(&key);
+    let old = PROPS.with(|p| p.remove(hwnd as u64, &key));
+    if sync_accept && old != 0 {
+        call(Request::AcceptFiles { hwnd: hwnd as u32, accept: false });
+    }
+    old
 }
 
 // ----- registered window messages

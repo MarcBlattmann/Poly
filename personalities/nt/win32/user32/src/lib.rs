@@ -80,6 +80,9 @@ unsafe extern "system" {
     fn WaitForSingleObject(h: usize, ms: u32) -> u32;
     fn WaitForMultipleObjectsEx(n: u32, handles: *const usize, all: i32, ms: u32, alertable: i32) -> u32;
     fn SleepEx(ms: u32, alertable: i32) -> u32;
+    fn GlobalAlloc(flags: u32, bytes: usize) -> usize;
+    fn GlobalLock(mem: usize) -> *mut u8;
+    fn GlobalUnlock(mem: *mut u8) -> i32;
 }
 
 #[cfg_attr(target_arch = "x86", link(name = "gdi32", kind = "raw-dylib", import_name_type = "undecorated"))]
@@ -435,6 +438,28 @@ impl Env for Sys {
 
     fn input_idle(&self, blocking: bool) {
         idle::note(self, blocking);
+    }
+
+    fn make_hdrop(&self, bytes: &[u8]) -> u64 {
+        const GMEM_MOVEABLE: u32 = 0x0002;
+        if bytes.is_empty() {
+            return 0;
+        }
+        // SAFETY: allocates a movable global memory block owned by the WM_DROPFILES receiver
+        // (freed via `shell32::DragFinish` -> `GlobalFree`).
+        unsafe {
+            let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+            if h == 0 {
+                return 0;
+            }
+            let ptr = GlobalLock(h);
+            if ptr.is_null() {
+                return 0;
+            }
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            GlobalUnlock(h as *mut u8);
+            h as u64
+        }
     }
 }
 

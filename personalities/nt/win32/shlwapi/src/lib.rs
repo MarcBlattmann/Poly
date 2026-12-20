@@ -21,8 +21,15 @@ use poly_kernelbase::shlwapi as logic;
 mod assoc;
 mod path;
 mod regkey;
+mod stream;
 
 poly_win32_rt::process_heap_allocator!();
+
+#[cfg_attr(target_arch = "x86", link(name = "ole32", kind = "raw-dylib", import_name_type = "undecorated"))]
+#[cfg_attr(not(target_arch = "x86"), link(name = "ole32", kind = "raw-dylib"))]
+unsafe extern "system" {
+    fn CoTaskMemAlloc(bytes: usize) -> *mut u8;
+}
 
 /// `S_OK`, `E_NOINTERFACE`, `E_POINTER`, `E_INVALIDARG` (`winerror.h`).
 const S_OK: u32 = 0;
@@ -94,11 +101,155 @@ pub unsafe extern "system" fn PathRemoveExtensionW(path: *mut u16) {
     }
 }
 
-/// `SHCreateMemStream(pInit, cbInit)` (ordinal 12): "NULL on failure" (Learn). Poly's COM has no
-/// stream object yet, so no stream can be made.
+/// `SHCreateMemStream(pInit, cbInit)` (ordinal 12): returns a COM `IStream` backed by an
+/// in-memory byte vector initialized from `[init..init+size]` when `init` is non-null.
 #[unsafe(no_mangle)]
-pub extern "system" fn SHCreateMemStream(_init: *const u8, _size: u32) -> *mut u8 {
-    core::ptr::null_mut()
+pub unsafe extern "system" fn SHCreateMemStream(init: *const u8, size: u32) -> *mut u8 {
+    let data = if !init.is_null() && size > 0 {
+        // SAFETY: caller provides `size` readable bytes at `init`.
+        unsafe { core::slice::from_raw_parts(init, size as usize) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    stream::create(data, 0)
+}
+
+/// `SHStrDupW(psz, ppwsz)`: duplicates a UTF-16 string into a `CoTaskMemAlloc` buffer.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn SHStrDupW(src: *const u16, dst: *mut *mut u16) -> u32 {
+    if dst.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `dst` checked non-null.
+    unsafe { dst.write(core::ptr::null_mut()) };
+    if src.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `src` is a NUL-terminated UTF-16 string.
+    let units = unsafe { wide(src) };
+    let bytes = (units.len() + 1).saturating_mul(2);
+    // SAFETY: `CoTaskMemAlloc` returns `bytes` writable bytes or null.
+    unsafe {
+        let p = CoTaskMemAlloc(bytes) as *mut u16;
+        if p.is_null() {
+            return 0x8007_000E; /* E_OUTOFMEMORY */
+        }
+        if !units.is_empty() {
+            core::ptr::copy_nonoverlapping(units.as_ptr(), p, units.len());
+        }
+        p.add(units.len()).write(0);
+        dst.write(p);
+    }
+    S_OK
+}
+
+/// `UrlCombineW(pszBase, pszRelative, pszCombined, pcchCombined, dwFlags)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn UrlCombineW(
+    base: *const u16,
+    relative: *const u16,
+    out: *mut u16,
+    count: *mut u32,
+    flags: u32,
+) -> u32 {
+    if base.is_null() || relative.is_null() || count.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: caller's count and NUL-terminated URLs.
+    let capacity = unsafe { count.read() };
+    let base_s = alloc::string::String::from_utf16_lossy(unsafe { wide(base) });
+    let rel_s = alloc::string::String::from_utf16_lossy(unsafe { wide(relative) });
+    let combined = combine_url_str(&base_s, &rel_s);
+    let combined_w: Vec<u16> = combined.encode_utf16().collect();
+    let canon = logic::url::canonicalize(&combined_w, flags);
+    let n = canon.len() as u32;
+    if out.is_null() || capacity == 0 || n + 1 > capacity {
+        // SAFETY: `count` checked non-null.
+        unsafe { count.write(n + 1) };
+        return if capacity == 0 || out.is_null() { E_INVALIDARG } else { E_POINTER };
+    }
+    // SAFETY: `out` holds at least `n + 1` writable units.
+    unsafe {
+        core::ptr::copy(canon.as_ptr(), out, canon.len());
+        out.add(canon.len()).write(0);
+        count.write(n);
+    }
+    S_OK
+}
+
+/// Combine a base URL with a relative reference (RFC 3986 subset for `UrlCombineW`).
+fn combine_url_str(base: &str, rel: &str) -> alloc::string::String {
+    use alloc::string::String;
+    if rel.is_empty() {
+        return String::from(base);
+    }
+    // Relative URL has an explicit scheme (`scheme:...`).
+    if let Some(colon) = rel.find(':')
+        && colon > 0
+        && rel.as_bytes()[..colon].iter().all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
+        && rel.as_bytes()[0].is_ascii_alphabetic()
+    {
+        return String::from(rel);
+    }
+    // Split base into scheme://authority and path.
+    let (scheme_part, after_scheme) = match base.find("://") {
+        Some(i) => (&base[..i + 3], &base[i + 3..]),
+        None => ("", base),
+    };
+    if rel.starts_with("//") {
+        return alloc::format!("{}{rel}", scheme_part.trim_end_matches('/'));
+    }
+    let (authority, base_path) = match after_scheme.find('/') {
+        Some(i) => (&after_scheme[..i], &after_scheme[i..]),
+        None => (after_scheme, "/"),
+    };
+    let merged_path = if rel.starts_with('/') {
+        String::from(rel)
+    } else if rel.starts_with('?') {
+        let p = base_path.split(['?', '#']).next().unwrap_or("/");
+        alloc::format!("{p}{rel}")
+    } else if rel.starts_with('#') {
+        let p = base_path.split('#').next().unwrap_or("/");
+        alloc::format!("{p}{rel}")
+    } else {
+        let p = base_path.split(['?', '#']).next().unwrap_or("/");
+        let dir = match p.rfind('/') {
+            Some(i) => &p[..=i],
+            None => "/",
+        };
+        alloc::format!("{dir}{rel}")
+    };
+    // Strip fragment/query before resolving dot-segments in the path portion.
+    let (path_only, suffix) = match merged_path.find(['?', '#']) {
+        Some(i) => (&merged_path[..i], &merged_path[i..]),
+        None => (merged_path.as_str(), ""),
+    };
+    let mut segs: Vec<&str> = Vec::new();
+    let trailing_slash = path_only.ends_with('/');
+    for seg in path_only.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            s => segs.push(s),
+        }
+    }
+    let mut out = String::from(scheme_part);
+    out.push_str(authority);
+    if segs.is_empty() {
+        out.push('/');
+    } else {
+        for s in segs {
+            out.push('/');
+            out.push_str(s);
+        }
+        if trailing_slash {
+            out.push('/');
+        }
+    }
+    out.push_str(suffix);
+    out
 }
 
 /// `IsOS(dwOS)` (ordinal 437).

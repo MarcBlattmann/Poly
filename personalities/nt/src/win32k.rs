@@ -206,6 +206,13 @@ impl Win32k {
                         self.wm.mutate().set_clipboard_from_bridge(payload.text, payload.dib, 0, &mut fx);
                     }
                 }
+                FromCompositor::DropFiles { surface, x, y, files } => {
+                    if let Some(hwnd) = self.surfaces.hwnd_of(surface)
+                        && let Some(i) = self.wm.info(hwnd)
+                    {
+                        self.wm.mutate().link_drop_files(hwnd, x, y - i.menu_bar, &files, &mut fx);
+                    }
+                }
                 _ => {}
             }
         }
@@ -488,7 +495,8 @@ fn request_gen_mask(req: &Request) -> u8 {
         | Request::Painted { .. }
         | Request::SetInput { .. }
         | Request::GiveForeground { .. }
-        | Request::NextActive { .. } => 0,
+        | Request::NextActive { .. }
+        | Request::AcceptFiles { .. } => 0,
         // Input retrieval and keyboard state changes affect only `GEN_KEY`.
         Request::Peek { .. }
         | Request::SetKeyboardState { .. }
@@ -558,6 +566,7 @@ fn request_needs_sync(req: &Request) -> bool {
             | Request::Redraw { .. }
             | Request::Painted { .. }
             | Request::Dpi { set: false, .. }
+            | Request::AcceptFiles { .. }
     )
 }
 
