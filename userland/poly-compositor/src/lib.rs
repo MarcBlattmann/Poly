@@ -1424,6 +1424,11 @@ fn execute_direct_switch(
         }
     }
 
+    let seeded = session::seed_udev_database(&d.input.devices);
+    if seeded > 0 {
+        println!("poly-compositor: seeded {seeded} udev db record(s) in {}", session::UDEV_DATA_DIR);
+    }
+
     let (system_bus, session_id) =
         match session::SystemBus::open_for_session(os::getuid(), &switch.user, &switch.target_id, switch.kind) {
             Ok((sb, sid)) => {
@@ -1462,6 +1467,9 @@ fn execute_direct_switch(
         String::from("QT_QUICK_BACKEND=software"),
         String::from("KWIN_COMPOSE=Q"),
         String::from("KWIN_DRM_NO_AMS=1"),
+        String::from("KWIN_FORCE_SW_CURSOR=1"),
+        String::from("KWIN_DRM_NO_DIRECT_SCANOUT=1"),
+        String::from("KWIN_DRM_USE_MODIFIERS=0"),
         String::from("WLR_RENDERER=pixman"),
         String::from("WLR_NO_HARDWARE_CURSORS=1"),
         String::from("GSK_RENDERER=cairo"),

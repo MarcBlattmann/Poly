@@ -129,6 +129,67 @@ impl Drop for SessionBus {
 /// `libseat`, `weston`, and `systemd-logind` clients.
 pub const SYSTEM_BUS_DIR: &str = "/run/dbus";
 pub const SYSTEM_BUS_PATH: &str = "/run/dbus/system_bus_socket";
+/// Runtime udev device database read by `libudev` and `libinput`.
+pub const UDEV_DATA_DIR: &str = "/run/udev/data";
+
+/// Format a `/run/udev/data/c13:<minor>` database record for an evdev device
+/// so `libudev` marks it initialized (`I:`) and `libinput` discovers it on
+/// `seat0` without a separate `systemd-udevd` daemon.
+pub fn udev_db_for_input(kind: crate::evdev::Kind) -> String {
+    let mut out = String::from("I:1000\nE:ID_INPUT=1\n");
+    match kind {
+        crate::evdev::Kind::Keyboard => {
+            out.push_str("E:ID_INPUT_KEYBOARD=1\nE:ID_INPUT_KEY=1\n");
+        }
+        // Both relative mice and QEMU's absolute virtio-tablet (`ABS_X`/`ABS_Y` + `BTN_LEFT`)
+        // map to `ID_INPUT_MOUSE=1` in libinput (matching `poly_udev::sysfs::classify_input`).
+        crate::evdev::Kind::Mouse | crate::evdev::Kind::Tablet { .. } => {
+            out.push_str("E:ID_INPUT_MOUSE=1\n");
+        }
+    }
+    out.push_str("E:ID_SEAT=seat0\nG:seat\nQ:seat\n");
+    out
+}
+
+/// Format a `/run/udev/data/c226:<minor>` database record for a DRM node.
+pub fn udev_db_for_drm(primary: bool) -> String {
+    let mut out = String::from("I:1000\nE:ID_SEAT=seat0\nE:ID_PATH=pci-0000:00:02.0\n");
+    if primary {
+        out.push_str("E:ID_FOR_SEAT=drm-pci-0000_00_02_0\nG:seat\nG:master-of-seat\nG:uaccess\nQ:seat\nQ:master-of-seat\nQ:uaccess\n");
+    } else {
+        out.push_str("G:seat\nG:uaccess\nQ:seat\nQ:uaccess\n");
+    }
+    out
+}
+
+/// Seed `/run/udev/data/c<major>:<minor>` for DRM (`/dev/dri/card0`,
+/// `renderD128`) and every detected evdev input device so `libinput` and
+/// foreign Wayland compositors (`kwin_wayland`, `mutter`, `sway`, `weston`)
+/// enumerate keyboard, mouse, tablet, and GPU devices immediately.
+pub fn seed_udev_database(devices: &[crate::evdev::Device]) -> usize {
+    if fs::create_dir_all(UDEV_DATA_DIR).is_err() {
+        return 0;
+    }
+    let mut written = 0usize;
+    let drm_entries = [
+        (format!("{UDEV_DATA_DIR}/c226:0"), udev_db_for_drm(true)),
+        (format!("{UDEV_DATA_DIR}/c226:128"), udev_db_for_drm(false)),
+    ];
+    for (path, body) in drm_entries {
+        if fs::write(&path, body.as_bytes()).is_ok() {
+            written += 1;
+        }
+    }
+    for dev in devices {
+        let minor = 64u32.saturating_add(dev.index);
+        let path = format!("{UDEV_DATA_DIR}/c13:{minor}");
+        let body = udev_db_for_input(dev.translator.kind);
+        if fs::write(&path, body.as_bytes()).is_ok() {
+            written += 1;
+        }
+    }
+    written
+}
 
 /// Map a Linux `(major, minor)` device number requested via
 /// `org.freedesktop.login1.Session.TakeDevice` to its device path in `/dev`.
@@ -258,8 +319,11 @@ impl SystemBus {
                 _ => None,
             });
             if let Some((major, minor)) = open_dev {
+                // Real `systemd-logind` opens every `TakeDevice` fd with
+                // `O_RDWR | O_NONBLOCK`; a blocking DRM fd causes `drmHandleEvent`
+                // loops in `kwin_wayland` to stall on the second read.
                 match device_path_for(major, minor)
-                    .and_then(|path| os::open_device(&path, true, major == 13).ok().map(|fd| (path, fd)))
+                    .and_then(|path| os::open_device(&path, true, true).ok().map(|fd| (path, fd)))
                 {
                     Some((path, fd)) => {
                         println!("poly-compositor: login1 TakeDevice({major}:{minor}) -> {path} (fd {fd})");
@@ -764,5 +828,25 @@ mod tests {
         assert!(matches!(out, DirectSwitchOutcome::HandoffFailed { .. }));
         assert_eq!(hooks.ops, ["ungrab_input", "regrab_input"]);
         assert_eq!(runner.ops, ["start_bridge", "stop_bridge"]);
+    }
+
+    #[test]
+    fn udev_db_records_tag_input_and_drm_devices_for_libinput() {
+        let kb = udev_db_for_input(crate::evdev::Kind::Keyboard);
+        assert!(kb.contains("I:1000\n"));
+        assert!(kb.contains("E:ID_INPUT=1\n"));
+        assert!(kb.contains("E:ID_INPUT_KEYBOARD=1\n"));
+        assert!(kb.contains("E:ID_SEAT=seat0\n"));
+        assert!(kb.contains("G:seat\n"));
+
+        let tablet = udev_db_for_input(crate::evdev::Kind::Tablet { x: (0, 32767), y: (0, 32767) });
+        assert!(tablet.contains("E:ID_INPUT=1\n"));
+        assert!(tablet.contains("E:ID_INPUT_MOUSE=1\n"));
+        assert!(!tablet.contains("ID_INPUT_KEYBOARD"));
+
+        let card = udev_db_for_drm(true);
+        assert!(card.contains("I:1000\n"));
+        assert!(card.contains("E:ID_SEAT=seat0\n"));
+        assert!(card.contains("G:master-of-seat\n"));
     }
 }
