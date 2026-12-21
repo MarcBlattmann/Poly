@@ -63,11 +63,16 @@ pub struct DesktopRow {
     pub id: String,
     pub name: String,
     pub description: String,
+    pub kind: SessionKind,
     pub state: DesktopState,
     pub active: bool,
     pub download_mb: u32,
     pub installed_mb: u32,
     pub removable: bool,
+    /// Live stage label while installing or removing (e.g. `"Downloading…"`).
+    pub job_stage: Option<String>,
+    /// Last actionable error for this desktop row (offline, apt missing, disk full, etc.).
+    pub job_error: Option<String>,
 }
 
 impl DesktopRow {
@@ -77,11 +82,14 @@ impl DesktopRow {
             id: def.id.to_string(),
             name: def.display_name.to_string(),
             description: def.description.to_string(),
+            kind: def.kind,
             state: status.state,
             active: def.id == active_desktop,
             download_mb: def.download_mb,
             installed_mb: def.installed_mb,
             removable: def.removable,
+            job_stage: None,
+            job_error: None,
         }
     }
 
@@ -89,16 +97,49 @@ impl DesktopRow {
         self.state.is_usable()
     }
 
+    pub fn is_busy(&self) -> bool {
+        self.state.is_busy()
+    }
+
+    pub fn protocol_label(&self) -> &'static str {
+        match self.kind {
+            SessionKind::Wayland => "Wayland",
+            SessionKind::X11 => "X11",
+        }
+    }
+
+    pub fn progress_percent(&self) -> Option<u8> {
+        match self.state {
+            DesktopState::Installing { percent } => percent,
+            _ => None,
+        }
+    }
+
+    pub fn display_title(&self) -> String {
+        format!("{}  ·  {}", self.name, self.protocol_label())
+    }
+
     pub fn subtitle(&self) -> String {
+        if let Some(err) = &self.job_error {
+            return format!("Failed · {err}");
+        }
         match (self.state, self.active) {
             (DesktopState::BuiltIn, true) => String::from("Default · Active session"),
             (DesktopState::BuiltIn, false) => String::from("Default · Installed"),
             (DesktopState::Installed, true) => String::from("Installed · Active session"),
-            (DesktopState::Installed, false) => String::from("Installed side-by-side"),
+            (DesktopState::Installed, false) => format!("Installed side-by-side · {}", self.description),
             (DesktopState::NotInstalled, _) => {
-                format!("Not installed · ~{} MB download, ~{} MB disk", self.download_mb, self.installed_mb)
+                format!("~{} MB download · ~{} MB disk · {}", self.download_mb, self.installed_mb, self.description)
             }
-            (DesktopState::Broken, _) => String::from("Session entry failed validation"),
+            (DesktopState::Installing { percent }, _) => {
+                let stage = self.job_stage.as_deref().unwrap_or("Installing…");
+                match percent {
+                    Some(pct) => format!("{stage} ({pct}%)"),
+                    None => stage.to_string(),
+                }
+            }
+            (DesktopState::Removing, _) => self.job_stage.clone().unwrap_or_else(|| String::from("Removing…")),
+            (DesktopState::Broken, _) => String::from("Session entry failed validation · Reinstall to repair"),
         }
     }
 }
@@ -117,6 +158,8 @@ pub struct DesktopSettingsState {
     pub preserve_windows_apps: bool,
     pub pending_switch: Option<SwitchRequest>,
     pub status_message: Option<String>,
+    /// Whether `status_message` describes an error condition (drawn in danger ink).
+    pub status_error: bool,
 }
 
 impl Default for DesktopSettingsState {
@@ -127,11 +170,14 @@ impl Default for DesktopSettingsState {
                 id: def.id.to_string(),
                 name: def.display_name.to_string(),
                 description: def.description.to_string(),
+                kind: def.kind,
                 state: if def.removable { DesktopState::NotInstalled } else { DesktopState::BuiltIn },
                 active: def.id == POLY_SESSION_ID,
                 download_mb: def.download_mb,
                 installed_mb: def.installed_mb,
                 removable: def.removable,
+                job_stage: None,
+                job_error: None,
             })
             .collect();
         let browsers = browser_definitions()
@@ -150,12 +196,14 @@ impl Default for DesktopSettingsState {
             preserve_windows_apps: true,
             pending_switch: None,
             status_message: None,
+            status_error: false,
         }
     }
 }
 
 impl DesktopSettingsState {
-    /// Build desktop settings state from probed `/usr/share/wayland-sessions/*.desktop` contents.
+    /// Build desktop settings state from probed `/usr/share/wayland-sessions/*.desktop`
+    /// and `/usr/share/xsessions/*.desktop` contents.
     pub fn with_probed_sessions(active_desktop: &str, entries: &[(&str, &str)]) -> Self {
         let statuses = probe_catalog(entries);
         let desktops = statuses.iter().map(|s| DesktopRow::from_status(s, active_desktop)).collect();
@@ -175,7 +223,91 @@ impl DesktopSettingsState {
             preserve_windows_apps: true,
             pending_switch: None,
             status_message: None,
+            status_error: false,
         }
+    }
+
+    /// Re-probe session entries from disk while preserving active session, browser
+    /// state, and current status message.
+    pub fn refresh_from_probed(&mut self, entries: &[(&str, &str)]) {
+        let statuses = probe_catalog(entries);
+        self.desktops = statuses.iter().map(|s| DesktopRow::from_status(s, &self.active_desktop)).collect();
+    }
+
+    /// The ID of the desktop currently being installed or removed, if any.
+    pub fn active_job_desktop(&self) -> Option<&str> {
+        self.desktops.iter().find(|d| d.is_busy()).map(|d| d.id.as_str())
+    }
+
+    /// Mark `desktop_id` as installing with an initial stage label.
+    pub fn begin_install(&mut self, desktop_id: &str, stage: &str) {
+        let mut label = None;
+        for d in &mut self.desktops {
+            if d.id == desktop_id {
+                d.state = DesktopState::Installing { percent: Some(0) };
+                d.job_stage = Some(stage.to_string());
+                d.job_error = None;
+                label = Some(d.name.clone());
+            } else {
+                d.job_error = None;
+            }
+        }
+        if let Some(name) = label {
+            self.status_message = Some(format!("Installing {name}: {stage}"));
+            self.status_error = false;
+        }
+    }
+
+    /// Mark `desktop_id` as removing with an initial stage label.
+    pub fn begin_remove(&mut self, desktop_id: &str, stage: &str) {
+        let mut label = None;
+        for d in &mut self.desktops {
+            if d.id == desktop_id {
+                d.state = DesktopState::Removing;
+                d.job_stage = Some(stage.to_string());
+                d.job_error = None;
+                label = Some(d.name.clone());
+            } else {
+                d.job_error = None;
+            }
+        }
+        if let Some(name) = label {
+            self.status_message = Some(format!("Removing {name}: {stage}"));
+            self.status_error = false;
+        }
+    }
+
+    /// Update live progress percent and stage label for an active install/remove job.
+    pub fn update_job_progress(&mut self, desktop_id: &str, percent: Option<u8>, stage: &str) {
+        if let Some(d) = self.desktops.iter_mut().find(|d| d.id == desktop_id) {
+            if matches!(d.state, DesktopState::Installing { .. }) {
+                d.state = DesktopState::Installing { percent: percent.map(|p| p.min(100)) };
+            }
+            d.job_stage = Some(stage.to_string());
+            let suffix = match (d.state, percent) {
+                (DesktopState::Installing { .. }, Some(pct)) => format!("{stage} ({pct}%)"),
+                _ => stage.to_string(),
+            };
+            self.status_message = Some(format!("{}: {suffix}", d.name));
+            self.status_error = false;
+        }
+    }
+
+    /// Record an actionable error on `desktop_id` and clear its busy state.
+    pub fn fail_job(&mut self, desktop_id: &str, error: &str, fallback_state: DesktopState) {
+        if let Some(d) = self.desktops.iter_mut().find(|d| d.id == desktop_id) {
+            d.state = fallback_state;
+            d.job_stage = None;
+            d.job_error = Some(error.to_string());
+            self.status_message = Some(format!("{}: {error}", d.name));
+            self.status_error = true;
+        }
+    }
+
+    /// Set a plain or error status note on the Desktop page.
+    pub fn set_status(&mut self, message: String, is_error: bool) {
+        self.status_message = Some(message);
+        self.status_error = is_error;
     }
 
     /// Look up a desktop row by ID.
@@ -234,6 +366,7 @@ impl DesktopSettingsState {
         );
         self.pending_switch = Some(req.clone());
         self.status_message = Some(format!("Switching to {target_name}…"));
+        self.status_error = false;
         Ok(req)
     }
 
@@ -302,23 +435,33 @@ impl DesktopSettingsState {
     /// Build a [`SessionRegistry`] matching this UI state's installed desktops.
     pub fn to_registry(&self) -> SessionRegistry {
         let mut reg = SessionRegistry::with_builtins();
-        let entries: Vec<(&str, &str)> = self
-            .desktops
-            .iter()
-            .filter(|d| d.state == DesktopState::Installed)
-            .filter_map(|d| match d.id.as_str() {
-                "gnome" => Some((
+        let mut wayland: Vec<(&str, &str)> = Vec::new();
+        let mut x11: Vec<(&str, &str)> = Vec::new();
+        for d in self.desktops.iter().filter(|d| d.state == DesktopState::Installed) {
+            match d.id.as_str() {
+                "gnome" => wayland.push((
                     "gnome.desktop",
                     "[Desktop Entry]\nName=GNOME\nExec=/usr/bin/gnome-session\nDesktopNames=GNOME\n",
                 )),
-                "plasma" => Some((
+                "plasma" => wayland.push((
                     "plasma.desktop",
                     "[Desktop Entry]\nName=KDE Plasma\nExec=/usr/bin/startplasma-wayland\nDesktopNames=KDE\n",
                 )),
-                _ => None,
-            })
-            .collect();
-        reg.load_entries(SessionKind::Wayland, &entries);
+                "weston" => wayland.push((
+                    "weston.desktop",
+                    "[Desktop Entry]\nName=Weston\nExec=/usr/bin/weston\nDesktopNames=Weston\n",
+                )),
+                "sway" => wayland
+                    .push(("sway.desktop", "[Desktop Entry]\nName=Sway\nExec=/usr/bin/sway\nDesktopNames=sway\n")),
+                "xfce" => x11.push((
+                    "xfce.desktop",
+                    "[Desktop Entry]\nName=Xfce\nExec=/usr/bin/startxfce4\nDesktopNames=XFCE\n",
+                )),
+                _ => {}
+            }
+        }
+        reg.load_entries(SessionKind::Wayland, &wayland);
+        reg.load_entries(SessionKind::X11, &x11);
         reg
     }
 }

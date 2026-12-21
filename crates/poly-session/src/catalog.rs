@@ -9,8 +9,8 @@
 
 use crate::config::{SystemSessionConfig, UserSessionConfig};
 use crate::session::{
-    GNOME_SESSION_ID, PLASMA_SESSION_ID, POLY_SESSION_ID, SessionDescriptor, SessionKind, SessionRegistry, Skip,
-    parse_session_desktop,
+    GNOME_SESSION_ID, PLASMA_SESSION_ID, POLY_SESSION_ID, SWAY_SESSION_ID, SessionDescriptor, SessionKind,
+    SessionRegistry, Skip, WESTON_SESSION_ID, XFCE_SESSION_ID, parse_session_desktop,
 };
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -30,6 +30,7 @@ pub struct DesktopDefinition {
     pub display_name: &'static str,
     pub description: &'static str,
     pub session_file: &'static str,
+    pub kind: SessionKind,
     pub desktop_names: &'static [&'static str],
     pub exec: &'static str,
     pub try_exec: Option<&'static str>,
@@ -63,6 +64,20 @@ const PLASMA_MINIMAL_PACKAGES: &[PinnedPackage] = &[
     PinnedPackage { name: "dbus-user-session", version: "1.16.*" },
 ];
 
+/// Pinned Weston reference Wayland compositor package (Debian 13 trixie).
+const WESTON_PACKAGES: &[PinnedPackage] = &[PinnedPackage { name: "weston", version: "14.*" }];
+
+/// Pinned minimal Sway tiling Wayland compositor packages (Debian 13 trixie).
+const SWAY_PACKAGES: &[PinnedPackage] = &[
+    PinnedPackage { name: "sway", version: "1.10.*" },
+    PinnedPackage { name: "foot", version: "1.20.*" },
+    PinnedPackage { name: "wmenu", version: "0.1.*" },
+];
+
+/// Pinned minimal Xfce X11 desktop session packages (Debian 13 trixie).
+const XFCE_PACKAGES: &[PinnedPackage] =
+    &[PinnedPackage { name: "xfce4", version: "4.20.*" }, PinnedPackage { name: "xfce4-terminal", version: "1.1.*" }];
+
 /// All declarative desktop environment definitions in canonical display order.
 pub const DESKTOP_DEFINITIONS: &[DesktopDefinition] = &[
     DesktopDefinition {
@@ -70,6 +85,7 @@ pub const DESKTOP_DEFINITIONS: &[DesktopDefinition] = &[
         display_name: "Poly Desktop",
         description: "Poly's native desktop environment (default)",
         session_file: "/usr/share/wayland-sessions/poly.desktop",
+        kind: SessionKind::Wayland,
         desktop_names: &["Poly"],
         exec: "poly-compositor --desktop",
         try_exec: None,
@@ -84,6 +100,7 @@ pub const DESKTOP_DEFINITIONS: &[DesktopDefinition] = &[
         display_name: "GNOME",
         description: "Minimal GNOME Wayland session (side-by-side)",
         session_file: "/usr/share/wayland-sessions/gnome.desktop",
+        kind: SessionKind::Wayland,
         desktop_names: &["GNOME"],
         exec: "/usr/bin/gnome-session",
         try_exec: Some("/usr/bin/gnome-session"),
@@ -98,6 +115,7 @@ pub const DESKTOP_DEFINITIONS: &[DesktopDefinition] = &[
         display_name: "KDE Plasma",
         description: "Minimal KDE Plasma Wayland session (side-by-side)",
         session_file: "/usr/share/wayland-sessions/plasma.desktop",
+        kind: SessionKind::Wayland,
         desktop_names: &["KDE"],
         exec: "/usr/bin/startplasma-wayland",
         try_exec: Some("/usr/bin/startplasma-wayland"),
@@ -106,6 +124,51 @@ pub const DESKTOP_DEFINITIONS: &[DesktopDefinition] = &[
         removable: true,
         requires_network: true,
         packages: PLASMA_MINIMAL_PACKAGES,
+    },
+    DesktopDefinition {
+        id: WESTON_SESSION_ID,
+        display_name: "Weston",
+        description: "Lightweight reference Wayland compositor (fast install)",
+        session_file: "/usr/share/wayland-sessions/weston.desktop",
+        kind: SessionKind::Wayland,
+        desktop_names: &["Weston"],
+        exec: "/usr/bin/weston",
+        try_exec: Some("/usr/bin/weston"),
+        download_mb: 15,
+        installed_mb: 45,
+        removable: true,
+        requires_network: true,
+        packages: WESTON_PACKAGES,
+    },
+    DesktopDefinition {
+        id: SWAY_SESSION_ID,
+        display_name: "Sway",
+        description: "Lightweight tiling Wayland compositor (i3-compatible)",
+        session_file: "/usr/share/wayland-sessions/sway.desktop",
+        kind: SessionKind::Wayland,
+        desktop_names: &["sway"],
+        exec: "/usr/bin/sway",
+        try_exec: Some("/usr/bin/sway"),
+        download_mb: 25,
+        installed_mb: 85,
+        removable: true,
+        requires_network: true,
+        packages: SWAY_PACKAGES,
+    },
+    DesktopDefinition {
+        id: XFCE_SESSION_ID,
+        display_name: "Xfce",
+        description: "Lightweight Xfce desktop session (X11)",
+        session_file: "/usr/share/xsessions/xfce.desktop",
+        kind: SessionKind::X11,
+        desktop_names: &["XFCE"],
+        exec: "/usr/bin/startxfce4",
+        try_exec: Some("/usr/bin/startxfce4"),
+        download_mb: 65,
+        installed_mb: 220,
+        removable: true,
+        requires_network: true,
+        packages: XFCE_PACKAGES,
     },
 ];
 
@@ -231,18 +294,25 @@ pub fn find_definition(id: &str) -> Option<&'static DesktopDefinition> {
     DESKTOP_DEFINITIONS.iter().find(|d| d.id == id)
 }
 
-/// Installed state of a desktop definition after probing `/usr/share/wayland-sessions/`.
+/// Installed state of a desktop definition after probing session directories
+/// and overlaying any live package operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DesktopState {
     BuiltIn,
     Installed,
     NotInstalled,
+    Installing { percent: Option<u8> },
+    Removing,
     Broken,
 }
 
 impl DesktopState {
     pub const fn is_usable(self) -> bool {
         matches!(self, DesktopState::BuiltIn | DesktopState::Installed)
+    }
+
+    pub const fn is_busy(self) -> bool {
+        matches!(self, DesktopState::Installing { .. } | DesktopState::Removing)
     }
 }
 
@@ -308,7 +378,7 @@ pub fn probe_catalog(entries: &[(&str, &str)]) -> Vec<DesktopEntryStatus> {
                     validation_error: None,
                     discovered: None,
                 },
-                Some((file_name, text)) => match validate_session_desktop(file_name, text, SessionKind::Wayland) {
+                Some((file_name, text)) => match validate_session_desktop(file_name, text, def.kind) {
                     Ok(mut desc) => {
                         desc.builtin = true;
                         DesktopEntryStatus {
@@ -333,12 +403,19 @@ pub fn probe_catalog(entries: &[(&str, &str)]) -> Vec<DesktopEntryStatus> {
 /// Build a [`SessionRegistry`] synchronized with probed catalog statuses.
 pub fn registry_from_catalog(entries: &[(&str, &str)]) -> SessionRegistry {
     let mut reg = SessionRegistry::with_builtins();
-    let valid_entries: Vec<(&str, &str)> = entries
-        .iter()
-        .copied()
-        .filter(|(name, text)| validate_session_desktop(name, text, SessionKind::Wayland).is_ok())
-        .collect();
-    reg.load_entries(SessionKind::Wayland, &valid_entries);
+    for &(name, text) in entries {
+        let kind = if name.contains("xsessions/") {
+            SessionKind::X11
+        } else {
+            DESKTOP_DEFINITIONS
+                .iter()
+                .find(|d| file_matches_desktop(name, d.id))
+                .map_or(SessionKind::Wayland, |d| d.kind)
+        };
+        if validate_session_desktop(name, text, kind).is_ok() {
+            reg.load_entries(kind, &[(name, text)]);
+        }
+    }
     reg
 }
 
@@ -372,6 +449,7 @@ pub enum CatalogError {
     CannotRemoveBuiltIn,
     AlreadyInstalled,
     NotInstalled,
+    OperationInProgress,
 }
 
 /// Compute package source resolution against an offline install-medium package list.
@@ -411,6 +489,9 @@ pub fn plan_install_with_media(
     offline_cache: &[&str],
 ) -> Result<PackagePlan, CatalogError> {
     let def = find_definition(desktop_id).ok_or(CatalogError::UnknownDesktop)?;
+    if current_state.is_busy() {
+        return Err(CatalogError::OperationInProgress);
+    }
     if current_state.is_usable() {
         return Err(CatalogError::AlreadyInstalled);
     }
@@ -446,6 +527,9 @@ pub fn plan_remove(desktop_id: &str, current_state: DesktopState) -> Result<Pack
     let def = find_definition(desktop_id).ok_or(CatalogError::UnknownDesktop)?;
     if !def.removable {
         return Err(CatalogError::CannotRemoveBuiltIn);
+    }
+    if current_state.is_busy() {
+        return Err(CatalogError::OperationInProgress);
     }
     if current_state == DesktopState::NotInstalled {
         return Err(CatalogError::NotInstalled);
@@ -569,6 +653,7 @@ fn file_matches_desktop(file_name: &str, desktop_id: &str) -> bool {
     match desktop_id {
         GNOME_SESSION_ID => matches!(stem, "gnome" | "gnome-wayland"),
         PLASMA_SESSION_ID => matches!(stem, "plasma" | "plasmawayland"),
+        XFCE_SESSION_ID => matches!(stem, "xfce" | "xfce4"),
         other => stem == other,
     }
 }
@@ -586,7 +671,7 @@ mod tests {
     #[test]
     fn probe_detects_builtin_installed_missing_and_broken_desktops() {
         let statuses = probe_catalog(&[("gnome-wayland.desktop", VALID_GNOME), ("plasma.desktop", BROKEN_PLASMA)]);
-        assert_eq!(statuses.len(), 3);
+        assert_eq!(statuses.len(), 6);
         assert_eq!(statuses[0].definition.id, "poly");
         assert_eq!(statuses[0].state, DesktopState::BuiltIn);
         assert_eq!(statuses[1].definition.id, "gnome");
@@ -594,10 +679,47 @@ mod tests {
         assert_eq!(statuses[2].definition.id, "plasma");
         assert_eq!(statuses[2].state, DesktopState::Broken);
         assert_eq!(statuses[2].validation_error, Some(DesktopValidationError::BadExec));
+        assert_eq!(statuses[3].definition.id, "weston");
+        assert_eq!(statuses[3].state, DesktopState::NotInstalled);
+        assert_eq!(statuses[3].definition.download_mb, 15);
+        assert_eq!(statuses[4].definition.id, "sway");
+        assert_eq!(statuses[4].state, DesktopState::NotInstalled);
+        assert_eq!(statuses[5].definition.id, "xfce");
+        assert_eq!(statuses[5].definition.kind, SessionKind::X11);
+        assert_eq!(statuses[5].state, DesktopState::NotInstalled);
 
-        let missing = probe_catalog(&[("plasma.desktop", VALID_PLASMA)]);
+        let missing = probe_catalog(&[
+            ("plasma.desktop", VALID_PLASMA),
+            (
+                "weston.desktop",
+                "[Desktop Entry]\nName=Weston\nExec=/usr/bin/weston\nDesktopNames=Weston\nType=Application\n",
+            ),
+            (
+                "xfce.desktop",
+                "[Desktop Entry]\nName=Xfce\nExec=/usr/bin/startxfce4\nDesktopNames=XFCE\nType=Application\n",
+            ),
+        ]);
         assert_eq!(missing[1].state, DesktopState::NotInstalled);
         assert_eq!(missing[2].state, DesktopState::Installed);
+        assert_eq!(missing[3].state, DesktopState::Installed);
+        assert_eq!(missing[5].state, DesktopState::Installed);
+        assert_eq!(missing[5].discovered.as_ref().unwrap().kind, SessionKind::X11);
+    }
+
+    #[test]
+    fn install_and_remove_plans_guard_busy_state() {
+        assert!(DesktopState::Installing { percent: Some(40) }.is_busy());
+        assert!(DesktopState::Removing.is_busy());
+        assert!(!DesktopState::Installed.is_busy());
+        assert!(!DesktopState::Installing { percent: Some(40) }.is_usable());
+        assert_eq!(
+            plan_install("weston", DesktopState::Installing { percent: Some(40) }),
+            Err(CatalogError::OperationInProgress)
+        );
+        assert_eq!(plan_remove("weston", DesktopState::Removing), Err(CatalogError::OperationInProgress));
+        let weston = plan_install("weston", DesktopState::NotInstalled).unwrap();
+        assert_eq!(weston.download_mb, 15);
+        assert_eq!(weston.packages, ["weston"]);
     }
 
     #[test]

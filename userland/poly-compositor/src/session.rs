@@ -321,6 +321,69 @@ impl SessionHandoff {
     }
 }
 
+/// Runtime hooks for executing a direct in-place desktop session switch
+/// (when `poly-compositor` is not supervised by `poly-greeter`).
+pub trait DirectSwitchRunner {
+    /// Spawn `poly-foreign-bridged` if available; returns `Some(pid)` if started.
+    fn start_bridge(&mut self) -> Option<os::Pid>;
+    /// Stop the previously started `poly-foreign-bridged` process.
+    fn stop_bridge(&mut self, pid: os::Pid);
+    /// Spawn the target desktop session process.
+    fn spawn_session(&mut self, target_id: &str, argv: &[String]) -> io::Result<os::Pid>;
+    /// Wait for the spawned target desktop session process to exit and reap it.
+    fn wait_session(&mut self, pid: os::Pid) -> io::Result<i32>;
+}
+
+/// Outcome of a direct desktop session handoff cycle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirectSwitchOutcome {
+    /// Target desktop ran and exited cleanly; DRM master and input were reclaimed.
+    Returned { exit_code: i32, bridge_used: bool },
+    /// Handing off DRM master or input failed before launching the target desktop.
+    HandoffFailed { reason: String },
+    /// Spawning the target desktop failed; DRM master and input were reclaimed.
+    SpawnFailed { reason: String, reclaim_error: Option<String> },
+    /// Target desktop exited, but reclaiming DRM master/display/input failed.
+    ReclaimFailed { exit_code: i32, reason: String },
+}
+
+/// Execute a direct Poly -> foreign desktop -> Poly handoff cycle using
+/// [`SessionHandoff`], guaranteeing bridge cleanup and DRM/input reclaim on
+/// every failure path after master drop.
+pub fn run_direct_switch(
+    target_id: &str,
+    argv: &[String],
+    hooks: &mut dyn HandoffHooks,
+    runner: &mut dyn DirectSwitchRunner,
+) -> DirectSwitchOutcome {
+    let mut handoff = SessionHandoff::new();
+    let bridge_pid = runner.start_bridge();
+    if let Err(err) = handoff.begin_handoff(hooks, target_id, bridge_pid.is_some()) {
+        if let Some(pid) = bridge_pid {
+            runner.stop_bridge(pid);
+        }
+        return DirectSwitchOutcome::HandoffFailed { reason: format!("{err:?}") };
+    }
+    let session_pid = match runner.spawn_session(target_id, argv) {
+        Ok(pid) => pid,
+        Err(err) => {
+            if let Some(pid) = bridge_pid {
+                runner.stop_bridge(pid);
+            }
+            let reclaim_error = handoff.complete_foreign_session(hooks).err().map(|e| format!("{e:?}"));
+            return DirectSwitchOutcome::SpawnFailed { reason: err.to_string(), reclaim_error };
+        }
+    };
+    let exit_code = runner.wait_session(session_pid).unwrap_or(1);
+    if let Some(pid) = bridge_pid {
+        runner.stop_bridge(pid);
+    }
+    match handoff.complete_foreign_session(hooks) {
+        Ok(()) => DirectSwitchOutcome::Returned { exit_code, bridge_used: bridge_pid.is_some() },
+        Err(err) => DirectSwitchOutcome::ReclaimFailed { exit_code, reason: format!("{err:?}") },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,5 +489,77 @@ mod tests {
         assert!(handoff.is_active());
         assert!(handoff.drm_master_held());
         assert!(handoff.input_grabbed());
+    }
+
+    struct FakeRunner {
+        ops: Vec<&'static str>,
+        has_bridge: bool,
+        fail_spawn: bool,
+        exit_code: i32,
+    }
+
+    impl DirectSwitchRunner for FakeRunner {
+        fn start_bridge(&mut self) -> Option<os::Pid> {
+            if self.has_bridge {
+                self.ops.push("start_bridge");
+                Some(42)
+            } else {
+                None
+            }
+        }
+        fn stop_bridge(&mut self, pid: os::Pid) {
+            assert_eq!(pid, 42);
+            self.ops.push("stop_bridge");
+        }
+        fn spawn_session(&mut self, _target_id: &str, _argv: &[String]) -> io::Result<os::Pid> {
+            if self.fail_spawn {
+                self.ops.push("spawn_fail");
+                return Err(io::Error::new(io::ErrorKind::NotFound, "weston not found"));
+            }
+            self.ops.push("spawn_session");
+            Ok(99)
+        }
+        fn wait_session(&mut self, pid: os::Pid) -> io::Result<i32> {
+            assert_eq!(pid, 99);
+            self.ops.push("wait_session");
+            Ok(self.exit_code)
+        }
+    }
+
+    #[test]
+    fn direct_switch_happy_path_and_spawn_failure_rollback() {
+        let argv = vec![String::from("/usr/bin/weston")];
+        let mut hooks = FakeHooks::new();
+        let mut runner = FakeRunner { ops: Vec::new(), has_bridge: true, fail_spawn: false, exit_code: 0 };
+        let out = run_direct_switch("weston", &argv, &mut hooks, &mut runner);
+        assert_eq!(out, DirectSwitchOutcome::Returned { exit_code: 0, bridge_used: true });
+        assert_eq!(
+            hooks.ops,
+            ["ungrab_input", "drop_drm_master", "acquire_drm_master", "restore_display", "regrab_input"]
+        );
+        assert_eq!(runner.ops, ["start_bridge", "spawn_session", "wait_session", "stop_bridge"]);
+
+        // Spawn failure stops bridge and reclaims DRM master + display + input.
+        let mut hooks = FakeHooks::new();
+        let mut runner = FakeRunner { ops: Vec::new(), has_bridge: true, fail_spawn: true, exit_code: 0 };
+        let out = run_direct_switch("weston", &argv, &mut hooks, &mut runner);
+        assert_eq!(
+            out,
+            DirectSwitchOutcome::SpawnFailed { reason: String::from("weston not found"), reclaim_error: None }
+        );
+        assert_eq!(
+            hooks.ops,
+            ["ungrab_input", "drop_drm_master", "acquire_drm_master", "restore_display", "regrab_input"]
+        );
+        assert_eq!(runner.ops, ["start_bridge", "spawn_fail", "stop_bridge"]);
+
+        // Drop-master failure stops bridge, rolls back input grab, and never spawns DE.
+        let mut hooks = FakeHooks::new();
+        hooks.fail_drop_master = true;
+        let mut runner = FakeRunner { ops: Vec::new(), has_bridge: true, fail_spawn: false, exit_code: 0 };
+        let out = run_direct_switch("weston", &argv, &mut hooks, &mut runner);
+        assert!(matches!(out, DirectSwitchOutcome::HandoffFailed { .. }));
+        assert_eq!(hooks.ops, ["ungrab_input", "regrab_input"]);
+        assert_eq!(runner.ops, ["start_bridge", "stop_bridge"]);
     }
 }

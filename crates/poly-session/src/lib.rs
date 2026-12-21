@@ -78,8 +78,9 @@ pub use restore::{
     RESTORE_MANIFEST_VERSION, RestoreEntry, RestoreError, RestoreManifest, WindowsRestartRegistry,
 };
 pub use session::{
-    GNOME_SESSION_ID, PLASMA_SESSION_ID, POLY_SESSION_ID, SessionDescriptor, SessionKind, SessionRegistry, Skip,
-    WAYLAND_SESSIONS_DIR, XSESSIONS_DIR, parse_session_desktop,
+    GNOME_SESSION_ID, PLASMA_SESSION_ID, POLY_SESSION_ID, SWAY_SESSION_ID, SessionDescriptor, SessionKind,
+    SessionRegistry, Skip, WAYLAND_SESSIONS_DIR, WESTON_SESSION_ID, XFCE_SESSION_ID, XSESSIONS_DIR,
+    parse_session_desktop,
 };
 pub use switch::{
     DEFAULT_LOGOUT_TIMEOUT_NS, DEFAULT_SWITCH_TTL_NS, LaunchSpec, SWITCH_HANDOFF_DIR, SWITCH_HANDOFF_MODE,

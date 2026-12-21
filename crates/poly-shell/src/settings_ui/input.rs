@@ -174,8 +174,15 @@ impl SettingsWindow {
                 Some(Change::ResetShortcuts)
             }
             Target::SwitchDesktop(i) => cx.info.desktop.desktops.get(i).map(|d| Change::SwitchDesktop(d.id.clone())),
-            Target::InstallDesktop(i) => cx.info.desktop.desktops.get(i).map(|d| Change::InstallDesktop(d.id.clone())),
-            Target::RemoveDesktop(i) => cx.info.desktop.desktops.get(i).map(|d| Change::RemoveDesktop(d.id.clone())),
+            Target::InstallDesktop(i) => {
+                cx.info.desktop.desktops.get(i).filter(|d| !d.is_busy()).map(|d| Change::InstallDesktop(d.id.clone()))
+            }
+            Target::RemoveDesktop(i) => {
+                cx.info.desktop.desktops.get(i).filter(|d| !d.is_busy()).map(|d| Change::RemoveDesktop(d.id.clone()))
+            }
+            Target::CancelDesktopJob(i) => {
+                cx.info.desktop.desktops.get(i).filter(|d| d.is_busy()).map(|d| Change::CancelDesktopJob(d.id.clone()))
+            }
             Target::SetDefaultBrowser(i) => {
                 if let Some(b) = cx.info.desktop.browsers.get(i) {
                     self.pending_browser_action = Some(BrowserAction::SetDefault(b.id.clone()));
