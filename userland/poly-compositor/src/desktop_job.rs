@@ -27,6 +27,264 @@ pub struct AptProgress {
     pub error: Option<String>,
 }
 
+/// Stateful tracker for a single `apt-get` install/remove run.
+///
+/// Captures the planned package count from apt's summary line
+/// (`"0 upgraded, N newly installed, M to remove..."`) so progress smoothly
+/// ticks across download (`10..55%`), unpack (`55..80%`), configure (`80..98%`),
+/// or removal (`10..92%`) with live `N/Total · <package>` labels instead of
+/// stalling at a fixed cap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AptProgressTracker {
+    pub kind: JobKind,
+    pub percent: u8,
+    pub total_packages: Option<u32>,
+    pub downloaded: u32,
+    pub unpacked: u32,
+    pub configured: u32,
+    pub removed: u32,
+    pub download_size: Option<String>,
+}
+
+impl AptProgressTracker {
+    pub fn new(kind: JobKind) -> Self {
+        Self {
+            kind,
+            percent: 0,
+            total_packages: None,
+            downloaded: 0,
+            unpacked: 0,
+            configured: 0,
+            removed: 0,
+            download_size: None,
+        }
+    }
+
+    /// Feed one trimmed line of `apt-get` / `dpkg` output and return any
+    /// progress or error update.
+    pub fn feed(&mut self, line: &str) -> Option<AptProgress> {
+        let line = line.trim();
+        if line.is_empty() {
+            return None;
+        }
+
+        // Parse package count summary, e.g.:
+        // "0 upgraded, 287 newly installed, 0 to remove and 0 not upgraded."
+        if let Some(total) = parse_package_summary_count(line, self.kind) {
+            self.total_packages = Some(total);
+            let stage = match self.kind {
+                JobKind::Install => format!("Installing {total} packages…"),
+                JobKind::Remove => format!("Removing {total} packages…"),
+            };
+            self.percent = self.percent.max(12);
+            return Some(AptProgress { percent: Some(self.percent), stage: Some(stage), error: None });
+        }
+
+        // Parse "Need to get 184 MB of archives." / "Need to get 0 B/184 MB of archives."
+        if let Some(size) = parse_need_to_get_size(line) {
+            self.download_size = Some(size.clone());
+            self.percent = self.percent.max(12);
+            let stage = match self.total_packages {
+                Some(total) => format!("Downloading {total} packages ({size})…"),
+                None => format!("Downloading {size}…"),
+            };
+            return Some(AptProgress { percent: Some(self.percent), stage: Some(stage), error: None });
+        }
+
+        // Machine-readable APT::Status-Fd lines if ever present.
+        if let Some(rest) = line.strip_prefix("pmstatus:") {
+            let mut parts = rest.splitn(3, ':');
+            let _pkg = parts.next();
+            let pct = parts.next().and_then(|s| s.parse::<f32>().ok()).map(|v| v.clamp(0.0, 100.0) as u8);
+            let stage = parts.next().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            if let Some(p) = pct {
+                self.percent = self.percent.max(p);
+            }
+            return Some(AptProgress { percent: pct.map(|_| self.percent), stage, error: None });
+        }
+        if let Some(rest) = line.strip_prefix("dlstatus:") {
+            let mut parts = rest.splitn(3, ':');
+            let _n = parts.next();
+            let pct = parts.next().and_then(|s| s.parse::<f32>().ok()).map(|v| (v.clamp(0.0, 100.0) * 0.55) as u8);
+            if let Some(p) = pct {
+                self.percent = self.percent.max(p);
+            }
+            return Some(AptProgress {
+                percent: pct.map(|_| self.percent),
+                stage: Some(String::from("Downloading…")),
+                error: None,
+            });
+        }
+
+        // Error lines take priority so we preserve the exact cause.
+        if let Some(err) = line.strip_prefix("E: ") {
+            return Some(AptProgress { percent: None, stage: None, error: Some(err.trim().to_string()) });
+        }
+        if line.starts_with("dpkg: error") || line.starts_with("Err:") || line.contains("No space left on device") {
+            return Some(AptProgress { percent: None, stage: None, error: Some(line.to_string()) });
+        }
+
+        if line.starts_with("Reading package lists") {
+            self.percent = self.percent.max(5);
+            return Some(AptProgress {
+                percent: Some(self.percent),
+                stage: Some(String::from("Reading package lists…")),
+                error: None,
+            });
+        }
+        if line.starts_with("Hit:") || line.starts_with("Ign:") {
+            self.percent = self.percent.clamp(8, 12);
+            return Some(AptProgress {
+                percent: Some(self.percent),
+                stage: Some(String::from("Updating package lists…")),
+                error: None,
+            });
+        }
+        if line.starts_with("Get:") {
+            // Ignore `apt-get update` metadata fetches (InRelease, Packages, etc.) for package counts.
+            if is_apt_index_fetch(line) {
+                self.percent = self.percent.clamp(8, 12);
+                return Some(AptProgress {
+                    percent: Some(self.percent),
+                    stage: Some(String::from("Updating package lists…")),
+                    error: None,
+                });
+            }
+            if let Some((idx, pkg)) = parse_get_line(line) {
+                self.downloaded = self.downloaded.max(idx);
+                let pct = if let Some(p) = parse_trailing_percent(line) {
+                    10 + (p as u32 * 45 / 100) as u8
+                } else if let Some(total) = self.total_packages.filter(|&t| t > 0) {
+                    let done = self.downloaded.min(total);
+                    (10 + (done * 44) / total) as u8
+                } else {
+                    // Smooth asymptotic curve in 12..54% when total isn't known yet.
+                    (12 + (self.downloaded * 42) / (self.downloaded + 45)) as u8
+                };
+                self.percent = self.percent.max(pct).min(54);
+                let stage = match (self.total_packages, pkg) {
+                    (Some(total), Some(name)) => format!("Downloading {}/{total} · {name}", self.downloaded.min(total)),
+                    (Some(total), None) => format!("Downloading {}/{total}…", self.downloaded.min(total)),
+                    (None, Some(name)) => format!("Downloading #{} · {name}", self.downloaded),
+                    (None, None) => format!("Downloading #{}…", self.downloaded),
+                };
+                return Some(AptProgress { percent: Some(self.percent), stage: Some(stage), error: None });
+            }
+            let next = if self.percent < 12 { 14 } else { (self.percent + 2).min(54) };
+            self.percent = self.percent.max(next);
+            return Some(AptProgress {
+                percent: Some(self.percent),
+                stage: Some(String::from("Downloading…")),
+                error: None,
+            });
+        }
+        if line.starts_with("Fetched ") {
+            if self.downloaded == 0 && self.total_packages.is_none() {
+                // End of `apt-get update` index fetch.
+                self.percent = self.percent.max(10);
+                return Some(AptProgress {
+                    percent: Some(self.percent),
+                    stage: Some(String::from("Package lists updated")),
+                    error: None,
+                });
+            }
+            self.percent = self.percent.max(55);
+            return Some(AptProgress {
+                percent: Some(self.percent),
+                stage: Some(String::from("Download complete · unpacking…")),
+                error: None,
+            });
+        }
+        if line.starts_with("Building dependency tree") || line.starts_with("Reading state information") {
+            let pct = if self.kind == JobKind::Install { 11 } else { 12 };
+            self.percent = self.percent.max(pct);
+            return Some(AptProgress {
+                percent: Some(self.percent),
+                stage: Some(String::from("Resolving dependencies…")),
+                error: None,
+            });
+        }
+        if line.starts_with("The following NEW packages will be installed") {
+            self.percent = self.percent.max(12);
+            return Some(AptProgress {
+                percent: Some(self.percent),
+                stage: Some(String::from("Preparing download…")),
+                error: None,
+            });
+        }
+        if let Some(rest) = line.strip_prefix("Unpacking ") {
+            let pkg = clean_pkg_name(rest.split_whitespace().next().unwrap_or("packages"));
+            self.unpacked = self.unpacked.saturating_add(1);
+            let pct = if let Some(total) = self.total_packages.filter(|&t| t > 0) {
+                (55 + (self.unpacked.min(total) * 25) / total) as u8
+            } else if self.percent < 58 {
+                58
+            } else {
+                (self.percent + 1).min(80)
+            };
+            self.percent = self.percent.max(pct).min(80);
+            let stage = match self.total_packages {
+                Some(total) => format!("Unpacking {}/{total} · {pkg}", self.unpacked.min(total)),
+                None => format!("Unpacking {pkg}…"),
+            };
+            return Some(AptProgress { percent: Some(self.percent), stage: Some(stage), error: None });
+        }
+        if let Some(rest) = line.strip_prefix("Setting up ") {
+            let pkg = clean_pkg_name(rest.split_whitespace().next().unwrap_or("packages"));
+            self.configured = self.configured.saturating_add(1);
+            let pct = if let Some(total) = self.total_packages.filter(|&t| t > 0) {
+                (80 + (self.configured.min(total) * 18) / total) as u8
+            } else if self.percent < 84 {
+                84
+            } else {
+                (self.percent + 1).min(98)
+            };
+            self.percent = self.percent.max(pct).min(98);
+            let stage = match self.total_packages {
+                Some(total) => format!("Configuring {}/{total} · {pkg}", self.configured.min(total)),
+                None => format!("Configuring {pkg}…"),
+            };
+            return Some(AptProgress { percent: Some(self.percent), stage: Some(stage), error: None });
+        }
+        if let Some(rest) = line.strip_prefix("Removing ") {
+            let pkg = clean_pkg_name(rest.split_whitespace().next().unwrap_or("packages"));
+            self.removed = self.removed.saturating_add(1);
+            let pct = if let Some(total) = self.total_packages.filter(|&t| t > 0) {
+                (12 + (self.removed.min(total) * 80) / total) as u8
+            } else if self.percent < 20 {
+                20
+            } else {
+                (self.percent + 2).min(88)
+            };
+            self.percent = self.percent.max(pct).min(92);
+            let stage = match self.total_packages {
+                Some(total) => format!("Removing {}/{total} · {pkg}", self.removed.min(total)),
+                None => format!("Removing {pkg}…"),
+            };
+            return Some(AptProgress { percent: Some(self.percent), stage: Some(stage), error: None });
+        }
+        if line.starts_with("Purging configuration files") {
+            self.percent = self.percent.max(92);
+            return Some(AptProgress {
+                percent: Some(self.percent),
+                stage: Some(String::from("Cleaning up…")),
+                error: None,
+            });
+        }
+        if let Some(rest) = line.strip_prefix("Processing triggers for ") {
+            let pkg = clean_pkg_name(rest.split_whitespace().next().unwrap_or("system"));
+            self.percent = self.percent.max(98);
+            return Some(AptProgress {
+                percent: Some(self.percent),
+                stage: Some(format!("Finalizing · {pkg}")),
+                error: None,
+            });
+        }
+
+        None
+    }
+}
+
 /// An in-flight `apt-get` child process with its non-blocking output pipe.
 #[derive(Debug)]
 pub struct DesktopJob {
@@ -39,6 +297,7 @@ pub struct DesktopJob {
     pub buf: Vec<u8>,
     pub percent: u8,
     pub stage: String,
+    pub tracker: AptProgressTracker,
     pub last_error: Option<String>,
     pub cancelled: bool,
     pub pipe_eof: bool,
@@ -133,112 +392,15 @@ pub fn take_lines(buf: &mut Vec<u8>) -> Vec<String> {
 }
 
 /// Parse one trimmed line of `apt-get` / `dpkg` output into progress and/or an error.
+#[cfg(test)]
 pub fn parse_apt_line(line: &str, kind: JobKind, prev_percent: u8) -> Option<AptProgress> {
-    let line = line.trim();
-    if line.is_empty() {
-        return None;
+    let mut tracker = AptProgressTracker::new(kind);
+    tracker.percent = prev_percent;
+    if line.trim_start().starts_with("Fetched ") {
+        // Single-line helper assumes package downloads occurred before `Fetched`.
+        tracker.downloaded = 1;
     }
-
-    // Machine-readable APT::Status-Fd lines if ever present.
-    if let Some(rest) = line.strip_prefix("pmstatus:") {
-        let mut parts = rest.splitn(3, ':');
-        let _pkg = parts.next();
-        let pct = parts.next().and_then(|s| s.parse::<f32>().ok()).map(|v| v.clamp(0.0, 100.0) as u8);
-        let stage = parts.next().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        return Some(AptProgress { percent: pct.map(|p| p.max(prev_percent)), stage, error: None });
-    }
-    if let Some(rest) = line.strip_prefix("dlstatus:") {
-        let mut parts = rest.splitn(3, ':');
-        let _n = parts.next();
-        let pct = parts.next().and_then(|s| s.parse::<f32>().ok()).map(|v| (v.clamp(0.0, 100.0) * 0.5) as u8);
-        let stage = Some(String::from("Downloading…"));
-        return Some(AptProgress { percent: pct.map(|p| p.max(prev_percent)), stage, error: None });
-    }
-
-    // Error lines take priority so we preserve the exact cause.
-    if let Some(err) = line.strip_prefix("E: ") {
-        return Some(AptProgress { percent: None, stage: None, error: Some(err.trim().to_string()) });
-    }
-    if line.starts_with("dpkg: error") || line.starts_with("Err:") || line.contains("No space left on device") {
-        return Some(AptProgress { percent: None, stage: None, error: Some(line.to_string()) });
-    }
-
-    if line.starts_with("Reading package lists") {
-        return Some(AptProgress {
-            percent: Some(prev_percent.max(5)),
-            stage: Some(String::from("Reading package lists…")),
-            error: None,
-        });
-    }
-    if line.starts_with("Hit:") || line.starts_with("Ign:") {
-        return Some(AptProgress {
-            percent: Some(prev_percent.clamp(8, 12)),
-            stage: Some(String::from("Updating package lists…")),
-            error: None,
-        });
-    }
-    if line.starts_with("Get:") {
-        let next = if prev_percent < 12 { 14 } else { (prev_percent + 4).min(50) };
-        let pct = parse_trailing_percent(line).map(|p| 10 + p * 40 / 100).unwrap_or(next);
-        return Some(AptProgress {
-            percent: Some(pct.max(prev_percent).min(52)),
-            stage: Some(String::from("Downloading…")),
-            error: None,
-        });
-    }
-    if line.starts_with("Fetched ") {
-        return Some(AptProgress {
-            percent: Some(prev_percent.max(55)),
-            stage: Some(String::from("Download complete")),
-            error: None,
-        });
-    }
-    if line.starts_with("Building dependency tree") || line.starts_with("Reading state information") {
-        let pct = if kind == JobKind::Install { 12 } else { 15 };
-        return Some(AptProgress {
-            percent: Some(prev_percent.max(pct)),
-            stage: Some(String::from("Resolving dependencies…")),
-            error: None,
-        });
-    }
-    if line.starts_with("Need to get ") || line.starts_with("The following NEW packages will be installed") {
-        return Some(AptProgress {
-            percent: Some(prev_percent.max(15)),
-            stage: Some(String::from("Preparing download…")),
-            error: None,
-        });
-    }
-    if let Some(rest) = line.strip_prefix("Unpacking ") {
-        let pkg = rest.split_whitespace().next().unwrap_or("packages");
-        let next = if prev_percent < 58 { 58 } else { (prev_percent + 3).min(82) };
-        return Some(AptProgress { percent: Some(next), stage: Some(format!("Unpacking {pkg}…")), error: None });
-    }
-    if let Some(rest) = line.strip_prefix("Setting up ") {
-        let pkg = rest.split_whitespace().next().unwrap_or("packages");
-        let next = if prev_percent < 84 { 84 } else { (prev_percent + 2).min(98) };
-        return Some(AptProgress { percent: Some(next), stage: Some(format!("Configuring {pkg}…")), error: None });
-    }
-    if let Some(rest) = line.strip_prefix("Removing ") {
-        let pkg = rest.split_whitespace().next().unwrap_or("packages");
-        let next = if prev_percent < 20 { 20 } else { (prev_percent + 4).min(80) };
-        return Some(AptProgress { percent: Some(next), stage: Some(format!("Removing {pkg}…")), error: None });
-    }
-    if line.starts_with("Purging configuration files") {
-        return Some(AptProgress {
-            percent: Some(prev_percent.max(85)),
-            stage: Some(String::from("Cleaning up…")),
-            error: None,
-        });
-    }
-    if line.starts_with("Processing triggers for ") {
-        return Some(AptProgress {
-            percent: Some(prev_percent.max(96)),
-            stage: Some(String::from("Finalizing…")),
-            error: None,
-        });
-    }
-
-    None
+    tracker.feed(line)
 }
 
 fn parse_trailing_percent(line: &str) -> Option<u8> {
@@ -247,6 +409,72 @@ fn parse_trailing_percent(line: &str) -> Option<u8> {
     let digits_start = before.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1);
     let val = before[digits_start..].parse::<u8>().ok()?;
     (val <= 100).then_some(val)
+}
+
+/// Strip `:amd64` / `:all` architecture suffix from a dpkg package token.
+fn clean_pkg_name(raw: &str) -> &str {
+    raw.split(':').next().unwrap_or(raw)
+}
+
+/// Parse `"0 upgraded, 287 newly installed, 0 to remove and 0 not upgraded."`
+/// (ignoring lines that start with `"Summary:"`).
+fn parse_package_summary_count(line: &str, kind: JobKind) -> Option<u32> {
+    if line.starts_with("Summary:") {
+        return None;
+    }
+    let key = match kind {
+        JobKind::Install => " newly installed",
+        JobKind::Remove => " to remove",
+    };
+    let pos = line.find(key)?;
+    let before = line[..pos].trim_end();
+    let num_str = before.rsplit(|c: char| !c.is_ascii_digit()).next()?;
+    let n = num_str.parse::<u32>().ok()?;
+    (n > 0).then_some(n)
+}
+
+/// Parse `"Need to get 184 MB of archives."` or `"Need to get 12.4 MB/184 MB of archives."`.
+fn parse_need_to_get_size(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("Need to get ")?;
+    let end = rest.find(" of archives")?;
+    let raw = rest[..end].trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let size = raw.rsplit('/').next().unwrap_or(raw).trim();
+    (!size.is_empty()).then(|| size.to_string())
+}
+
+/// True when a `Get:` line is fetching apt repository metadata (`InRelease`,
+/// `Packages`, `Translation-*`, etc.) rather than a `.deb` package.
+fn is_apt_index_fetch(line: &str) -> bool {
+    line.contains(" InRelease")
+        || line.contains(" Release")
+        || line.contains(" Packages")
+        || line.contains(" Translation-")
+        || line.contains(" Contents-")
+}
+
+/// Parse `"Get:124 https://... trixie/main amd64 libkf6breezeicons6 amd64 6.13.0-3 [2924 kB]"`
+/// into `(124, Some("libkf6breezeicons6"))`.
+fn parse_get_line(line: &str) -> Option<(u32, Option<&str>)> {
+    let rest = line.strip_prefix("Get:")?;
+    let mut tokens = rest.split_whitespace();
+    let idx = tokens.next()?.parse::<u32>().ok()?;
+    let _url = tokens.next()?;
+    let _suite = tokens.next();
+    let fourth = tokens.next();
+    let fifth = tokens.next();
+    // Standard Debian apt format:
+    //   Get:124 <url> <suite/comp> <arch> <pkg> <arch2> <ver> [size]
+    // Older/minimal format without leading arch:
+    //   Get:124 <url> <suite/comp> <pkg> <ver> [size]
+    let pkg = match (fourth, fifth) {
+        (Some("amd64" | "arm64" | "all" | "i386"), Some(p)) => Some(clean_pkg_name(p)),
+        (Some(p), _) if !p.starts_with('[') => Some(clean_pkg_name(p)),
+        _ => None,
+    };
+    Some((idx, pkg))
 }
 
 /// Convert a raw apt exit code and error line into an actionable message for the UI.
@@ -301,12 +529,12 @@ mod tests {
             8,
         )
         .unwrap();
-        assert!(p.percent.unwrap() >= 14 && p.percent.unwrap() <= 50);
-        assert_eq!(p.stage.as_deref(), Some("Downloading…"));
+        assert!(p.percent.unwrap() >= 12 && p.percent.unwrap() <= 54);
+        assert_eq!(p.stage.as_deref(), Some("Downloading #1 · weston"));
 
         let p = parse_apt_line("Fetched 15.2 MB in 4s (3800 kB/s)", JobKind::Install, 40).unwrap();
         assert_eq!(p.percent, Some(55));
-        assert_eq!(p.stage.as_deref(), Some("Download complete"));
+        assert_eq!(p.stage.as_deref(), Some("Download complete · unpacking…"));
 
         let p = parse_apt_line("Unpacking weston (14.0.0-1) ...", JobKind::Install, 55).unwrap();
         assert_eq!(p.percent, Some(58));
@@ -317,8 +545,8 @@ mod tests {
         assert_eq!(p.stage.as_deref(), Some("Configuring weston…"));
 
         let p = parse_apt_line("Processing triggers for man-db (2.13.0-1) ...", JobKind::Install, 84).unwrap();
-        assert_eq!(p.percent, Some(96));
-        assert_eq!(p.stage.as_deref(), Some("Finalizing…"));
+        assert_eq!(p.percent, Some(98));
+        assert_eq!(p.stage.as_deref(), Some("Finalizing · man-db"));
 
         let p = parse_apt_line("Removing weston (14.0.0-1) ...", JobKind::Remove, 15).unwrap();
         assert_eq!(p.percent, Some(20));
@@ -380,6 +608,60 @@ mod tests {
         assert_eq!(argv[0], "/usr/bin/apt-get");
         assert!(argv.contains(&String::from("remove")));
         assert!(argv.contains(&String::from("--auto-remove")));
+    }
+
+    #[test]
+    fn tracker_reports_smooth_package_counts_and_names_without_stalling() {
+        let mut t = AptProgressTracker::new(JobKind::Install);
+        // apt-get update metadata should stay in 8..12% and not trip download completion.
+        let p = t.feed("Get:1 https://snapshot.debian.org/archive/debian trixie InRelease [140 kB]").unwrap();
+        assert!(p.percent.unwrap() <= 12);
+        let p = t.feed("Fetched 140 kB in 1s (140 kB/s)").unwrap();
+        assert_eq!(p.percent, Some(10));
+
+        // apt-get install summary announces 200 packages and total archive size.
+        let p = t.feed("0 upgraded, 200 newly installed, 0 to remove and 0 not upgraded.").unwrap();
+        assert_eq!(t.total_packages, Some(200));
+        assert_eq!(p.stage.as_deref(), Some("Installing 200 packages…"));
+
+        let p = t.feed("Need to get 184 MB of archives.").unwrap();
+        assert_eq!(p.stage.as_deref(), Some("Downloading 200 packages (184 MB)…"));
+
+        // Package downloads climb smoothly across 10..54% with live package name & index.
+        let p1 = t
+            .feed(
+                "Get:50 https://snapshot.debian.org/archive/debian trixie/main amd64 libqt6gui6 amd64 6.8.2 [3151 kB]",
+            )
+            .unwrap();
+        assert_eq!(p1.stage.as_deref(), Some("Downloading 50/200 · libqt6gui6"));
+        let p2 = t
+            .feed(
+                "Get:124 https://snapshot.debian.org/archive/debian trixie/main amd64 libkf6breezeicons6 amd64 6.13.0-3 [2924 kB]",
+            )
+            .unwrap();
+        assert_eq!(p2.stage.as_deref(), Some("Downloading 124/200 · libkf6breezeicons6"));
+        let p3 = t
+            .feed("Get:200 https://snapshot.debian.org/archive/debian trixie/main amd64 plasma-desktop amd64 6.3.4 [10 MB]")
+            .unwrap();
+        assert_eq!(p3.stage.as_deref(), Some("Downloading 200/200 · plasma-desktop"));
+        assert!(p1.percent.unwrap() < p2.percent.unwrap() && p2.percent.unwrap() < p3.percent.unwrap());
+        assert_eq!(p3.percent, Some(54));
+
+        // Fetched moves to 55%, unpacking climbs 55..80%, configuring climbs 80..98%.
+        let pf = t.feed("Fetched 184 MB in 42s (4380 kB/s)").unwrap();
+        assert_eq!(pf.percent, Some(55));
+
+        let pu = t.feed("Unpacking libqt6gui6:amd64 (6.8.2) ...").unwrap();
+        assert_eq!(pu.stage.as_deref(), Some("Unpacking 1/200 · libqt6gui6"));
+        assert!(pu.percent.unwrap() >= 55 && pu.percent.unwrap() <= 80);
+
+        let ps = t.feed("Setting up plasma-desktop (6.3.4) ...").unwrap();
+        assert_eq!(ps.stage.as_deref(), Some("Configuring 1/200 · plasma-desktop"));
+        assert!(ps.percent.unwrap() >= 80 && ps.percent.unwrap() <= 98);
+
+        let pt = t.feed("Processing triggers for man-db (2.13.0-1) ...").unwrap();
+        assert_eq!(pt.percent, Some(98));
+        assert_eq!(pt.stage.as_deref(), Some("Finalizing · man-db"));
     }
 
     #[test]

@@ -94,18 +94,20 @@ impl Builder<'_, '_> {
                 self.items.push(Item::Line(Rect::new(r.x, r.y, r.width, 1)));
             }
             let x = r.x + t::ROW_PADDING;
-            let reserve = if matches!(control, Control::Progress { .. }) { 260 } else { 200 };
-            let max = r.right() - reserve;
+            let reserve = self.control_reserve(&control);
+            let max = (r.right() - reserve).max(x + 60);
             let desc_error = matches!(&desc, Some(d) if d.starts_with("Failed · "));
             match &desc {
                 None => {
                     let b = self.baseline(r.y, r.height, LABEL);
-                    self.text(x, b, max, &label, LABEL, pal().ink_primary);
+                    let fitted = self.cx.text.fit_style(&label, LABEL, (max - x) as f32);
+                    self.text(x, b, max, &fitted, LABEL, pal().ink_primary);
                 }
                 Some(d) => {
                     let top_pad = if desc_h <= 52 { 7 } else { 10 };
                     let b = self.baseline(r.y + top_pad, 20, LABEL);
-                    self.text(x, b, max, &label, LABEL, pal().ink_primary);
+                    let fitted_label = self.cx.text.fit_style(&label, LABEL, (max - x) as f32);
+                    self.text(x, b, max, &fitted_label, LABEL, pal().ink_primary);
                     let desc_y = if desc_h <= 52 { r.y + 28 } else { r.y + 32 };
                     let b = self.baseline(desc_y, 16, DESC);
                     let rgb = if matches!(control, Control::Binding { refused: true, .. }) || desc_error {
@@ -113,13 +115,49 @@ impl Builder<'_, '_> {
                     } else {
                         pal().quiet
                     };
-                    self.text(x, b, max, d, DESC, rgb);
+                    let fitted_desc = self.cx.text.fit_style(d, DESC, (max - x) as f32);
+                    self.text(x, b, max, &fitted_desc, DESC, rgb);
                 }
             }
             self.control(r, control);
             y += h;
         }
         self.y = card.bottom() + gap_after;
+    }
+
+    /// Right-side horizontal space (in logical px) reserved for `c` plus row
+    /// padding and a gap from the row's label/description text.
+    fn control_reserve(&self, c: &Control) -> i32 {
+        let pad = t::ROW_PADDING + 14;
+        match c {
+            Control::Value(v) => (self.cx.text.measure(v, DENSE) as i32 + pad).clamp(72, 240),
+            Control::Toggle(..) => 38 + pad,
+            Control::Buttons(buttons) => {
+                let bst = Style::new(Face::Medium, t::DENSE_SIZE);
+                let mut total = 0;
+                for (i, (label, _)) in buttons.iter().enumerate() {
+                    if i > 0 {
+                        total += 8;
+                    }
+                    total += self.cx.text.measure(label, bst) as i32 + 24;
+                }
+                (total + pad).max(88)
+            }
+            Control::Progress { label, cancel, .. } => {
+                let mut total = 96 + 10 + self.cx.text.measure(label, DESC) as i32;
+                if cancel.is_some() {
+                    let bst = Style::new(Face::Medium, t::DENSE_SIZE);
+                    total += 10 + self.cx.text.measure("Cancel", bst) as i32 + 20;
+                }
+                total + pad
+            }
+            Control::Slider(..) => 176 + 12 + 40 + pad,
+            Control::Segmented(options) => {
+                let w: i32 = options.iter().map(|o| self.cx.text.measure(&o.0, DENSE) as i32 + 24).sum();
+                w + 10 + pad
+            }
+            Control::Binding { .. } => 200,
+        }
     }
 
     pub(super) fn control(&mut self, r: Rect, c: Control) {
