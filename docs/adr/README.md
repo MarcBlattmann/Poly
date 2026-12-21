@@ -236,6 +236,11 @@ every merge (ADR 0213): add the ADR file, not a row. Do not edit the table.
 | [0260](0260-polys-own-corefoundation.md) | Poly's own CoreFoundation.framework, v0 | Accepted |
 | [0261](0261-polys-own-objective-c-runtime-libobjc.md) | Poly's own Objective-C runtime, `libobjc.A.dylib` | Accepted |
 | [0262](0262-a-lock-per-nt-process-for-its-own-memory-calls.md) | A lock per NT process for its own memory calls | Accepted |
+| [0263](0263-udev-uevents-sysfs-and-vt-seat-plumbing-for-foreign-desktops.md) | udev uevents, sysfs device attributes, and VT/DRM seat plumbing for foreign desktops | Accepted |
+| [0264](0264-macos-remote-oracle-via-limrun.md) | Remote macOS test oracle via ephemeral Limrun cloud macOS VMs (`mac remote`) | Accepted |
+| [0265](0265-fewer-nt-locks-per-directory-fold-cache-and-win32-hot-paths.md) | Fewer NT locks, per-directory fold cache, and Win32 hot-path caches | Accepted |
+| [0266](0266-file-backed-mach-o-segment-mappings.md) | File-backed Mach-O segment mappings and streaming dyld | Accepted |
+| [0267](0267-macos-window-server-bridge.md) | macOS Window Server bridge connecting AppKit (`NSWindow`) to `poly-compositor` | Accepted |
 <!-- adr-index:end -->
 
 ## Open decisions

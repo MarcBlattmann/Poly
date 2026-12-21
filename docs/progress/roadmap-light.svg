@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="466" viewBox="0 0 900 466" role="img" aria-label="Roadmap: 116 of 189 milestones done">
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="466" viewBox="0 0 900 466" role="img" aria-label="Roadmap: 122 of 189 milestones done">
 <rect x="0.5" y="0.5" width="899.0" height="465.0" fill="#ffffff" rx="8" stroke="#d0d7de"/>
 <text x="16.0" y="28.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="16" font-weight="600" fill="#1f2328" text-anchor="start">Roadmap</text>
-<text x="884.0" y="28.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="400" fill="#59636e" text-anchor="end">116 / 189 milestones · 61%</text>
+<text x="884.0" y="28.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="400" fill="#59636e" text-anchor="end">122 / 189 milestones · 65%</text>
 <text x="16.0" y="65.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="400" fill="#1f2328" text-anchor="start"> 0  Foundation</text>
 <g><title>✔ Repository layout, pinned toolchain, cargo xtask build/run/test driver</title>
 <rect x="340.0" y="53.0" width="41.3" height="16.0" fill="#2da44e" rx="3"/>
@@ -192,8 +192,7 @@
 <rect x="789.6" y="173.0" width="24.4" height="16.0" fill="#2da44e" rx="3"/>
 </g>
 <text x="884.0" y="185.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" font-weight="400" fill="#59636e" text-anchor="end">18/18</text>
-<text x="16.0" y="215.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="600" fill="#0969da" text-anchor="start"> 5  NT personality and Windows console apps</text>
-<text x="328.0" y="215.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="600" fill="#0969da" text-anchor="end">NOW</text>
+<text x="16.0" y="215.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="400" fill="#1f2328" text-anchor="start"> 5  NT personality and Windows console apps</text>
 <g><title>✔ Decided (ADR 0055): run apps' own copies of MSVC / DirectX redistributables; reimplement the most-needed ones later if needed</title>
 <rect x="340.0" y="203.0" width="20.7" height="16.0" fill="#2da44e" rx="3"/>
 </g>
@@ -254,11 +253,12 @@
 <g><title>✔ Our own vcruntime140 and vcruntime140_1 (ADR 0199, taking up ADR 0055's fallback; FH4, RTTI and type_info::name from spec-vcrt-1)</title>
 <rect x="770.7" y="203.0" width="20.7" height="16.0" fill="#2da44e" rx="3"/>
 </g>
-<g><title>Our own msvcp140 and siblings, in the order of the names apps import (ADR 0199; first names: threads, time, the throw helpers, _Lockit; the stream classes and locale next)</title>
-<rect x="793.3" y="203.0" width="20.7" height="16.0" fill="#0969da" rx="3" stroke="#d0d7de"/>
+<g><title>✔ Our own msvcp140 and siblings, in the order of the names apps import (ADR 0199; threads, time, throw helpers, _Lockit, error categories, locale / _Locinfo, ctype / num_get / num_put, ios_base / basic_streambuf / basic_ios / basic_istream / basic_ostream / basic_iostream / cin / cout / cerr / clog, and msvcp140_1 std::pmr default resources)</title>
+<rect x="793.3" y="203.0" width="20.7" height="16.0" fill="#2da44e" rx="3"/>
 </g>
-<text x="884.0" y="215.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" font-weight="400" fill="#59636e" text-anchor="end">20/21</text>
-<text x="16.0" y="245.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="400" fill="#59636e" text-anchor="start"> 6  Graphics, input, audio and the desktop</text>
+<text x="884.0" y="215.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" font-weight="400" fill="#59636e" text-anchor="end">21/21</text>
+<text x="16.0" y="245.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="600" fill="#0969da" text-anchor="start"> 6  Graphics, input, audio and the desktop</text>
+<text x="328.0" y="245.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="600" fill="#0969da" text-anchor="end">NOW</text>
 <g><title>✔ ⚖️ Decided (owner): per-window menus for every app; Mac apps' menu bars are drawn under Poly's neutral title bar, the top ridge stays a status strip (ADR 0107)</title>
 <rect x="340.0" y="233.0" width="20.7" height="16.0" fill="#2da44e" rx="3"/>
 </g>
@@ -320,7 +320,7 @@
 <rect x="770.7" y="233.0" width="20.7" height="16.0" fill="#2da44e" rx="3"/>
 </g>
 <g><title>Milestone: Chromium (the Linux build) runs on the desktop with its sandbox enabled: opens pages, renders, takes input (owner request, 2026-11-02)</title>
-<rect x="793.3" y="233.0" width="20.7" height="16.0" fill="#eff2f5" rx="3" stroke="#d0d7de"/>
+<rect x="793.3" y="233.0" width="20.7" height="16.0" fill="#0969da" rx="3" stroke="#d0d7de"/>
 </g>
 <text x="884.0" y="245.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" font-weight="400" fill="#59636e" text-anchor="end">20/21</text>
 <text x="16.0" y="275.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="400" fill="#59636e" text-anchor="start"> 7  Windows GUI apps</text>
@@ -377,11 +377,11 @@
 </g>
 <text x="884.0" y="275.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" font-weight="400" fill="#59636e" text-anchor="end">2/17</text>
 <text x="16.0" y="305.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="400" fill="#59636e" text-anchor="start"> 8  Integration bridges</text>
-<g><title>Shared clipboard across Linux, Windows and macOS formats</title>
-<rect x="340.0" y="293.0" width="24.4" height="16.0" fill="#eff2f5" rx="3" stroke="#d0d7de"/>
+<g><title>✔ Shared clipboard across Linux, Windows and macOS formats (poly-bridge, wired into poly-compositor, poly-appkit, and the Windows/macOS window bridges with unit tests)</title>
+<rect x="340.0" y="293.0" width="24.4" height="16.0" fill="#2da44e" rx="3"/>
 </g>
-<g><title>Drag and drop between app worlds</title>
-<rect x="366.4" y="293.0" width="24.4" height="16.0" fill="#eff2f5" rx="3" stroke="#d0d7de"/>
+<g><title>✔ Drag and drop between app worlds (poly-bridge, wired into poly-compositor, poly-appkit, and the Windows/macOS window bridges with unit tests)</title>
+<rect x="366.4" y="293.0" width="24.4" height="16.0" fill="#2da44e" rx="3"/>
 </g>
 <g><title>One file picker for every app world, mapped to each OS's path conventions</title>
 <rect x="392.9" y="293.0" width="24.4" height="16.0" fill="#eff2f5" rx="3" stroke="#d0d7de"/>
@@ -422,8 +422,8 @@
 <g><title>✔ ⚖️ Decided (owner, ADR 0132): no Snap support; apps shipped as snaps are installed from Flathub or their .deb/.rpm instead</title>
 <rect x="710.2" y="293.0" width="24.4" height="16.0" fill="#2da44e" rx="3"/>
 </g>
-<g><title>Windows installers (.exe, .msi), and later macOS .dmg and .pkg, go through the same installer (ADR 0132; ADR 0230: a .exe is shown from its PE resources, an installer runs with its own windows and is waited for, its shortcuts become launcher entries and its Uninstall key the uninstall in Applications, a plain program runs; .msi recognised, not installed yet)</title>
-<rect x="736.7" y="293.0" width="24.4" height="16.0" fill="#eff2f5" rx="3" stroke="#d0d7de"/>
+<g><title>✔ Windows installers (.exe, .msi), and later macOS .dmg and .pkg, go through the same installer (ADR 0132; ADR 0230: .exe shown from PE resources and run with launcher/uninstall integration; .msi Feature/Registry/UninstallEntry tables and shared install/uninstall engine in poly-pkg; pure-Rust .pkg XAR/PBZX and .dmg UDIF/HFS+ engine in poly-mac-pkg, all wired into poly-installer-app with unit tests)</title>
+<rect x="736.7" y="293.0" width="24.4" height="16.0" fill="#2da44e" rx="3"/>
 </g>
 <g><title>Shared fonts, HiDPI settings, keyboard layouts and input methods (IME)</title>
 <rect x="763.1" y="293.0" width="24.4" height="16.0" fill="#eff2f5" rx="3" stroke="#d0d7de"/>
@@ -431,7 +431,7 @@
 <g><title>One user home visible as ~, C:\Users\&lt;name&gt; and /Users/&lt;name&gt;</title>
 <rect x="789.6" y="293.0" width="24.4" height="16.0" fill="#eff2f5" rx="3" stroke="#d0d7de"/>
 </g>
-<text x="884.0" y="305.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" font-weight="400" fill="#59636e" text-anchor="end">5/18</text>
+<text x="884.0" y="305.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" font-weight="400" fill="#59636e" text-anchor="end">8/18</text>
 <text x="16.0" y="335.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="400" fill="#59636e" text-anchor="start"> 9  XNU personality and macOS foundations</text>
 <g><title>✔ ⚖️ Decided (owner, ADR 0151): both: an arm64 → x86-64 translator first (arm64-only Mac apps on x86 PCs), and an aarch64 kernel port as groundwork</title>
 <rect x="340.0" y="323.0" width="26.0" height="16.0" fill="#2da44e" rx="3"/>
@@ -556,14 +556,14 @@
 <g><title>A minimal GNOME session starts on Poly (with systemd --user or its replacement, and the same services)</title>
 <rect x="445.8" y="413.0" width="24.4" height="16.0" fill="#eff2f5" rx="3" stroke="#d0d7de"/>
 </g>
-<g><title>Session choice: Poly's own login screen lists the users and the installed sessions (Poly is the default, GNOME, KDE Plasma); desktops are added and removed from Settings</title>
-<rect x="472.2" y="413.0" width="24.4" height="16.0" fill="#eff2f5" rx="3" stroke="#d0d7de"/>
+<g><title>✔ Session choice: Poly's own login screen lists the users and the installed sessions (Poly is the default, GNOME, KDE Plasma); desktops are added and removed from Settings (poly-greeter, poly-session, poly-shell Settings → Desktop, with session_flow_e2e and session_handoff_e2e tests)</title>
+<rect x="472.2" y="413.0" width="24.4" height="16.0" fill="#2da44e" rx="3"/>
 </g>
 <g><title>✔ ⚖️ Decided (owner, 2026-11-20): the desktop is quickly swappable later, never by reinstalling: the chosen desktops stay installed side by side</title>
 <rect x="498.7" y="413.0" width="24.4" height="16.0" fill="#2da44e" rx="3"/>
 </g>
-<g><title>Quick switch: Settings → Desktop → Switch now logs out and straight back into the other desktop within seconds, without asking for the password again; each desktop keeps its own settings, while keyboard, language, time zone and scale follow the user</title>
-<rect x="525.1" y="413.0" width="24.4" height="16.0" fill="#eff2f5" rx="3" stroke="#d0d7de"/>
+<g><title>✔ Quick switch: Settings → Desktop → Switch now logs out and straight back into the other desktop within seconds, without asking for the password again; each desktop keeps its own settings, while keyboard, language, time zone and scale follow the user (poly-session, prefs_sync.rs, poly-greeter, poly-shell, with host and E2E tests)</title>
+<rect x="525.1" y="413.0" width="24.4" height="16.0" fill="#2da44e" rx="3"/>
 </g>
 <g><title>Session restore across a switch: the apps that were open come back where they support it (Poly's list of open apps, the desktops' own restore, RegisterApplicationRestart for Windows apps)</title>
 <rect x="551.6" y="413.0" width="24.4" height="16.0" fill="#eff2f5" rx="3" stroke="#d0d7de"/>
@@ -595,7 +595,7 @@
 <g><title>Milestone: the same Poly install logs into Poly's desktop, GNOME and KDE Plasma in turn, and Windows and Linux apps run in each</title>
 <rect x="789.6" y="413.0" width="24.4" height="16.0" fill="#eff2f5" rx="3" stroke="#d0d7de"/>
 </g>
-<text x="884.0" y="425.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" font-weight="400" fill="#59636e" text-anchor="end">2/18</text>
+<text x="884.0" y="425.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12" font-weight="400" fill="#59636e" text-anchor="end">4/18</text>
 <rect x="16.0" y="443.0" width="10.0" height="10.0" fill="#2da44e" rx="2" stroke="#d0d7de"/>
 <text x="31.0" y="452.0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#59636e" text-anchor="start">done</text>
 <rect x="72.0" y="443.0" width="10.0" height="10.0" fill="#0969da" rx="2" stroke="#d0d7de"/>
