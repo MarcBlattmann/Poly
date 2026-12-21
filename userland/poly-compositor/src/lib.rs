@@ -1462,12 +1462,15 @@ fn execute_direct_switch(
         String::from("LC_ALL=C.UTF-8"),
         String::from("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
         String::from("TERM=xterm-256color"),
-        // Software-rendering hints for foreign compositors on Poly's DRM dumb-buffer virtio-gpu.
+        // Software-rendering hints for foreign compositors on Poly's DRM virtio-gpu.
+        // Omit `KWIN_COMPOSE=Q`: KWin 6's deprecated QPainter backend leaves software-cursor
+        // trails across swapchain buffers; `LIBGL_ALWAYS_SOFTWARE=1` uses Mesa's `llvmpipe`
+        // (`kms_swrast`) OpenGL/GBM backend (with automatic fallback if EGL is absent).
         String::from("LIBGL_ALWAYS_SOFTWARE=1"),
         String::from("QT_QUICK_BACKEND=software"),
-        String::from("KWIN_COMPOSE=Q"),
         String::from("KWIN_DRM_NO_AMS=1"),
         String::from("KWIN_FORCE_SW_CURSOR=1"),
+        String::from("KWIN_USE_BUFFER_AGE=0"),
         String::from("KWIN_DRM_NO_DIRECT_SCANOUT=1"),
         String::from("KWIN_DRM_USE_MODIFIERS=0"),
         String::from("WLR_RENDERER=pixman"),
