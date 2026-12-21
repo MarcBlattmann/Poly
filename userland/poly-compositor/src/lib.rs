@@ -1321,7 +1321,7 @@ fn execute_direct_switch(
     d: &mut desk::Desktop,
     server: &mut Server,
     runtime_dir: &str,
-    bus_address: Option<&str>,
+    _bus_address: Option<&str>,
     x_display: Option<String>,
 ) {
     struct LiveHooks<'a> {
@@ -1391,7 +1391,20 @@ fn execute_direct_switch(
             if argv.is_empty() {
                 return Err(io::Error::other("empty session Exec command"));
             }
-            let pid = os::spawn(argv, &self.env)?;
+            // Start a real session D-Bus daemon for the foreign desktop when
+            // `dbus-run-session` is installed and the Exec line doesn't already
+            // wrap itself (e.g. `plasma-dbus-run-session-if-needed`).
+            let launch_argv: Vec<String> =
+                if !argv[0].contains("dbus-run-session") && fs::metadata("/usr/bin/dbus-run-session").is_ok() {
+                    let mut wrapped = Vec::with_capacity(argv.len() + 2);
+                    wrapped.push(String::from("/usr/bin/dbus-run-session"));
+                    wrapped.push(String::from("--"));
+                    wrapped.extend(argv.iter().cloned());
+                    wrapped
+                } else {
+                    argv.to_vec()
+                };
+            let pid = os::spawn(&launch_argv, &self.env)?;
             println!("poly-compositor: switched to {target_id} (pid {pid})");
             Ok(pid)
         }
@@ -1400,6 +1413,9 @@ fn execute_direct_switch(
         }
     }
 
+    // Deliberately omit `DBUS_SESSION_BUS_ADDRESS`: while `poly-compositor` is
+    // blocked inside `wait_session`, its in-process `poly-dbus` socket is not
+    // polled, so pointing the target desktop back at it would deadlock startup.
     let mut target_env = vec![
         format!("XDG_RUNTIME_DIR={runtime_dir}"),
         format!("HOME={}", switch.home),
@@ -1408,12 +1424,22 @@ fn execute_direct_switch(
         format!("XDG_SESSION_TYPE={}", switch.kind.xdg_session_type()),
         format!("XDG_SESSION_DESKTOP={}", switch.target_id),
         format!("XDG_CURRENT_DESKTOP={}", switch.desktop_names),
+        String::from("XDG_SEAT=seat0"),
+        String::from("XDG_VTNR=1"),
+        String::from("LANG=C.UTF-8"),
+        String::from("LC_ALL=C.UTF-8"),
         String::from("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
         String::from("TERM=xterm-256color"),
+        // Software-rendering hints for foreign compositors on Poly's DRM dumb-buffer virtio-gpu.
+        String::from("LIBGL_ALWAYS_SOFTWARE=1"),
+        String::from("QT_QUICK_BACKEND=software"),
+        String::from("KWIN_COMPOSE=Q"),
+        String::from("KWIN_DRM_NO_AMS=1"),
+        String::from("WLR_RENDERER=pixman"),
+        String::from("WLR_NO_HARDWARE_CURSORS=1"),
+        String::from("GSK_RENDERER=cairo"),
+        String::from("MUTTER_DEBUG_FORCE_KMS_MODE=simple"),
     ];
-    if let Some(addr) = bus_address {
-        target_env.push(format!("DBUS_SESSION_BUS_ADDRESS={addr}"));
-    }
     if let Some(disp) = x_display
         && switch.kind == poly_session::SessionKind::X11
     {
