@@ -125,6 +125,209 @@ impl Drop for SessionBus {
     }
 }
 
+/// Standard system D-Bus socket path consulted by `kwin_wayland`, `mutter`,
+/// `libseat`, `weston`, and `systemd-logind` clients.
+pub const SYSTEM_BUS_DIR: &str = "/run/dbus";
+pub const SYSTEM_BUS_PATH: &str = "/run/dbus/system_bus_socket";
+
+/// Map a Linux `(major, minor)` device number requested via
+/// `org.freedesktop.login1.Session.TakeDevice` to its device path in `/dev`.
+pub fn device_path_for(major: u32, minor: u32) -> Option<String> {
+    match major {
+        // DRM primary cards (226:0..63) and render nodes (226:128..191).
+        226 if minor < 64 => Some(format!("/dev/dri/card{minor}")),
+        226 if (128..192).contains(&minor) => Some(format!("/dev/dri/renderD{minor}")),
+        // evdev input devices (13:64..).
+        13 if minor >= 64 => Some(format!("/dev/input/event{}", minor - 64)),
+        _ => None,
+    }
+}
+
+/// Minimal system D-Bus daemon hosting `org.freedesktop.login1` with
+/// `SCM_RIGHTS` file-descriptor passing (`TakeDevice`) while a foreign
+/// Wayland/X11 desktop environment owns the display.
+#[derive(Debug)]
+pub struct SystemBus {
+    listener: UnixListener,
+    path: String,
+    pub bus: Bus,
+    pub login: poly_session::login1::LoginManager,
+    conns: BTreeMap<ConnId, UnixStream>,
+}
+
+impl SystemBus {
+    /// Bind `/run/dbus/system_bus_socket`, register `org.freedesktop.login1`,
+    /// and activate one graphical session on `seat0`.
+    pub fn open_for_session(
+        uid: u32,
+        user: &str,
+        desktop: &str,
+        kind: poly_session::SessionKind,
+    ) -> io::Result<(SystemBus, String)> {
+        let _ = fs::create_dir_all(SYSTEM_BUS_DIR);
+        let _ = fs::remove_file(SYSTEM_BUS_PATH);
+        let listener = UnixListener::bind(SYSTEM_BUS_PATH)?;
+        let mut bus = Bus::with_unix_fd(&guid());
+        bus.request_local_name(poly_session::login1::LOGIN1_NAME);
+        let mut login = poly_session::login1::LoginManager::new();
+        let stype = match kind {
+            poly_session::SessionKind::Wayland => poly_session::login1::SessionType::Wayland,
+            poly_session::SessionKind::X11 => poly_session::login1::SessionType::X11,
+        };
+        let (session_id, _) = login
+            .create_session(uid, user, "seat0", 1, poly_session::login1::SessionClass::User, stype, desktop, 0, true)
+            .map_err(|e| io::Error::other(format!("login1 create_session: {e:?}")))?;
+        Ok((
+            SystemBus { listener, path: String::from(SYSTEM_BUS_PATH), bus, login, conns: BTreeMap::new() },
+            session_id,
+        ))
+    }
+
+    pub fn address(&self) -> String {
+        format!("unix:path={}", self.path)
+    }
+
+    /// Poll the system bus socket and all clients once, servicing any
+    /// `org.freedesktop.login1` calls (including `TakeDevice` fd passing).
+    pub fn service_once(&mut self, timeout_ms: i32) {
+        let mut meta: Vec<(RawFd, Option<ConnId>)> = Vec::with_capacity(1 + self.conns.len());
+        meta.push((self.listener.handle() as RawFd, None));
+        for (&id, s) in &self.conns {
+            meta.push((s.handle() as RawFd, Some(id)));
+        }
+        let mut pfds: Vec<os::PollFd> = meta.iter().map(|&(fd, _)| os::PollFd::readable(fd)).collect();
+        if os::poll(&mut pfds, timeout_ms).is_err() {
+            return;
+        }
+        for (pfd, &(_, which)) in pfds.iter().zip(meta.iter()) {
+            if pfd.revents == 0 {
+                continue;
+            }
+            match which {
+                None => self.accept(),
+                Some(id) => self.readable(id),
+            }
+        }
+        self.dispatch_login1();
+        self.flush();
+    }
+
+    fn accept(&mut self) {
+        if let Ok(s) = self.listener.accept() {
+            let (uid, pid) = match s.peer() {
+                Ok(p) if p.pid != 0 => (Some(p.uid), Some(p.pid)),
+                _ => (None, None),
+            };
+            let id = self.bus.connect_peer(uid, pid);
+            self.conns.insert(id, s);
+        }
+    }
+
+    fn readable(&mut self, id: ConnId) {
+        let mut buf = [0u8; 8192];
+        let n = match self.conns.get_mut(&id).map(|s| s.read(&mut buf)) {
+            Some(Ok(n)) => n,
+            Some(Err(io::ErrorKind::Interrupted)) => return,
+            _ => 0,
+        };
+        if n == 0 {
+            self.drop_conn(id);
+        } else {
+            self.bus.receive(id, &buf[..n]);
+        }
+    }
+
+    fn drop_conn(&mut self, id: ConnId) {
+        if let Some(unique) = self.bus.unique_name(id).map(String::from) {
+            let (signals, _) = self.login.on_sender_disconnected(&unique);
+            for sig in signals {
+                self.bus.send_local(sig);
+            }
+        }
+        self.conns.remove(&id);
+        self.bus.disconnect(id);
+    }
+
+    fn dispatch_login1(&mut self) {
+        let calls = self.bus.take_local();
+        for call in calls {
+            let uid = call.sender.as_deref().and_then(|s| self.bus.peer_uid_of(s)).unwrap_or(0);
+            let (reply, signals, actions) = self.login.handle_call(&call, uid);
+            let open_dev = actions.iter().find_map(|a| match a {
+                poly_session::login1::LoginAction::OpenDevice { major, minor, .. } => Some((*major, *minor)),
+                _ => None,
+            });
+            if let Some((major, minor)) = open_dev {
+                match device_path_for(major, minor)
+                    .and_then(|path| os::open_device(&path, true, major == 13).ok().map(|fd| (path, fd)))
+                {
+                    Some((path, fd)) => {
+                        println!("poly-compositor: login1 TakeDevice({major}:{minor}) -> {path} (fd {fd})");
+                        self.bus.send_local_with_fds(reply, vec![fd as u32]);
+                    }
+                    None => {
+                        eprintln!("poly-compositor: login1 TakeDevice({major}:{minor}) failed");
+                        let err = Message::error(
+                            &call,
+                            "org.freedesktop.DBus.Error.Failed",
+                            &format!("cannot open device {major}:{minor}"),
+                        );
+                        self.bus.send_local(err);
+                    }
+                }
+            } else if call.wants_reply() {
+                self.bus.send_local(reply);
+            }
+            for sig in signals {
+                self.bus.send_local(sig);
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        let ids: Vec<ConnId> = self.conns.keys().copied().collect();
+        for id in ids {
+            let frames = self.bus.take_output_frames(id);
+            let failed = self.bus.failure(id).map(String::from);
+            let mut broken = false;
+            for (bytes, fds) in frames {
+                if !broken && let Some(s) = self.conns.get_mut(&id) {
+                    if fds.is_empty() {
+                        if s.write_all(&bytes).is_err() {
+                            broken = true;
+                        }
+                    } else {
+                        match s.send_with_handles(&bytes, &fds) {
+                            Ok(n) if n < bytes.len() => {
+                                if s.write_all(&bytes[n..]).is_err() {
+                                    broken = true;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(_) => broken = true,
+                        }
+                    }
+                }
+                for fd in fds {
+                    os::close(fd as RawFd);
+                }
+            }
+            if let Some(why) = &failed {
+                eprintln!("poly-compositor: system bus connection {} cut off: {why}", id.0);
+            }
+            if broken || failed.is_some() {
+                self.drop_conn(id);
+            }
+        }
+    }
+}
+
+impl Drop for SystemBus {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 /// Argument passed to Linux `EVIOCGRAB` to release an exclusive input grab.
 #[allow(dead_code)]
 pub const EVIOCGRAB_RELEASE: u64 = 0;

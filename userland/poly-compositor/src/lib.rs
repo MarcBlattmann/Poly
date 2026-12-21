@@ -1366,6 +1366,7 @@ fn execute_direct_switch(
 
     struct LiveRunner {
         env: Vec<String>,
+        system_bus: Option<session::SystemBus>,
     }
     impl session::DirectSwitchRunner for LiveRunner {
         fn start_bridge(&mut self) -> Option<os::Pid> {
@@ -1409,9 +1410,34 @@ fn execute_direct_switch(
             Ok(pid)
         }
         fn wait_session(&mut self, pid: os::Pid) -> io::Result<i32> {
-            os::wait(pid)
+            if self.system_bus.is_none() {
+                return os::wait(pid);
+            }
+            loop {
+                if let Some(code) = os::try_wait(pid) {
+                    return Ok(code);
+                }
+                if let Some(sb) = self.system_bus.as_mut() {
+                    sb.service_once(20);
+                }
+            }
         }
     }
+
+    let (system_bus, session_id) =
+        match session::SystemBus::open_for_session(os::getuid(), &switch.user, &switch.target_id, switch.kind) {
+            Ok((sb, sid)) => {
+                println!(
+                    "poly-compositor: system bus (org.freedesktop.login1) listening on {} for session {sid}",
+                    sb.address()
+                );
+                (Some(sb), sid)
+            }
+            Err(e) => {
+                eprintln!("poly-compositor: system bus login1 unavailable: {e}");
+                (None, String::from("1"))
+            }
+        };
 
     // Deliberately omit `DBUS_SESSION_BUS_ADDRESS`: while `poly-compositor` is
     // blocked inside `wait_session`, its in-process `poly-dbus` socket is not
@@ -1421,6 +1447,7 @@ fn execute_direct_switch(
         format!("HOME={}", switch.home),
         format!("USER={}", switch.user),
         format!("LOGNAME={}", switch.user),
+        format!("XDG_SESSION_ID={session_id}"),
         format!("XDG_SESSION_TYPE={}", switch.kind.xdg_session_type()),
         format!("XDG_SESSION_DESKTOP={}", switch.target_id),
         format!("XDG_CURRENT_DESKTOP={}", switch.desktop_names),
@@ -1440,6 +1467,9 @@ fn execute_direct_switch(
         String::from("GSK_RENDERER=cairo"),
         String::from("MUTTER_DEBUG_FORCE_KMS_MODE=simple"),
     ];
+    if let Some(sb) = &system_bus {
+        target_env.push(format!("DBUS_SYSTEM_BUS_ADDRESS={}", sb.address()));
+    }
     if let Some(disp) = x_display
         && switch.kind == poly_session::SessionKind::X11
     {
@@ -1447,7 +1477,7 @@ fn execute_direct_switch(
     }
 
     let mut hooks = LiveHooks { screen, input: &mut d.input };
-    let mut runner = LiveRunner { env: target_env };
+    let mut runner = LiveRunner { env: target_env, system_bus };
     let outcome = session::run_direct_switch(&switch.target_id, &switch.exec, &mut hooks, &mut runner);
     let _ = fs::remove_file(&switch.handoff_path);
     server.scene_mut().damage_all();

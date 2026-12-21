@@ -17,6 +17,8 @@ pub struct ServerAuth {
     guid: String,
     /// The peer's user ID from the socket, if known.
     peer_uid: Option<u32>,
+    /// Whether `NEGOTIATE_UNIX_FD` is accepted with `AGREE_UNIX_FD`.
+    unix_fd_allowed: bool,
     state: State,
     line: Vec<u8>,
     out: Vec<u8>,
@@ -64,7 +66,18 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 
 impl ServerAuth {
     pub fn new(guid: &str, peer_uid: Option<u32>) -> ServerAuth {
-        ServerAuth { guid: guid.into(), peer_uid, state: State::Nul, line: Vec::new(), out: Vec::new() }
+        Self::with_unix_fd(guid, peer_uid, false)
+    }
+
+    pub fn with_unix_fd(guid: &str, peer_uid: Option<u32>, unix_fd_allowed: bool) -> ServerAuth {
+        ServerAuth {
+            guid: guid.into(),
+            peer_uid,
+            unix_fd_allowed,
+            state: State::Nul,
+            line: Vec::new(),
+            out: Vec::new(),
+        }
     }
 
     /// The lines to send.
@@ -130,7 +143,13 @@ impl ServerAuth {
                 }
             }
             (State::Data | State::Ok, "CANCEL" | "ERROR") => self.rejected(),
-            (State::Ok, "NEGOTIATE_UNIX_FD") => self.reply("ERROR \"file descriptors are not passed on this bus\""),
+            (State::Ok, "NEGOTIATE_UNIX_FD") => {
+                if self.unix_fd_allowed {
+                    self.reply("AGREE_UNIX_FD");
+                } else {
+                    self.reply("ERROR \"file descriptors are not passed on this bus\"");
+                }
+            }
             (State::Ok, "BEGIN") => self.state = State::Begun,
             (State::Auth, "BEGIN") => self.state = State::Failed,
             (State::Auth, "CANCEL" | "ERROR") => self.rejected(),

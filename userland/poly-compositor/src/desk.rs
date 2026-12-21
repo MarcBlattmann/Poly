@@ -1083,6 +1083,8 @@ impl Desktop {
             return;
         }
         if status == 0 {
+            // Flush newly installed/removed packages and session files to disk immediately.
+            poly_rt::sys::sync();
             self.refresh_desktops();
             match job.kind {
                 JobKind::Install => {
@@ -1158,6 +1160,7 @@ impl Desktop {
                 }
             }
         }
+        poly_rt::sys::sync();
         self.pending_switch = Some(PendingSwitch {
             target_id: desc.id.clone(),
             target_name: desc.name.clone(),
