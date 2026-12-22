@@ -12,11 +12,15 @@ extern crate alloc;
 extern crate std;
 
 pub mod daemon;
+pub mod relay;
+pub mod runtime;
 
 pub use daemon::{
     APPLICATIONS_DIR_REL, BridgeDaemon, BridgeDaemonConfig, BridgeHost, DaemonEvent, DaemonStepResult, MIMEAPPS_REL,
     MemoryBridgeHost, SwitchReconnectReport, compositor_for_desktop, integer_buffer_scale,
 };
+pub use relay::{HandshakePhase, OutFrame, RelayCore, RelayHost, SurfaceOwner};
+pub use runtime::main;
 
 #[cfg(test)]
 mod tests;

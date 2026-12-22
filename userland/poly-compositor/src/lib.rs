@@ -774,7 +774,7 @@ fn run(args: &[String]) -> Result<u8, String> {
     let dir = runtime_dir()?;
     let path = fs::join(&dir, &o.socket);
     let _ = fs::remove_file(&path);
-    let listener = UnixListener::bind(&path).map_err(|e| format!("{path}: {e}"))?;
+    let mut listener = Some(UnixListener::bind(&path).map_err(|e| format!("{path}: {e}"))?);
     let dump_path = o.dump.clone().unwrap_or_else(|| fs::join(&dir, "poly-compositor.ppm"));
     // Requests for a picture (what SIGUSR1 was on Linux). Temporarily closed
     // while a foreign desktop owns the display so `poly-installer` opens its
@@ -891,7 +891,7 @@ fn run(args: &[String]) -> Result<u8, String> {
     let mut buf = vec![0u8; 4096];
     loop {
         // What to wait for, and how long.
-        let mut fds = vec![os::PollFd::readable(listener.handle() as os::RawFd)];
+        let mut fds = vec![os::PollFd::readable(listener.as_ref().map_or(-1, |l| l.handle() as os::RawFd))];
         let ids: Vec<ClientId> = conns.keys().copied().collect();
         fds.extend(ids.iter().map(|id| os::PollFd::readable(conns[id].stream.handle() as os::RawFd)));
         let input_at = fds.len();
@@ -984,8 +984,10 @@ fn run(args: &[String]) -> Result<u8, String> {
             }
         }
 
-        if fds[0].revents & os::POLLIN != 0 {
-            match listener.accept() {
+        if fds[0].revents & os::POLLIN != 0
+            && let Some(l) = listener.as_ref()
+        {
+            match l.accept() {
                 Ok(stream) => {
                     let id = server.add_client();
                     // Which process it is, for the launch it may end.
@@ -1130,6 +1132,8 @@ fn run(args: &[String]) -> Result<u8, String> {
                         "poly-compositor: supervised handoff to {} ({}); exiting for poly-greeter",
                         switch.target_id, switch.handoff_path
                     );
+                    winlink.take();
+                    maclink.take();
                     d.input.ungrab_all();
                     if let Some(k) = screen.kms() {
                         if k.is_pending() {
@@ -1137,14 +1141,20 @@ fn run(args: &[String]) -> Result<u8, String> {
                         }
                         let _ = k.drop_drm_master();
                     }
+                    listener.take();
                     let _ = fs::remove_file(&path);
                     return Ok(0);
                 }
-                // Close and unlink the control FIFO while the foreign desktop owns
-                // the display so `poly-installer` opens its own Wayland window inside
-                // the active desktop instead of writing to our paused FIFO.
+                // Release our Wayland listener, control FIFO, `/dev/win32k`, and
+                // `poly-macos-ws` while the foreign desktop owns the display so
+                // the foreign compositor binds cleanly and `/bin/poly-foreign-bridged`
+                // can relay Windows and macOS windows into it.
                 control.take();
                 let _ = fs::remove_file("/run/user/1000/poly-compositor.ctl");
+                winlink.take();
+                maclink.take();
+                listener.take();
+                let _ = fs::remove_file(&path);
                 execute_direct_switch(
                     &switch,
                     &mut screen,
@@ -1154,9 +1164,15 @@ fn run(args: &[String]) -> Result<u8, String> {
                     bus_address.as_deref(),
                     xw.as_ref().map(|x| x.display_env()),
                 );
+                let _ = fs::remove_file(&path);
+                listener =
+                    UnixListener::bind(&path).inspect_err(|e| eprintln!("poly-compositor: rebind {path}: {e}")).ok();
                 control = os::Control::open(&control_path(&dir))
                     .inspect_err(|e| eprintln!("poly-compositor: reopen control pipe: {e}"))
                     .ok();
+                winlink = if o.desktop { win32::Link::open(server.scene(), o.windows_hidpi) } else { None };
+                maclink = if o.desktop { macos::MacOsLink::bind(&dir) } else { None };
+                continue;
             }
         }
 
@@ -1473,7 +1489,8 @@ fn execute_direct_switch(
     }
     impl session::DirectSwitchRunner for LiveRunner {
         fn start_bridge(&mut self) -> Option<os::Pid> {
-            let candidates = ["/bin/poly-foreign-bridged", "/usr/local/bin/poly-foreign-bridged"];
+            let candidates =
+                ["/bin/poly-foreign-bridged", "/usr/bin/poly-foreign-bridged", "/usr/local/bin/poly-foreign-bridged"];
             let bin = candidates.iter().find(|p| fs::metadata(p).is_ok())?;
             let argv = vec![(*bin).to_string()];
             match os::spawn(&argv, &self.env) {
@@ -1489,6 +1506,15 @@ fn execute_direct_switch(
         }
         fn stop_bridge(&mut self, pid: os::Pid) {
             os::terminate(pid);
+            // Wait briefly so `/bin/poly-foreign-bridged` closes `/dev/win32k`
+            // and unlinks `poly-macos-ws` before `poly-compositor` reopens them.
+            for _ in 0..200 {
+                if os::try_wait(pid).is_some() {
+                    return;
+                }
+                let _ = poly_rt::time::sleep(core::time::Duration::from_millis(10));
+            }
+            let _ = poly_rt::process::Child::from_pid(pid).kill();
             let _ = os::try_wait(pid);
         }
         fn spawn_session(&mut self, target_id: &str, argv: &[String]) -> io::Result<os::Pid> {
@@ -1550,45 +1576,13 @@ fn execute_direct_switch(
     // Deliberately omit `DBUS_SESSION_BUS_ADDRESS`: while `poly-compositor` is
     // blocked inside `wait_session`, its in-process `poly-dbus` socket is not
     // polled, so pointing the target desktop back at it would deadlock startup.
-    let mut target_env = vec![
-        format!("XDG_RUNTIME_DIR={runtime_dir}"),
-        format!("HOME={}", switch.home),
-        format!("USER={}", switch.user),
-        format!("LOGNAME={}", switch.user),
-        format!("XDG_SESSION_ID={session_id}"),
-        format!("XDG_SESSION_TYPE={}", switch.kind.xdg_session_type()),
-        format!("XDG_SESSION_DESKTOP={}", switch.target_id),
-        format!("XDG_CURRENT_DESKTOP={}", switch.desktop_names),
-        String::from("XDG_SEAT=seat0"),
-        String::from("XDG_VTNR=1"),
-        String::from("LANG=C.UTF-8"),
-        String::from("LC_ALL=C.UTF-8"),
-        String::from("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
-        String::from("TERM=xterm-256color"),
-        // Software-rendering hints for foreign compositors on Poly's DRM virtio-gpu.
-        // Omit `KWIN_COMPOSE=Q`: KWin 6's deprecated QPainter backend leaves software-cursor
-        // trails across swapchain buffers; `LIBGL_ALWAYS_SOFTWARE=1` uses Mesa's `llvmpipe`
-        // (`kms_swrast`) OpenGL/GBM backend (with automatic fallback if EGL is absent).
-        String::from("LIBGL_ALWAYS_SOFTWARE=1"),
-        String::from("QT_QUICK_BACKEND=software"),
-        String::from("KWIN_DRM_NO_AMS=1"),
-        String::from("KWIN_FORCE_SW_CURSOR=1"),
-        String::from("KWIN_USE_BUFFER_AGE=0"),
-        String::from("KWIN_DRM_NO_DIRECT_SCANOUT=1"),
-        String::from("KWIN_DRM_USE_MODIFIERS=0"),
-        String::from("WLR_RENDERER=pixman"),
-        String::from("WLR_NO_HARDWARE_CURSORS=1"),
-        String::from("GSK_RENDERER=cairo"),
-        String::from("MUTTER_DEBUG_FORCE_KMS_MODE=simple"),
-    ];
-    if let Some(sb) = &system_bus {
-        target_env.push(format!("DBUS_SYSTEM_BUS_ADDRESS={}", sb.address()));
-    }
-    if let Some(disp) = x_display
-        && switch.kind == poly_session::SessionKind::X11
-    {
-        target_env.push(disp);
-    }
+    let target_env = foreign_session_env(
+        switch,
+        runtime_dir,
+        &session_id,
+        system_bus.as_ref().map(session::SystemBus::address).as_deref(),
+        x_display,
+    );
 
     let mut hooks = LiveHooks { screen, input: &mut d.input };
     let mut runner = LiveRunner { env: target_env, system_bus };
@@ -1627,6 +1621,56 @@ fn execute_direct_switch(
             );
         }
     }
+}
+
+fn foreign_session_env(
+    switch: &desk::PendingSwitch,
+    runtime_dir: &str,
+    session_id: &str,
+    system_bus_address: Option<&str>,
+    x_display: Option<String>,
+) -> Vec<String> {
+    let mut target_env = vec![
+        format!("XDG_RUNTIME_DIR={runtime_dir}"),
+        format!("HOME={}", switch.home),
+        format!("USER={}", switch.user),
+        format!("LOGNAME={}", switch.user),
+        String::from("SHELL=/bin/bash"),
+        format!("XDG_SESSION_ID={session_id}"),
+        format!("XDG_SESSION_TYPE={}", switch.kind.xdg_session_type()),
+        format!("XDG_SESSION_DESKTOP={}", switch.target_id),
+        format!("XDG_CURRENT_DESKTOP={}", switch.desktop_names),
+        String::from("XDG_SEAT=seat0"),
+        String::from("XDG_VTNR=1"),
+        String::from("LANG=C.UTF-8"),
+        String::from("LC_ALL=C.UTF-8"),
+        String::from("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+        String::from("TERM=xterm-256color"),
+        // Software-rendering hints for foreign compositors on Poly's DRM virtio-gpu.
+        // Omit `KWIN_COMPOSE=Q`: KWin 6's deprecated QPainter backend leaves software-cursor
+        // trails across swapchain buffers; `LIBGL_ALWAYS_SOFTWARE=1` uses Mesa's `llvmpipe`
+        // (`kms_swrast`) OpenGL/GBM backend (with automatic fallback if EGL is absent).
+        String::from("LIBGL_ALWAYS_SOFTWARE=1"),
+        String::from("QT_QUICK_BACKEND=software"),
+        String::from("KWIN_DRM_NO_AMS=1"),
+        String::from("KWIN_FORCE_SW_CURSOR=1"),
+        String::from("KWIN_USE_BUFFER_AGE=0"),
+        String::from("KWIN_DRM_NO_DIRECT_SCANOUT=1"),
+        String::from("KWIN_DRM_USE_MODIFIERS=0"),
+        String::from("WLR_RENDERER=pixman"),
+        String::from("WLR_NO_HARDWARE_CURSORS=1"),
+        String::from("GSK_RENDERER=cairo"),
+        String::from("MUTTER_DEBUG_FORCE_KMS_MODE=simple"),
+    ];
+    if let Some(addr) = system_bus_address {
+        target_env.push(format!("DBUS_SYSTEM_BUS_ADDRESS={addr}"));
+    }
+    if let Some(disp) = x_display
+        && switch.kind == poly_session::SessionKind::X11
+    {
+        target_env.push(disp);
+    }
+    target_env
 }
 
 fn add_fds(fds: &mut Vec<os::PollFd>, more: impl IntoIterator<Item = os::PollFd>) -> core::ops::Range<usize> {
@@ -1989,5 +2033,26 @@ mod tests {
             bridge.cancel_drag();
             assert!(bridge.active_drag().is_none());
         }
+    }
+
+    #[test]
+    fn foreign_session_env_sets_shell_and_omits_paused_session_bus() {
+        let sw = desk::PendingSwitch {
+            target_id: "plasma".into(),
+            target_name: "KDE Plasma".into(),
+            exec: vec!["/usr/bin/startplasma-wayland".into()],
+            kind: poly_session::SessionKind::Wayland,
+            desktop_names: "KDE".into(),
+            handoff_path: "/run/user/0/handoff".into(),
+            uid: 0,
+            gid: 0,
+            user: "root".into(),
+            home: "/root".into(),
+        };
+        let env = foreign_session_env(&sw, "/run/user/0", "1", Some("unix:path=/run/dbus/system_bus_socket"), None);
+        assert!(env.contains(&String::from("SHELL=/bin/bash")));
+        assert!(env.contains(&String::from("XDG_CURRENT_DESKTOP=KDE")));
+        assert!(env.contains(&String::from("DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket")));
+        assert!(!env.iter().any(|e| e.starts_with("DBUS_SESSION_BUS_ADDRESS=")));
     }
 }

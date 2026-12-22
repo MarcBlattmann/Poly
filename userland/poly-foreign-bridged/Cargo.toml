@@ -9,9 +9,13 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+poly-appkit.workspace = true
 poly-dbus.workspace = true
 poly-foreign-bridge.workspace = true
+poly-rt.workspace = true
 poly-session.workspace = true
+poly-wayland.workspace = true
+poly-win32k.workspace = true
 
 [lints]
 workspace = true
