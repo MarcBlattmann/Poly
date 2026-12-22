@@ -11,11 +11,16 @@
 extern crate alloc;
 
 mod ax;
+mod color;
 mod extra;
+mod menu;
+mod ui;
+mod ws_transport;
 
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use poly_appkit::accessibility::AccessibilityLog;
 use poly_appkit::appearance::{
     APPEARANCE_NAME_ACCESSIBILITY_HIGH_CONTRAST_AQUA, APPEARANCE_NAME_ACCESSIBILITY_HIGH_CONTRAST_DARK_AQUA,
@@ -30,8 +35,7 @@ use poly_appkit::event::{
 };
 use poly_appkit::font::{
     FONT_WEIGHT_BLACK, FONT_WEIGHT_BOLD, FONT_WEIGHT_HEAVY, FONT_WEIGHT_LIGHT, FONT_WEIGHT_MEDIUM, FONT_WEIGHT_REGULAR,
-    FONT_WEIGHT_SEMIBOLD, FONT_WEIGHT_THIN, FONT_WEIGHT_ULTRA_LIGHT, LABEL_FONT_SIZE, SMALL_SYSTEM_FONT_SIZE,
-    SYSTEM_FONT_SIZE,
+    FONT_WEIGHT_SEMIBOLD, FONT_WEIGHT_THIN, FONT_WEIGHT_ULTRA_LIGHT,
 };
 use poly_appkit::geometry::{Point, Rect, Size};
 use poly_appkit::kill_ring::KillRing;
@@ -41,7 +45,8 @@ use poly_appkit::window::{
     BackingStoreType, Window, WindowId, WindowOrderingMode, WindowStyleMask, content_rect_for_frame_rect,
     frame_rect_for_content_rect,
 };
-use poly_appkit::window_server::{BackingStore, NullTransport, PixelFormat, WindowServerBridge};
+use poly_appkit::window_server::{BackingStore, BridgeNotification, PixelFormat, WindowServerBridge};
+use ws_transport::UnixWsTransport;
 
 unsafe extern "C" {
     fn malloc(n: usize) -> *mut c_void;
@@ -50,6 +55,19 @@ unsafe extern "C" {
     fn free(p: *mut c_void);
     fn write(fd: i32, buf: *const c_void, n: usize) -> isize;
     fn abort() -> !;
+    fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
+    fn usleep(usec: u32) -> i32;
+    fn class_createInstance(cls: u64, extra_bytes: usize) -> u64;
+    fn objc_getClass(name: *const u8) -> u64;
+    fn sel_registerName(name: *const u8) -> u64;
+    fn objc_msgSend(obj: u64, sel: u64) -> u64;
+    fn objc_retain(obj: u64) -> u64;
+    fn objc_release(obj: u64);
+    fn CFAbsoluteTimeGetCurrent() -> f64;
+    fn CFRunLoopGetMain() -> *const c_void;
+    fn CFRunLoopStop(rl: *const c_void);
+    fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, return_after_source_handled: u8) -> i32;
+    static kCFRunLoopDefaultMode: *const c_void;
     static __CFConstantStringClassReference: u8;
     #[link_name = "OBJC_CLASS_$_NSObject"]
     pub(crate) static OBJC_CLASS_NSOBJECT: ClassObj;
@@ -153,7 +171,7 @@ unsafe impl Sync for CFConstStr {}
 
 macro_rules! cfstr_export {
     ($sym:ident, $data_sym:ident, $val:expr) => {
-        static $data_sym: CFConstStr = CFConstStr {
+        pub(crate) static $data_sym: CFConstStr = CFConstStr {
             isa: &raw const __CFConstantStringClassReference,
             info: 0x07C8,
             data: $val.as_ptr(),
@@ -298,7 +316,49 @@ pub extern "C" fn NSBeep() {}
 
 /// `_NSRectFill`.
 #[unsafe(no_mangle)]
-pub extern "C" fn NSRectFill(_rect: Rect) {}
+pub extern "C" fn NSRectFill(rect: Rect) {
+    let cg = ui::current_cg_context();
+    if cg.is_null() {
+        return;
+    }
+    let (r, g, b, a) = color::current_fill_rgba();
+    let set_fn = cached_cg_sym(&CG_SET_FILL_FN, b"CGContextSetRGBFillColor\0");
+    let fill_fn = cached_cg_sym(&CG_FILL_RECT_FN, b"CGContextFillRect\0");
+    if set_fn != 0 && fill_fn != 0 {
+        // SAFETY: CoreGraphics `CGContextSetRGBFillColor` and `CGContextFillRect` match these exact C ABIs.
+        unsafe {
+            let f_set: extern "C" fn(*const c_void, f64, f64, f64, f64) = core::mem::transmute(set_fn);
+            let f_fill: extern "C" fn(*const c_void, Rect) = core::mem::transmute(fill_fn);
+            f_set(cg, r, g, b, a);
+            f_fill(cg, rect);
+        }
+    }
+}
+
+const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
+static CG_SET_FILL_FN: AtomicUsize = AtomicUsize::new(0);
+static CG_FILL_RECT_FN: AtomicUsize = AtomicUsize::new(0);
+static CG_CS_RGB_FN: AtomicUsize = AtomicUsize::new(0);
+static CG_CS_REL_FN: AtomicUsize = AtomicUsize::new(0);
+static CG_BMP_CREATE_FN: AtomicUsize = AtomicUsize::new(0);
+static CG_SCALE_CTM_FN: AtomicUsize = AtomicUsize::new(0);
+static CG_TRANS_CTM_FN: AtomicUsize = AtomicUsize::new(0);
+static CG_SAVE_FN: AtomicUsize = AtomicUsize::new(0);
+static CG_RESTORE_FN: AtomicUsize = AtomicUsize::new(0);
+static CG_CTX_REL_FN: AtomicUsize = AtomicUsize::new(0);
+
+fn cached_cg_sym(slot: &AtomicUsize, name: &[u8]) -> usize {
+    let cur = slot.load(Ordering::Acquire);
+    if cur != 0 {
+        return cur;
+    }
+    // SAFETY: `name` is NUL-terminated; `RTLD_DEFAULT` looks up symbols in loaded CoreGraphics.
+    let ptr = unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) as usize };
+    if ptr != 0 {
+        slot.store(ptr, Ordering::Release);
+    }
+    ptr
+}
 
 // ---------------------------------------------------------------------------
 // Global AppKit state
@@ -315,7 +375,8 @@ struct AppKitState {
     windows: BTreeMap<WindowId, Window>,
     backings: BTreeMap<WindowId, BackingStore>,
     bridge: WindowServerBridge,
-    transport: NullTransport,
+    transport: UnixWsTransport,
+    last_pump_flush: f64,
     events: BTreeMap<u64, Event>,
     current_event_obj: u64,
     views: ViewTree,
@@ -380,7 +441,8 @@ pub(crate) fn lock() -> Guard {
                 windows: BTreeMap::new(),
                 backings: BTreeMap::new(),
                 bridge: WindowServerBridge::new(),
-                transport: NullTransport,
+                transport: UnixWsTransport::new(),
+                last_pump_flush: 0.0,
                 events: BTreeMap::new(),
                 current_event_obj: 0,
                 views: ViewTree::new(),
@@ -419,10 +481,271 @@ pub(crate) fn alloc_obj(cls: &ClassObj) -> u64 {
 fn alloc_backing_for(w: &Window) -> Option<BackingStore> {
     let cr = w.content_rect_for_frame_rect(w.frame);
     let scale = w.backing_scale_factor().max(1.0);
-    let pw = (cr.size.width * scale) as u32;
-    let ph = (cr.size.height * scale) as u32;
+    let pw = ((cr.size.width * scale) as u32).clamp(1, 2560);
+    let ph = ((cr.size.height * scale) as u32).clamp(1, 2048);
     let fmt = if w.opaque { PixelFormat::Bgrx8888 } else { PixelFormat::Bgra8888 };
     BackingStore::new(pw, ph, fmt)
+}
+
+fn apply_bridge_notes(st: &mut AppKitState, notes: Vec<BridgeNotification>) {
+    for note in notes {
+        match note {
+            BridgeNotification::Connected { width, height, scale } => {
+                let w = f64::from(width.max(1));
+                let h = f64::from(height.max(1));
+                st.main_screen.frame = Rect::new(0.0, 0.0, w, h);
+                st.main_screen.visible_frame = Rect::new(0.0, 0.0, w, (h - 24.0).max(1.0));
+                st.main_screen.backing_scale_factor = f64::from(scale.max(1));
+            }
+            BridgeNotification::BufferReleased { buffer } => {
+                st.transport.release_buffer(buffer);
+            }
+            BridgeNotification::Resized { window, .. } => {
+                if let Some(w) = st.windows.get(&window)
+                    && let Some(buf) = alloc_backing_for(w)
+                {
+                    st.backings.insert(window, buf);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn ensure_ws_connected(st: &mut AppKitState) {
+    let was_connected = st.transport.is_connected();
+    if st.transport.try_connect() {
+        let pid = st.transport.pid();
+        st.bridge.connect(pid, &mut st.transport);
+        if !was_connected {
+            // Briefly wait for the compositor's `Welcome` record so `NSScreen.mainScreen`
+            // and initial window coordinates use the real output size and scale.
+            for _ in 0..20 {
+                let notes = st.bridge.poll_events(&mut st.app, &mut st.windows, &mut st.transport);
+                let got_welcome = notes.iter().any(|n| matches!(n, BridgeNotification::Connected { .. }));
+                apply_bridge_notes(st, notes);
+                if got_welcome {
+                    break;
+                }
+                // SAFETY: brief 2ms sleep awaiting immediate compositor Welcome reply.
+                unsafe { usleep(2_000) };
+            }
+        }
+    }
+}
+
+pub(crate) fn on_window_title_changed(win_obj: u64, title_obj: u64) {
+    let title = ax::cfstring_to_rust(title_obj as *const c_void).unwrap_or_default();
+    let mut st = lock();
+    let st = &mut *st;
+    ensure_ws_connected(st);
+    if let Some(&id) = st.obj_to_window.get(&win_obj)
+        && let Some(w) = st.windows.get_mut(&id)
+    {
+        w.title = title;
+        st.bridge.update_title(w, &mut st.transport);
+    }
+}
+
+fn rgba_to_argb_premul(r: f64, g: f64, b: f64, a: f64, force_opaque: bool) -> u32 {
+    let a = if force_opaque { 1.0 } else { a.clamp(0.0, 1.0) };
+    let pr = (r.clamp(0.0, 1.0) * a * 255.0 + 0.5) as u32;
+    let pg = (g.clamp(0.0, 1.0) * a * 255.0 + 0.5) as u32;
+    let pb = (b.clamp(0.0, 1.0) * a * 255.0 + 0.5) as u32;
+    let pa = (a * 255.0 + 0.5) as u32;
+    ((pa & 0xff) << 24) | ((pr & 0xff) << 16) | ((pg & 0xff) << 8) | (pb & 0xff)
+}
+
+fn render_view_tree(view_obj: u64, cg_ctx: *const c_void, fallback_size: Size, depth: usize) {
+    if view_obj == 0 || depth >= 32 {
+        return;
+    }
+    if view_is_hidden(view_obj, 0) != 0 {
+        return;
+    }
+    let frame = view_frame(view_obj, 0);
+    let mut bounds = view_bounds(view_obj, 0);
+    if depth == 0 && (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) {
+        bounds = Rect::new(0.0, 0.0, fallback_size.width, fallback_size.height);
+    }
+    let save_fn = cached_cg_sym(&CG_SAVE_FN, b"CGContextSaveGState\0");
+    let rest_fn = cached_cg_sym(&CG_RESTORE_FN, b"CGContextRestoreGState\0");
+    let trans_fn = cached_cg_sym(&CG_TRANS_CTM_FN, b"CGContextTranslateCTM\0");
+
+    // SAFETY: invoke CoreGraphics CTM save/translate and ObjC `drawRect:` / `renderInContext:`.
+    unsafe {
+        if save_fn != 0 {
+            let f_save: extern "C" fn(*const c_void) = core::mem::transmute(save_fn);
+            f_save(cg_ctx);
+        }
+        if depth > 0 && trans_fn != 0 && (frame.origin.x != 0.0 || frame.origin.y != 0.0) {
+            let f_trans: extern "C" fn(*const c_void, f64, f64) = core::mem::transmute(trans_fn);
+            f_trans(cg_ctx, frame.origin.x, frame.origin.y);
+        }
+
+        let sel_draw = sel_registerName(c"drawRect:".as_ptr().cast());
+        let f_draw: extern "C" fn(u64, u64, Rect) = core::mem::transmute(objc_msgSend as *const ());
+        f_draw(view_obj, sel_draw, bounds);
+
+        let layer = ui::view_layer_opt(view_obj);
+        if layer != 0 {
+            let sel_render = sel_registerName(c"renderInContext:".as_ptr().cast());
+            let f_render: extern "C" fn(u64, u64, *const c_void) = core::mem::transmute(objc_msgSend as *const ());
+            f_render(layer, sel_render, cg_ctx);
+        }
+    }
+
+    for sub in ui::view_subviews_vec(view_obj) {
+        render_view_tree(sub, cg_ctx, fallback_size, depth + 1);
+    }
+
+    if rest_fn != 0 {
+        // SAFETY: balanced with `CGContextSaveGState` above.
+        unsafe {
+            let f_rest: extern "C" fn(*const c_void) = core::mem::transmute(rest_fn);
+            f_rest(cg_ctx);
+        }
+    }
+}
+
+static RENDERING_WINDOW: AtomicBool = AtomicBool::new(false);
+
+struct RenderGuard;
+impl Drop for RenderGuard {
+    fn drop(&mut self) {
+        RENDERING_WINDOW.store(false, Ordering::Release);
+    }
+}
+
+fn render_and_flush_window(win_obj: u64) {
+    if win_obj == 0 {
+        return;
+    }
+    if RENDERING_WINDOW.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let _guard = RenderGuard;
+
+    let (id, cw, ch, scale, opaque, mut backing) = {
+        let mut st = lock();
+        let st = &mut *st;
+        ensure_ws_connected(st);
+        if !st.transport.is_connected() {
+            return;
+        }
+        let Some(&id) = st.obj_to_window.get(&win_obj) else { return };
+        let Some(w) = st.windows.get(&id) else { return };
+        let cr = w.content_rect_for_frame_rect(w.frame);
+        let scale = w.backing_scale_factor().max(1.0);
+        let pw = ((cr.size.width * scale) as u32).clamp(1, 2560);
+        let ph = ((cr.size.height * scale) as u32).clamp(1, 2048);
+        let fmt = if w.opaque { PixelFormat::Bgrx8888 } else { PixelFormat::Bgra8888 };
+        let existing = st.backings.remove(&id);
+        let backing = match existing {
+            Some(b) if b.width == pw && b.height == ph && b.format == fmt => b,
+            _ => match BackingStore::new(pw, ph, fmt) {
+                Some(b) => b,
+                None => return,
+            },
+        };
+        (id, cr.size.width.max(1.0), cr.size.height.max(1.0), scale, w.opaque, backing)
+    };
+
+    // Paint opaque/window background color before running `drawRect:` and `CALayer` compositing.
+    let bg_argb = if let Some(c_obj) = ui::window_bg_color_obj(win_obj) {
+        let (r, g, b, a) = color::color_rgba_of(c_obj);
+        rgba_to_argb_premul(r, g, b, a, opaque)
+    } else {
+        0xFFF6_F6F6 // Aqua light window background
+    };
+    backing.clear(bg_argb);
+
+    let cs_fn = cached_cg_sym(&CG_CS_RGB_FN, b"CGColorSpaceCreateDeviceRGB\0");
+    let cs_rel_fn = cached_cg_sym(&CG_CS_REL_FN, b"CGColorSpaceRelease\0");
+    let bmp_fn = cached_cg_sym(&CG_BMP_CREATE_FN, b"CGBitmapContextCreate\0");
+    let scale_fn = cached_cg_sym(&CG_SCALE_CTM_FN, b"CGContextScaleCTM\0");
+    let ctx_rel_fn = cached_cg_sym(&CG_CTX_REL_FN, b"CGContextRelease\0");
+
+    if cs_fn != 0 && bmp_fn != 0 {
+        // SAFETY: create a `CGBitmapContext` over `backing.pixels` (kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little = 0x2002).
+        let (cs, cg_ctx) = unsafe {
+            let mk_cs: extern "C" fn() -> *mut c_void = core::mem::transmute(cs_fn);
+            let mk_bmp: extern "C" fn(*mut c_void, usize, usize, usize, usize, *mut c_void, u32) -> *mut c_void =
+                core::mem::transmute(bmp_fn);
+            let cs = mk_cs();
+            let ctx = mk_bmp(
+                backing.pixels.as_mut_ptr().cast(),
+                backing.width as usize,
+                backing.height as usize,
+                8,
+                backing.stride as usize,
+                cs,
+                0x2002,
+            );
+            if !ctx.is_null() && scale_fn != 0 && (scale - 1.0).abs() > 0.001 {
+                let f_scale: extern "C" fn(*const c_void, f64, f64) = core::mem::transmute(scale_fn);
+                f_scale(ctx.cast_const(), scale, scale);
+            }
+            (cs, ctx)
+        };
+
+        if !cg_ctx.is_null() {
+            let (gfx_obj, prev_gfx) = ui::push_cg_context(cg_ctx.cast_const(), false);
+            let content_view = ui::window_content_view_opt(win_obj);
+            if content_view != 0 {
+                render_view_tree(content_view, cg_ctx.cast_const(), Size::new(cw, ch), 0);
+            }
+            ui::pop_cg_context(gfx_obj, prev_gfx);
+            if ctx_rel_fn != 0 {
+                // SAFETY: release `CGBitmapContext` created above.
+                unsafe {
+                    let f_rel: extern "C" fn(*mut c_void) = core::mem::transmute(ctx_rel_fn);
+                    f_rel(cg_ctx);
+                }
+            }
+        }
+        if !cs.is_null() && cs_rel_fn != 0 {
+            // SAFETY: release `CGColorSpace` created above.
+            unsafe {
+                let f_rel: extern "C" fn(*mut c_void) = core::mem::transmute(cs_rel_fn);
+                f_rel(cs);
+            }
+        }
+    }
+
+    let mut st = lock();
+    let st = &mut *st;
+    st.backings.insert(id, backing);
+    if let (Some(w), Some(buf)) = (st.windows.get(&id), st.backings.get(&id)) {
+        st.bridge.flush_window(w, buf, None, &mut st.transport);
+    }
+}
+
+fn pump_bridge_and_flush() {
+    let visible_wins: Vec<u64> = {
+        let mut st = lock();
+        let st = &mut *st;
+        ensure_ws_connected(st);
+        let notes = st.bridge.poll_events(&mut st.app, &mut st.windows, &mut st.transport);
+        apply_bridge_notes(st, notes);
+        if !st.transport.is_connected() {
+            return;
+        }
+        // SAFETY: plain CoreFoundation monotonic wall clock query.
+        let now = unsafe { CFAbsoluteTimeGetCurrent() };
+        if now - st.last_pump_flush < 0.05 {
+            return;
+        }
+        st.last_pump_flush = now;
+        st.obj_to_window
+            .iter()
+            .filter_map(|(&obj, &id)| st.windows.get(&id).and_then(|w| w.visible.then_some(obj)))
+            .collect()
+    };
+
+    for win_obj in visible_wins {
+        render_and_flush_window(win_obj);
+    }
 }
 
 fn ensure_view(st: &mut AppKitState, obj: u64, frame: Rect) -> ViewId {
@@ -438,15 +761,101 @@ fn ensure_view(st: &mut AppKitState, obj: u64, frame: Rect) -> ViewId {
 // Objective-C method implementations
 // ---------------------------------------------------------------------------
 
+static APP_DELEGATE: AtomicU64 = AtomicU64::new(0);
+static APP_MAIN_MENU: AtomicU64 = AtomicU64::new(0);
+
 // NSApplication
-extern "C" fn app_shared(_cls: u64, _cmd: u64) -> u64 {
+extern "C" fn app_shared(cls: u64, _cmd: u64) -> u64 {
     let existing = NSApp.load(Ordering::Acquire);
     if existing != 0 {
         return existing;
     }
-    let obj = alloc_obj(&NSAPPLICATION_CLASS.0);
+    let target_cls = if cls != 0 { cls } else { (&raw const NSAPPLICATION_CLASS.0) as u64 };
+    // SAFETY: allocate instance of the requested `NSApplication` (or subclass) with full ivar size.
+    let obj = unsafe { class_createInstance(target_cls, 0) };
+    if obj == 0 {
+        return 0;
+    }
     NSApp.store(obj, Ordering::Release);
-    obj
+    // SAFETY: invoke `-init` on the freshly allocated application instance.
+    let inited = unsafe { objc_msgSend(obj, sel_registerName(c"init".as_ptr().cast())) };
+    let final_obj = if inited != 0 { inited } else { obj };
+    NSApp.store(final_obj, Ordering::Release);
+    final_obj
+}
+extern "C" fn app_delegate(_this: u64, _cmd: u64) -> u64 {
+    APP_DELEGATE.load(Ordering::Acquire)
+}
+extern "C" fn app_set_delegate(_this: u64, _cmd: u64, delegate: u64) {
+    APP_DELEGATE.store(delegate, Ordering::Release);
+}
+fn swap_retained(slot: &AtomicU64, new_val: u64) {
+    if new_val != 0 {
+        // SAFETY: retain strong ObjC property before storing.
+        unsafe { objc_retain(new_val) };
+    }
+    let old = slot.swap(new_val, Ordering::AcqRel);
+    if old != 0 {
+        // SAFETY: release previously stored strong ObjC property.
+        unsafe { objc_release(old) };
+    }
+}
+
+extern "C" fn app_main_menu(_this: u64, _cmd: u64) -> u64 {
+    APP_MAIN_MENU.load(Ordering::Acquire)
+}
+extern "C" fn app_set_main_menu(_this: u64, _cmd: u64, menu: u64) {
+    swap_retained(&APP_MAIN_MENU, menu);
+}
+static APP_SERVICES_MENU: AtomicU64 = AtomicU64::new(0);
+static APP_WINDOWS_MENU: AtomicU64 = AtomicU64::new(0);
+static APP_HELP_MENU: AtomicU64 = AtomicU64::new(0);
+static APP_APPEARANCE: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn app_services_menu(_this: u64, _cmd: u64) -> u64 {
+    APP_SERVICES_MENU.load(Ordering::Acquire)
+}
+extern "C" fn app_set_services_menu(_this: u64, _cmd: u64, menu: u64) {
+    swap_retained(&APP_SERVICES_MENU, menu);
+}
+extern "C" fn app_windows_menu(_this: u64, _cmd: u64) -> u64 {
+    APP_WINDOWS_MENU.load(Ordering::Acquire)
+}
+extern "C" fn app_set_windows_menu(_this: u64, _cmd: u64, menu: u64) {
+    swap_retained(&APP_WINDOWS_MENU, menu);
+}
+extern "C" fn app_help_menu(_this: u64, _cmd: u64) -> u64 {
+    APP_HELP_MENU.load(Ordering::Acquire)
+}
+extern "C" fn app_set_help_menu(_this: u64, _cmd: u64, menu: u64) {
+    swap_retained(&APP_HELP_MENU, menu);
+}
+extern "C" fn app_appearance(_this: u64, _cmd: u64) -> u64 {
+    APP_APPEARANCE.load(Ordering::Acquire)
+}
+extern "C" fn app_set_appearance(_this: u64, _cmd: u64, a: u64) {
+    swap_retained(&APP_APPEARANCE, a);
+}
+extern "C" fn app_effective_appearance(_this: u64, _cmd: u64) -> u64 {
+    let a = APP_APPEARANCE.load(Ordering::Acquire);
+    if a != 0 { a } else { appearance_current(0, 0) }
+}
+extern "C" fn app_noop(_this: u64, _cmd: u64) {}
+extern "C" fn app_noop1(_this: u64, _cmd: u64, _a: u64) {}
+extern "C" fn app_run(this: u64, _cmd: u64) {
+    app_finish_launching(this, _cmd);
+    lock().app.is_running = true;
+    while lock().app.is_running {
+        pump_bridge_and_flush();
+        // SAFETY: runs the main CFRunLoop until `[NSApp stop:]` clears `is_running`.
+        unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.016, 0) };
+    }
+}
+extern "C" fn app_terminate(this: u64, _cmd: u64, sender: u64) {
+    app_stop(this, _cmd, sender);
+}
+extern "C" fn app_nil(_this: u64, _cmd: u64) -> u64 {
+    0
 }
 extern "C" fn app_activation_policy(_this: u64, _cmd: u64) -> i64 {
     lock().app.activation_policy as i64
@@ -463,14 +872,56 @@ extern "C" fn app_is_active(_this: u64, _cmd: u64) -> i8 {
 extern "C" fn app_is_hidden(_this: u64, _cmd: u64) -> i8 {
     i8::from(lock().app.is_hidden)
 }
-extern "C" fn app_finish_launching(_this: u64, _cmd: u64) {
-    let mut st = lock();
-    st.app.finish_launching();
-    let st = &mut *st;
-    st.bridge.connect(0, &mut st.transport);
+static APP_FINISHED_LAUNCHING: AtomicBool = AtomicBool::new(false);
+
+fn notify_app_launch(this: u64, notif_name: *const CFConstStr, delegate_sel: &[u8]) {
+    // SAFETY: construct NSNotification, invoke optional delegate selector, and post to defaultCenter.
+    unsafe {
+        let notif_cls = objc_getClass(c"NSNotification".as_ptr().cast());
+        let sel_with = sel_registerName(c"notificationWithName:object:".as_ptr().cast());
+        let f_notif: extern "C" fn(u64, u64, u64, u64) -> u64 = core::mem::transmute(objc_msgSend as *const ());
+        let notif = if notif_cls != 0 { f_notif(notif_cls, sel_with, notif_name as u64, this) } else { 0 };
+
+        let del = APP_DELEGATE.load(Ordering::Acquire);
+        if del != 0 && notif != 0 {
+            let sel = sel_registerName(delegate_sel.as_ptr());
+            let sel_resp = sel_registerName(c"respondsToSelector:".as_ptr().cast());
+            let f_resp: extern "C" fn(u64, u64, u64) -> i8 = core::mem::transmute(objc_msgSend as *const ());
+            if f_resp(del, sel_resp, sel) != 0 {
+                let f_call: extern "C" fn(u64, u64, u64) = core::mem::transmute(objc_msgSend as *const ());
+                f_call(del, sel, notif);
+            }
+        }
+
+        let nc_cls = objc_getClass(c"NSNotificationCenter".as_ptr().cast());
+        if nc_cls != 0 && notif != 0 {
+            let nc = objc_msgSend(nc_cls, sel_registerName(c"defaultCenter".as_ptr().cast()));
+            if nc != 0 {
+                let sel_post = sel_registerName(c"postNotification:".as_ptr().cast());
+                let f_post: extern "C" fn(u64, u64, u64) = core::mem::transmute(objc_msgSend as *const ());
+                f_post(nc, sel_post, notif);
+            }
+        }
+    }
+}
+
+extern "C" fn app_finish_launching(this: u64, _cmd: u64) {
+    if APP_FINISHED_LAUNCHING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    {
+        let mut st = lock();
+        st.app.finish_launching();
+        let st = &mut *st;
+        ensure_ws_connected(st);
+    }
+    notify_app_launch(this, &raw const DATA_N_APP_DID_LAUNCH, b"applicationWillFinishLaunching:\0");
+    notify_app_launch(this, &raw const DATA_N_APP_DID_LAUNCH, b"applicationDidFinishLaunching:\0");
 }
 extern "C" fn app_stop(_this: u64, _cmd: u64, _sender: u64) {
     lock().app.stop();
+    // SAFETY: wake and stop the main CFRunLoop so `app_run` returns immediately.
+    unsafe { CFRunLoopStop(CFRunLoopGetMain()) };
 }
 extern "C" fn app_current_event(_this: u64, _cmd: u64) -> u64 {
     lock().current_event_obj
@@ -489,9 +940,9 @@ extern "C" fn app_send_event(_this: u64, _cmd: u64, ev_obj: u64) {
     }
 }
 extern "C" fn app_next_event(_this: u64, _cmd: u64, mask: u64, _until_date: u64, _in_mode: u64, dequeue: i8) -> u64 {
+    pump_bridge_and_flush();
     let mut st = lock();
     let st = &mut *st;
-    let _ = st.bridge.poll_events(&mut st.app, &mut st.windows, &mut st.transport);
     let Some(ev) = st.app.next_event_matching_mask(mask, dequeue != 0) else {
         return 0;
     };
@@ -506,6 +957,7 @@ extern "C" fn app_next_event(_this: u64, _cmd: u64, mask: u64, _until_date: u64,
 // NSScreen
 extern "C" fn screen_main(_cls: u64, _cmd: u64) -> u64 {
     let mut st = lock();
+    ensure_ws_connected(&mut st);
     if st.main_screen_obj == 0 {
         st.main_screen_obj = alloc_obj(&NSSCREEN_CLASS.0);
     }
@@ -545,6 +997,7 @@ extern "C" fn win_init(this: u64, _cmd: u64, content: Rect, mask: u64, backing: 
     }
     let mut st = lock();
     let st = &mut *st;
+    ensure_ws_connected(st);
     let num = st.next_window_num;
     st.next_window_num += 1;
     let id = WindowId(num);
@@ -562,6 +1015,17 @@ extern "C" fn win_init(this: u64, _cmd: u64, content: Rect, mask: u64, backing: 
     st.obj_to_window.insert(this, id);
     st.windows.insert(id, w);
     this
+}
+extern "C" fn win_init_screen(
+    this: u64,
+    cmd: u64,
+    content: Rect,
+    mask: u64,
+    backing: u64,
+    defer: i8,
+    _screen: u64,
+) -> u64 {
+    win_init(this, cmd, content, mask, backing, defer)
 }
 extern "C" fn win_frame(this: u64, _cmd: u64) -> Rect {
     win_of(&lock(), this).map_or(Rect::ZERO, |w| w.frame)
@@ -591,40 +1055,55 @@ extern "C" fn win_set_frame_origin(this: u64, _cmd: u64, origin: Point) {
     }
 }
 extern "C" fn win_set_frame_display(this: u64, _cmd: u64, frame: Rect, display: i8) {
-    let mut st = lock();
-    let st = &mut *st;
-    let Some(&id) = st.obj_to_window.get(&this) else { return };
-    if let Some(w) = st.windows.get_mut(&id) {
-        w.set_frame(frame);
-        if let Some(buf) = alloc_backing_for(w) {
-            st.backings.insert(id, buf);
+    {
+        let mut st = lock();
+        let st = &mut *st;
+        let Some(&id) = st.obj_to_window.get(&this) else { return };
+        if let Some(w) = st.windows.get_mut(&id) {
+            w.set_frame(frame);
+            if let Some(buf) = alloc_backing_for(w) {
+                st.backings.insert(id, buf);
+            }
+            st.bridge.update_geometry(w, &mut st.transport);
         }
-        st.bridge.update_geometry(w, &mut st.transport);
-        if display != 0
-            && let Some(buf) = st.backings.get(&id)
-        {
-            st.bridge.flush_window(w, buf, None, &mut st.transport);
-        }
+    }
+    if display != 0 {
+        render_and_flush_window(this);
     }
 }
 extern "C" fn win_flush_window(this: u64, _cmd: u64) {
-    let mut st = lock();
-    let st = &mut *st;
-    let Some(&id) = st.obj_to_window.get(&this) else { return };
-    if let (Some(w), Some(buf)) = (st.windows.get(&id), st.backings.get(&id)) {
-        st.bridge.flush_window(w, buf, None, &mut st.transport);
-    }
+    render_and_flush_window(this);
 }
 extern "C" fn win_display_if_needed(this: u64, _cmd: u64) {
+    render_and_flush_window(this);
+}
+extern "C" fn win_set_background_color(this: u64, cmd: u64, color: u64) {
+    ui::win_set_bg_color(this, cmd, color);
+    let visible = win_of(&lock(), this).is_some_and(|w| w.visible);
+    if visible {
+        render_and_flush_window(this);
+    }
+}
+extern "C" fn win_is_opaque(this: u64, _cmd: u64) -> i8 {
+    i8::from(win_of(&lock(), this).is_none_or(|w| w.opaque))
+}
+extern "C" fn win_set_opaque(this: u64, _cmd: u64, opaque: i8) {
     let mut st = lock();
-    let st = &mut *st;
-    let Some(&id) = st.obj_to_window.get(&this) else { return };
-    if let (Some(w), Some(buf)) = (st.windows.get(&id), st.backings.get(&id)) {
-        if let Some(root_id) = w.content_view_id {
-            let _ = st.bridge.display_if_needed(w, &mut st.views, ViewId(root_id), buf, &mut st.transport);
-        } else {
-            st.bridge.flush_window(w, buf, None, &mut st.transport);
-        }
+    if let Some(&id) = st.obj_to_window.get(&this)
+        && let Some(w) = st.windows.get_mut(&id)
+    {
+        w.opaque = opaque != 0;
+    }
+}
+extern "C" fn win_alpha_value(this: u64, _cmd: u64) -> f64 {
+    win_of(&lock(), this).map_or(1.0, |w| w.alpha_value)
+}
+extern "C" fn win_set_alpha_value(this: u64, _cmd: u64, alpha: f64) {
+    let mut st = lock();
+    if let Some(&id) = st.obj_to_window.get(&this)
+        && let Some(w) = st.windows.get_mut(&id)
+    {
+        w.alpha_value = alpha;
     }
 }
 extern "C" fn win_number(this: u64, _cmd: u64) -> i64 {
@@ -649,41 +1128,53 @@ extern "C" fn win_can_become_key(this: u64, _cmd: u64) -> i8 {
     i8::from(win_of(&lock(), this).is_some_and(|w| w.can_become_key_window()))
 }
 extern "C" fn win_make_key_and_order_front(this: u64, _cmd: u64, _sender: u64) {
-    let mut st = lock();
-    let st = &mut *st;
-    let policy = st.app.activation_policy;
-    let Some(&id) = st.obj_to_window.get(&this) else { return };
-    if let Some(w) = st.windows.get_mut(&id) {
-        w.make_key_and_order_front(policy);
-        if w.key {
-            st.app.key_window = Some(id);
-        }
-        if w.main {
-            st.app.main_window = Some(id);
-        }
-        st.bridge.set_visible(w, true, &mut st.transport);
-        if let Some(buf) = st.backings.get(&id) {
-            st.bridge.flush_window(w, buf, None, &mut st.transport);
+    {
+        let mut st = lock();
+        let st = &mut *st;
+        ensure_ws_connected(st);
+        let policy = st.app.activation_policy;
+        let Some(&id) = st.obj_to_window.get(&this) else { return };
+        if let Some(w) = st.windows.get_mut(&id) {
+            w.make_key_and_order_front(policy);
+            if w.key {
+                st.app.key_window = Some(id);
+            }
+            if w.main {
+                st.app.main_window = Some(id);
+            }
+            st.bridge.set_visible(w, true, &mut st.transport);
         }
     }
+    render_and_flush_window(this);
 }
 extern "C" fn win_order_front(this: u64, _cmd: u64, _sender: u64) {
-    let mut st = lock();
-    let st = &mut *st;
-    let Some(&id) = st.obj_to_window.get(&this) else { return };
-    if let Some(w) = st.windows.get_mut(&id) {
-        w.order_front();
-        st.bridge.set_visible(w, true, &mut st.transport);
+    {
+        let mut st = lock();
+        let st = &mut *st;
+        ensure_ws_connected(st);
+        let Some(&id) = st.obj_to_window.get(&this) else { return };
+        if let Some(w) = st.windows.get_mut(&id) {
+            w.order_front();
+            st.bridge.set_visible(w, true, &mut st.transport);
+        }
     }
+    render_and_flush_window(this);
+}
+extern "C" fn win_order_front_regardless(this: u64, cmd: u64) {
+    win_order_front(this, cmd, 0);
 }
 extern "C" fn win_order_back(this: u64, _cmd: u64, _sender: u64) {
-    let mut st = lock();
-    let st = &mut *st;
-    let Some(&id) = st.obj_to_window.get(&this) else { return };
-    if let Some(w) = st.windows.get_mut(&id) {
-        w.order_back();
-        st.bridge.set_visible(w, true, &mut st.transport);
+    {
+        let mut st = lock();
+        let st = &mut *st;
+        ensure_ws_connected(st);
+        let Some(&id) = st.obj_to_window.get(&this) else { return };
+        if let Some(w) = st.windows.get_mut(&id) {
+            w.order_back();
+            st.bridge.set_visible(w, true, &mut st.transport);
+        }
     }
+    render_and_flush_window(this);
 }
 extern "C" fn win_order_out(this: u64, _cmd: u64, _sender: u64) {
     let mut st = lock();
@@ -700,12 +1191,21 @@ extern "C" fn win_order_window(this: u64, _cmd: u64, mode: i64, _other: i64) {
         1 => WindowOrderingMode::Above,
         _ => WindowOrderingMode::Out,
     };
-    let mut st = lock();
-    let st = &mut *st;
-    let Some(&id) = st.obj_to_window.get(&this) else { return };
-    if let Some(w) = st.windows.get_mut(&id) {
-        w.order_window(m);
-        st.bridge.set_visible(w, w.visible, &mut st.transport);
+    let became_visible = {
+        let mut st = lock();
+        let st = &mut *st;
+        ensure_ws_connected(st);
+        let Some(&id) = st.obj_to_window.get(&this) else { return };
+        if let Some(w) = st.windows.get_mut(&id) {
+            w.order_window(m);
+            st.bridge.set_visible(w, w.visible, &mut st.transport);
+            w.visible
+        } else {
+            false
+        }
+    };
+    if became_visible {
+        render_and_flush_window(this);
     }
 }
 extern "C" fn win_close(this: u64, _cmd: u64) {
@@ -804,9 +1304,29 @@ extern "C" fn view_wants_layer(this: u64, _cmd: u64) -> i8 {
     i8::from(st.views.get(id).is_some_and(|v| v.wants_layer))
 }
 extern "C" fn view_set_wants_layer(this: u64, _cmd: u64, flag: i8) {
-    let mut st = lock();
-    let id = ensure_view(&mut st, this, Rect::ZERO);
-    st.views.set_wants_layer(id, flag != 0);
+    let bounds = {
+        let mut st = lock();
+        let id = ensure_view(&mut st, this, Rect::ZERO);
+        st.views.set_wants_layer(id, flag != 0);
+        st.views.get(id).map_or(Rect::ZERO, |v| v.bounds)
+    };
+    if flag != 0 && ui::view_layer_opt(this) == 0 {
+        // SAFETY: on macOS AppKit, enabling `wantsLayer` creates a backing `CALayer`
+        // via `[view makeBackingLayer]` and installs it via `[view setLayer:]`.
+        unsafe {
+            let layer = objc_msgSend(this, sel_registerName(c"makeBackingLayer".as_ptr().cast()));
+            if layer != 0 {
+                if bounds.size.width > 0.0 && bounds.size.height > 0.0 {
+                    let sel_frame = sel_registerName(c"setFrame:".as_ptr().cast());
+                    let f_frame: extern "C" fn(u64, u64, Rect) = core::mem::transmute(objc_msgSend as *const ());
+                    f_frame(layer, sel_frame, bounds);
+                }
+                let sel_set = sel_registerName(c"setLayer:".as_ptr().cast());
+                let f_set: extern "C" fn(u64, u64, u64) = core::mem::transmute(objc_msgSend as *const ());
+                f_set(this, sel_set, layer);
+            }
+        }
+    }
 }
 extern "C" fn view_tag(this: u64, _cmd: u64) -> i64 {
     let mut st = lock();
@@ -835,22 +1355,11 @@ extern "C" fn view_display_if_needed(this: u64, _cmd: u64) {
 }
 
 // NSColor
-fn make_color(c: Color) -> u64 {
+pub(crate) fn make_color(c: Color) -> u64 {
     let obj = alloc_obj(&NSCOLOR_CLASS.0);
     lock().colors.insert(obj, c);
-    obj
-}
-extern "C" fn color_srgb(_cls: u64, _cmd: u64, r: f64, g: f64, b: f64, a: f64) -> u64 {
-    make_color(Color::srgb(r, g, b, a))
-}
-extern "C" fn color_white(_cls: u64, _cmd: u64, w: f64, a: f64) -> u64 {
-    make_color(Color::white(w, a))
-}
-extern "C" fn color_black(_cls: u64, _cmd: u64) -> u64 {
-    make_color(Color::BLACK)
-}
-extern "C" fn color_clear(_cls: u64, _cmd: u64) -> u64 {
-    make_color(Color::CLEAR)
+    // SAFETY: convenience constructors return autoreleased objects.
+    unsafe { objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast())) }
 }
 
 // NSAppearance
@@ -863,17 +1372,6 @@ extern "C" fn appearance_current(_cls: u64, _cmd: u64) -> u64 {
     let obj = alloc_obj(&NSAPPEARANCE_CLASS.0);
     st.appearance_objs.insert(id, obj);
     obj
-}
-
-// NSFont
-extern "C" fn font_sys_size(_cls: u64, _cmd: u64) -> f64 {
-    SYSTEM_FONT_SIZE
-}
-extern "C" fn font_small_sys_size(_cls: u64, _cmd: u64) -> f64 {
-    SMALL_SYSTEM_FONT_SIZE
-}
-extern "C" fn font_label_size(_cls: u64, _cmd: u64) -> f64 {
-    LABEL_FONT_SIZE
 }
 
 // NSPasteboard
@@ -993,9 +1491,9 @@ macro_rules! m {
 
 static NSAPP_CLS_METHODS: Shared<List<1>> =
     Shared(List { entsize: 24, count: 1, entries: [m!("sharedApplication", "@16@0:8", app_shared)] });
-static NSAPP_INST_METHODS: Shared<List<11>> = Shared(List {
+static NSAPP_INST_METHODS: Shared<List<69>> = Shared(List {
     entsize: 24,
-    count: 11,
+    count: 69,
     entries: [
         m!("activationPolicy", "q16@0:8", app_activation_policy),
         m!("setActivationPolicy:", "c24@0:8q16", app_set_activation_policy),
@@ -1003,18 +1501,87 @@ static NSAPP_INST_METHODS: Shared<List<11>> = Shared(List {
         m!("isActive", "c16@0:8", app_is_active),
         m!("isHidden", "c16@0:8", app_is_hidden),
         m!("finishLaunching", "v16@0:8", app_finish_launching),
+        m!("run", "v16@0:8", app_run),
         m!("stop:", "v24@0:8@16", app_stop),
+        m!("terminate:", "v24@0:8@16", app_terminate),
+        m!("delegate", "@16@0:8", app_delegate),
+        m!("setDelegate:", "v24@0:8@16", app_set_delegate),
+        m!("mainMenu", "@16@0:8", app_main_menu),
+        m!("setMainMenu:", "v24@0:8@16", app_set_main_menu),
+        m!("servicesMenu", "@16@0:8", app_services_menu),
+        m!("setServicesMenu:", "v24@0:8@16", app_set_services_menu),
+        m!("windowsMenu", "@16@0:8", app_windows_menu),
+        m!("setWindowsMenu:", "v24@0:8@16", app_set_windows_menu),
+        m!("helpMenu", "@16@0:8", app_help_menu),
+        m!("setHelpMenu:", "v24@0:8@16", app_set_help_menu),
+        m!("appearance", "@16@0:8", app_appearance),
+        m!("setAppearance:", "v24@0:8@16", app_set_appearance),
+        m!("effectiveAppearance", "@16@0:8", app_effective_appearance),
+        m!("activateIgnoringOtherApps:", "v20@0:8c16", app_noop1),
+        m!("updateWindows", "v16@0:8", app_noop),
+        m!("hide:", "v24@0:8@16", app_noop1),
+        m!("unhide:", "v24@0:8@16", app_noop1),
+        m!("hideOtherApplications:", "v24@0:8@16", app_noop1),
+        m!("unhideAllApplications:", "v24@0:8@16", app_noop1),
+        m!("arrangeInFront:", "v24@0:8@16", app_noop1),
+        m!("orderFrontStandardAboutPanel:", "v24@0:8@16", app_noop1),
+        m!("dockTile", "@16@0:8", app_nil),
+        m!("mainWindow", "@16@0:8", app_nil),
+        m!("keyWindow", "@16@0:8", app_nil),
+        m!("modalWindow", "@16@0:8", app_nil),
+        m!("windows", "@16@0:8", ws_running_apps),
+        m!("orderedWindows", "@16@0:8", ws_running_apps),
+        m!("windowWithWindowNumber:", "@24@0:8q16", ui::ret_nil1),
+        m!("enumerateWindowsWithOptions:usingBlock:", "v32@0:8Q16@?24", ui::noop2),
         m!("currentEvent", "@16@0:8", app_current_event),
         m!("postEvent:atStart:", "v28@0:8@16c24", app_post_event),
         m!("sendEvent:", "v24@0:8@16", app_send_event),
         m!("nextEventMatchingMask:untilDate:inMode:dequeue:", "@44@0:8Q16@24@32c40", app_next_event),
+        m!("isFullKeyboardAccessEnabled", "c16@0:8", ui::ret_no),
+        m!("userInterfaceLayoutDirection", "q16@0:8", ui::ret_zero_i64),
+        m!("presentationOptions", "Q16@0:8", ui::ret_zero_i64),
+        m!("setPresentationOptions:", "v24@0:8Q16", app_noop1),
+        m!("currentSystemPresentationOptions", "Q16@0:8", ui::ret_zero_i64),
+        m!("occlusionState", "Q16@0:8", ui::win_occlusion_state),
+        m!("applicationIconImage", "@16@0:8", app_nil),
+        m!("setApplicationIconImage:", "v24@0:8@16", app_noop1),
+        m!("servicesProvider", "@16@0:8", app_nil),
+        m!("setServicesProvider:", "v24@0:8@16", app_noop1),
+        m!("registerServicesMenuSendTypes:returnTypes:", "v32@0:8@16@24", ui::noop2),
+        m!("isAutomaticCustomizeTouchBarMenuItemEnabled", "c16@0:8", ui::ret_no),
+        m!("setAutomaticCustomizeTouchBarMenuItemEnabled:", "v20@0:8c16", app_noop1),
+        m!("sendAction:to:from:", "c40@0:8:16@24@32", ui::ret_no),
+        m!("targetForAction:", "@24@0:8:16", ui::ret_nil1),
+        m!("targetForAction:to:from:", "@40@0:8:16@24@32", ui::ret_nil2),
+        m!("requestUserAttention:", "q24@0:8Q16", ui::ret_zero_i64),
+        m!("cancelUserAttentionRequest:", "v24@0:8q16", app_noop1),
+        m!("addWindowsItem:title:filename:", "v36@0:8@16@24c32", ui::noop2),
+        m!("changeWindowsItem:title:filename:", "v36@0:8@16@24c32", ui::noop2),
+        m!("removeWindowsItem:", "v24@0:8@16", app_noop1),
+        m!("updateWindowsItem:", "v24@0:8@16", app_noop1),
+        m!("preventWindowOrdering", "v16@0:8", app_noop),
+        m!("setWindowsNeedUpdate:", "v20@0:8c16", app_noop1),
+        m!("replyToApplicationShouldTerminate:", "v20@0:8c16", app_noop1),
+        m!("replyToOpenOrPrint:", "v24@0:8Q16", app_noop1),
+        m!("registerForRemoteNotifications", "v16@0:8", app_noop),
     ],
 });
-static NSSCREEN_CLS_METHODS: Shared<List<1>> =
-    Shared(List { entsize: 24, count: 1, entries: [m!("mainScreen", "@16@0:8", screen_main)] });
-static NSSCREEN_INST_METHODS: Shared<List<5>> = Shared(List {
+extern "C" fn screen_screens(_cls: u64, _cmd: u64) -> u64 {
+    let main = screen_main(0, 0);
+    menu::make_array(&[main])
+}
+static NSSCREEN_CLS_METHODS: Shared<List<3>> = Shared(List {
     entsize: 24,
-    count: 5,
+    count: 3,
+    entries: [
+        m!("mainScreen", "@16@0:8", screen_main),
+        m!("screens", "@16@0:8", screen_screens),
+        m!("screensHaveSeparateSpaces", "c16@0:8", ui::ret_yes),
+    ],
+});
+static NSSCREEN_INST_METHODS: Shared<List<19>> = Shared(List {
+    entsize: 24,
+    count: 19,
     entries: [
         m!("frame", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", screen_frame),
         m!("visibleFrame", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", screen_visible_frame),
@@ -1025,11 +1592,25 @@ static NSSCREEN_INST_METHODS: Shared<List<5>> = Shared(List {
             "{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16",
             screen_convert_to_backing
         ),
+        m!("deviceDescription", "@16@0:8", ui::screen_device_description),
+        m!("colorSpace", "@16@0:8", ui::screen_color_space),
+        m!("depth", "i16@0:8", ui::screen_depth),
+        m!("localizedName", "@16@0:8", ui::screen_localized_name),
+        m!("safeAreaInsets", "{NSEdgeInsets=dddd}16@0:8", ui::zero_insets),
+        m!("maximumExtendedDynamicRangeColorComponentValue", "d16@0:8", ui::ret_one_f64),
+        m!("maximumPotentialExtendedDynamicRangeColorComponentValue", "d16@0:8", ui::ret_one_f64),
+        m!("maximumReferenceExtendedDynamicRangeColorComponentValue", "d16@0:8", ui::ret_one_f64),
+        m!("minimumRefreshInterval", "d16@0:8", ui::screen_refresh_interval),
+        m!("maximumRefreshInterval", "d16@0:8", ui::screen_refresh_interval),
+        m!("displayUpdateGranularity", "d16@0:8", ui::screen_refresh_interval),
+        m!("auxiliaryTopLeftArea", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", ui::zero_rect),
+        m!("auxiliaryTopRightArea", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", ui::zero_rect),
+        m!("canRepresentDisplayGamut:", "c24@0:8q16", ui::screen_can_gamut),
     ],
 });
-static NSWIN_CLS_METHODS: Shared<List<2>> = Shared(List {
+static NSWIN_CLS_METHODS: Shared<List<8>> = Shared(List {
     entsize: 24,
-    count: 2,
+    count: 8,
     entries: [
         m!(
             "frameRectForContentRect:styleMask:",
@@ -1041,51 +1622,256 @@ static NSWIN_CLS_METHODS: Shared<List<2>> = Shared(List {
             "{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16Q48",
             win_cls_content_for_frame
         ),
+        m!("setAllowsAutomaticWindowTabbing:", "v20@0:8c16", ui::noop1),
+        m!("allowsAutomaticWindowTabbing", "c16@0:8", ui::ret_no),
+        m!("userTabbingPreference", "q16@0:8", ui::ret_zero_i64),
+        m!("windowNumbersWithOptions:", "@24@0:8Q16", ui::ret_empty_array),
+        m!("menuChanged:", "v24@0:8@16", ui::noop1),
+        m!("removeFrameUsingName:", "v24@0:8@16", ui::noop1),
     ],
 });
-static NSWIN_INST_METHODS: Shared<List<21>> = Shared(List {
+static NSWIN_INST_METHODS: Shared<List<178>> = Shared(List {
     entsize: 24,
-    count: 21,
+    count: 178,
     entries: [
         m!(
             "initWithContentRect:styleMask:backing:defer:",
             "@68@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16Q48Q56c64",
             win_init
         ),
+        m!(
+            "initWithContentRect:styleMask:backing:defer:screen:",
+            "@76@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16Q48Q56c64@68",
+            win_init_screen
+        ),
         m!("frame", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", win_frame),
         m!("contentLayoutRect", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", win_content_layout_rect),
         m!("setContentSize:", "v32@0:8{CGSize=dd}16", win_set_content_size),
         m!("setFrameOrigin:", "v32@0:8{CGPoint=dd}16", win_set_frame_origin),
         m!("setFrame:display:", "v52@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16c48", win_set_frame_display),
+        m!("setFrame:display:animate:", "v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16c48c52", win_set_frame_display),
         m!("flushWindow", "v16@0:8", win_flush_window),
         m!("displayIfNeeded", "v16@0:8", win_display_if_needed),
+        m!("display", "v16@0:8", win_display_if_needed),
+        m!("center", "v16@0:8", ui::noop0),
+        m!("update", "v16@0:8", ui::noop0),
         m!("windowNumber", "q16@0:8", win_number),
         m!("backingScaleFactor", "d16@0:8", win_backing_scale),
         m!("styleMask", "Q16@0:8", win_style_mask),
+        m!("setStyleMask:", "v24@0:8Q16", ui::win_set_style_mask),
         m!("isVisible", "c16@0:8", win_is_visible),
         m!("isKeyWindow", "c16@0:8", win_is_key),
         m!("isMainWindow", "c16@0:8", win_is_main),
         m!("canBecomeKeyWindow", "c16@0:8", win_can_become_key),
+        m!("canBecomeMainWindow", "c16@0:8", win_can_become_key),
         m!("makeKeyAndOrderFront:", "v24@0:8@16", win_make_key_and_order_front),
         m!("orderFront:", "v24@0:8@16", win_order_front),
+        m!("orderFrontRegardless", "v16@0:8", win_order_front_regardless),
         m!("orderBack:", "v24@0:8@16", win_order_back),
         m!("orderOut:", "v24@0:8@16", win_order_out),
         m!("orderWindow:relativeTo:", "v32@0:8q16q24", win_order_window),
         m!("close", "v16@0:8", win_close),
+        m!("performClose:", "v24@0:8@16", ui::noop1),
+        m!("contentView", "@16@0:8", ui::win_content_view),
+        m!("setContentView:", "v24@0:8@16", ui::win_set_content_view),
+        m!("delegate", "@16@0:8", ui::win_delegate),
+        m!("setDelegate:", "v24@0:8@16", ui::win_set_delegate),
+        m!("title", "@16@0:8", ui::win_title),
+        m!("setTitle:", "v24@0:8@16", ui::win_set_title),
+        m!("screen", "@16@0:8", ui::win_screen),
+        m!("isMiniaturized", "c16@0:8", ui::ret_no),
+        m!("isZoomed", "c16@0:8", ui::ret_no),
+        m!("level", "q16@0:8", ui::win_level),
+        m!("setLevel:", "v24@0:8q16", ui::win_set_level),
+        m!("isOpaque", "c16@0:8", win_is_opaque),
+        m!("setOpaque:", "v20@0:8c16", win_set_opaque),
+        m!("backgroundColor", "@16@0:8", ui::win_bg_color),
+        m!("setBackgroundColor:", "v24@0:8@16", win_set_background_color),
+        m!("alphaValue", "d16@0:8", win_alpha_value),
+        m!("setAlphaValue:", "v24@0:8d16", win_set_alpha_value),
+        m!("hasShadow", "c16@0:8", ui::ret_yes),
+        m!("setHasShadow:", "v20@0:8c16", ui::noop1),
+        m!("isReleasedWhenClosed", "c16@0:8", ui::ret_no),
+        m!("setReleasedWhenClosed:", "v20@0:8c16", ui::noop1),
+        m!("collectionBehavior", "Q16@0:8", ui::win_collection_behavior),
+        m!("setCollectionBehavior:", "v24@0:8Q16", ui::win_set_collection_behavior),
+        m!("titleVisibility", "q16@0:8", ui::ret_zero_i64),
+        m!("setTitleVisibility:", "v24@0:8q16", ui::noop1),
+        m!("titlebarAppearsTransparent", "c16@0:8", ui::ret_no),
+        m!("setTitlebarAppearsTransparent:", "v20@0:8c16", ui::noop1),
+        m!("titlebarSeparatorStyle", "q16@0:8", ui::ret_zero_i64),
+        m!("setTitlebarSeparatorStyle:", "v24@0:8q16", ui::noop1),
+        m!("titlebarAccessoryViewControllers", "@16@0:8", ui::ret_empty_array),
+        m!("addTitlebarAccessoryViewController:", "v24@0:8@16", ui::noop1),
+        m!("insertTitlebarAccessoryViewController:atIndex:", "v32@0:8@16q24", ui::noop2),
+        m!("removeTitlebarAccessoryViewControllerAtIndex:", "v24@0:8q16", ui::noop1),
+        m!("toolbar", "@16@0:8", ui::ret_nil),
+        m!("setToolbar:", "v24@0:8@16", ui::noop1),
+        m!("toolbarStyle", "q16@0:8", ui::ret_zero_i64),
+        m!("setToolbarStyle:", "v24@0:8q16", ui::noop1),
+        m!("showsToolbarButton", "c16@0:8", ui::ret_no),
+        m!("setShowsToolbarButton:", "v20@0:8c16", ui::noop1),
+        m!("standardWindowButton:", "@24@0:8Q16", ui::ret_nil1),
+        m!("minSize", "{CGSize=dd}16@0:8", ui::zero_size),
+        m!("setMinSize:", "v32@0:8{CGSize=dd}16", ui::noop_size),
+        m!("maxSize", "{CGSize=dd}16@0:8", ui::zero_size),
+        m!("setMaxSize:", "v32@0:8{CGSize=dd}16", ui::noop_size),
+        m!("contentMinSize", "{CGSize=dd}16@0:8", ui::zero_size),
+        m!("setContentMinSize:", "v32@0:8{CGSize=dd}16", ui::noop_size),
+        m!("contentMaxSize", "{CGSize=dd}16@0:8", ui::zero_size),
+        m!("setContentMaxSize:", "v32@0:8{CGSize=dd}16", ui::noop_size),
+        m!("appearance", "@16@0:8", ui::win_appearance),
+        m!("setAppearance:", "v24@0:8@16", ui::win_set_appearance),
+        m!("effectiveAppearance", "@16@0:8", ui::win_effective_appearance),
+        m!("colorSpace", "@16@0:8", ui::screen_color_space),
+        m!("setColorSpace:", "v24@0:8@16", ui::noop1),
+        m!("firstResponder", "@16@0:8", ui::win_first_responder),
+        m!("makeFirstResponder:", "c24@0:8@16", ui::win_make_first_responder),
+        m!("initialFirstResponder", "@16@0:8", ui::ret_nil),
+        m!("setInitialFirstResponder:", "v24@0:8@16", ui::noop1),
+        m!(
+            "convertRectToScreen:",
+            "{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16",
+            ui::id_rect_1
+        ),
+        m!(
+            "convertRectFromScreen:",
+            "{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16",
+            ui::id_rect_1
+        ),
+        m!("convertPointToScreen:", "{CGPoint=dd}32@0:8{CGPoint=dd}16", ui::id_point_1),
+        m!("convertPointFromScreen:", "{CGPoint=dd}32@0:8{CGPoint=dd}16", ui::id_point_1),
+        m!(
+            "convertRectToBacking:",
+            "{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16",
+            ui::id_rect_1
+        ),
+        m!(
+            "convertRectFromBacking:",
+            "{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16",
+            ui::id_rect_1
+        ),
+        m!("convertPointToBacking:", "{CGPoint=dd}32@0:8{CGPoint=dd}16", ui::id_point_1),
+        m!("convertPointFromBacking:", "{CGPoint=dd}32@0:8{CGPoint=dd}16", ui::id_point_1),
+        m!(
+            "contentRectForFrameRect:",
+            "{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16",
+            ui::id_rect_1
+        ),
+        m!(
+            "frameRectForContentRect:",
+            "{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16",
+            ui::id_rect_1
+        ),
+        m!(
+            "backingAlignedRect:options:",
+            "{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16Q48",
+            ui::win_backing_aligned
+        ),
+        m!("setAcceptsMouseMovedEvents:", "v20@0:8c16", ui::noop1),
+        m!("acceptsMouseMovedEvents", "c16@0:8", ui::ret_no),
+        m!("setIgnoresMouseEvents:", "v20@0:8c16", ui::noop1),
+        m!("ignoresMouseEvents", "c16@0:8", ui::ret_no),
+        m!("setMovable:", "v20@0:8c16", ui::noop1),
+        m!("isMovable", "c16@0:8", ui::ret_yes),
+        m!("setMovableByWindowBackground:", "v20@0:8c16", ui::noop1),
+        m!("setHidesOnDeactivate:", "v20@0:8c16", ui::noop1),
+        m!("setCanHide:", "v20@0:8c16", ui::noop1),
+        m!("setAnimationBehavior:", "v24@0:8q16", ui::noop1),
+        m!("setTabbingMode:", "v24@0:8q16", ui::noop1),
+        m!("setRestorable:", "v20@0:8c16", ui::noop1),
+        m!("invalidateShadow", "v16@0:8", ui::noop0),
+        m!("setExcludedFromWindowsMenu:", "v20@0:8c16", ui::noop1),
+        m!("setSharingType:", "v24@0:8Q16", ui::noop1),
+        m!("sharingType", "Q16@0:8", ui::ret_zero_i64),
+        m!("setRepresentedURL:", "v24@0:8@16", ui::noop1),
+        m!("representedURL", "@16@0:8", ui::ret_nil),
+        m!("setDocumentEdited:", "v20@0:8c16", ui::noop1),
+        m!("isDocumentEdited", "c16@0:8", ui::ret_no),
+        m!("setAutorecalculatesKeyViewLoop:", "v20@0:8c16", ui::noop1),
+        m!("recalculateKeyViewLoop", "v16@0:8", ui::noop0),
+        m!("setPreventsApplicationTerminationWhenModal:", "v20@0:8c16", ui::noop1),
+        m!("setAllowsToolTipsWhenApplicationIsInactive:", "v20@0:8c16", ui::noop1),
+        m!("setContentBorderThickness:forEdge:", "v32@0:8d16I24", ui::noop_f64_u64),
+        m!("setFrameAutosaveName:", "c24@0:8@16", ui::ret_yes),
+        m!("setIdentifier:", "v24@0:8@16", ui::noop1),
+        m!("identifier", "@16@0:8", ui::ret_nil),
+        m!("setAspectRatio:", "v32@0:8{CGSize=dd}16", ui::noop_size),
+        m!("setResizeIncrements:", "v32@0:8{CGSize=dd}16", ui::noop_size),
+        m!("disableCursorRects", "v16@0:8", ui::noop0),
+        m!("enableCursorRects", "v16@0:8", ui::noop0),
+        m!("invalidateCursorRectsForView:", "v24@0:8@16", ui::noop1),
+        m!("resetCursorRects", "v16@0:8", ui::noop0),
+        m!("disableScreenUpdatesUntilFlush", "v16@0:8", ui::noop0),
+        m!("viewsNeedDisplay", "c16@0:8", ui::ret_no),
+        m!("setViewsNeedDisplay:", "v20@0:8c16", ui::noop1),
+        m!("isOnActiveSpace", "c16@0:8", ui::ret_yes),
+        m!("isSheet", "c16@0:8", ui::ret_no),
+        m!("isModalPanel", "c16@0:8", ui::ret_no),
+        m!("worksWhenModal", "c16@0:8", ui::ret_no),
+        m!("mouseLocationOutsideOfEventStream", "{CGPoint=dd}16@0:8", ui::zero_point),
+        m!("registerForDraggedTypes:", "v24@0:8@16", ui::noop1),
+        m!("unregisterDraggedTypes", "v16@0:8", ui::noop0),
+        m!("toggleFullScreen:", "v24@0:8@16", ui::noop1),
+        m!("setShowsResizeIndicator:", "v20@0:8c16", ui::noop1),
+        m!("setPreservesContentDuringLiveResize:", "v20@0:8c16", ui::noop1),
+        m!("setAllowsConcurrentViewDrawing:", "v20@0:8c16", ui::noop1),
+        m!("setDisplaysWhenScreenProfileChanges:", "v20@0:8c16", ui::noop1),
+        m!("windowController", "@16@0:8", ui::win_controller),
+        m!("setWindowController:", "v24@0:8@16", ui::win_set_controller),
+        m!("parentWindow", "@16@0:8", ui::ret_nil),
+        m!("childWindows", "@16@0:8", ui::ret_empty_array),
+        m!("addChildWindow:ordered:", "v32@0:8@16q24", ui::noop2),
+        m!("removeChildWindow:", "v24@0:8@16", ui::noop1),
+        m!("attachedSheet", "@16@0:8", ui::ret_nil),
+        m!("sheets", "@16@0:8", ui::ret_empty_array),
+        m!("occlusionState", "Q16@0:8", ui::win_occlusion_state),
+        m!("deminiaturize:", "v24@0:8@16", ui::noop1),
+        m!("miniaturize:", "v24@0:8@16", ui::noop1),
+        m!("performMiniaturize:", "v24@0:8@16", ui::noop1),
+        m!("zoom:", "v24@0:8@16", ui::noop1),
+        m!("performZoom:", "v24@0:8@16", ui::noop1),
+        m!("setIsZoomed:", "v20@0:8c16", ui::noop1),
+        m!("setIsMiniaturized:", "v20@0:8c16", ui::noop1),
+        m!("setIsVisible:", "v20@0:8c16", ui::noop1),
+        m!("canHide", "c16@0:8", ui::ret_yes),
+        m!("isExcludedFromWindowsMenu", "c16@0:8", ui::ret_no),
+        m!(
+            "constrainFrameRect:toScreen:",
+            "{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48",
+            ui::id_rect
+        ),
+        m!("setFrameTopLeftPoint:", "v32@0:8{CGPoint=dd}16", ui::noop_point),
+        m!("makeKeyWindow", "v16@0:8", ui::noop0),
+        m!("makeMainWindow", "v16@0:8", ui::noop0),
+        m!("resignKeyWindow", "v16@0:8", ui::noop0),
+        m!("resignMainWindow", "v16@0:8", ui::noop0),
+        m!("windowTitlebarLayoutDirection", "q16@0:8", ui::ret_zero_i64),
+        m!("tabbingMode", "q16@0:8", ui::ret_zero_i64),
+        m!("tabbingIdentifier", "@16@0:8", ui::ret_nil),
+        m!("setTabbingIdentifier:", "v24@0:8@16", ui::noop1),
+        m!("animationBehavior", "q16@0:8", ui::ret_zero_i64),
+        m!("isRestorable", "c16@0:8", ui::ret_no),
     ],
 });
-static NSVIEW_INST_METHODS: Shared<List<17>> = Shared(List {
+static NSVIEW_INST_METHODS: Shared<List<132>> = Shared(List {
     entsize: 24,
-    count: 17,
+    count: 132,
     entries: [
         m!("init", "@16@0:8", view_init),
         m!("initWithFrame:", "@48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16", view_init_with_frame),
+        m!("initWithCoder:", "@24@0:8@16", ui::ret_self_1),
         m!("frame", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", view_frame),
         m!("setFrame:", "v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16", view_set_frame),
+        m!("setFrameSize:", "v32@0:8{CGSize=dd}16", ui::noop_size),
+        m!("setFrameOrigin:", "v32@0:8{CGPoint=dd}16", ui::noop_point),
         m!("bounds", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", view_bounds),
         m!("setBounds:", "v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16", view_set_bounds),
+        m!("setBoundsSize:", "v32@0:8{CGSize=dd}16", ui::noop_size),
+        m!("setBoundsOrigin:", "v32@0:8{CGPoint=dd}16", ui::noop_point),
         m!("isFlipped", "c16@0:8", view_is_flipped),
         m!("isHidden", "c16@0:8", view_is_hidden),
+        m!("isHiddenOrHasHiddenAncestor", "c16@0:8", view_is_hidden),
         m!("setHidden:", "v20@0:8c16", view_set_hidden),
         m!("needsDisplay", "c16@0:8", view_needs_display),
         m!("setNeedsDisplay:", "v20@0:8c16", view_set_needs_display),
@@ -1093,29 +1879,237 @@ static NSVIEW_INST_METHODS: Shared<List<17>> = Shared(List {
         m!("displayIfNeeded", "v16@0:8", view_display_if_needed),
         m!("wantsLayer", "c16@0:8", view_wants_layer),
         m!("setWantsLayer:", "v20@0:8c16", view_set_wants_layer),
+        m!("wantsUpdateLayer", "c16@0:8", ui::ret_no),
+        m!("updateLayer", "v16@0:8", ui::noop0),
+        m!("drawRect:", "v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16", ui::noop_rect),
         m!("tag", "q16@0:8", view_tag),
         m!("setTag:", "v24@0:8q16", view_set_tag),
+        m!("superview", "@16@0:8", ui::view_superview),
+        m!("subviews", "@16@0:8", ui::view_subviews),
+        m!("window", "@16@0:8", ui::view_window),
+        m!("addSubview:", "v24@0:8@16", ui::view_add_subview),
+        m!("addSubview:positioned:relativeTo:", "v40@0:8@16q24@32", ui::view_add_subview_pos),
+        m!("removeFromSuperview", "v16@0:8", ui::view_remove_from_superview),
+        m!("autoresizingMask", "Q16@0:8", ui::view_autoresizing),
+        m!("setAutoresizingMask:", "v24@0:8Q16", ui::view_set_autoresizing),
+        m!("autoresizesSubviews", "c16@0:8", ui::ret_yes),
+        m!("setAutoresizesSubviews:", "v20@0:8c16", ui::noop1),
+        m!("layer", "@16@0:8", ui::view_layer),
+        m!("setLayer:", "v24@0:8@16", ui::view_set_layer),
+        m!("makeBackingLayer", "@16@0:8", ui::view_make_backing_layer),
+        m!("layerContentsRedrawPolicy", "q16@0:8", ui::ret_zero_i64),
+        m!("setLayerContentsRedrawPolicy:", "v24@0:8q16", ui::noop1),
+        m!("layerContentsPlacement", "q16@0:8", ui::ret_zero_i64),
+        m!("setLayerContentsPlacement:", "v24@0:8q16", ui::noop1),
+        m!("convertPoint:fromView:", "{CGPoint=dd}40@0:8{CGPoint=dd}16@32", ui::id_point),
+        m!("convertPoint:toView:", "{CGPoint=dd}40@0:8{CGPoint=dd}16@32", ui::id_point),
+        m!(
+            "convertRect:fromView:",
+            "{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48",
+            ui::id_rect
+        ),
+        m!(
+            "convertRect:toView:",
+            "{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48",
+            ui::id_rect
+        ),
+        m!("convertSize:fromView:", "{CGSize=dd}40@0:8{CGSize=dd}16@32", ui::id_size),
+        m!("convertSize:toView:", "{CGSize=dd}40@0:8{CGSize=dd}16@32", ui::id_size),
+        m!("visibleRect", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", view_bounds),
+        m!("inLiveResize", "c16@0:8", ui::ret_no),
+        m!("isOpaque", "c16@0:8", ui::ret_yes),
+        m!("alphaValue", "d16@0:8", ui::ret_one_f64),
+        m!("setAlphaValue:", "v24@0:8d16", ui::noop_f64),
+        m!("appearance", "@16@0:8", ui::view_appearance),
+        m!("setAppearance:", "v24@0:8@16", ui::view_set_appearance),
+        m!("effectiveAppearance", "@16@0:8", ui::view_effective_appearance),
+        m!("postsFrameChangedNotifications", "c16@0:8", ui::ret_yes),
+        m!("setPostsFrameChangedNotifications:", "v20@0:8c16", ui::noop1),
+        m!("postsBoundsChangedNotifications", "c16@0:8", ui::ret_yes),
+        m!("setPostsBoundsChangedNotifications:", "v20@0:8c16", ui::noop1),
+        m!("trackingAreas", "@16@0:8", ui::ret_empty_array),
+        m!("addTrackingArea:", "v24@0:8@16", ui::noop1),
+        m!("removeTrackingArea:", "v24@0:8@16", ui::noop1),
+        m!("setToolTip:", "v24@0:8@16", ui::noop1),
+        m!("registerForDraggedTypes:", "v24@0:8@16", ui::noop1),
+        m!("unregisterDraggedTypes", "v16@0:8", ui::noop0),
+        m!("layout", "v16@0:8", ui::noop0),
+        m!("layoutSubtreeIfNeeded", "v16@0:8", ui::noop0),
+        m!("needsLayout", "c16@0:8", ui::ret_no),
+        m!("setNeedsLayout:", "v20@0:8c16", ui::noop1),
+        m!("translatesAutoresizingMaskIntoConstraints", "c16@0:8", ui::ret_yes),
+        m!("setTranslatesAutoresizingMaskIntoConstraints:", "v20@0:8c16", ui::noop1),
+        m!("inputContext", "@16@0:8", ui::ret_nil),
+        m!("enclosingScrollView", "@16@0:8", ui::ret_nil),
+        m!("viewDidChangeEffectiveAppearance", "v16@0:8", ui::noop0),
+        m!("viewDidChangeBackingProperties", "v16@0:8", ui::noop0),
+        m!("viewWillDraw", "v16@0:8", ui::noop0),
+        m!("viewDidMoveToSuperview", "v16@0:8", ui::noop0),
+        m!("viewWillMoveToSuperview:", "v24@0:8@16", ui::noop1),
+        m!("viewDidMoveToWindow", "v16@0:8", ui::noop0),
+        m!("viewWillMoveToWindow:", "v24@0:8@16", ui::noop1),
+        m!("viewWillStartLiveResize", "v16@0:8", ui::noop0),
+        m!("viewDidEndLiveResize", "v16@0:8", ui::noop0),
+        m!("resetCursorRects", "v16@0:8", ui::noop0),
+        m!("discardCursorRects", "v16@0:8", ui::noop0),
+        m!("addCursorRect:cursor:", "v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48", ui::noop_rect1),
+        m!("hitTest:", "@32@0:8{CGPoint=dd}16", ui::ret_nil),
+        m!("isDescendantOf:", "c24@0:8@16", ui::ret_no1),
+        m!("setNextKeyView:", "v24@0:8@16", ui::noop1),
+        m!("nextKeyView", "@16@0:8", ui::ret_nil),
+        m!("canBecomeKeyView", "c16@0:8", ui::ret_yes),
+        m!("setFocusRingType:", "v24@0:8Q16", ui::noop1),
+        m!("focusRingType", "Q16@0:8", ui::ret_zero_i64),
+        m!("lockFocus", "v16@0:8", ui::noop0),
+        m!("unlockFocus", "v16@0:8", ui::noop0),
+        m!("setWantsBestResolutionOpenGLSurface:", "v20@0:8c16", ui::noop1),
+        m!("wantsBestResolutionOpenGLSurface", "c16@0:8", ui::ret_no),
+        m!("setWantsExtendedDynamicRangeOpenGLSurface:", "v20@0:8c16", ui::noop1),
+        m!("wantsExtendedDynamicRangeOpenGLSurface", "c16@0:8", ui::ret_no),
+        m!("setCanDrawConcurrently:", "v20@0:8c16", ui::noop1),
+        m!("canDrawConcurrently", "c16@0:8", ui::ret_no),
+        m!("setAllowedTouchTypes:", "v24@0:8Q16", ui::noop1),
+        m!("allowedTouchTypes", "Q16@0:8", ui::ret_zero_i64),
+        m!("setAcceptsTouchEvents:", "v20@0:8c16", ui::noop1),
+        m!("acceptsTouchEvents", "c16@0:8", ui::ret_no),
+        m!("setWantsRestingTouches:", "v20@0:8c16", ui::noop1),
+        m!("wantsRestingTouches", "c16@0:8", ui::ret_no),
+        m!("setClipsToBounds:", "v20@0:8c16", ui::noop1),
+        m!("clipsToBounds", "c16@0:8", ui::ret_no),
+        m!("setIdentifier:", "v24@0:8@16", ui::noop1),
+        m!("identifier", "@16@0:8", ui::ret_nil),
+        m!("setContentHuggingPriority:forOrientation:", "v28@0:8f16q20", ui::noop_f32_i64),
+        m!("sortSubviewsUsingFunction:context:", "v32@0:8^?16^v24", ui::noop2),
+        m!("replaceSubview:with:", "v32@0:8@16@24", ui::noop2),
+        m!("setSubviews:", "v24@0:8@16", ui::noop1),
+        m!("viewWithTag:", "@24@0:8q16", ui::ret_nil1),
+        m!("acceptsFirstMouse:", "c24@0:8@16", ui::ret_yes),
+        m!("mouseDownCanMoveWindow", "c16@0:8", ui::ret_no),
+        m!("isInFullScreenMode", "c16@0:8", ui::ret_no),
+        m!("resizeSubviewsWithOldSize:", "v32@0:8{CGSize=dd}16", ui::noop_size),
+        m!("resizeWithOldSuperviewSize:", "v32@0:8{CGSize=dd}16", ui::noop_size),
+        m!("viewDidHide", "v16@0:8", ui::noop0),
+        m!("viewDidUnhide", "v16@0:8", ui::noop0),
+        m!("updateTrackingAreas", "v16@0:8", ui::noop0),
+        m!("performKeyEquivalent:", "c24@0:8@16", ui::ret_no1),
+        m!("setLayerUsesCoreImageFilters:", "v20@0:8c16", ui::noop1),
+        m!("layerUsesCoreImageFilters", "c16@0:8", ui::ret_no),
+        m!("menuForEvent:", "@24@0:8@16", ui::ret_nil1),
+        m!("accessibilityFocusedUIElement", "@16@0:8", ui::ret_nil),
+        m!("accessibilityHitTest:", "@32@0:8{CGPoint=dd}16", ui::ret_nil),
+        m!("setContentCompressionResistancePriority:forOrientation:", "v28@0:8f16q20", ui::noop_f32_i64),
     ],
 });
-static NSCOLOR_CLS_METHODS: Shared<List<4>> = Shared(List {
-    entsize: 24,
-    count: 4,
-    entries: [
-        m!("colorWithSRGBRed:green:blue:alpha:", "@48@0:8d16d24d32d40", color_srgb),
-        m!("colorWithWhite:alpha:", "@32@0:8d16d24", color_white),
-        m!("blackColor", "@16@0:8", color_black),
-        m!("clearColor", "@16@0:8", color_clear),
-    ],
-});
-static NSAPPEARANCE_CLS_METHODS: Shared<List<1>> =
-    Shared(List { entsize: 24, count: 1, entries: [m!("currentDrawingAppearance", "@16@0:8", appearance_current)] });
-static NSFONT_CLS_METHODS: Shared<List<3>> = Shared(List {
+extern "C" fn img_ret_nil(_this: u64, _cmd: u64) -> u64 {
+    0
+}
+extern "C" fn img_ret_nil1(_this: u64, _cmd: u64, _a: u64) -> u64 {
+    0
+}
+extern "C" fn img_ret_nil2(_this: u64, _cmd: u64, _a: u64, _b: u64) -> u64 {
+    0
+}
+extern "C" fn img_init_self(this: u64, _cmd: u64, _a: u64) -> u64 {
+    this
+}
+extern "C" fn img_init_size(this: u64, _cmd: u64, _sz: Size) -> u64 {
+    this
+}
+extern "C" fn img_size(_this: u64, _cmd: u64) -> Size {
+    Size { width: 16.0, height: 16.0 }
+}
+extern "C" fn img_set_size(_this: u64, _cmd: u64, _sz: Size) {}
+extern "C" fn img_no(_this: u64, _cmd: u64) -> i8 {
+    0
+}
+extern "C" fn img_noop1(_this: u64, _cmd: u64, _a: u64) {}
+extern "C" fn img_copy(this: u64, _cmd: u64, _zone: u64) -> u64 {
+    // SAFETY: `copyWithZone:` returns a +1 retained object.
+    unsafe { objc_retain(this) }
+}
+extern "C" fn img_with_size_handler(_cls: u64, _cmd: u64, _sz: Size, _flipped: i8, _handler: u64) -> u64 {
+    let obj = alloc_obj(&NSIMAGE_CLASS.0);
+    // SAFETY: autorelease freshly allocated NSImage.
+    unsafe { objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast())) }
+}
+
+static NSIMAGE_CLS_METHODS: Shared<List<3>> = Shared(List {
     entsize: 24,
     count: 3,
     entries: [
-        m!("systemFontSize", "d16@0:8", font_sys_size),
-        m!("smallSystemFontSize", "d16@0:8", font_small_sys_size),
-        m!("labelFontSize", "d16@0:8", font_label_size),
+        m!("imageWithSystemSymbolName:accessibilityDescription:", "@32@0:8@16@24", img_ret_nil2),
+        m!("imageNamed:", "@24@0:8@16", img_ret_nil1),
+        m!("imageWithSize:flipped:drawingHandler:", "@44@0:8{CGSize=dd}16c32@?36", img_with_size_handler),
+    ],
+});
+static NSIMAGE_INST_METHODS: Shared<List<19>> = Shared(List {
+    entsize: 24,
+    count: 19,
+    entries: [
+        m!("initWithSize:", "@32@0:8{CGSize=dd}16", img_init_size),
+        m!("initWithData:", "@24@0:8@16", img_init_self),
+        m!("initWithContentsOfFile:", "@24@0:8@16", img_init_self),
+        m!("initWithCGImage:size:", "@40@0:8^{CGImage=}16{CGSize=dd}24", img_init_self),
+        m!("size", "{CGSize=dd}16@0:8", img_size),
+        m!("setSize:", "v32@0:8{CGSize=dd}16", img_set_size),
+        m!("isTemplate", "c16@0:8", img_no),
+        m!("setTemplate:", "v20@0:8c16", img_noop1),
+        m!("isValid", "c16@0:8", ui::ret_yes),
+        m!("addRepresentation:", "v24@0:8@16", img_noop1),
+        m!("representations", "@16@0:8", ws_running_apps),
+        m!("TIFFRepresentation", "@16@0:8", img_ret_nil),
+        m!(
+            "CGImageForProposedRect:context:hints:",
+            "^{CGImage=}40@0:8^{CGRect={CGPoint=dd}{CGSize=dd}}16@24@32",
+            ui::dummy_cgimage
+        ),
+        m!("bestRepresentationForRect:context:hints:", "@64@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48@56", ui::ret_nil),
+        m!("lockFocus", "v16@0:8", ui::noop0),
+        m!("unlockFocus", "v16@0:8", ui::noop0),
+        m!("setName:", "c24@0:8@16", ui::ret_yes),
+        m!("imageWithSymbolConfiguration:", "@24@0:8@16", img_init_self),
+        m!("copyWithZone:", "@24@0:8^{_NSZone=}16", img_copy),
+    ],
+});
+
+extern "C" fn appearance_named(_cls: u64, _cmd: u64, _name: u64) -> u64 {
+    appearance_current(0, 0)
+}
+extern "C" fn appearance_name(_this: u64, _cmd: u64) -> u64 {
+    (&raw const DATA_APP_AQUA) as u64
+}
+extern "C" fn appearance_best_match(_this: u64, _cmd: u64, _names: u64) -> u64 {
+    (&raw const DATA_APP_AQUA) as u64
+}
+extern "C" fn appearance_perform(_this: u64, _cmd: u64, block: u64) {
+    if block != 0 {
+        // SAFETY: Clang block layout has `invoke` function pointer at offset 16.
+        let invoke = unsafe { *((block + 16) as *const usize) };
+        if invoke != 0 {
+            // SAFETY: block invoke signature `void (*)(void *block)`.
+            let f: extern "C" fn(u64) = unsafe { core::mem::transmute(invoke) };
+            f(block);
+        }
+    }
+}
+
+static NSAPPEARANCE_CLS_METHODS: Shared<List<4>> = Shared(List {
+    entsize: 24,
+    count: 4,
+    entries: [
+        m!("currentDrawingAppearance", "@16@0:8", appearance_current),
+        m!("currentAppearance", "@16@0:8", appearance_current),
+        m!("setCurrentAppearance:", "v24@0:8@16", app_noop1),
+        m!("appearanceNamed:", "@24@0:8@16", appearance_named),
+    ],
+});
+static NSAPPEARANCE_INST_METHODS: Shared<List<3>> = Shared(List {
+    entsize: 24,
+    count: 3,
+    entries: [
+        m!("name", "@16@0:8", appearance_name),
+        m!("bestMatchFromAppearancesWithNames:", "@24@0:8@16", appearance_best_match),
+        m!("performAsCurrentDrawingAppearance:", "v24@0:8@?16", appearance_perform),
     ],
 });
 static NSPB_CLS_METHODS: Shared<List<2>> = Shared(List {
@@ -1153,12 +2147,111 @@ static NSCURSOR_INST_METHODS: Shared<List<2>> = Shared(List {
     count: 2,
     entries: [m!("set", "v16@0:8", cursor_set), m!("push", "v16@0:8", cursor_push)],
 });
+static WS_NOTIF_CENTER: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn ws_notification_center(_this: u64, _cmd: u64) -> u64 {
+    let cur = WS_NOTIF_CENTER.load(Ordering::Acquire);
+    if cur != 0 {
+        return cur;
+    }
+    // SAFETY: instantiate an `NSNotificationCenter` for `NSWorkspace`.
+    let nc = unsafe {
+        let cls = objc_getClass(c"NSNotificationCenter".as_ptr().cast());
+        if cls != 0 {
+            let inst = objc_msgSend(cls, sel_registerName(c"alloc".as_ptr().cast()));
+            objc_msgSend(inst, sel_registerName(c"init".as_ptr().cast()))
+        } else {
+            0
+        }
+    };
+    if nc != 0 {
+        WS_NOTIF_CENTER.store(nc, Ordering::Release);
+    }
+    nc
+}
+
+extern "C" fn ws_ret_no(_this: u64, _cmd: u64) -> i8 {
+    0
+}
+
+extern "C" fn ws_ret_nil(_this: u64, _cmd: u64) -> u64 {
+    0
+}
+
+extern "C" fn ws_running_apps(_this: u64, _cmd: u64) -> u64 {
+    // SAFETY: returns an empty autoreleased `NSArray`.
+    unsafe {
+        let cls = objc_getClass(c"NSArray".as_ptr().cast());
+        if cls != 0 { objc_msgSend(cls, sel_registerName(c"array".as_ptr().cast())) } else { 0 }
+    }
+}
+
+extern "C" fn ws_frontmost_app(_this: u64, _cmd: u64) -> u64 {
+    running_app_current(0, 0)
+}
+
+extern "C" fn running_app_pid(_this: u64, _cmd: u64) -> i32 {
+    1
+}
+
+extern "C" fn running_app_yes(_this: u64, _cmd: u64) -> i8 {
+    1
+}
+
+extern "C" fn running_app_no(_this: u64, _cmd: u64) -> i8 {
+    0
+}
+
+extern "C" fn running_app_zero(_this: u64, _cmd: u64) -> i64 {
+    0
+}
+
+extern "C" fn running_app_activate(_this: u64, _cmd: u64, _opts: u64) -> i8 {
+    1
+}
+
 static NSWS_CLS_METHODS: Shared<List<1>> =
     Shared(List { entsize: 24, count: 1, entries: [m!("sharedWorkspace", "@16@0:8", ws_shared)] });
+static NSWS_INST_METHODS: Shared<List<18>> = Shared(List {
+    entsize: 24,
+    count: 18,
+    entries: [
+        m!("notificationCenter", "@16@0:8", ws_notification_center),
+        m!("accessibilityDisplayShouldIncreaseContrast", "c16@0:8", ws_ret_no),
+        m!("accessibilityDisplayShouldDifferentiateWithoutColor", "c16@0:8", ws_ret_no),
+        m!("accessibilityDisplayShouldReduceTransparency", "c16@0:8", ws_ret_no),
+        m!("accessibilityDisplayShouldReduceMotion", "c16@0:8", ws_ret_no),
+        m!("accessibilityDisplayShouldInvertColors", "c16@0:8", ws_ret_no),
+        m!("isVoiceOverEnabled", "c16@0:8", ws_ret_no),
+        m!("isSwitchControlEnabled", "c16@0:8", ws_ret_no),
+        m!("runningApplications", "@16@0:8", ws_running_apps),
+        m!("frontmostApplication", "@16@0:8", ws_frontmost_app),
+        m!("activeApplication", "@16@0:8", ws_ret_nil),
+        m!("URLForApplicationToOpenURL:", "@24@0:8@16", ui::ret_nil1),
+        m!("URLForApplicationWithBundleIdentifier:", "@24@0:8@16", ui::ret_nil1),
+        m!("URLsForApplicationsToOpenURL:", "@24@0:8@16", ui::ret_empty_array1),
+        m!("URLForApplicationToOpenContentType:", "@24@0:8@16", ui::ret_nil1),
+        m!("openURL:", "c24@0:8@16", ui::ret_no1),
+        m!("iconForFile:", "@24@0:8@16", ui::ret_nil1),
+        m!("fullPathForApplication:", "@24@0:8@16", ui::ret_nil1),
+    ],
+});
 static NSRA_CLS_METHODS: Shared<List<1>> =
     Shared(List { entsize: 24, count: 1, entries: [m!("currentApplication", "@16@0:8", running_app_current)] });
-static NSRA_INST_METHODS: Shared<List<1>> =
-    Shared(List { entsize: 24, count: 1, entries: [m!("isActive", "c16@0:8", running_app_is_active)] });
+static NSRA_INST_METHODS: Shared<List<8>> = Shared(List {
+    entsize: 24,
+    count: 8,
+    entries: [
+        m!("isActive", "c16@0:8", running_app_is_active),
+        m!("processIdentifier", "i16@0:8", running_app_pid),
+        m!("activationPolicy", "q16@0:8", running_app_zero),
+        m!("isHidden", "c16@0:8", running_app_no),
+        m!("isFinishedLaunching", "c16@0:8", running_app_yes),
+        m!("isTerminated", "c16@0:8", running_app_no),
+        m!("activateWithOptions:", "c24@0:8Q16", running_app_activate),
+        m!("bundleIdentifier", "@16@0:8", ws_ret_nil),
+    ],
+});
 
 macro_rules! define_class {
     ($name:literal, $cls_sym:ident, $meta_sym:ident, $cls_ro:ident, $meta_ro:ident,
@@ -1225,14 +2318,16 @@ macro_rules! stub_class {
 }
 
 // Root AppKit hierarchy
-stub_class!(
+define_class!(
     "NSResponder",
     NSRESPONDER_CLASS,
     NSRESPONDER_META,
     NSRESPONDER_RO,
     NSRESPONDER_META_RO,
     &raw const OBJC_CLASS_NSOBJECT,
-    &raw const OBJC_METACLASS_NSOBJECT
+    &raw const OBJC_METACLASS_NSOBJECT,
+    &raw const ui::NSRESPONDER_INST_METHODS.0 as *const u8,
+    core::ptr::null()
 );
 define_class!(
     "NSApplication",
@@ -1350,14 +2445,16 @@ stub_class!(
     &raw const NSCONTROL_CLASS.0,
     &raw const NSCONTROL_META.0
 );
-stub_class!(
+define_class!(
     "NSScroller",
     NSSCROLLER_CLASS,
     NSSCROLLER_META,
     NSSCROLLER_RO,
     NSSCROLLER_META_RO,
     &raw const NSCONTROL_CLASS.0,
-    &raw const NSCONTROL_META.0
+    &raw const NSCONTROL_META.0,
+    &raw const ui::NSSCROLLER_INST_METHODS.0 as *const u8,
+    &raw const ui::NSSCROLLER_CLS_METHODS.0 as *const u8
 );
 stub_class!(
     "NSVisualEffectView",
@@ -1394,17 +2491,19 @@ define_class!(
     NSCOLOR_META_RO,
     &raw const OBJC_CLASS_NSOBJECT,
     &raw const OBJC_METACLASS_NSOBJECT,
-    core::ptr::null(),
-    &raw const NSCOLOR_CLS_METHODS.0 as *const u8
+    &raw const color::NSCOLOR_INST_METHODS.0 as *const u8,
+    &raw const color::NSCOLOR_CLS_METHODS.0 as *const u8
 );
-stub_class!(
+define_class!(
     "NSColorSpace",
     NSCOLORSPACE_CLASS,
     NSCOLORSPACE_META,
     NSCOLORSPACE_RO,
     NSCOLORSPACE_META_RO,
     &raw const OBJC_CLASS_NSOBJECT,
-    &raw const OBJC_METACLASS_NSOBJECT
+    &raw const OBJC_METACLASS_NSOBJECT,
+    &raw const color::NSCOLORSPACE_INST_METHODS.0 as *const u8,
+    &raw const color::NSCOLORSPACE_CLS_METHODS.0 as *const u8
 );
 define_class!(
     "NSFont",
@@ -1414,26 +2513,30 @@ define_class!(
     NSFONT_META_RO,
     &raw const OBJC_CLASS_NSOBJECT,
     &raw const OBJC_METACLASS_NSOBJECT,
-    core::ptr::null(),
-    &raw const NSFONT_CLS_METHODS.0 as *const u8
+    &raw const color::NSFONT_INST_METHODS.0 as *const u8,
+    &raw const color::NSFONT_CLS_METHODS.0 as *const u8
 );
-stub_class!(
+define_class!(
     "NSFontDescriptor",
     NSFONTDESCRIPTOR_CLASS,
     NSFONTDESCRIPTOR_META,
     NSFONTDESCRIPTOR_RO,
     NSFONTDESCRIPTOR_META_RO,
     &raw const OBJC_CLASS_NSOBJECT,
-    &raw const OBJC_METACLASS_NSOBJECT
+    &raw const OBJC_METACLASS_NSOBJECT,
+    &raw const color::NSFONTDESC_INST_METHODS.0 as *const u8,
+    &raw const color::NSFONTDESC_CLS_METHODS.0 as *const u8
 );
-stub_class!(
+define_class!(
     "NSFontManager",
     NSFONTMANAGER_CLASS,
     NSFONTMANAGER_META,
     NSFONTMANAGER_RO,
     NSFONTMANAGER_META_RO,
     &raw const OBJC_CLASS_NSOBJECT,
-    &raw const OBJC_METACLASS_NSOBJECT
+    &raw const OBJC_METACLASS_NSOBJECT,
+    &raw const color::NSFONTMGR_INST_METHODS.0 as *const u8,
+    &raw const color::NSFONTMGR_CLS_METHODS.0 as *const u8
 );
 define_class!(
     "NSAppearance",
@@ -1443,35 +2546,41 @@ define_class!(
     NSAPPEARANCE_META_RO,
     &raw const OBJC_CLASS_NSOBJECT,
     &raw const OBJC_METACLASS_NSOBJECT,
-    core::ptr::null(),
+    &raw const NSAPPEARANCE_INST_METHODS.0 as *const u8,
     &raw const NSAPPEARANCE_CLS_METHODS.0 as *const u8
 );
-stub_class!(
+define_class!(
     "NSEvent",
     NSEVENT_CLASS,
     NSEVENT_META,
     NSEVENT_RO,
     NSEVENT_META_RO,
     &raw const OBJC_CLASS_NSOBJECT,
-    &raw const OBJC_METACLASS_NSOBJECT
+    &raw const OBJC_METACLASS_NSOBJECT,
+    &raw const ui::NSEVENT_INST_METHODS.0 as *const u8,
+    &raw const ui::NSEVENT_CLS_METHODS.0 as *const u8
 );
-stub_class!(
+define_class!(
     "NSMenu",
     NSMENU_CLASS,
     NSMENU_META,
     NSMENU_RO,
     NSMENU_META_RO,
     &raw const OBJC_CLASS_NSOBJECT,
-    &raw const OBJC_METACLASS_NSOBJECT
+    &raw const OBJC_METACLASS_NSOBJECT,
+    &raw const menu::NSMENU_INST_METHODS.0 as *const u8,
+    &raw const menu::NSMENU_CLS_METHODS.0 as *const u8
 );
-stub_class!(
+define_class!(
     "NSMenuItem",
     NSMENUITEM_CLASS,
     NSMENUITEM_META,
     NSMENUITEM_RO,
     NSMENUITEM_META_RO,
     &raw const OBJC_CLASS_NSOBJECT,
-    &raw const OBJC_METACLASS_NSOBJECT
+    &raw const OBJC_METACLASS_NSOBJECT,
+    &raw const menu::NSMENUITEM_INST_METHODS.0 as *const u8,
+    &raw const menu::NSMENUITEM_CLS_METHODS.0 as *const u8
 );
 define_class!(
     "NSPasteboard",
@@ -1504,32 +2613,38 @@ define_class!(
     &raw const NSCURSOR_INST_METHODS.0 as *const u8,
     &raw const NSCURSOR_CLS_METHODS.0 as *const u8
 );
-stub_class!(
+define_class!(
     "NSGraphicsContext",
     NSGRAPHICSCONTEXT_CLASS,
     NSGRAPHICSCONTEXT_META,
     NSGRAPHICSCONTEXT_RO,
     NSGRAPHICSCONTEXT_META_RO,
     &raw const OBJC_CLASS_NSOBJECT,
-    &raw const OBJC_METACLASS_NSOBJECT
+    &raw const OBJC_METACLASS_NSOBJECT,
+    &raw const ui::NSGFXCTX_INST_METHODS.0 as *const u8,
+    &raw const ui::NSGFXCTX_CLS_METHODS.0 as *const u8
 );
-stub_class!(
+define_class!(
     "NSBitmapImageRep",
     NSBITMAPIMAGEREP_CLASS,
     NSBITMAPIMAGEREP_META,
     NSBITMAPIMAGEREP_RO,
     NSBITMAPIMAGEREP_META_RO,
     &raw const OBJC_CLASS_NSOBJECT,
-    &raw const OBJC_METACLASS_NSOBJECT
+    &raw const OBJC_METACLASS_NSOBJECT,
+    &raw const ui::NSBITMAPREP_INST_METHODS.0 as *const u8,
+    &raw const ui::NSBITMAPREP_CLS_METHODS.0 as *const u8
 );
-stub_class!(
+define_class!(
     "NSImage",
     NSIMAGE_CLASS,
     NSIMAGE_META,
     NSIMAGE_RO,
     NSIMAGE_META_RO,
     &raw const OBJC_CLASS_NSOBJECT,
-    &raw const OBJC_METACLASS_NSOBJECT
+    &raw const OBJC_METACLASS_NSOBJECT,
+    &raw const NSIMAGE_INST_METHODS.0 as *const u8,
+    &raw const NSIMAGE_CLS_METHODS.0 as *const u8
 );
 define_class!(
     "NSWorkspace",
@@ -1539,7 +2654,7 @@ define_class!(
     NSWORKSPACE_META_RO,
     &raw const OBJC_CLASS_NSOBJECT,
     &raw const OBJC_METACLASS_NSOBJECT,
-    core::ptr::null(),
+    &raw const NSWS_INST_METHODS.0 as *const u8,
     &raw const NSWS_CLS_METHODS.0 as *const u8
 );
 define_class!(
@@ -1571,41 +2686,49 @@ stub_class!(
     &raw const OBJC_CLASS_NSOBJECT,
     &raw const OBJC_METACLASS_NSOBJECT
 );
-stub_class!(
+define_class!(
     "NSAnimationContext",
     NSANIMATIONCONTEXT_CLASS,
     NSANIMATIONCONTEXT_META,
     NSANIMATIONCONTEXT_RO,
     NSANIMATIONCONTEXT_META_RO,
     &raw const OBJC_CLASS_NSOBJECT,
-    &raw const OBJC_METACLASS_NSOBJECT
+    &raw const OBJC_METACLASS_NSOBJECT,
+    &raw const ui::NSANIMCTX_INST_METHODS.0 as *const u8,
+    &raw const ui::NSANIMCTX_CLS_METHODS.0 as *const u8
 );
-stub_class!(
+define_class!(
     "NSTrackingArea",
     NSTRACKINGAREA_CLASS,
     NSTRACKINGAREA_META,
     NSTRACKINGAREA_RO,
     NSTRACKINGAREA_META_RO,
     &raw const OBJC_CLASS_NSOBJECT,
-    &raw const OBJC_METACLASS_NSOBJECT
+    &raw const OBJC_METACLASS_NSOBJECT,
+    &raw const ui::NSTRACKINGAREA_INST_METHODS.0 as *const u8,
+    core::ptr::null()
 );
-stub_class!(
+define_class!(
     "NSViewController",
     NSVIEWCONTROLLER_CLASS,
     NSVIEWCONTROLLER_META,
     NSVIEWCONTROLLER_RO,
     NSVIEWCONTROLLER_META_RO,
     &raw const NSRESPONDER_CLASS.0,
-    &raw const NSRESPONDER_META.0
+    &raw const NSRESPONDER_META.0,
+    &raw const ui::NSVIEWCTRL_INST_METHODS.0 as *const u8,
+    core::ptr::null()
 );
-stub_class!(
+define_class!(
     "NSWindowController",
     NSWINDOWCONTROLLER_CLASS,
     NSWINDOWCONTROLLER_META,
     NSWINDOWCONTROLLER_RO,
     NSWINDOWCONTROLLER_META_RO,
     &raw const NSRESPONDER_CLASS.0,
-    &raw const NSRESPONDER_META.0
+    &raw const NSRESPONDER_META.0,
+    &raw const ui::NSWINCTRL_INST_METHODS.0 as *const u8,
+    core::ptr::null()
 );
 stub_class!(
     "NSPopover",
@@ -1616,14 +2739,16 @@ stub_class!(
     &raw const NSRESPONDER_CLASS.0,
     &raw const NSRESPONDER_META.0
 );
-stub_class!(
+define_class!(
     "NSToolbar",
     NSTOOLBAR_CLASS,
     NSTOOLBAR_META,
     NSTOOLBAR_RO,
     NSTOOLBAR_META_RO,
     &raw const OBJC_CLASS_NSOBJECT,
-    &raw const OBJC_METACLASS_NSOBJECT
+    &raw const OBJC_METACLASS_NSOBJECT,
+    &raw const ui::NSTOOLBAR_INST_METHODS.0 as *const u8,
+    core::ptr::null()
 );
 
 #[used]

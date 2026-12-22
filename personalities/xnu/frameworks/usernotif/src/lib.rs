@@ -188,7 +188,7 @@ static UNREQUEST_CLS_M: Shared<List<1>> = Shared(List {
 macro_rules! define_un_cls {
     ($name:literal, $cls:ident, $meta:ident, $ro:ident, $mro:ident, $super_c:expr, $super_m:expr, $inst:expr, $cls_m:expr) => {
         static $ro: Shared<Ro> = Shared(Ro {
-            flags: 0,
+            flags: 0x0080_0000, // RO_POLY_STUB
             instance_start: 8,
             instance_size: 8,
             reserved: 0,
@@ -201,7 +201,7 @@ macro_rules! define_un_cls {
             properties: 0,
         });
         static $mro: Shared<Ro> = Shared(Ro {
-            flags: 1,
+            flags: 0x0080_0001, // RO_META | RO_POLY_STUB
             instance_start: 40,
             instance_size: 40,
             reserved: 0,

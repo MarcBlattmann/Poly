@@ -448,6 +448,123 @@ pub fn is_constant_string(cf: Ref) -> bool {
     !cf.is_null() && unsafe { *(cf as *const *const Class) } == constant_string_class()
 }
 
+/// True when `cf` is a non-CF Objective-C object (e.g. AppKit `NSFont` or
+/// `NSFontDescriptor` bridged to CoreText, or any plain `NSObject` subclass)
+/// that does NOT start with CoreFoundation's 32-byte [`Header`].
+///
+/// Genuine CF `Class` records (in CoreFoundation, CoreGraphics, CoreText,
+/// CoreVideo, IOSurface, SystemConfiguration, Security, IOKit) have `objc[0] == 0`,
+/// whereas Objective-C classes have a non-zero metaclass pointer at offset 0 of
+/// their class record. The 15 Foundation classes bridged via
+/// `_CFRuntimeBridgeClasses` DO have a CF [`Header`] and live in `BRIDGED_ISA`.
+pub fn is_pure_objc(cf: Ref) -> bool {
+    if cf.is_null() || is_constant_string(cf) {
+        return false;
+    }
+    // SAFETY: every CF and ObjC object starts with an `isa` pointer at offset 0.
+    let isa = unsafe { *(cf as *const usize) };
+    if isa == 0 {
+        return false;
+    }
+    // SAFETY: `isa` points to a class record (either a CF `Class` or ObjC `ClassObj`).
+    let meta = unsafe { *(isa as *const usize) };
+    if meta == 0 {
+        return false;
+    }
+    for slot in &BRIDGED_ISA {
+        if slot.load(Ordering::Acquire) == isa {
+            return false;
+        }
+    }
+    true
+}
+
+static OBJC_RETAIN_FN: AtomicUsize = AtomicUsize::new(0);
+static OBJC_RELEASE_FN: AtomicUsize = AtomicUsize::new(0);
+static OBJC_MSGSEND_FN: AtomicUsize = AtomicUsize::new(0);
+static SEL_REG_FN: AtomicUsize = AtomicUsize::new(0);
+static SEL_IS_EQUAL: AtomicUsize = AtomicUsize::new(0);
+static SEL_HASH: AtomicUsize = AtomicUsize::new(0);
+
+fn resolve_sym(slot: &AtomicUsize, name: &'static [u8]) -> Option<usize> {
+    let cur = slot.load(Ordering::Acquire);
+    if cur != 0 {
+        return (cur != 1).then_some(cur);
+    }
+    const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
+    // SAFETY: NUL-terminated static symbol name queried via `libdyld::dlsym`.
+    let p = unsafe { crate::sys::dlsym(RTLD_DEFAULT, name.as_ptr().cast()) } as usize;
+    if p != 0 {
+        slot.store(p, Ordering::Release);
+        Some(p)
+    } else {
+        // Don't permanently cache miss in case libobjc loads slightly later.
+        None
+    }
+}
+
+fn objc_retain_raw(obj: Ref) -> Ref {
+    if let Some(p) = resolve_sym(&OBJC_RETAIN_FN, b"objc_retain\0") {
+        // SAFETY: `objc_retain` has C signature `fn(id) -> id`.
+        let f: unsafe extern "C" fn(Ref) -> Ref = unsafe { core::mem::transmute(p) };
+        // SAFETY: `obj` is a live ObjC object.
+        return unsafe { f(obj) };
+    }
+    obj
+}
+
+fn objc_release_raw(obj: Ref) {
+    if let Some(p) = resolve_sym(&OBJC_RELEASE_FN, b"objc_release\0") {
+        // SAFETY: `objc_release` has C signature `fn(id)`.
+        let f: unsafe extern "C" fn(Ref) = unsafe { core::mem::transmute(p) };
+        // SAFETY: `obj` is a live ObjC object.
+        unsafe { f(obj) };
+    }
+}
+
+fn objc_sel(slot: &AtomicUsize, name: &'static [u8]) -> Option<usize> {
+    let cur = slot.load(Ordering::Acquire);
+    if cur != 0 {
+        return Some(cur);
+    }
+    let reg = resolve_sym(&SEL_REG_FN, b"sel_registerName\0")?;
+    // SAFETY: `sel_registerName` has C signature `fn(*const c_char) -> SEL`.
+    let f: unsafe extern "C" fn(*const c_char) -> usize = unsafe { core::mem::transmute(reg) };
+    // SAFETY: static NUL-terminated selector name.
+    let s = unsafe { f(name.as_ptr().cast()) };
+    if s != 0 {
+        slot.store(s, Ordering::Release);
+        Some(s)
+    } else {
+        None
+    }
+}
+
+fn objc_is_equal(a: Ref, b: Ref) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Some(ms), Some(sel)) =
+        (resolve_sym(&OBJC_MSGSEND_FN, b"objc_msgSend\0"), objc_sel(&SEL_IS_EQUAL, b"isEqual:\0"))
+    {
+        // SAFETY: `-[NSObject isEqual:]` has signature `fn(id, SEL, id) -> i8`.
+        let f: unsafe extern "C" fn(Ref, usize, Ref) -> i8 = unsafe { core::mem::transmute(ms) };
+        // SAFETY: `a` is a live ObjC object.
+        return unsafe { f(a, sel, b) != 0 };
+    }
+    false
+}
+
+fn objc_hash(obj: Ref) -> u64 {
+    if let (Some(ms), Some(sel)) = (resolve_sym(&OBJC_MSGSEND_FN, b"objc_msgSend\0"), objc_sel(&SEL_HASH, b"hash\0")) {
+        // SAFETY: `-[NSObject hash]` has signature `fn(id, SEL) -> u64`.
+        let f: unsafe extern "C" fn(Ref, usize) -> u64 = unsafe { core::mem::transmute(ms) };
+        // SAFETY: `obj` is a live ObjC object.
+        return unsafe { f(obj, sel) };
+    }
+    obj as u64 >> 4
+}
+
 /// The header of an object made here (not a `CFSTR` constant).
 ///
 /// # Safety
@@ -465,13 +582,16 @@ pub fn type_of(cf: Ref) -> usize {
     if is_constant_string(cf) {
         return id::STRING;
     }
+    if is_pure_objc(cf) {
+        return 0;
+    }
     // SAFETY: a CF object (the API's contract).
     (unsafe { header(cf) }.info & 0xffff) as usize
 }
 
 pub fn is_mutable(cf: Ref) -> bool {
     // SAFETY: a CF object made here.
-    !is_constant_string(cf) && unsafe { header(cf) }.info & MUTABLE != 0
+    !is_constant_string(cf) && !is_pure_objc(cf) && unsafe { header(cf) }.info & MUTABLE != 0
 }
 
 /// Make an object of `T` (whose first field is its [`Header`]) with
@@ -555,6 +675,9 @@ pub fn retain(cf: Ref) -> Ref {
     if is_constant_string(cf) {
         return cf;
     }
+    if is_pure_objc(cf) {
+        return objc_retain_raw(cf);
+    }
     // SAFETY: a CF object (the API's contract).
     let h = unsafe { header(cf) };
     if h.info & IMMORTAL == 0 {
@@ -568,6 +691,10 @@ pub fn release(cf: Ref) {
         crash("CFRelease: NULL");
     }
     if is_constant_string(cf) {
+        return;
+    }
+    if is_pure_objc(cf) {
+        objc_release_raw(cf);
         return;
     }
     // SAFETY: a CF object (the API's contract).
@@ -602,6 +729,12 @@ pub fn equal(a: Ref, b: Ref) -> bool {
     if a == b {
         return true;
     }
+    if is_pure_objc(a) {
+        return objc_is_equal(a, b);
+    }
+    if is_pure_objc(b) {
+        return objc_is_equal(b, a);
+    }
     let (ta, tb) = (type_of(a), type_of(b));
     // A number equals a Boolean of the same value, either way round.
     if (ta == id::NUMBER && tb == id::BOOLEAN) || (ta == id::BOOLEAN && tb == id::NUMBER) {
@@ -634,6 +767,9 @@ pub fn hash(cf: Ref) -> u64 {
     if cf.is_null() {
         crash("CFHash: NULL");
     }
+    if is_pure_objc(cf) {
+        return objc_hash(cf);
+    }
     match type_of(cf) {
         id::STRING => poly_cf::text::hash_units(&string::units(cf)),
         id::NUMBER | id::BOOLEAN => poly_cf::number::hash(crate::number::number_or_bool(cf)),
@@ -661,12 +797,12 @@ pub fn units_of(s: &str) -> Vec<u16> {
 /// `<CFType 0xADDR [0xALLOC]>` with the object's and its allocator's
 /// addresses.
 pub fn prefix(cf: Ref, name: &str) -> alloc::string::String {
-    let alloc = if is_constant_string(cf) {
+    let alloc = if is_constant_string(cf) || is_pure_objc(cf) {
         crate::allocator::system_default()
     } else {
         // SAFETY: a CF object made here.
-        let a = unsafe { header(cf) }.alloc;
-        if a.is_null() { crate::allocator::system_default() } else { a }
+        let h = unsafe { header(cf) };
+        if h.info & IMMORTAL != 0 || h.alloc.is_null() { crate::allocator::system_default() } else { h.alloc }
     };
     alloc::format!("<{name} {:p} [{:p}]>", cf, alloc)
 }
@@ -772,6 +908,9 @@ pub extern "C" fn CFGetRetainCount(cf: Ref) -> CFIndex {
     if is_constant_string(cf) {
         return IMMORTAL_COUNT;
     }
+    if is_pure_objc(cf) {
+        return 1;
+    }
     // SAFETY: a CF object.
     let h = unsafe { header(cf) };
     if h.info & IMMORTAL != 0 { IMMORTAL_COUNT } else { h.rc.load(Ordering::Relaxed) as CFIndex }
@@ -810,12 +949,12 @@ pub extern "C" fn CFCopyTypeIDDescription(t: CFTypeID) -> Ref {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CFGetAllocator(cf: Ref) -> Ref {
-    if is_constant_string(cf) {
+    if is_constant_string(cf) || is_pure_objc(cf) {
         return crate::allocator::system_default();
     }
     // SAFETY: a CF object.
-    let a = unsafe { header(cf) }.alloc;
-    if a.is_null() { crate::allocator::system_default() } else { a }
+    let h = unsafe { header(cf) };
+    if h.info & IMMORTAL != 0 || h.alloc.is_null() { crate::allocator::system_default() } else { h.alloc }
 }
 
 #[unsafe(no_mangle)]

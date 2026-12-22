@@ -81,6 +81,8 @@ pub enum Error {
     NoDesktopEntry,
     /// A Windows library (DLL), not a program.
     Library,
+    /// An Apple Silicon (`arm64`-only) macOS app without an `x86_64` slice.
+    Arm64OnlyMacApp,
 }
 
 impl Error {
@@ -96,6 +98,7 @@ impl Error {
             Error::OldAppImage => "This is an AppImage of the old type 1. Look for a newer version of the app.",
             Error::NoDesktopEntry => "This AppImage does not say what app it is (no desktop file).",
             Error::Library => "This is a part of a Windows program (a library, .dll), not a program to run or install.",
+            Error::Arm64OnlyMacApp => poly_mac_pkg::ARM64_ONLY_MESSAGE,
         }
     }
 }

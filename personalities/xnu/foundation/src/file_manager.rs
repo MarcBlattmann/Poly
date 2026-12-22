@@ -116,6 +116,17 @@ extern "C" fn ie_user_info(this: u64, _cmd: u64) -> u64 {
     unsafe { (*(this as *const ErrorObj)).user_info }
 }
 
+extern "C" fn ie_description(this: u64, _cmd: u64) -> u64 {
+    // SAFETY: valid `ErrorObj`.
+    let (dom, code) = unsafe {
+        let e = &*(this as *const ErrorObj);
+        (e.domain, e.code)
+    };
+    let ds = if dom != 0 { string::to_rust_string(dom) } else { String::from("UnknownDomain") };
+    let msg = alloc::format!("Error Domain={ds} Code={code}");
+    string::from_rust_str(&msg)
+}
+
 extern "C" fn ie_dealloc(this: u64, _cmd: u64) {
     // SAFETY: valid `ErrorObj`.
     unsafe {
@@ -141,6 +152,8 @@ pub mod error {
             m!("domain", "@16@0:8", ie_domain),
             m!("code", "q16@0:8", ie_code),
             m!("userInfo", "@16@0:8", ie_user_info),
+            m!("description", "@16@0:8", ie_description),
+            m!("localizedDescription", "@16@0:8", ie_description),
             m!("dealloc", "v16@0:8", ie_dealloc),
         ],
         class_methods: [
@@ -171,7 +184,7 @@ extern "C" fn c_default_manager(_cls: u64, _cmd: u64) -> u64 {
 }
 
 /// Stat a path (following symlinks): returns `(mode, size)` on success.
-fn stat_path(path: &str) -> Option<(u16, u64)> {
+pub(crate) fn stat_path(path: &str) -> Option<(u16, u64)> {
     if path.is_empty() {
         return None;
     }

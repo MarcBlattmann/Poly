@@ -156,6 +156,10 @@ pub static OBJC_CLASS_CATAPDESCRIPTION: Shared<ClassObj> = Shared(ClassObj {
     data: &raw const CATAP_RO.0,
 });
 
+#[used]
+#[unsafe(link_section = "__DATA,__objc_classlist,regular,no_dead_strip")]
+static CATAP_CLASSLIST: Shared<*const ClassObj> = Shared(&raw const OBJC_CLASS_CATAPDESCRIPTION.0);
+
 fn read_addr(p: *const AudioObjectPropertyAddress) -> Option<AudioObjectPropertyAddress> {
     if p.is_null() {
         return None;

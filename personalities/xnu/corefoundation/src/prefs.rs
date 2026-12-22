@@ -41,10 +41,17 @@ struct Domains {
 }
 
 static DOMAINS: crate::Global<Domains> = crate::Global::new(Domains { list: Vec::new() });
+static DOMAINS_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-fn domains() -> &'static mut Domains {
-    // SAFETY: one thread (v0); no callbacks run while it is used.
-    unsafe { DOMAINS.get() }
+fn with_domains<R>(f: impl FnOnce(&mut Domains) -> R) -> R {
+    use core::sync::atomic::Ordering;
+    while DOMAINS_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+    // SAFETY: protected by `DOMAINS_LOCK`.
+    let r = f(unsafe { DOMAINS.get() });
+    DOMAINS_LOCK.store(false, Ordering::Release);
+    r
 }
 
 /// The domain name an application id stands for.
@@ -63,8 +70,7 @@ fn domain_name(app: Ref) -> String {
 }
 
 /// The dictionary of a domain, made on first use.
-fn domain(name: &str) -> Ref {
-    let d = domains();
+fn domain_in(d: &mut Domains, name: &str) -> Ref {
     if let Some((_, dict)) = d.list.iter().find(|(n, _)| n == name) {
         return *dict;
     }
@@ -78,8 +84,15 @@ fn domain(name: &str) -> Ref {
         for r in [en, langs, key] {
             base::release(r);
         }
+    } else if name == "com.apple.universalaccess" {
+        let key = string::from_str("mouseDriverCursorSize");
+        let val = crate::number::make(core::ptr::null(), poly_cf::number::FLOAT64, poly_cf::number::Num::Float(1.0));
+        crate::dict::CFDictionarySetValue(dict, key, val);
+        for r in [key, val] {
+            base::release(r);
+        }
     }
-    domains().list.push((String::from(name), dict));
+    d.list.push((String::from(name), dict));
     dict
 }
 
@@ -123,32 +136,37 @@ fn copy_value(key: Ref, app: Ref, with_global: bool) -> Ref {
         return core::ptr::null();
     }
     let name = domain_name(app);
-    if let Some(v) = crate::dict::lookup(domain(&name), key) {
-        return deep_copy(v);
-    }
-    if with_global
-        && name != GLOBAL
-        && let Some(v) = crate::dict::lookup(domain(GLOBAL), key)
-    {
-        return deep_copy(v);
-    }
-    core::ptr::null()
+    with_domains(|d| {
+        if let Some(v) = crate::dict::lookup(domain_in(d, &name), key) {
+            return deep_copy(v);
+        }
+        if with_global
+            && name != GLOBAL
+            && let Some(v) = crate::dict::lookup(domain_in(d, GLOBAL), key)
+        {
+            return deep_copy(v);
+        }
+        core::ptr::null()
+    })
 }
 
 fn set_value(key: Ref, value: Ref, app: Ref) {
     if key.is_null() {
         return;
     }
-    let dict = domain(&domain_name(app));
-    if value.is_null() {
-        crate::dict::CFDictionaryRemoveValue(dict, key);
-    } else {
-        let k = string::from_units(core::ptr::null(), string::units(key).to_vec(), false);
-        let v = deep_copy(value);
-        crate::dict::CFDictionarySetValue(dict, k, v);
-        base::release(k);
-        base::release(v);
-    }
+    let name = domain_name(app);
+    with_domains(|d| {
+        let dict = domain_in(d, &name);
+        if value.is_null() {
+            crate::dict::CFDictionaryRemoveValue(dict, key);
+        } else {
+            let k = string::from_units(core::ptr::null(), string::units(key).to_vec(), false);
+            let v = deep_copy(value);
+            crate::dict::CFDictionarySetValue(dict, k, v);
+            base::release(k);
+            base::release(v);
+        }
+    });
 }
 
 /// Whether a user/host pair names the current user's own domain.
@@ -198,7 +216,8 @@ pub extern "C" fn CFPreferencesCopyKeyList(app: Ref, user: Ref, host: Ref) -> Re
     if !own(user, host) {
         return core::ptr::null();
     }
-    let (keys, _) = crate::dict::pairs(domain(&domain_name(app)));
+    let name = domain_name(app);
+    let keys = with_domains(|d| crate::dict::pairs(domain_in(d, &name)).0);
     if keys.is_empty() {
         return core::ptr::null();
     }

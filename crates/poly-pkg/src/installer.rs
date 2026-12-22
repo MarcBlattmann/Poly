@@ -1881,6 +1881,7 @@ Description: scientific calculator\n A GTK 3 calculator.\n";
             app_count: 1,
             executable: Some("Sketch".into()),
             icon_file: Some("sketch.icns".into()),
+            arch: crate::macos::MacArch::X86_64,
         };
         let mut it = Installer::for_mac("/home/poly/Downloads/Sketch.dmg", Ok(info));
         assert_eq!(it.task, Task::Mac);

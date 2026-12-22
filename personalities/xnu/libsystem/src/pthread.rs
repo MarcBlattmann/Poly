@@ -8,7 +8,7 @@
 //! live in the thread record (starting with the main thread).
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 const EPERM: i32 = 1;
 const ESRCH: i32 = 3;
@@ -49,6 +49,10 @@ const MAX_NAME_LEN: usize = 63;
 unsafe extern "C" {
     fn __thread_selfid() -> u64;
     fn mach_thread_self() -> u32;
+    fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+    fn munmap(addr: *mut c_void, len: usize) -> i32;
+    fn __ulock_wait(operation: u32, addr: *mut c_void, value: u64, timeout: u32) -> i32;
+    fn __ulock_wake(operation: u32, addr: *mut c_void, wake_value: u64) -> i32;
     fn __psynch_cvwait(
         cv: *mut u32,
         cvlsgen: u32,
@@ -128,26 +132,53 @@ struct MutexAttr {
     flags: i32,
 }
 
-/// Thread record (`pthread_t` points to it).
+const TSD_SLOTS: usize = FIRST_KEY + KEYS + 1;
+const SYS_MDEP_SET_CTHREAD_SELF64: u64 = 0x0300_0003;
+const SYS_POLY_THREAD_SPAWN: u64 = 0x5000_0004;
+const SYS_POLY_THREAD_EXIT: u64 = 0x5000_0005;
+const UL_COMPARE_AND_WAIT: u32 = 1;
+const ULF_WAKE_ALL: u32 = 0x0000_0100;
+
+/// Thread record (`pthread_t` points to it, and `GS_BASE` points to `&tsd[0]`
+/// at offset 0 so inline macOS `gs:[key * 8]` TSD reads and `gs:[0]`
+/// (`pthread_self`) map directly onto this struct).
 #[repr(C, align(16))]
 struct Thread {
+    tsd: [usize; TSD_SLOTS],
     alive: AtomicU32,
+    done: AtomicU32,
+    detached: AtomicU32,
     name_len: u32,
-    tid: u64,
+    tid: AtomicU64,
+    mach_port: AtomicU32,
+    _pad: u32,
+    stack_base: usize,
     stack_addr: usize,
     stack_size: usize,
+    start_fn: usize,
+    start_arg: usize,
+    retval: AtomicUsize,
     name: [u8; MAX_NAME_LEN + 1],
-    _rest: [u8; 160],
 }
 
+static GS_READY: AtomicBool = AtomicBool::new(false);
+
 static MAIN: crate::Global<Thread> = crate::Global::new(Thread {
+    tsd: [0; TSD_SLOTS],
     alive: AtomicU32::new(1),
+    done: AtomicU32::new(0),
+    detached: AtomicU32::new(0),
     name_len: 0,
-    tid: 0,
+    tid: AtomicU64::new(0),
+    mach_port: AtomicU32::new(0),
+    _pad: 0,
+    stack_base: 0,
     stack_addr: 0,
     stack_size: MAIN_STACK_SIZE,
+    start_fn: 0,
+    start_arg: 0,
+    retval: AtomicUsize::new(0),
     name: [0; MAX_NAME_LEN + 1],
-    _rest: [0; 160],
 });
 
 fn main_thread() -> *mut Thread {
@@ -155,8 +186,81 @@ fn main_thread() -> *mut Thread {
     unsafe { MAIN.get() as *mut Thread }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn set_gs_base(base: u64) {
+    let _r: u64;
+    // SAFETY: Darwin x86_64 machdep syscall #3 (`thread_fast_set_cthread_self64`).
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") SYS_MDEP_SET_CTHREAD_SELF64 => _r,
+            in("rdi") base,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn set_gs_base(_base: u64) {}
+
+extern "C" fn pthread_init(
+    _argc: i32,
+    _argv: *const *const u8,
+    _envp: *const *const u8,
+    _apple: *const *const u8,
+    _start: *const u8,
+) {
+    let main = main_thread();
+    // SAFETY: one-time main-thread initialization during dyld startup.
+    // Migrate any early per-image TLV block pointers (slots 16..256) from the
+    // kernel's boot TSD page into `MAIN.tsd` before switching `GS_BASE`.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        for slot in 16..256usize {
+            let val: usize;
+            let off = slot * 8;
+            core::arch::asm!(
+                "mov {val}, qword ptr gs:[{off}]",
+                val = out(reg) val,
+                off = in(reg) off,
+                options(nostack, readonly, preserves_flags),
+            );
+            if val != 0 {
+                (*main).tsd[slot] = val;
+            }
+        }
+        (*main).tsd[0] = main as usize;
+        let tid = __thread_selfid();
+        (*main).tid.store(if tid == 0 { 1 } else { tid }, Ordering::Release);
+    }
+    let _ = ensure_main_stack();
+    set_gs_base(main as u64);
+    GS_READY.store(true, Ordering::Release);
+}
+
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func,mod_init_funcs")]
+static PTHREAD_INIT: extern "C" fn(i32, *const *const u8, *const *const u8, *const *const u8, *const u8) = pthread_init;
+
+fn current_thread() -> *mut Thread {
+    #[cfg(target_arch = "x86_64")]
+    if GS_READY.load(Ordering::Acquire) {
+        let p: usize;
+        // SAFETY: `GS_BASE` points to the current thread's `Thread` whose `tsd[0]` holds `self`.
+        unsafe {
+            core::arch::asm!("mov {}, qword ptr gs:[0]", out(reg) p, options(nostack, readonly, preserves_flags));
+        }
+        if p != 0 {
+            return p as *mut Thread;
+        }
+    }
+    main_thread()
+}
+
 fn me() -> usize {
-    main_thread() as usize
+    current_thread() as usize
 }
 
 /// Record the main thread's stack top (page-aligned up from a local frame)
@@ -181,7 +285,7 @@ extern "C" fn pthread_self() -> *const c_void {
 
 #[unsafe(no_mangle)]
 extern "C" fn pthread_main_np() -> i32 {
-    1
+    i32::from(current_thread() == main_thread())
 }
 
 #[unsafe(no_mangle)]
@@ -190,9 +294,20 @@ extern "C" fn pthread_equal(a: usize, b: usize) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn pthread_mach_thread_np(_t: usize) -> u32 {
-    // SAFETY: Mach trap without arguments.
-    unsafe { mach_thread_self() }
+extern "C" fn pthread_mach_thread_np(t: usize) -> u32 {
+    let thr = if t == 0 { current_thread() as *const Thread } else { t as *const Thread };
+    // SAFETY: `thr` is the current thread or a valid `pthread_t`.
+    let cached = unsafe { (*thr).mach_port.load(Ordering::Acquire) };
+    if cached != 0 {
+        return cached;
+    }
+    // SAFETY: Mach trap without arguments; cached once so send-right refcount is not incremented on repeated calls.
+    let port = unsafe { mach_thread_self() };
+    if port != 0 && core::ptr::eq(thr, current_thread()) {
+        // SAFETY: as above.
+        unsafe { (*thr).mach_port.store(port, Ordering::Release) };
+    }
+    port
 }
 
 #[unsafe(no_mangle)]
@@ -200,21 +315,19 @@ unsafe extern "C" fn pthread_threadid_np(thread: *const Thread, id: *mut u64) ->
     if id.is_null() {
         return EINVAL;
     }
-    let t = if thread.is_null() { main_thread() as *const Thread } else { thread };
+    let t = if thread.is_null() { current_thread() as *const Thread } else { thread };
     // SAFETY: caller provides a valid or null `pthread_t` and non-null `id`.
     unsafe {
         if (*t).alive.load(Ordering::Acquire) == 0 {
             return ESRCH;
         }
-        let mut tid = (*t).tid;
-        if tid == 0 {
+        let mut tid = (*t).tid.load(Ordering::Acquire);
+        if tid == 0 && core::ptr::eq(t, current_thread()) {
             tid = __thread_selfid();
             if tid == 0 {
                 tid = 1;
             }
-            if core::ptr::eq(t, main_thread()) {
-                (*main_thread()).tid = tid;
-            }
+            (*t).tid.store(tid, Ordering::Release);
         }
         *id = tid;
     }
@@ -223,7 +336,7 @@ unsafe extern "C" fn pthread_threadid_np(thread: *const Thread, id: *mut u64) ->
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn pthread_get_stackaddr_np(thread: *const Thread) -> *mut c_void {
-    let t = if thread.is_null() { main_thread() as *const Thread } else { thread };
+    let t = if thread.is_null() { current_thread() as *const Thread } else { thread };
     // SAFETY: caller provides a valid or null `pthread_t`.
     let addr = unsafe { if core::ptr::eq(t, main_thread()) { ensure_main_stack() } else { (*t).stack_addr } };
     addr as *mut c_void
@@ -231,7 +344,7 @@ unsafe extern "C" fn pthread_get_stackaddr_np(thread: *const Thread) -> *mut c_v
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn pthread_get_stacksize_np(thread: *const Thread) -> usize {
-    let t = if thread.is_null() { main_thread() as *const Thread } else { thread };
+    let t = if thread.is_null() { current_thread() as *const Thread } else { thread };
     // SAFETY: caller provides a valid or null `pthread_t`.
     unsafe { (*t).stack_size }
 }
@@ -251,8 +364,8 @@ unsafe extern "C" fn pthread_setname_np(name: *const u8) -> i32 {
         crate::set_errno(ENAMETOOLONG);
         return -1;
     }
-    let t = main_thread();
-    // SAFETY: main thread record in v0.
+    let t = current_thread();
+    // SAFETY: calling thread's own `Thread` record.
     unsafe {
         core::ptr::copy_nonoverlapping(name, (*t).name.as_mut_ptr(), len);
         (*t).name[len] = 0;
@@ -395,32 +508,216 @@ unsafe extern "C" fn pthread_attr_setscope(attr: *mut ThreadAttr, scope: i32) ->
 
 // ------------------------------------------------------ thread lifecycle
 
-/// `pthread_create`: thread spawning requires `bsdthread_register` +
-/// custom stack setup; until that lands in libsystem_pthread, return
-/// `EAGAIN` rather than claiming a thread started when it did not.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn pthread_create(
-    thread: *mut *mut Thread,
-    _attr: *const ThreadAttr,
-    _start: usize,
-    _arg: usize,
-) -> i32 {
-    if !thread.is_null() {
-        // SAFETY: caller provides output pointer.
-        unsafe { *thread = core::ptr::null_mut() };
+#[cfg(target_arch = "x86_64")]
+fn poly_thread_spawn(rip: u64, rsp: u64, arg0: u64, gs_base: u64) -> Result<u64, i32> {
+    let ret: u64;
+    let cf: u8;
+    // SAFETY: Poly-private XNU syscall `SYS_POLY_THREAD_SPAWN`.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            "setc {cf}",
+            inlateout("rax") SYS_POLY_THREAD_SPAWN => ret,
+            in("rdi") rip,
+            in("rsi") rsp,
+            in("rdx") arg0,
+            in("r10") gs_base,
+            cf = out(reg_byte) cf,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
     }
-    EAGAIN
+    if cf != 0 { Err(ret as i32) } else { Ok(ret) }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn poly_thread_spawn(_rip: u64, _rsp: u64, _arg0: u64, _gs_base: u64) -> Result<u64, i32> {
+    Err(EAGAIN)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn poly_thread_exit() -> ! {
+    // SAFETY: Poly-private XNU syscall `SYS_POLY_THREAD_EXIT` terminates only this thread.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            in("rax") SYS_POLY_THREAD_EXIT,
+            options(noreturn, nostack),
+        );
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn poly_thread_exit() -> ! {
+    let _ = crate::raw3(1, 0, 0, 0);
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+fn run_tsd_destructors(thr: *mut Thread) {
+    for _pass in 0..4 {
+        let mut any = false;
+        for k in 0..KEYS {
+            let slot = FIRST_KEY + k;
+            // SAFETY: `thr` is the current thread.
+            let val = unsafe { (*thr).tsd[slot] };
+            if val == 0 {
+                continue;
+            }
+            let dtor = with_keys(|t| if t.used[k] { t.dtor[k] } else { 0 });
+            if dtor != 0 {
+                // SAFETY: POSIX requires clearing TSD before invoking destructor.
+                unsafe { (*thr).tsd[slot] = 0 };
+                // SAFETY: `dtor` is a `void (*)(void *)` registered via `pthread_key_create`.
+                let f: unsafe extern "C" fn(*mut c_void) = unsafe { core::mem::transmute(dtor) };
+                // SAFETY: invoke destructor with the slot's former value.
+                unsafe { f(val as *mut c_void) };
+                any = true;
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+}
+
+fn finish_thread(thr: *mut Thread, ret: *mut c_void) -> ! {
+    run_tsd_destructors(thr);
+    // SAFETY: `thr` is the exiting thread's record.
+    unsafe {
+        (*thr).retval.store(ret as usize, Ordering::Release);
+        (*thr).alive.store(0, Ordering::Release);
+        (*thr).done.store(1, Ordering::Release);
+        let _ = __ulock_wake(UL_COMPARE_AND_WAIT | ULF_WAKE_ALL, (&raw const (*thr).done).cast_mut().cast(), 0);
+    }
+    poly_thread_exit()
+}
+
+extern "C" fn thread_trampoline(thr: *mut Thread) -> ! {
+    // SAFETY: `thr` was allocated by `pthread_create` and initialized before spawn.
+    let (start_fn, start_arg) = unsafe {
+        let tid = __thread_selfid();
+        if tid != 0 {
+            (*thr).tid.store(tid, Ordering::Release);
+        }
+        ((*thr).start_fn, (*thr).start_arg)
+    };
+    // SAFETY: `start_fn` is a `void *(*)(void *)` supplied to `pthread_create`.
+    let f: unsafe extern "C" fn(*mut c_void) -> *mut c_void = unsafe { core::mem::transmute(start_fn) };
+    // SAFETY: invoke thread entry point with caller's `arg`.
+    let ret = unsafe { f(start_arg as *mut c_void) };
+    finish_thread(thr, ret)
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn pthread_join(thread: *mut Thread, _value_ptr: *mut *mut c_void) -> i32 {
+unsafe extern "C" fn pthread_create(
+    thread: *mut *mut Thread,
+    attr: *const ThreadAttr,
+    start: usize,
+    arg: usize,
+) -> i32 {
+    const PROT_RW: i32 = 3;
+    const MAP_PRIVATE_ANON: i32 = 0x1002;
+    if start == 0 {
+        return EINVAL;
+    }
+    let (stack_size, detached) = if !attr.is_null() {
+        // SAFETY: caller provides a valid `pthread_attr_t`.
+        let a = unsafe { &*attr };
+        if a.sig == SIG_THREAD_ATTR {
+            (a.stack_size.max(65_536).next_multiple_of(4096), a.detach_state == PTHREAD_CREATE_DETACHED)
+        } else {
+            (DEFAULT_STACK_SIZE, false)
+        }
+    } else {
+        (DEFAULT_STACK_SIZE, false)
+    };
+    let thr_bytes = core::mem::size_of::<Thread>().next_multiple_of(4096);
+    // SAFETY: anonymous RW mapping for the new `Thread` record (zero-filled).
+    let thr_mem = unsafe { mmap(core::ptr::null_mut(), thr_bytes, PROT_RW, MAP_PRIVATE_ANON, -1, 0) };
+    if thr_mem.is_null() || thr_mem as isize == -1 {
+        return EAGAIN;
+    }
+    // SAFETY: anonymous RW mapping for the new thread's stack.
+    let stack_mem = unsafe { mmap(core::ptr::null_mut(), stack_size, PROT_RW, MAP_PRIVATE_ANON, -1, 0) };
+    if stack_mem.is_null() || stack_mem as isize == -1 {
+        // SAFETY: undo `thr_mem` mapping on failure.
+        unsafe { munmap(thr_mem, thr_bytes) };
+        return EAGAIN;
+    }
+    let thr = thr_mem.cast::<Thread>();
+    let stack_base = stack_mem as usize;
+    let stack_top = stack_base + stack_size;
+    // System V x86_64 ABI requires `rsp % 16 == 8` upon entering a C function.
+    let rsp = ((stack_top - 16) & !15) | 8;
+    // SAFETY: freshly mapped zeroed `Thread` owned exclusively until spawn.
+    unsafe {
+        (*thr).tsd[0] = thr as usize;
+        (*thr).alive.store(1, Ordering::Release);
+        (*thr).done.store(0, Ordering::Release);
+        (*thr).detached.store(u32::from(detached), Ordering::Release);
+        (*thr).stack_base = stack_base;
+        (*thr).stack_addr = stack_top;
+        (*thr).stack_size = stack_size;
+        (*thr).start_fn = start;
+        (*thr).start_arg = arg;
+    }
+    match poly_thread_spawn(thread_trampoline as *const () as usize as u64, rsp as u64, thr as u64, thr as u64) {
+        Ok(tid) => {
+            // SAFETY: store assigned kernel thread id and return handle.
+            unsafe {
+                (*thr).tid.store(tid, Ordering::Release);
+                if !thread.is_null() {
+                    *thread = thr;
+                }
+            }
+            0
+        }
+        Err(e) => {
+            // SAFETY: unmap unused stack and thread record.
+            unsafe {
+                munmap(stack_mem, stack_size);
+                munmap(thr_mem, thr_bytes);
+            }
+            if !thread.is_null() {
+                // SAFETY: caller provides output pointer.
+                unsafe { *thread = core::ptr::null_mut() };
+            }
+            if e == 0 { EAGAIN } else { e }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_join(thread: *mut Thread, value_ptr: *mut *mut c_void) -> i32 {
     if thread.is_null() {
         return ESRCH;
     }
-    if core::ptr::eq(thread, main_thread()) {
+    if core::ptr::eq(thread, main_thread()) || core::ptr::eq(thread, current_thread()) {
         return EDEADLK;
     }
-    ESRCH
+    // SAFETY: caller provides a valid joinable `pthread_t`.
+    unsafe {
+        if (*thread).detached.load(Ordering::Acquire) != 0 {
+            return EINVAL;
+        }
+        while (*thread).done.load(Ordering::Acquire) == 0 {
+            let _ = __ulock_wait(UL_COMPARE_AND_WAIT, (&raw const (*thread).done).cast_mut().cast(), 0, 0);
+        }
+        if !value_ptr.is_null() {
+            *value_ptr = (*thread).retval.load(Ordering::Acquire) as *mut c_void;
+        }
+        let stack_base = (*thread).stack_base;
+        let stack_size = (*thread).stack_size;
+        let thr_bytes = core::mem::size_of::<Thread>().next_multiple_of(4096);
+        if stack_base != 0 && stack_size != 0 {
+            munmap(stack_base as *mut c_void, stack_size);
+        }
+        munmap(thread.cast(), thr_bytes);
+    }
+    0
 }
 
 #[unsafe(no_mangle)]
@@ -431,15 +728,14 @@ unsafe extern "C" fn pthread_detach(thread: *mut Thread) -> i32 {
     if core::ptr::eq(thread, main_thread()) {
         return EINVAL;
     }
-    ESRCH
+    // SAFETY: caller provides a valid `pthread_t`.
+    unsafe { (*thread).detached.store(1, Ordering::Release) };
+    0
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn pthread_exit(_value: *mut c_void) -> ! {
-    let _ = crate::raw3(1, 0, 0, 0);
-    loop {
-        core::hint::spin_loop();
-    }
+extern "C" fn pthread_exit(value: *mut c_void) -> ! {
+    finish_thread(current_thread(), value)
 }
 
 #[unsafe(no_mangle)]
@@ -990,26 +1286,35 @@ const KEYS: usize = 509;
 struct Keys {
     used: [bool; KEYS],
     dtor: [usize; KEYS],
-    value: [usize; KEYS],
 }
 
-static KEY_TABLE: crate::Global<Keys> =
-    crate::Global::new(Keys { used: [false; KEYS], dtor: [0; KEYS], value: [0; KEYS] });
+static KEY_LOCK: AtomicBool = AtomicBool::new(false);
+static KEY_TABLE: crate::Global<Keys> = crate::Global::new(Keys { used: [false; KEYS], dtor: [0; KEYS] });
 
-fn keys() -> &'static mut Keys {
-    // SAFETY: single thread (v0); each call takes the table once.
-    unsafe { KEY_TABLE.get() }
+fn with_keys<R>(f: impl FnOnce(&mut Keys) -> R) -> R {
+    while KEY_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+    // SAFETY: protected by `KEY_LOCK`.
+    let r = f(unsafe { KEY_TABLE.get() });
+    KEY_LOCK.store(false, Ordering::Release);
+    r
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn pthread_key_create(key: *mut usize, dtor: usize) -> i32 {
-    let t = keys();
-    let Some(k) = t.used.iter().position(|&u| !u) else { return EAGAIN };
-    t.used[k] = true;
-    t.dtor[k] = dtor;
-    t.value[k] = 0;
-    // SAFETY: the C contract: `key` points to a `pthread_key_t`.
-    unsafe { *key = FIRST_KEY + k };
+    let res = with_keys(|t| {
+        let k = t.used.iter().position(|&u| !u)?;
+        t.used[k] = true;
+        t.dtor[k] = dtor;
+        Some(k)
+    });
+    let Some(k) = res else { return EAGAIN };
+    // SAFETY: clear this thread's slot and write the allocated key.
+    unsafe {
+        (*current_thread()).tsd[FIRST_KEY + k] = 0;
+        *key = FIRST_KEY + k;
+    }
     0
 }
 
@@ -1019,24 +1324,41 @@ fn index(key: usize) -> Option<usize> {
 
 #[unsafe(no_mangle)]
 extern "C" fn pthread_key_delete(key: usize) -> i32 {
-    let t = keys();
-    let Some(k) = index(key).filter(|&k| t.used[k]) else { return EINVAL };
-    t.used[k] = false;
-    t.value[k] = 0;
+    let Some(k) = index(key) else { return EINVAL };
+    let ok = with_keys(|t| {
+        if !t.used[k] {
+            return false;
+        }
+        t.used[k] = false;
+        t.dtor[k] = 0;
+        true
+    });
+    if !ok {
+        return EINVAL;
+    }
+    // SAFETY: clear calling thread's TSD slot.
+    unsafe { (*current_thread()).tsd[FIRST_KEY + k] = 0 };
     0
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn pthread_getspecific(key: usize) -> usize {
-    let t = keys();
-    index(key).filter(|&k| t.used[k]).map_or(0, |k| t.value[k])
+    let Some(k) = index(key) else { return 0 };
+    if !with_keys(|t| t.used[k]) {
+        return 0;
+    }
+    // SAFETY: `FIRST_KEY + k < TSD_SLOTS`, stored in current thread's `tsd` array.
+    unsafe { (*current_thread()).tsd[FIRST_KEY + k] }
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn pthread_setspecific(key: usize, value: usize) -> i32 {
-    let t = keys();
-    let Some(k) = index(key).filter(|&k| t.used[k]) else { return EINVAL };
-    t.value[k] = value;
+    let Some(k) = index(key) else { return EINVAL };
+    if !with_keys(|t| t.used[k]) {
+        return EINVAL;
+    }
+    // SAFETY: `FIRST_KEY + k < TSD_SLOTS`, stored in current thread's `tsd` array.
+    unsafe { (*current_thread()).tsd[FIRST_KEY + k] = value };
     0
 }
 

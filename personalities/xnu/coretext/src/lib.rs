@@ -290,10 +290,204 @@ struct FontEntry {
 }
 
 static REGISTRY: Global<Vec<FontEntry>> = Global::new(Vec::new());
+static REGISTRY_INIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn build_default_ttf(family: &str, postscript: &str) -> Vec<u8> {
+    let num_glyphs: u16 = 96; // 0 = .notdef, 1..=95 = ASCII 0x20..=0x7E
+    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = Vec::new();
+
+    // head (54 bytes)
+    let mut head = alloc::vec![0u8; 54];
+    head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    head[4..8].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+    head[16..18].copy_from_slice(&0x000Bu16.to_be_bytes()); // flags
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm
+    head[36..38].copy_from_slice(&0i16.to_be_bytes());
+    head[38..40].copy_from_slice(&(-200i16).to_be_bytes());
+    head[40..42].copy_from_slice(&600i16.to_be_bytes());
+    head[42..44].copy_from_slice(&800i16.to_be_bytes());
+    head[46..48].copy_from_slice(&8u16.to_be_bytes()); // lowestRecPPEM
+    head[48..50].copy_from_slice(&2i16.to_be_bytes()); // fontDirectionHint
+    head[50..52].copy_from_slice(&1i16.to_be_bytes()); // indexToLocFormat = long (32-bit)
+    tables.push((b"head", head));
+
+    // hhea (36 bytes)
+    let mut hhea = alloc::vec![0u8; 36];
+    hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+    hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+    hhea[8..10].copy_from_slice(&100i16.to_be_bytes());
+    hhea[10..12].copy_from_slice(&600u16.to_be_bytes()); // advanceWidthMax
+    hhea[16..18].copy_from_slice(&600i16.to_be_bytes()); // xMaxExtent
+    hhea[18..20].copy_from_slice(&1i16.to_be_bytes()); // caretSlopeRise
+    hhea[34..36].copy_from_slice(&num_glyphs.to_be_bytes());
+    tables.push((b"hhea", hhea));
+
+    // maxp v1.0 (32 bytes)
+    let mut maxp = alloc::vec![0u8; 32];
+    maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+    maxp[6..8].copy_from_slice(&4u16.to_be_bytes());
+    maxp[8..10].copy_from_slice(&1u16.to_be_bytes());
+    tables.push((b"maxp", maxp));
+
+    // hmtx
+    let mut hmtx = Vec::with_capacity(usize::from(num_glyphs) * 4);
+    for g in 0..num_glyphs {
+        let (adv, lsb): (u16, i16) = if g == 1 { (300, 0) } else { (600, 50) };
+        hmtx.extend_from_slice(&adv.to_be_bytes());
+        hmtx.extend_from_slice(&lsb.to_be_bytes());
+    }
+    tables.push((b"hmtx", hmtx));
+
+    // loca (long format, num_glyphs + 1 entries, all 0) + minimal glyf
+    tables.push((b"loca", alloc::vec![0u8; (usize::from(num_glyphs) + 1) * 4]));
+    tables.push((b"glyf", alloc::vec![0u8; 4]));
+
+    // post v3.0 (32 bytes)
+    let mut post = alloc::vec![0u8; 32];
+    post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+    post[8..10].copy_from_slice(&(-100i16).to_be_bytes());
+    post[10..12].copy_from_slice(&50i16.to_be_bytes());
+    tables.push((b"post", post));
+
+    // OS/2 v4 (96 bytes)
+    let mut os2 = alloc::vec![0u8; 96];
+    os2[0..2].copy_from_slice(&4u16.to_be_bytes());
+    os2[2..4].copy_from_slice(&600i16.to_be_bytes()); // xAvgCharWidth
+    os2[4..6].copy_from_slice(&400u16.to_be_bytes()); // usWeightClass
+    os2[6..8].copy_from_slice(&5u16.to_be_bytes()); // usWidthClass
+    os2[62..64].copy_from_slice(&0x0040u16.to_be_bytes()); // fsSelection = REGULAR
+    os2[64..66].copy_from_slice(&0x0020u16.to_be_bytes()); // usFirstCharIndex
+    os2[66..68].copy_from_slice(&0x007Eu16.to_be_bytes()); // usLastCharIndex
+    os2[68..70].copy_from_slice(&800i16.to_be_bytes()); // sTypoAscender
+    os2[70..72].copy_from_slice(&(-200i16).to_be_bytes()); // sTypoDescender
+    os2[72..74].copy_from_slice(&100i16.to_be_bytes()); // sTypoLineGap
+    os2[74..76].copy_from_slice(&800u16.to_be_bytes()); // usWinAscent
+    os2[76..78].copy_from_slice(&200u16.to_be_bytes()); // usWinDescent
+    os2[86..88].copy_from_slice(&500i16.to_be_bytes()); // sxHeight
+    os2[88..90].copy_from_slice(&700i16.to_be_bytes()); // sCapHeight
+    tables.push((b"OS/2", os2));
+
+    // cmap: 2 encoding records (platform 0 enc 3, platform 3 enc 1) -> single format 4 subtable
+    // Format 4 with 2 segments: [0x0020..=0x007E] (idDelta = -31 = 0xFFE1) and [0xFFFF..=0xFFFF] (idDelta = 1).
+    let mut fmt4 = Vec::with_capacity(32);
+    fmt4.extend_from_slice(&4u16.to_be_bytes()); // format
+    fmt4.extend_from_slice(&32u16.to_be_bytes()); // length
+    fmt4.extend_from_slice(&0u16.to_be_bytes()); // language
+    fmt4.extend_from_slice(&4u16.to_be_bytes()); // segCountX2 (2 segments)
+    fmt4.extend_from_slice(&4u16.to_be_bytes()); // searchRange
+    fmt4.extend_from_slice(&1u16.to_be_bytes()); // entrySelector
+    fmt4.extend_from_slice(&0u16.to_be_bytes()); // rangeShift
+    fmt4.extend_from_slice(&0x007Eu16.to_be_bytes()); // endCode[0]
+    fmt4.extend_from_slice(&0xFFFFu16.to_be_bytes()); // endCode[1]
+    fmt4.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
+    fmt4.extend_from_slice(&0x0020u16.to_be_bytes()); // startCode[0]
+    fmt4.extend_from_slice(&0xFFFFu16.to_be_bytes()); // startCode[1]
+    fmt4.extend_from_slice(&((-31i16) as u16).to_be_bytes()); // idDelta[0]: 0x20 -> 1
+    fmt4.extend_from_slice(&1u16.to_be_bytes()); // idDelta[1]: 0xFFFF -> 0
+    fmt4.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset[0]
+    fmt4.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset[1]
+    let sub_off = 4u32 + 2 * 8;
+    let mut cmap = Vec::with_capacity(sub_off as usize + fmt4.len());
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+    cmap.extend_from_slice(&2u16.to_be_bytes()); // numTables
+    // Unicode BMP (0, 3)
+    cmap.extend_from_slice(&0u16.to_be_bytes());
+    cmap.extend_from_slice(&3u16.to_be_bytes());
+    cmap.extend_from_slice(&sub_off.to_be_bytes());
+    // Windows Unicode BMP (3, 1)
+    cmap.extend_from_slice(&3u16.to_be_bytes());
+    cmap.extend_from_slice(&1u16.to_be_bytes());
+    cmap.extend_from_slice(&sub_off.to_be_bytes());
+    cmap.extend_from_slice(&fmt4);
+    tables.push((b"cmap", cmap));
+
+    // name table (platform 3, enc 1, lang 0x0409, UTF-16BE)
+    let entries: [(u16, &str); 6] =
+        [(1, family), (2, "Regular"), (3, postscript), (4, family), (5, "Version 1.0"), (6, postscript)];
+    let mut str_buf = Vec::new();
+    let mut recs = Vec::new();
+    for (name_id, text) in entries {
+        let off = str_buf.len() as u16;
+        for u in text.encode_utf16() {
+            str_buf.extend_from_slice(&u.to_be_bytes());
+        }
+        let len = (str_buf.len() as u16) - off;
+        recs.push((name_id, len, off));
+    }
+    let string_offset = (6 + recs.len() * 12) as u16;
+    let mut name = Vec::with_capacity(usize::from(string_offset) + str_buf.len());
+    name.extend_from_slice(&0u16.to_be_bytes()); // format
+    name.extend_from_slice(&(recs.len() as u16).to_be_bytes());
+    name.extend_from_slice(&string_offset.to_be_bytes());
+    for (name_id, len, off) in recs {
+        name.extend_from_slice(&3u16.to_be_bytes()); // platformID = Windows
+        name.extend_from_slice(&1u16.to_be_bytes()); // encodingID = Unicode BMP
+        name.extend_from_slice(&0x0409u16.to_be_bytes()); // languageID = en-US
+        name.extend_from_slice(&name_id.to_be_bytes());
+        name.extend_from_slice(&len.to_be_bytes());
+        name.extend_from_slice(&off.to_be_bytes());
+    }
+    name.extend_from_slice(&str_buf);
+    tables.push((b"name", name));
+
+    tables.sort_by_key(|(tag, _)| u32::from_be_bytes(**tag));
+    let n = tables.len() as u16;
+    let entry_selector = 15 - n.leading_zeros() as u16;
+    let search_range = (1u16 << entry_selector) * 16;
+    let range_shift = n * 16 - search_range;
+    let mut out = alloc::vec![0u8; 12 + usize::from(n) * 16];
+    out[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    out[4..6].copy_from_slice(&n.to_be_bytes());
+    out[6..8].copy_from_slice(&search_range.to_be_bytes());
+    out[8..10].copy_from_slice(&entry_selector.to_be_bytes());
+    out[10..12].copy_from_slice(&range_shift.to_be_bytes());
+    for (i, (tag, body)) in tables.iter().enumerate() {
+        let off = out.len();
+        let rec = 12 + i * 16;
+        let mut csum = 0u32;
+        for chunk in body.chunks(4) {
+            let mut b = [0u8; 4];
+            b[..chunk.len()].copy_from_slice(chunk);
+            csum = csum.wrapping_add(u32::from_be_bytes(b));
+        }
+        out[rec..rec + 4].copy_from_slice(*tag);
+        out[rec + 4..rec + 8].copy_from_slice(&csum.to_be_bytes());
+        out[rec + 8..rec + 12].copy_from_slice(&(off as u32).to_be_bytes());
+        out[rec + 12..rec + 16].copy_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(body);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+    }
+    out
+}
 
 fn registry() -> &'static mut Vec<FontEntry> {
-    // SAFETY: single-threaded v0 runtime.
-    unsafe { REGISTRY.get() }
+    // SAFETY: lazily initializes built-in system fonts once.
+    let reg = unsafe { REGISTRY.get() };
+    if !REGISTRY_INIT.swap(true, core::sync::atomic::Ordering::AcqRel) && reg.is_empty() {
+        for (fam, ps) in [
+            (".AppleSystemUIFont", ".SFNS-Regular"),
+            ("Helvetica", "Helvetica"),
+            ("Helvetica Neue", "HelveticaNeue"),
+            ("Arial", "ArialMT"),
+            ("Times", "Times-Roman"),
+            ("Courier", "Courier"),
+            ("Menlo", "Menlo-Regular"),
+        ] {
+            let bytes = build_default_ttf(fam, ps);
+            reg.push(FontEntry {
+                family: String::from(fam),
+                postscript: String::from(ps),
+                full: String::from(fam),
+                bytes,
+            });
+        }
+    }
+    reg
 }
 
 fn find_font_by_name(name: &str) -> Option<Vec<u8>> {
@@ -318,6 +512,84 @@ struct FontObj {
     bytes: Vec<u8>,
     size: f64,
     matrix: AffineTransform,
+}
+
+static FALLBACK_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static FALLBACK_FONT: Global<Option<FontObj>> = Global::new(None);
+static FALLBACK_DESC: Global<Option<DescriptorObj>> = Global::new(None);
+
+fn lock_fallback() {
+    while FALLBACK_LOCK
+        .compare_exchange_weak(
+            false,
+            true,
+            core::sync::atomic::Ordering::Acquire,
+            core::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+}
+
+fn unlock_fallback() {
+    FALLBACK_LOCK.store(false, core::sync::atomic::Ordering::Release);
+}
+
+fn as_font(font: Ref) -> Option<&'static FontObj> {
+    if font.is_null() {
+        return None;
+    }
+    // SAFETY: every CF/ObjC object has an `isa` pointer at offset 0.
+    let isa = unsafe { (*(font as *const Header)).isa };
+    if isa == &raw const FONT_CLASS {
+        // SAFETY: verified `FONT_CLASS` isa -> valid `FontObj`.
+        return Some(unsafe { &*(font as *const FontObj) });
+    }
+    // Toll-free bridged AppKit `NSFont`: provide a valid fallback `FontObj` backed by real TTF bytes.
+    lock_fallback();
+    // SAFETY: lazily initialized immortal fallback `FontObj` guarded by `FALLBACK_LOCK`.
+    let slot = unsafe { FALLBACK_FONT.get() };
+    if slot.is_none() {
+        let bytes = registry().first().map(|e| e.bytes.clone()).unwrap_or_default();
+        *slot = Some(FontObj {
+            header: Header::new(&FONT_CLASS, TYPE_FONT),
+            bytes,
+            size: 13.0,
+            matrix: AffineTransform::IDENTITY,
+        });
+    }
+    let r = slot.as_ref();
+    unlock_fallback();
+    r
+}
+
+fn as_desc(desc: Ref) -> Option<&'static DescriptorObj> {
+    if desc.is_null() {
+        return None;
+    }
+    // SAFETY: every CF/ObjC object has an `isa` pointer at offset 0.
+    let isa = unsafe { (*(desc as *const Header)).isa };
+    if isa == &raw const DESC_CLASS {
+        // SAFETY: verified `DESC_CLASS` isa -> valid `DescriptorObj`.
+        return Some(unsafe { &*(desc as *const DescriptorObj) });
+    }
+    // Toll-free bridged AppKit `NSFontDescriptor`: provide a valid fallback `DescriptorObj`.
+    lock_fallback();
+    // SAFETY: lazily initialized immortal fallback `DescriptorObj` guarded by `FALLBACK_LOCK`.
+    let slot = unsafe { FALLBACK_DESC.get() };
+    if slot.is_none() {
+        let bytes = registry().first().map(|e| e.bytes.clone());
+        *slot = Some(DescriptorObj {
+            header: Header::new(&DESC_CLASS, TYPE_DESCRIPTOR),
+            bytes,
+            attrs: core::ptr::null(),
+            size: 13.0,
+        });
+    }
+    let r = slot.as_ref();
+    unlock_fallback();
+    r
 }
 
 #[repr(C)]
@@ -514,11 +786,12 @@ pub extern "C" fn CTFontDescriptorCreateWithAttributes(attributes: Ref) -> Ref {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CTFontDescriptorCopyAttribute(desc: Ref, attribute: Ref) -> Ref {
-    if desc.is_null() || attribute.is_null() {
+    let Some(d) = as_desc(desc) else {
+        return core::ptr::null();
+    };
+    if attribute.is_null() {
         return core::ptr::null();
     }
-    // SAFETY: valid descriptor ref.
-    let d = unsafe { &*(desc as *const DescriptorObj) };
     let key = cf_str_to_rust(attribute).unwrap_or_default();
     if let Some(bytes) = &d.bytes {
         return match key.as_str() {
@@ -543,11 +816,9 @@ pub extern "C" fn CTFontDescriptorCopyAttribute(desc: Ref, attribute: Ref) -> Re
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CTFontDescriptorCopyAttributes(desc: Ref) -> Ref {
-    if desc.is_null() {
+    let Some(d) = as_desc(desc) else {
         return core::ptr::null();
-    }
-    // SAFETY: valid descriptor ref.
-    let d = unsafe { &*(desc as *const DescriptorObj) };
+    };
     if !d.attrs.is_null() {
         // SAFETY: returns copy of descriptor attributes.
         return unsafe { CFDictionaryCreateCopy(core::ptr::null(), d.attrs) };
@@ -574,30 +845,32 @@ pub extern "C" fn CTFontGetTypeID() -> CFTypeID {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CTFontCreateWithFontDescriptor(desc: Ref, size: f64, matrix: *const AffineTransform) -> Ref {
-    if desc.is_null() {
+    let Some(d) = as_desc(desc) else {
         return core::ptr::null();
-    }
-    // SAFETY: valid descriptor ref.
-    let d = unsafe { &*(desc as *const DescriptorObj) };
+    };
     let bytes = if let Some(b) = &d.bytes {
         b.clone()
     } else if !d.attrs.is_null() {
         let name_k = rust_to_cf_str("NSFontNameAttribute");
-        // SAFETY: looks up font name key.
+        let fam_k = rust_to_cf_str("NSFontFamilyAttribute");
+        // SAFETY: looks up optional font/family name key.
         let n = unsafe {
             let v = CFDictionaryGetValue(d.attrs, name_k);
+            let v = if v.is_null() { CFDictionaryGetValue(d.attrs, fam_k) } else { v };
             CFRelease(name_k);
+            CFRelease(fam_k);
             v
         };
-        let Some(name) = cf_str_to_rust(n) else {
-            return core::ptr::null();
-        };
-        let Some(b) = find_font_by_name(&name) else {
-            return core::ptr::null();
-        };
-        b
+        let found = cf_str_to_rust(n).and_then(|name| find_font_by_name(&name));
+        match found.or_else(|| registry().first().map(|e| e.bytes.clone())) {
+            Some(b) => b,
+            None => return core::ptr::null(),
+        }
     } else {
-        return core::ptr::null();
+        match registry().first().map(|e| e.bytes.clone()) {
+            Some(b) => b,
+            None => return core::ptr::null(),
+        }
     };
     let pt = if size > 0.0 {
         size
@@ -637,11 +910,9 @@ pub extern "C" fn CTFontCreateCopyWithAttributes(
     matrix: *const AffineTransform,
     _attrs: Ref,
 ) -> Ref {
-    if font.is_null() {
+    let Some(f) = as_font(font) else {
         return core::ptr::null();
-    }
-    // SAFETY: valid CTFontRef.
-    let f = unsafe { &*(font as *const FontObj) };
+    };
     let pt = if size > 0.0 { size } else { f.size };
     // SAFETY: optional matrix pointer.
     let m = if matrix.is_null() { Some(f.matrix) } else { Some(unsafe { *matrix }) };
@@ -661,11 +932,9 @@ pub extern "C" fn CTFontCreateCopyWithSymbolicTraits(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CTFontCreateForString(font: Ref, string: Ref, range: CFRange) -> Ref {
-    if font.is_null() {
+    let Some(f) = as_font(font) else {
         return core::ptr::null();
-    }
-    // SAFETY: valid CTFontRef.
-    let f = unsafe { &*(font as *const FontObj) };
+    };
     let units = cf_str_to_utf16(string);
     let start = range.location.max(0) as usize;
     let end = if range.length > 0 { (start + range.length as usize).min(units.len()) } else { units.len() };
@@ -686,11 +955,9 @@ pub extern "C" fn CTFontCreateForString(font: Ref, string: Ref, range: CFRange) 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CTFontCopyFontDescriptor(font: Ref) -> Ref {
-    if font.is_null() {
+    let Some(f) = as_font(font) else {
         return core::ptr::null();
-    }
-    // SAFETY: valid CTFontRef.
-    let f = unsafe { &*(font as *const FontObj) };
+    };
     Box::into_raw(Box::new(DescriptorObj {
         header: Header::new(&DESC_CLASS, TYPE_DESCRIPTOR),
         bytes: Some(f.bytes.clone()),
@@ -701,15 +968,11 @@ pub extern "C" fn CTFontCopyFontDescriptor(font: Ref) -> Ref {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CTFontGetSize(font: Ref) -> f64 {
-    if font.is_null() { 0.0 } else { unsafe { (*(font as *const FontObj)).size } }
+    as_font(font).map_or(0.0, |f| f.size)
 }
 
 fn font_metrics(font: Ref) -> Option<poly_ct::ScaledMetrics> {
-    if font.is_null() {
-        return None;
-    }
-    // SAFETY: valid CTFontRef.
-    let f = unsafe { &*(font as *const FontObj) };
+    let f = as_font(font)?;
     poly_ct::scaled_metrics(&f.bytes, f.size)
 }
 
@@ -764,32 +1027,26 @@ pub extern "C" fn CTFontGetSymbolicTraits(font: Ref) -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CTFontCopyFamilyName(font: Ref) -> Ref {
-    if font.is_null() {
+    let Some(f) = as_font(font) else {
         return core::ptr::null();
-    }
-    // SAFETY: valid CTFontRef.
-    let f = unsafe { &*(font as *const FontObj) };
-    let name = poly_ct::copy_family_name(&f.bytes).unwrap_or_default();
+    };
+    let name = poly_ct::copy_family_name(&f.bytes).unwrap_or_else(|| String::from(".AppleSystemUIFont"));
     rust_to_cf_str(&name)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn CTFontCopyPostScriptName(font: Ref) -> Ref {
-    if font.is_null() {
+    let Some(f) = as_font(font) else {
         return core::ptr::null();
-    }
-    // SAFETY: valid CTFontRef.
-    let f = unsafe { &*(font as *const FontObj) };
-    let name = poly_ct::copy_name(&f.bytes, NAME_POSTSCRIPT).unwrap_or_default();
+    };
+    let name = poly_ct::copy_name(&f.bytes, NAME_POSTSCRIPT).unwrap_or_else(|| String::from(".AppleSystemUIFont"));
     rust_to_cf_str(&name)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn CTFontCopyFullName(font: Ref) -> Ref {
-    if font.is_null() {
+    let Some(f) = as_font(font) else {
         return core::ptr::null();
-    }
-    // SAFETY: valid CTFontRef.
-    let f = unsafe { &*(font as *const FontObj) };
-    let name = poly_ct::copy_name(&f.bytes, NAME_FULL).unwrap_or_default();
+    };
+    let name = poly_ct::copy_name(&f.bytes, NAME_FULL).unwrap_or_else(|| String::from(".AppleSystemUIFont"));
     rust_to_cf_str(&name)
 }
 #[unsafe(no_mangle)]
@@ -798,11 +1055,12 @@ pub extern "C" fn CTFontCopyDisplayName(font: Ref) -> Ref {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn CTFontCopyName(font: Ref, key: Ref) -> Ref {
-    if font.is_null() || key.is_null() {
+    let Some(f) = as_font(font) else {
+        return core::ptr::null();
+    };
+    if key.is_null() {
         return core::ptr::null();
     }
-    // SAFETY: valid CTFontRef.
-    let f = unsafe { &*(font as *const FontObj) };
     let k = cf_str_to_rust(key).unwrap_or_default();
     let id = match k.as_str() {
         "CTFontCopyrightNameKey" => NAME_COPYRIGHT,
@@ -828,11 +1086,9 @@ pub extern "C" fn CTFontCopyLocalizedName(font: Ref, key: Ref, actual_language: 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CTFontCopyAvailableTables(font: Ref, _options: u32) -> Ref {
-    if font.is_null() {
+    let Some(f) = as_font(font) else {
         return core::ptr::null();
-    }
-    // SAFETY: valid CTFontRef.
-    let f = unsafe { &*(font as *const FontObj) };
+    };
     let entries = poly_ct::parse_table_directory(&f.bytes);
     let mut nums: Vec<Ref> = entries
         .iter()
@@ -855,11 +1111,9 @@ pub extern "C" fn CTFontCopyAvailableTables(font: Ref, _options: u32) -> Ref {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CTFontCopyTable(font: Ref, tag: u32, _options: u32) -> Ref {
-    if font.is_null() {
+    let Some(f) = as_font(font) else {
         return core::ptr::null();
-    }
-    // SAFETY: valid CTFontRef.
-    let f = unsafe { &*(font as *const FontObj) };
+    };
     let Some(bytes) = poly_ct::copy_table(&f.bytes, tag) else {
         return core::ptr::null();
     };
@@ -874,12 +1128,14 @@ pub extern "C" fn CTFontGetGlyphsForCharacters(
     glyphs: *mut u16,
     count: CFIndex,
 ) -> Boolean {
-    if font.is_null() || characters.is_null() || glyphs.is_null() || count <= 0 {
+    let Some(f) = as_font(font) else {
+        return 0;
+    };
+    if characters.is_null() || glyphs.is_null() || count <= 0 {
         return 0;
     }
     // SAFETY: valid font and caller-provided slices of `count` elements.
     unsafe {
-        let f = &*(font as *const FontObj);
         let chars = core::slice::from_raw_parts(characters, count as usize);
         let out = core::slice::from_raw_parts_mut(glyphs, count as usize);
         poly_ct::glyphs_for_utf16(&f.bytes, chars, out) as Boolean
@@ -894,12 +1150,14 @@ pub extern "C" fn CTFontGetAdvancesForGlyphs(
     advances: *mut Size,
     count: CFIndex,
 ) -> f64 {
-    if font.is_null() || glyphs.is_null() || count <= 0 {
+    let Some(f) = as_font(font) else {
+        return 0.0;
+    };
+    if glyphs.is_null() || count <= 0 {
         return 0.0;
     }
     // SAFETY: valid font and slices of `count` elements.
     unsafe {
-        let f = &*(font as *const FontObj);
         let gs = core::slice::from_raw_parts(glyphs, count as usize);
         let out =
             if advances.is_null() { None } else { Some(core::slice::from_raw_parts_mut(advances, count as usize)) };
@@ -915,12 +1173,14 @@ pub extern "C" fn CTFontGetBoundingRectsForGlyphs(
     bounding_rects: *mut Rect,
     count: CFIndex,
 ) -> Rect {
-    if font.is_null() || glyphs.is_null() || count <= 0 {
+    let Some(f) = as_font(font) else {
+        return Rect::NULL;
+    };
+    if glyphs.is_null() || count <= 0 {
         return Rect::NULL;
     }
     // SAFETY: valid font and slices of `count` elements.
     unsafe {
-        let f = &*(font as *const FontObj);
         let gs = core::slice::from_raw_parts(glyphs, count as usize);
         let out = if bounding_rects.is_null() {
             None
@@ -933,11 +1193,11 @@ pub extern "C" fn CTFontGetBoundingRectsForGlyphs(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CTFontCreatePathForGlyph(font: Ref, glyph: u16, matrix: *const AffineTransform) -> Ref {
-    if font.is_null() {
+    let Some(f) = as_font(font) else {
         return core::ptr::null();
-    }
-    // SAFETY: valid CTFontRef and optional matrix pointer.
-    let (f, m) = unsafe { (&*(font as *const FontObj), if matrix.is_null() { None } else { Some(*matrix) }) };
+    };
+    // SAFETY: optional matrix pointer.
+    let m = if matrix.is_null() { None } else { Some(unsafe { *matrix }) };
     let Some(path) = poly_ct::path_for_glyph(&f.bytes, f.size, glyph, m) else {
         return core::ptr::null();
     };
@@ -1269,11 +1529,9 @@ pub extern "C" fn CTFontDescriptorCopyLocalizedAttribute(desc: Ref, attribute: R
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CTFontDescriptorCreateMatchingFontDescriptor(desc: Ref, _mandatory: Ref) -> Ref {
-    if desc.is_null() {
+    let Some(d) = as_desc(desc) else {
         return core::ptr::null();
-    }
-    // SAFETY: valid `DescriptorObj`.
-    let d = unsafe { &*(desc as *const DescriptorObj) };
+    };
     if let Some(bytes) = &d.bytes {
         return Box::into_raw(Box::new(DescriptorObj {
             header: Header::new(&DESC_CLASS, TYPE_DESCRIPTOR),
@@ -1350,11 +1608,9 @@ pub extern "C" fn CTFontCopyAttribute(font: Ref, attribute: Ref) -> Ref {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CTFontCopyCharacterSet(font: Ref) -> Ref {
-    if font.is_null() {
+    let Some(f) = as_font(font) else {
         return core::ptr::null();
-    }
-    // SAFETY: valid `FontObj`.
-    let f = unsafe { &*(font as *const FontObj) };
+    };
     // SAFETY: creates mutable CFCharacterSet and populates font's covered BMP ranges.
     unsafe {
         let mset = CFCharacterSetCreateMutable(core::ptr::null());
@@ -1385,12 +1641,11 @@ pub extern "C" fn CTFontCopyGraphicsFont(font: Ref, attributes: *mut Ref) -> Ref
         // SAFETY: caller out pointer.
         unsafe { *attributes = core::ptr::null() };
     }
-    if font.is_null() {
+    let Some(f) = as_font(font) else {
         return core::ptr::null();
-    }
+    };
     // SAFETY: valid `FontObj`; creates CGFont via CoreGraphics data provider.
     unsafe {
-        let f = &*(font as *const FontObj);
         let data = CFDataCreate(core::ptr::null(), f.bytes.as_ptr(), f.bytes.len() as CFIndex);
         if data.is_null() {
             return core::ptr::null();
@@ -1420,10 +1675,10 @@ pub extern "C" fn CTFontCopyTraits(font: Ref) -> Ref {
         let wd_n = CFNumberCreate(core::ptr::null(), CF_NUMBER_FLOAT64, (&raw const width).cast());
         let sl_n = CFNumberCreate(core::ptr::null(), CF_NUMBER_FLOAT64, (&raw const slant).cast());
         let keys = [
-            (&raw const kCTFontSymbolicTrait) as Ref,
-            (&raw const kCTFontWeightTrait) as Ref,
-            (&raw const kCTFontWidthTrait) as Ref,
-            (&raw const kCTFontSlantTrait) as Ref,
+            kCTFontSymbolicTrait.0 as Ref,
+            kCTFontWeightTrait.0 as Ref,
+            kCTFontWidthTrait.0 as Ref,
+            kCTFontSlantTrait.0 as Ref,
         ];
         let vals = [sym_n, w_n, wd_n, sl_n];
         let dict = CFDictionaryCreate(
@@ -1449,11 +1704,9 @@ pub extern "C" fn CTFontCopyVariation(_font: Ref) -> Ref {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CTFontCopyVariationAxes(font: Ref) -> Ref {
-    if font.is_null() {
+    let Some(f) = as_font(font) else {
         return core::ptr::null();
-    }
-    // SAFETY: valid `FontObj`.
-    let f = unsafe { &*(font as *const FontObj) };
+    };
     let axes = poly_ct::parse_variation_axes(&f.bytes);
     if axes.is_empty() {
         return core::ptr::null();
@@ -1468,10 +1721,10 @@ pub extern "C" fn CTFontCopyVariationAxes(font: Ref) -> Ref {
             let def_n = CFNumberCreate(core::ptr::null(), CF_NUMBER_FLOAT64, (&raw const ax.default_value).cast());
             let max_n = CFNumberCreate(core::ptr::null(), CF_NUMBER_FLOAT64, (&raw const ax.max_value).cast());
             let keys = [
-                (&raw const kCTFontVariationAxisIdentifierKey) as Ref,
-                (&raw const kCTFontVariationAxisMinimumValueKey) as Ref,
-                (&raw const kCTFontVariationAxisDefaultValueKey) as Ref,
-                (&raw const kCTFontVariationAxisMaximumValueKey) as Ref,
+                kCTFontVariationAxisIdentifierKey.0 as Ref,
+                kCTFontVariationAxisMinimumValueKey.0 as Ref,
+                kCTFontVariationAxisDefaultValueKey.0 as Ref,
+                kCTFontVariationAxisMaximumValueKey.0 as Ref,
             ];
             let vals = [id_n, min_n, def_n, max_n];
             let d = CFDictionaryCreate(

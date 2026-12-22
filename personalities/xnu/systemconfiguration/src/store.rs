@@ -27,8 +27,13 @@ unsafe fn store_mut<'a>(store: Ref) -> Option<&'a mut SCDynamicStoreObj> {
     if store.is_null() {
         None
     } else {
-        // SAFETY: caller guarantees `store` is a valid `SCDynamicStoreObj`.
-        Some(unsafe { &mut *(store as *mut SCDynamicStoreObj) })
+        // SAFETY: verify the CF header belongs to a live `SCDynamicStoreObj`.
+        let hdr = unsafe { &*(store as *const crate::cf::CfObjHeader) };
+        if core::ptr::eq(hdr.isa, &raw const DYNAMIC_STORE_CLASS) && (hdr.info & 0xffff) == id::DYNAMIC_STORE as u64 {
+            Some(unsafe { &mut *(store as *mut SCDynamicStoreObj) })
+        } else {
+            None
+        }
     }
 }
 

@@ -14,6 +14,7 @@ unsafe extern "C" {
     pub fn realloc(p: *mut c_void, n: usize) -> *mut c_void;
     pub fn free(p: *mut c_void);
     pub fn posix_memalign(out: *mut *mut c_void, align: usize, n: usize) -> i32;
+    pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn write(fd: i32, buf: *const c_void, n: usize) -> isize;
     fn open(path: *const c_char, flags: i32, ...) -> i32;
     fn close(fd: i32) -> i32;
@@ -69,6 +70,11 @@ pub fn stderr(bytes: &[u8]) {
 pub fn pid() -> i32 {
     // SAFETY: plain C call.
     unsafe { getpid() }
+}
+
+/// Unique id of the calling thread (`__thread_selfid`, BSD call 372).
+pub fn thread_id() -> u64 {
+    bsd(372, 0, 0, 0, 0).map_or(1, |(tid, _)| if tid == 0 { 1 } else { tid })
 }
 
 /// The wall clock as seconds since 1970 (`gettimeofday`, BSD call 116:
@@ -200,8 +206,11 @@ pub fn executable_path() -> String {
 // ----- Mach ports for the run loop -----
 
 const MACH_PORT_RIGHT_RECEIVE: u32 = 1;
+const MACH_SEND_MSG: i32 = 0x1;
 const MACH_RCV_MSG: i32 = 0x2;
+const MACH_SEND_TIMEOUT: i32 = 0x10;
 const MACH_RCV_TIMEOUT: i32 = 0x100;
+const MACH_MSG_TYPE_MAKE_SEND: u32 = 20;
 
 /// A new receive right in this task, or `None`.
 pub fn new_port() -> Option<u32> {
@@ -209,6 +218,19 @@ pub fn new_port() -> Option<u32> {
     // SAFETY: plain Mach call with a valid out pointer.
     let kr = unsafe { mach_port_allocate(mach_task_self_, MACH_PORT_RIGHT_RECEIVE, &mut name) };
     (kr == 0 && name != 0).then_some(name)
+}
+
+/// Send a non-blocking wake-up message to `port` so a thread parked in
+/// `wait_port` wakes up immediately.
+pub fn wake_port(port: u32) {
+    let mut hdr = [0u32; 6];
+    hdr[0] = MACH_MSG_TYPE_MAKE_SEND;
+    hdr[1] = 24;
+    hdr[2] = port;
+    // SAFETY: valid 24-byte `mach_msg_header_t`, non-blocking send (`timeout = 0`).
+    unsafe {
+        mach_msg(hdr.as_mut_ptr() as *mut c_void, MACH_SEND_MSG | MACH_SEND_TIMEOUT, 24, 0, 0, 0, 0);
+    }
 }
 
 /// Wait up to `ms` milliseconds for a message on `port` (it is taken and
@@ -228,5 +250,20 @@ pub fn wait_port(port: u32, ms: u32) -> bool {
             0,
         )
     };
+    if kr == 0 {
+        // Drain any coalesced extra wakeups without blocking.
+        while unsafe {
+            mach_msg(
+                buf.as_mut_ptr() as *mut c_void,
+                MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                0,
+                core::mem::size_of_val(&buf) as u32,
+                port,
+                0,
+                0,
+            )
+        } == 0
+        {}
+    }
     kr == 0
 }

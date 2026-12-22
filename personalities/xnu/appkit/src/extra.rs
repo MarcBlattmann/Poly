@@ -9,7 +9,7 @@ use crate::ax::{cfstring_to_rust, rust_to_cfstring};
 use crate::{
     __CFConstantStringClassReference, CFConstStr, ClassObj, NSBUTTON_CLASS, NSBUTTON_META, NSVIEW_CLASS, NSVIEW_META,
     NSVIEWCONTROLLER_CLASS, NSVIEWCONTROLLER_META, OBJC_CLASS_NSOBJECT, OBJC_EMPTY_CACHE, OBJC_METACLASS_NSOBJECT, Ro,
-    Shared, alloc_obj, lock,
+    Shared, alloc_obj, lock, objc_msgSend, sel_registerName,
 };
 
 macro_rules! cfstr {
@@ -139,7 +139,7 @@ macro_rules! define_extra_class {
     ($name:literal, $cls_sym:ident, $meta_sym:ident, $cls_ro:ident, $meta_ro:ident,
      $super_cls:expr, $super_meta:expr, $inst_methods:expr, $cls_methods:expr) => {
         static $cls_ro: Shared<Ro> = Shared(Ro {
-            flags: 0,
+            flags: 0x0080_0000, // RO_POLY_STUB
             instance_start: 8,
             instance_size: 8,
             reserved: 0,
@@ -152,7 +152,7 @@ macro_rules! define_extra_class {
             properties: 0,
         });
         static $meta_ro: Shared<Ro> = Shared(Ro {
-            flags: 1,
+            flags: 0x0080_0001, // RO_META | RO_POLY_STUB
             instance_start: 40,
             instance_size: 40,
             reserved: 0,
@@ -210,6 +210,16 @@ extern "C" fn status_bar_system(_cls: u64, _cmd: u64) -> u64 {
 extern "C" fn status_bar_thickness(_this: u64, _cmd: u64) -> f64 {
     22.0
 }
+extern "C" fn status_bar_item_with_len(_this: u64, _cmd: u64, _len: f64) -> u64 {
+    let obj = alloc_obj(&NSSTATUSITEM_CLASS.0);
+    // SAFETY: convenience method returns autoreleased NSStatusItem.
+    unsafe { objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast())) }
+}
+extern "C" fn status_item_button(_this: u64, _cmd: u64) -> u64 {
+    let obj = alloc_obj(&NSSTATUSBARBUTTON_CLASS.0);
+    // SAFETY: autorelease NSStatusBarButton.
+    unsafe { objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast())) }
+}
 extern "C" fn print_info_shared(_cls: u64, _cmd: u64) -> u64 {
     let mut st = lock();
     if st.print_info_obj == 0 {
@@ -237,14 +247,57 @@ extern "C" fn text_input_current(_cls: u64, _cmd: u64) -> u64 {
 extern "C" fn sharing_service_named(_cls: u64, _cmd: u64, _name: u64) -> u64 {
     alloc_obj(&NSSHARINGSERVICE_CLASS.0)
 }
+extern "C" fn ax_remote_token(_cls: u64, _cmd: u64, elem: u64) -> u64 {
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&0x504f_4c59_4158_544bu64.to_le_bytes()); // "POLYAXTK"
+    bytes[8..16].copy_from_slice(&elem.to_le_bytes());
+    // SAFETY: construct an autoreleased 16-byte NSData token via `+[NSData dataWithBytes:length:]`.
+    unsafe {
+        let data_cls = crate::objc_getClass(c"NSData".as_ptr().cast());
+        if data_cls == 0 {
+            return 0;
+        }
+        let f: unsafe extern "C" fn(u64, u64, *const u8, usize) -> u64 =
+            core::mem::transmute(objc_msgSend as *const ());
+        f(data_cls, sel_registerName(c"dataWithBytes:length:".as_ptr().cast()), bytes.as_ptr(), bytes.len())
+    }
+}
+extern "C" fn ax_register_pid(_cls: u64, _cmd: u64, _pid: i32) {}
+extern "C" fn ax_is_remote(_cls: u64, _cmd: u64) -> i8 {
+    0
+}
+extern "C" fn ax_init_token(this: u64, _cmd: u64, _token: u64) -> u64 {
+    this
+}
+
+static NSAXREMOTEUI_CLS_M: Shared<List<3>> = Shared(List {
+    entsize: 24,
+    count: 3,
+    entries: [
+        m!("remoteTokenForLocalUIElement:", "@24@0:8@16", ax_remote_token),
+        m!("registerRemoteUIProcessIdentifier:", "v20@0:8i16", ax_register_pid),
+        m!("isRemoteUIApp", "c16@0:8", ax_is_remote),
+    ],
+});
+static NSAXREMOTEUI_INST_M: Shared<List<1>> =
+    Shared(List { entsize: 24, count: 1, entries: [m!("initWithRemoteToken:", "@24@0:8@16", ax_init_token)] });
+
 extern "C" fn bezier_path_new(_cls: u64, _cmd: u64) -> u64 {
     alloc_obj(&NSBEZIERPATH_CLASS.0)
 }
 
 static NSSTATUSBAR_CLS_M: Shared<List<1>> =
     Shared(List { entsize: 24, count: 1, entries: [m!("systemStatusBar", "@16@0:8", status_bar_system)] });
-static NSSTATUSBAR_INST_M: Shared<List<1>> =
-    Shared(List { entsize: 24, count: 1, entries: [m!("thickness", "d16@0:8", status_bar_thickness)] });
+static NSSTATUSBAR_INST_M: Shared<List<2>> = Shared(List {
+    entsize: 24,
+    count: 2,
+    entries: [
+        m!("thickness", "d16@0:8", status_bar_thickness),
+        m!("statusItemWithLength:", "@24@0:8d16", status_bar_item_with_len),
+    ],
+});
+static NSSTATUSITEM_INST_M: Shared<List<1>> =
+    Shared(List { entsize: 24, count: 1, entries: [m!("button", "@16@0:8", status_item_button)] });
 static NSPRINTINFO_CLS_M: Shared<List<1>> =
     Shared(List { entsize: 24, count: 1, entries: [m!("sharedPrintInfo", "@16@0:8", print_info_shared)] });
 static NSPSTYLE_CLS_M: Shared<List<1>> =
@@ -277,14 +330,16 @@ stub_extra!(
     &raw const OBJC_CLASS_NSOBJECT,
     &raw const OBJC_METACLASS_NSOBJECT
 );
-stub_extra!(
+define_extra_class!(
     "NSAccessibilityRemoteUIElement",
     NSAXREMOTEUI_CLASS,
     NSAXREMOTEUI_META,
     NSAXREMOTEUI_RO,
     NSAXREMOTEUI_META_RO,
     &raw const OBJC_CLASS_NSOBJECT,
-    &raw const OBJC_METACLASS_NSOBJECT
+    &raw const OBJC_METACLASS_NSOBJECT,
+    &raw const NSAXREMOTEUI_INST_M.0 as *const u8,
+    &raw const NSAXREMOTEUI_CLS_M.0 as *const u8
 );
 define_extra_class!(
     "NSBezierPath",
@@ -544,9 +599,162 @@ stub_extra!(
     &raw const OBJC_METACLASS_NSOBJECT
 );
 
+extern "C" fn service_entry_ret_nil(_this: u64, _cmd: u64) -> u64 {
+    0
+}
+
+static NSSERVICEENTRY_INST_M: Shared<List<3>> = Shared(List {
+    entsize: 24,
+    count: 3,
+    entries: [
+        m!("bundleIdentifier", "@16@0:8", service_entry_ret_nil),
+        m!("invokeWithPasteboard:", "c24@0:8@16", service_entry_ret_nil),
+        m!("internalRunService:flags:cancelledHint:", "c36@0:8@16Q24^c32", service_entry_ret_nil),
+    ],
+});
+
+static NSSERVICEENTRY_RO: Shared<Ro> = Shared(Ro {
+    flags: 0,
+    instance_start: 8,
+    instance_size: 8,
+    reserved: 0,
+    ivar_layout: 0,
+    name: c"_NSServiceEntry".as_ptr().cast(),
+    methods: &raw const NSSERVICEENTRY_INST_M.0 as *const u8,
+    protocols: 0,
+    ivars: 0,
+    weak_ivar_layout: 0,
+    properties: 0,
+});
+
+static NSSERVICEENTRY_META_RO: Shared<Ro> = Shared(Ro {
+    flags: 1,
+    instance_start: 40,
+    instance_size: 40,
+    reserved: 0,
+    ivar_layout: 0,
+    name: c"_NSServiceEntry".as_ptr().cast(),
+    methods: ptr::null(),
+    protocols: 0,
+    ivars: 0,
+    weak_ivar_layout: 0,
+    properties: 0,
+});
+
+static NSSERVICEENTRY_META: Shared<ClassObj> = Shared(ClassObj {
+    isa: &raw const OBJC_METACLASS_NSOBJECT,
+    superclass: &raw const OBJC_METACLASS_NSOBJECT,
+    cache: &raw const OBJC_EMPTY_CACHE,
+    vtable: 0,
+    data: &raw const NSSERVICEENTRY_META_RO.0,
+});
+
+static NSSERVICEENTRY_CLASS: Shared<ClassObj> = Shared(ClassObj {
+    isa: &raw const NSSERVICEENTRY_META.0,
+    superclass: &raw const OBJC_CLASS_NSOBJECT,
+    cache: &raw const OBJC_EMPTY_CACHE,
+    vtable: 0,
+    data: &raw const NSSERVICEENTRY_RO.0,
+});
+
+static NSSERVICESMENUUPDATER_INST_M: Shared<List<3>> = Shared(List {
+    entsize: 24,
+    count: 3,
+    entries: [
+        m!("populateMenu:withServiceEntries:forDisplay:", "v36@0:8@16@24c32", service_entry_ret_nil),
+        m!("updateMenu:withEvent:withFlags:", "v40@0:8@16@24Q32", service_entry_ret_nil),
+        m!("insertServicesIntoMenu:withKeyEquivalent:forDisplay:", "v36@0:8@16@24c32", service_entry_ret_nil),
+    ],
+});
+
+static NSSERVICESMENUUPDATER_RO: Shared<Ro> = Shared(Ro {
+    flags: 0,
+    instance_start: 8,
+    instance_size: 8,
+    reserved: 0,
+    ivar_layout: 0,
+    name: c"_NSServicesMenuUpdater".as_ptr().cast(),
+    methods: &raw const NSSERVICESMENUUPDATER_INST_M.0 as *const u8,
+    protocols: 0,
+    ivars: 0,
+    weak_ivar_layout: 0,
+    properties: 0,
+});
+
+static NSSERVICESMENUUPDATER_META_RO: Shared<Ro> = Shared(Ro {
+    flags: 1,
+    instance_start: 40,
+    instance_size: 40,
+    reserved: 0,
+    ivar_layout: 0,
+    name: c"_NSServicesMenuUpdater".as_ptr().cast(),
+    methods: ptr::null(),
+    protocols: 0,
+    ivars: 0,
+    weak_ivar_layout: 0,
+    properties: 0,
+});
+
+static NSSERVICESMENUUPDATER_META: Shared<ClassObj> = Shared(ClassObj {
+    isa: &raw const OBJC_METACLASS_NSOBJECT,
+    superclass: &raw const OBJC_METACLASS_NSOBJECT,
+    cache: &raw const OBJC_EMPTY_CACHE,
+    vtable: 0,
+    data: &raw const NSSERVICESMENUUPDATER_META_RO.0,
+});
+
+static NSSERVICESMENUUPDATER_CLASS: Shared<ClassObj> = Shared(ClassObj {
+    isa: &raw const NSSERVICESMENUUPDATER_META.0,
+    superclass: &raw const OBJC_CLASS_NSOBJECT,
+    cache: &raw const OBJC_EMPTY_CACHE,
+    vtable: 0,
+    data: &raw const NSSERVICESMENUUPDATER_RO.0,
+});
+
+static NSSTATUSITEM_RO: Shared<Ro> = Shared(Ro {
+    flags: 0x0080_0000, // RO_POLY_STUB
+    instance_start: 8,
+    instance_size: 8,
+    reserved: 0,
+    ivar_layout: 0,
+    name: c"NSStatusItem".as_ptr().cast(),
+    methods: &raw const NSSTATUSITEM_INST_M.0 as *const u8,
+    protocols: 0,
+    ivars: 0,
+    weak_ivar_layout: 0,
+    properties: 0,
+});
+static NSSTATUSITEM_META_RO: Shared<Ro> = Shared(Ro {
+    flags: 0x0080_0001, // RO_META | RO_POLY_STUB
+    instance_start: 40,
+    instance_size: 40,
+    reserved: 0,
+    ivar_layout: 0,
+    name: c"NSStatusItem".as_ptr().cast(),
+    methods: ptr::null(),
+    protocols: 0,
+    ivars: 0,
+    weak_ivar_layout: 0,
+    properties: 0,
+});
+static NSSTATUSITEM_META: Shared<ClassObj> = Shared(ClassObj {
+    isa: &raw const OBJC_METACLASS_NSOBJECT,
+    superclass: &raw const OBJC_METACLASS_NSOBJECT,
+    cache: &raw const OBJC_EMPTY_CACHE,
+    vtable: 0,
+    data: &raw const NSSTATUSITEM_META_RO.0,
+});
+static NSSTATUSITEM_CLASS: Shared<ClassObj> = Shared(ClassObj {
+    isa: &raw const NSSTATUSITEM_META.0,
+    superclass: &raw const OBJC_CLASS_NSOBJECT,
+    cache: &raw const OBJC_EMPTY_CACHE,
+    vtable: 0,
+    data: &raw const NSSTATUSITEM_RO.0,
+});
+
 #[used]
 #[unsafe(link_section = "__DATA,__objc_classlist,regular,no_dead_strip")]
-static EXTRA_CLASS_LIST: Shared<[*const ClassObj; 30]> = Shared([
+static EXTRA_CLASS_LIST: Shared<[*const ClassObj; 33]> = Shared([
     &raw const NSAXCUSTOMACTION_CLASS.0,
     &raw const NSAXELEMENT_CLASS.0,
     &raw const NSAXREMOTEUI_CLASS.0,
@@ -572,9 +780,12 @@ static EXTRA_CLASS_LIST: Shared<[*const ClassObj; 30]> = Shared([
     &raw const NSSPELLCHECKER_CLASS.0,
     &raw const NSSTATUSBAR_CLASS.0,
     &raw const NSSTATUSBARBUTTON_CLASS.0,
+    &raw const NSSTATUSITEM_CLASS.0,
     &raw const NSTEXTATTACHMENT_CLASS.0,
     &raw const NSTEXTINPUTCONTEXT_CLASS.0,
     &raw const NSTITLEBARVC_CLASS.0,
     &raw const NSTOUCHBAR_CLASS.0,
     &raw const NSWSOPENCONFIG_CLASS.0,
+    &raw const NSSERVICEENTRY_CLASS.0,
+    &raw const NSSERVICESMENUUPDATER_CLASS.0,
 ]);

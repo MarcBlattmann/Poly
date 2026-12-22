@@ -326,7 +326,7 @@ fn prepare_xnu_arm64(
 
 #[inline(never)]
 fn prepare_xnu_x86_64(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<Box<crate::xnu::Loaded>, ExecPathError> {
-    Ok(Box::new(crate::xnu::prepare(path, argv, envp).map_err(ExecPathError::Unsupported)?))
+    crate::xnu::prepare(path, argv, envp).map_err(ExecPathError::Unsupported)
 }
 
 #[inline(never)]

@@ -7,6 +7,7 @@ __dyld_get_image_name
 __dyld_get_image_vmaddr_slide
 __dyld_get_prog_image_header
 __dyld_image_count
+__dyld_register_func_for_add_image
 __tlv_atexit
 __tlv_bootstrap
 _dladdr

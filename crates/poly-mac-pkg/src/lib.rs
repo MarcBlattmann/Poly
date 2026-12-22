@@ -43,9 +43,9 @@ pub use install::{
     uninstall_by_id,
 };
 pub use pkg::{
-    ComponentRef, Distribution, InstallPlan, LauncherEntry, MacAppMetadata, ODC_HEADER_LEN, ODC_MAGIC, PBZX_MAGIC,
-    PackageInfo, PayloadEntry, PayloadKind, PkgPackage, decode_payload, decode_pbzx, is_cpio, parse_cpio,
-    parse_distribution, parse_info_plist, parse_package_info,
+    ARM64_ONLY_MESSAGE, ComponentRef, Distribution, InstallPlan, LauncherEntry, MacAppMetadata, MacArch,
+    ODC_HEADER_LEN, ODC_MAGIC, PBZX_MAGIC, PackageInfo, PayloadEntry, PayloadKind, PkgPackage, decode_payload,
+    decode_pbzx, inspect_macho_arch, is_cpio, parse_cpio, parse_distribution, parse_info_plist, parse_package_info,
 };
 pub use xar::{
     ChecksumAlgorithm, XAR_MAGIC, XAR_MIN_HEADER_SIZE, XarArchive, XarChecksum, XarDataRef, XarEncoding, XarEntry,

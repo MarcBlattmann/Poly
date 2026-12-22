@@ -420,6 +420,163 @@ extern "C" fn i_bool_value(this: u64, _cmd: u64) -> i8 {
     i8::from(trimmed.starts_with(['Y', 'y', 'T', 't', '1', '2', '3', '4', '5', '6', '7', '8', '9']))
 }
 
+extern "C" fn i_replacing_occurrences(this: u64, _cmd: u64, target: u64, replacement: u64) -> u64 {
+    let s = to_rust_string(this);
+    let t = to_rust_string(target);
+    let r = to_rust_string(replacement);
+    if t.is_empty() {
+        return from_rust_str(&s);
+    }
+    from_rust_str(&s.replace(&t, &r))
+}
+
+extern "C" fn i_replacing_occurrences_opts(
+    this: u64,
+    _cmd: u64,
+    target: u64,
+    replacement: u64,
+    _opts: usize,
+    _loc: usize,
+    _len: usize,
+) -> u64 {
+    i_replacing_occurrences(this, _cmd, target, replacement)
+}
+
+extern "C" fn i_components_sep_by(this: u64, _cmd: u64, sep: u64) -> u64 {
+    let s = to_rust_string(this);
+    let d = to_rust_string(sep);
+    let parts: Vec<u64> = if d.is_empty() {
+        alloc::vec![from_rust_str_owned(&s)]
+    } else {
+        s.split(&d).map(from_rust_str_owned).collect()
+    };
+    let arr = crate::collections::array_from_slice(&parts);
+    for p in parts {
+        objc_class::release(p);
+    }
+    arr
+}
+
+extern "C" fn i_lowercase(this: u64, _cmd: u64) -> u64 {
+    from_rust_str(&to_rust_string(this).to_lowercase())
+}
+
+extern "C" fn i_uppercase(this: u64, _cmd: u64) -> u64 {
+    from_rust_str(&to_rust_string(this).to_uppercase())
+}
+
+extern "C" fn i_substring_from(this: u64, _cmd: u64, idx: usize) -> u64 {
+    let units = utf16_units(this);
+    let start = idx.min(units.len());
+    from_utf16(&units[start..])
+}
+
+extern "C" fn i_substring_to(this: u64, _cmd: u64, idx: usize) -> u64 {
+    let units = utf16_units(this);
+    let end = idx.min(units.len());
+    from_utf16(&units[..end])
+}
+
+extern "C" fn i_substring_with_range(this: u64, _cmd: u64, loc: usize, len: usize) -> u64 {
+    let units = utf16_units(this);
+    let start = loc.min(units.len());
+    let end = start.saturating_add(len).min(units.len());
+    from_utf16(&units[start..end])
+}
+
+extern "C" fn i_range_of_string(this: u64, _cmd: u64, needle: u64) -> NSRange {
+    const NS_NOT_FOUND: usize = isize::MAX as usize;
+    if needle == 0 {
+        return NSRange { location: NS_NOT_FOUND, length: 0 };
+    }
+    let hay = utf16_units(this);
+    let ndl = utf16_units(needle);
+    if ndl.is_empty() || ndl.len() > hay.len() {
+        return NSRange { location: NS_NOT_FOUND, length: 0 };
+    }
+    for i in 0..=(hay.len() - ndl.len()) {
+        if hay[i..i + ndl.len()] == ndl[..] {
+            return NSRange { location: i, length: ndl.len() };
+        }
+    }
+    NSRange { location: NS_NOT_FOUND, length: 0 }
+}
+
+extern "C" fn i_range_of_string_opts(this: u64, cmd: u64, needle: u64, _opts: usize) -> NSRange {
+    i_range_of_string(this, cmd, needle)
+}
+
+extern "C" fn i_cstr_encoding(this: u64, cmd: u64, _enc: usize) -> *const core::ffi::c_char {
+    i_utf8_string(this, cmd)
+}
+
+extern "C" fn i_get_chars_range(this: u64, _cmd: u64, buf: *mut u16, loc: usize, len: usize) {
+    if buf.is_null() || len == 0 {
+        return;
+    }
+    let units = utf16_units(this);
+    let start = loc.min(units.len());
+    let avail = units.len().saturating_sub(start).min(len);
+    // SAFETY: caller provides writable buffer of `len` `u16`s.
+    unsafe { core::ptr::copy_nonoverlapping(units.as_ptr().add(start), buf, avail) };
+}
+
+extern "C" fn i_get_chars(this: u64, cmd: u64, buf: *mut u16) {
+    let n = i_length(this, cmd);
+    i_get_chars_range(this, cmd, buf, 0, n);
+}
+
+extern "C" fn i_data_using_encoding(this: u64, _cmd: u64, _enc: usize) -> u64 {
+    let s = to_rust_string(this);
+    let b = s.as_bytes();
+    let ptr = if b.is_empty() { core::ptr::null() } else { b.as_ptr() };
+    // SAFETY: creates immutable CFData from UTF-8 bytes.
+    let cf = unsafe { sys::CFDataCreate(core::ptr::null(), ptr, b.len() as sys::CFIndex) };
+    objc_class::autorelease(cf as u64)
+}
+
+extern "C" fn c_string_with_chars(_cls: u64, _cmd: u64, chars: *const u16, len: usize) -> u64 {
+    if chars.is_null() || len == 0 {
+        return from_utf16(&[]);
+    }
+    // SAFETY: caller provides `len` UTF-16 code units.
+    let slice = unsafe { core::slice::from_raw_parts(chars, len) };
+    from_utf16(slice)
+}
+
+extern "C" fn c_string_with_cstr_enc(_cls: u64, cmd: u64, s: *const core::ffi::c_char, _enc: usize) -> u64 {
+    c_string_with_utf8(_cls, cmd, s)
+}
+
+extern "C" fn i_init_with_utf8(_this: u64, _cmd: u64, s: *const core::ffi::c_char) -> u64 {
+    if s.is_null() {
+        return from_rust_str_owned("");
+    }
+    // SAFETY: NUL-terminated C string.
+    let len = unsafe { poly_libsystem::cstr::strlen(s.cast::<u8>()) };
+    // SAFETY: `s` has `len` bytes.
+    let bytes = unsafe { core::slice::from_raw_parts(s.cast::<u8>(), len) };
+    from_rust_str_owned(&String::from_utf8_lossy(bytes))
+}
+
+extern "C" fn i_init_with_bytes(_this: u64, _cmd: u64, bytes: *const u8, len: usize, _enc: usize) -> u64 {
+    if bytes.is_null() || len == 0 {
+        return from_rust_str_owned("");
+    }
+    // SAFETY: caller provides `len` bytes.
+    let slice = unsafe { core::slice::from_raw_parts(bytes, len) };
+    from_rust_str_owned(&String::from_utf8_lossy(slice))
+}
+
+extern "C" fn i_init_with_chars(_this: u64, _cmd: u64, chars: *const u16, len: usize) -> u64 {
+    if chars.is_null() || len == 0 {
+        return from_rust_str_owned("");
+    }
+    // SAFETY: caller provides `len` UTF-16 units.
+    let cf = unsafe { sys::CFStringCreateWithCharacters(core::ptr::null(), chars, len as sys::CFIndex) };
+    cf as u64
+}
+
 define_class! {
     name: "NSString",
     class_sym: "OBJC_CLASS_$_NSString",
@@ -450,6 +607,29 @@ define_class! {
         m!("hasSuffix:", "c24@0:8@16", i_has_suffix),
         m!("containsString:", "c24@0:8@16", i_contains_string),
         m!("stringByAppendingString:", "@24@0:8@16", i_string_by_appending_string),
+        m!("stringByReplacingOccurrencesOfString:withString:", "@32@0:8@16@24", i_replacing_occurrences),
+        m!(
+            "stringByReplacingOccurrencesOfString:withString:options:range:",
+            "@56@0:8@16@24Q32{_NSRange=QQ}40",
+            i_replacing_occurrences_opts
+        ),
+        m!("componentsSeparatedByString:", "@24@0:8@16", i_components_sep_by),
+        m!("lowercaseString", "@16@0:8", i_lowercase),
+        m!("uppercaseString", "@16@0:8", i_uppercase),
+        m!("substringFromIndex:", "@24@0:8Q16", i_substring_from),
+        m!("substringToIndex:", "@24@0:8Q16", i_substring_to),
+        m!("substringWithRange:", "@32@0:8{_NSRange=QQ}16", i_substring_with_range),
+        m!("rangeOfString:", "{_NSRange=QQ}24@0:8@16", i_range_of_string),
+        m!("rangeOfString:options:", "{_NSRange=QQ}32@0:8@16Q24", i_range_of_string_opts),
+        m!("fileSystemRepresentation", "r*16@0:8", i_utf8_string),
+        m!("cStringUsingEncoding:", "r*24@0:8Q16", i_cstr_encoding),
+        m!("getCharacters:", "v24@0:8^S16", i_get_chars),
+        m!("getCharacters:range:", "v40@0:8^S16{_NSRange=QQ}24", i_get_chars_range),
+        m!("dataUsingEncoding:", "@24@0:8Q16", i_data_using_encoding),
+        m!("initWithUTF8String:", "@24@0:8r*16", i_init_with_utf8),
+        m!("initWithBytes:length:encoding:", "@40@0:8r^v16Q24Q32", i_init_with_bytes),
+        m!("initWithCharacters:length:", "@32@0:8r^S16Q24", i_init_with_chars),
+        m!("stringByResolvingSymlinksInPath", "@16@0:8", i_standardizing_path),
         m!("lastPathComponent", "@16@0:8", i_last_path_component),
         m!("pathExtension", "@16@0:8", i_path_extension),
         m!("stringByDeletingLastPathComponent", "@16@0:8", i_deleting_last_path_component),
@@ -470,6 +650,8 @@ define_class! {
         m!("load", "v16@0:8", c_load),
         m!("string", "@16@0:8", c_string),
         m!("stringWithUTF8String:", "@24@0:8r*16", c_string_with_utf8),
+        m!("stringWithCString:encoding:", "@32@0:8r*16Q24", c_string_with_cstr_enc),
+        m!("stringWithCharacters:length:", "@32@0:8r^S16Q24", c_string_with_chars),
         m!("stringWithString:", "@24@0:8@16", c_string_with_string),
         m!("stringWithFormat:", "@24@0:8@16", poly_nsstring_stringWithFormat),
         m!("pathWithComponents:", "@24@0:8@16", c_path_with_components),
@@ -570,6 +752,43 @@ pub fn bridge_constant_string() {
             }
             // SAFETY: `list` came from `class_copyMethodList` (`malloc`).
             unsafe { sys::free(list.cast::<c_void>()) };
+        }
+    }
+    extern "C" fn const_noop_init(_cls: u64, _cmd: u64) {}
+    // Install `NSObject` class methods (including `+initialize`) onto
+    // `__NSCFConstantString`'s metaclass, since its superclass is NULL.
+    // SAFETY: valid class pointer.
+    let cstr_meta = unsafe { sys::object_getClass(cstr_cls) };
+    if cstr_meta != 0 {
+        let nsobj_meta = (&raw const sys::OBJC_METACLASS_NSOBJECT) as u64;
+        let mut count = 0u32;
+        // SAFETY: `class_copyMethodList` returns a malloc'd array.
+        let list = unsafe { sys::class_copyMethodList(nsobj_meta, &mut count) };
+        if !list.is_null() {
+            for i in 0..count as usize {
+                // SAFETY: `i < count`.
+                let m = unsafe { *list.add(i) };
+                // SAFETY: valid method handle.
+                unsafe {
+                    sys::class_replaceMethod(
+                        cstr_meta,
+                        sys::method_getName(m),
+                        sys::method_getImplementation(m),
+                        sys::method_getTypeEncoding(m),
+                    );
+                }
+            }
+            // SAFETY: `list` came from `malloc`.
+            unsafe { sys::free(list.cast::<c_void>()) };
+        }
+        // SAFETY: valid metaclass and IMP.
+        unsafe {
+            sys::class_replaceMethod(
+                cstr_meta,
+                objc_class::sel(b"initialize\0"),
+                const_noop_init as *const (),
+                c"v16@0:8".as_ptr(),
+            );
         }
     }
     extern "C" fn const_is_kind(_this: u64, _cmd: u64, cls: u64) -> i8 {

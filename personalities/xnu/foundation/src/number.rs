@@ -248,11 +248,16 @@ define_class! {
         m!("copyWithZone:", "@24@0:8^{_NSZone=}16", cf_copy_self),
         m!("compare:", "q24@0:8@16", in_compare),
         m!("charValue", "c16@0:8", in_char),
+        m!("unsignedCharValue", "C16@0:8", in_char),
         m!("boolValue", "c16@0:8", in_bool),
+        m!("shortValue", "s16@0:8", in_int),
+        m!("unsignedShortValue", "S16@0:8", in_int),
         m!("intValue", "i16@0:8", in_int),
+        m!("unsignedIntValue", "I16@0:8", in_int),
         m!("integerValue", "q16@0:8", in_long_long),
         m!("unsignedIntegerValue", "Q16@0:8", in_ulong_long),
         m!("longValue", "q16@0:8", in_long_long),
+        m!("unsignedLongValue", "Q16@0:8", in_ulong_long),
         m!("longLongValue", "q16@0:8", in_long_long),
         m!("unsignedLongLongValue", "Q16@0:8", in_ulong_long),
         m!("floatValue", "f16@0:8", in_float),
@@ -316,6 +321,8 @@ pub mod null {
 
 // ---- NSDate ----------------------------------------------------------------
 
+const APPLE_UNIX_EPOCH_DELTA: f64 = 978_307_200.0;
+
 extern "C" fn cdate_now(_cls: u64, _cmd: u64) -> u64 {
     // SAFETY: plain CF call.
     let now = unsafe { sys::CFAbsoluteTimeGetCurrent() };
@@ -334,13 +341,73 @@ extern "C" fn cdate_since_ref(_cls: u64, _cmd: u64, ti: f64) -> u64 {
     objc_class::autorelease(cf as u64)
 }
 
+extern "C" fn cdate_since_1970(_cls: u64, _cmd: u64, secs: f64) -> u64 {
+    cdate_since_ref(_cls, _cmd, secs - APPLE_UNIX_EPOCH_DELTA)
+}
+
+extern "C" fn cdate_distant_future(_cls: u64, _cmd: u64) -> u64 {
+    cdate_since_ref(_cls, _cmd, 63_113_904_000.0)
+}
+
+extern "C" fn cdate_distant_past(_cls: u64, _cmd: u64) -> u64 {
+    cdate_since_ref(_cls, _cmd, -63_114_076_800.0)
+}
+
+extern "C" fn cdate_ti_since_ref(_cls: u64, _cmd: u64) -> f64 {
+    // SAFETY: plain CF call.
+    unsafe { sys::CFAbsoluteTimeGetCurrent() }
+}
+
+extern "C" fn cdate_with_ti_since_date(_cls: u64, _cmd: u64, secs: f64, other: u64) -> u64 {
+    let base = if other == 0 { 0.0 } else { idate_since_ref(other, _cmd) };
+    cdate_since_ref(_cls, _cmd, base + secs)
+}
+
 extern "C" fn idate_since_ref(this: u64, _cmd: u64) -> f64 {
     // SAFETY: `this` is a valid CFDate.
     unsafe { sys::CFDateGetAbsoluteTime(this as Ref) }
 }
 
+extern "C" fn idate_since_1970(this: u64, _cmd: u64) -> f64 {
+    idate_since_ref(this, _cmd) + APPLE_UNIX_EPOCH_DELTA
+}
+
+extern "C" fn idate_since_now(this: u64, _cmd: u64) -> f64 {
+    // SAFETY: plain CF call.
+    let now = unsafe { sys::CFAbsoluteTimeGetCurrent() };
+    idate_since_ref(this, _cmd) - now
+}
+
 extern "C" fn idate_since_date(this: u64, _cmd: u64, other: u64) -> f64 {
     idate_since_ref(this, _cmd) - idate_since_ref(other, _cmd)
+}
+
+extern "C" fn idate_adding(this: u64, _cmd: u64, secs: f64) -> u64 {
+    cdate_since_ref(0, _cmd, idate_since_ref(this, _cmd) + secs)
+}
+
+extern "C" fn idate_compare(this: u64, _cmd: u64, other: u64) -> i64 {
+    let a = idate_since_ref(this, _cmd);
+    let b = if other == 0 { 0.0 } else { idate_since_ref(other, _cmd) };
+    if a < b {
+        -1
+    } else if a > b {
+        1
+    } else {
+        0
+    }
+}
+
+extern "C" fn idate_earlier(this: u64, _cmd: u64, other: u64) -> u64 {
+    if other == 0 || idate_compare(this, _cmd, other) <= 0 { this } else { other }
+}
+
+extern "C" fn idate_later(this: u64, _cmd: u64, other: u64) -> u64 {
+    if other == 0 || idate_compare(this, _cmd, other) >= 0 { this } else { other }
+}
+
+extern "C" fn idate_is_equal_to_date(this: u64, _cmd: u64, other: u64) -> i8 {
+    i8::from(other != 0 && idate_since_ref(this, _cmd) == idate_since_ref(other, _cmd))
 }
 
 pub mod date {
@@ -360,14 +427,26 @@ pub mod date {
             m!("retainCount", "Q16@0:8", cf_retain_count),
             m!("hash", "Q16@0:8", cf_hash),
             m!("isEqual:", "c24@0:8@16", cf_is_equal),
+            m!("isEqualToDate:", "c24@0:8@16", idate_is_equal_to_date),
             m!("copyWithZone:", "@24@0:8^{_NSZone=}16", cf_copy_self),
             m!("timeIntervalSinceReferenceDate", "d16@0:8", idate_since_ref),
+            m!("timeIntervalSince1970", "d16@0:8", idate_since_1970),
+            m!("timeIntervalSinceNow", "d16@0:8", idate_since_now),
             m!("timeIntervalSinceDate:", "d24@0:8@16", idate_since_date),
+            m!("dateByAddingTimeInterval:", "@24@0:8d16", idate_adding),
+            m!("compare:", "q24@0:8@16", idate_compare),
+            m!("earlierDate:", "@24@0:8@16", idate_earlier),
+            m!("laterDate:", "@24@0:8@16", idate_later),
         ],
         class_methods: [
             m!("date", "@16@0:8", cdate_now),
+            m!("distantFuture", "@16@0:8", cdate_distant_future),
+            m!("distantPast", "@16@0:8", cdate_distant_past),
             m!("dateWithTimeIntervalSinceNow:", "@24@0:8d16", cdate_since_now),
+            m!("dateWithTimeIntervalSince1970:", "@24@0:8d16", cdate_since_1970),
             m!("dateWithTimeIntervalSinceReferenceDate:", "@24@0:8d16", cdate_since_ref),
+            m!("dateWithTimeInterval:sinceDate:", "@32@0:8d16@24", cdate_with_ti_since_date),
+            m!("timeIntervalSinceReferenceDate", "d16@0:8", cdate_ti_since_ref),
         ]
     }
 }
@@ -547,6 +626,156 @@ extern "C" fn iurl_standardized(this: u64, _cmd: u64) -> u64 {
     objc_class::autorelease(file_url_owned(&std, false))
 }
 
+extern "C" fn iurl_get_resource_value(this: u64, _cmd: u64, out_val: *mut u64, key: u64, out_err: *mut u64) -> i8 {
+    if !out_err.is_null() {
+        // SAFETY: caller passed optional `NSError **` out pointer.
+        unsafe { *out_err = 0 };
+    }
+    let path = string::to_rust_string(iurl_path(this, 0));
+    let key_s = if key != 0 { string::to_rust_string(key) } else { alloc::string::String::new() };
+    let stat = crate::file_manager::stat_path(&path);
+    let val: u64 = match key_s.as_str() {
+        "NSURLIsDirectoryKey" => {
+            let is_dir = stat.is_some_and(|(m, _)| m & sys::S_IFMT == sys::S_IFDIR);
+            // SAFETY: `kCFBooleanTrue`/`kCFBooleanFalse` are immortal singletons.
+            unsafe { (if is_dir { sys::kCFBooleanTrue } else { sys::kCFBooleanFalse }) as u64 }
+        }
+        "NSURLIsRegularFileKey" => {
+            let is_reg = stat.is_some_and(|(m, _)| m & sys::S_IFMT == sys::S_IFREG);
+            // SAFETY: immortal CFBoolean singletons.
+            unsafe { (if is_reg { sys::kCFBooleanTrue } else { sys::kCFBooleanFalse }) as u64 }
+        }
+        "NSURLIsSymbolicLinkKey"
+        | "NSURLIsPackageKey"
+        | "NSURLIsHiddenKey"
+        | "NSURLIsExcludedFromBackupKey"
+        | "NSURLVolumeIsReadOnlyKey"
+        | "NSURLVolumeIsRemovableKey"
+        | "NSURLVolumeIsEjectableKey" => {
+            // SAFETY: immortal CFBooleanFalse.
+            unsafe { sys::kCFBooleanFalse as u64 }
+        }
+        "NSURLIsReadableKey" | "NSURLIsWritableKey" | "NSURLVolumeIsLocalKey" | "NSURLVolumeIsInternalKey" => {
+            // SAFETY: immortal CFBooleanTrue.
+            unsafe { sys::kCFBooleanTrue as u64 }
+        }
+        "NSURLFileSizeKey" | "NSURLTotalFileSizeKey" => {
+            let sz = stat.map_or(0, |(_, s)| s);
+            objc_class::autorelease(number_with_u64_owned(sz))
+        }
+        "NSURLNameKey" | "NSURLLocalizedNameKey" => {
+            string::from_rust_str(poly_foundation::path::last_path_component(&path))
+        }
+        "NSURLPathKey" => string::from_rust_str(&path),
+        "NSURLParentDirectoryURLKey" => iurl_deleting_last(this, 0),
+        _ => 0,
+    };
+    if !out_val.is_null() {
+        // SAFETY: caller passed writable `id *` out pointer.
+        unsafe { *out_val = val };
+    }
+    1
+}
+
+extern "C" fn iurl_set_resource_value(_this: u64, _cmd: u64, _val: u64, _key: u64, out_err: *mut u64) -> i8 {
+    if !out_err.is_null() {
+        // SAFETY: caller passed optional `NSError **` out pointer.
+        unsafe { *out_err = 0 };
+    }
+    1
+}
+
+extern "C" fn iurl_set_resource_values(_this: u64, _cmd: u64, _vals: u64, out_err: *mut u64) -> i8 {
+    if !out_err.is_null() {
+        // SAFETY: caller passed optional `NSError **` out pointer.
+        unsafe { *out_err = 0 };
+    }
+    1
+}
+
+extern "C" fn iurl_resource_values(this: u64, _cmd: u64, keys: u64, out_err: *mut u64) -> u64 {
+    if !out_err.is_null() {
+        // SAFETY: caller passed optional `NSError **` out pointer.
+        unsafe { *out_err = 0 };
+    }
+    let mut pairs: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+    if keys != 0 {
+        let count = objc_class::send0(keys, objc_class::sel(b"count\0"));
+        let sel_at = objc_class::sel(b"objectAtIndex:\0");
+        for i in 0..count {
+            let k = objc_class::send1(keys, sel_at, i);
+            let mut v = 0u64;
+            if iurl_get_resource_value(this, 0, &raw mut v, k, core::ptr::null_mut()) != 0 && v != 0 {
+                pairs.push((k, v));
+            }
+        }
+    }
+    crate::collections::dict_from_pairs(&pairs)
+}
+
+extern "C" fn iurl_check_reachable(this: u64, _cmd: u64, out_err: *mut u64) -> i8 {
+    if !out_err.is_null() {
+        // SAFETY: caller passed optional `NSError **` out pointer.
+        unsafe { *out_err = 0 };
+    }
+    let path = string::to_rust_string(iurl_path(this, 0));
+    if crate::file_manager::stat_path(&path).is_some() {
+        1
+    } else {
+        if !out_err.is_null() {
+            // SAFETY: caller passed optional `NSError **` out pointer.
+            unsafe {
+                *out_err =
+                    crate::file_manager::make_cocoa_error(poly_foundation::file_error::NS_FILE_NO_SUCH_FILE_ERROR)
+            };
+        }
+        0
+    }
+}
+
+extern "C" fn iurl_has_dir_path(this: u64, _cmd: u64) -> i8 {
+    let path = string::to_rust_string(iurl_path(this, 0));
+    i8::from(
+        path.ends_with('/')
+            || crate::file_manager::stat_path(&path).is_some_and(|(m, _)| m & sys::S_IFMT == sys::S_IFDIR),
+    )
+}
+
+extern "C" fn iurl_get_fs_rep(this: u64, _cmd: u64, buf: *mut u8, max_len: usize) -> i8 {
+    if buf.is_null() || max_len == 0 {
+        return 0;
+    }
+    let path = string::to_rust_string(iurl_path(this, 0));
+    let bytes = path.as_bytes();
+    if bytes.len() + 1 > max_len {
+        return 0;
+    }
+    // SAFETY: `buf` has at least `max_len >= bytes.len() + 1` bytes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+        *buf.add(bytes.len()) = 0;
+    }
+    1
+}
+
+extern "C" fn iurl_ret_yes(_this: u64, _cmd: u64) -> i8 {
+    1
+}
+
+extern "C" fn iurl_noop(_this: u64, _cmd: u64) {}
+
+extern "C" fn iurl_ret_nil(_this: u64, _cmd: u64) -> u64 {
+    0
+}
+
+extern "C" fn iurl_bookmark(_this: u64, _cmd: u64, _opts: u64, _keys: u64, _rel: u64, out_err: *mut u64) -> u64 {
+    if !out_err.is_null() {
+        // SAFETY: caller passed optional `NSError **` out pointer.
+        unsafe { *out_err = 0 };
+    }
+    0
+}
+
 pub mod url {
     use super::*;
     define_class! {
@@ -569,20 +798,39 @@ pub mod url {
             m!("initFileURLWithPath:isDirectory:", "@28@0:8@16c24", iurl_init_file_url_is_dir),
             m!("initWithString:", "@24@0:8@16", iurl_init_with_string),
             m!("path", "@16@0:8", iurl_path),
+            m!("relativePath", "@16@0:8", iurl_path),
             m!("fileSystemRepresentation", "r*16@0:8", iurl_fs_rep),
+            m!("getFileSystemRepresentation:maxLength:", "c32@0:8*16Q24", iurl_get_fs_rep),
             m!("absoluteString", "@16@0:8", iurl_abs_string),
+            m!("relativeString", "@16@0:8", iurl_abs_string),
             m!("description", "@16@0:8", iurl_abs_string),
             m!("absoluteURL", "@16@0:8", iurl_self),
+            m!("filePathURL", "@16@0:8", iurl_self),
+            m!("fileReferenceURL", "@16@0:8", iurl_self),
             m!("standardizedURL", "@16@0:8", iurl_standardized),
             m!("URLByStandardizingPath", "@16@0:8", iurl_standardized),
             m!("URLByResolvingSymlinksInPath", "@16@0:8", iurl_standardized),
             m!("scheme", "@16@0:8", iurl_scheme),
+            m!("baseURL", "@16@0:8", iurl_ret_nil),
+            m!("host", "@16@0:8", iurl_ret_nil),
+            m!("port", "@16@0:8", iurl_ret_nil),
+            m!("query", "@16@0:8", iurl_ret_nil),
+            m!("fragment", "@16@0:8", iurl_ret_nil),
             m!("isFileURL", "c16@0:8", iurl_is_file_url),
+            m!("hasDirectoryPath", "c16@0:8", iurl_has_dir_path),
             m!("URLByAppendingPathComponent:", "@24@0:8@16", iurl_appending_component),
             m!("URLByAppendingPathComponent:isDirectory:", "@28@0:8@16c24", iurl_appending_component_dir),
             m!("URLByDeletingLastPathComponent", "@16@0:8", iurl_deleting_last),
             m!("lastPathComponent", "@16@0:8", iurl_last_component),
             m!("pathExtension", "@16@0:8", iurl_path_extension),
+            m!("getResourceValue:forKey:error:", "c40@0:8^@16@24^@32", iurl_get_resource_value),
+            m!("setResourceValue:forKey:error:", "c40@0:8@16@24^@32", iurl_set_resource_value),
+            m!("setResourceValues:error:", "c32@0:8@16^@24", iurl_set_resource_values),
+            m!("resourceValuesForKeys:error:", "@32@0:8@16^@24", iurl_resource_values),
+            m!("checkResourceIsReachableAndReturnError:", "c24@0:8^@16", iurl_check_reachable),
+            m!("startAccessingSecurityScopedResource", "c16@0:8", iurl_ret_yes),
+            m!("stopAccessingSecurityScopedResource", "v16@0:8", iurl_noop),
+            m!("bookmarkDataWithOptions:includingResourceValuesForKeys:relativeToURL:error:", "@48@0:8Q16@24@32^@40", iurl_bookmark),
         ],
         class_methods: [
             m!("fileURLWithPath:", "@24@0:8@16", curl_file_url),

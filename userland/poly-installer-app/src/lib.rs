@@ -259,9 +259,47 @@ fn read_flatpak(path: &str) -> Result<flatpak::FlatpakInfo, poly_pkg::Error> {
     flatpak::inspect(&bytes)
 }
 
+/// Inspect a macOS `.app` bundle directory on disk (`Contents/Info.plist` +
+/// primary Mach-O executable header) to surface friendly ARM64-only diagnostics.
+fn read_mac_app_bundle(path: &str) -> Result<macos::MacPackageInfo, poly_pkg::Error> {
+    let trimmed = path.trim_end_matches('/');
+    let bundle_name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let plist_path = alloc::format!("{trimmed}/Contents/Info.plist");
+    let plist_bytes = poly_rt::fs::read(&plist_path).ok();
+    let exe_name = plist_bytes
+        .as_deref()
+        .and_then(|p| macos::inspect_app_bundle(bundle_name, Some(p), None).ok())
+        .and_then(|i| i.executable);
+    let exe_head = exe_name
+        .as_deref()
+        .map(|exe| alloc::format!("{trimmed}/Contents/MacOS/{exe}"))
+        .and_then(|p| File::open(&p).ok().and_then(|mut f| read_head(&mut f, 1024).ok()))
+        .or_else(|| {
+            let macos_dir = alloc::format!("{trimmed}/Contents/MacOS");
+            for e in poly_rt::fs::read_dir(&macos_dir).unwrap_or_default() {
+                let p = alloc::format!("{macos_dir}/{}", e.name);
+                if let Ok(mut f) = File::open(&p)
+                    && let Ok(h) = read_head(&mut f, 1024)
+                    && macos::inspect_macho_arch(&h) != macos::MacArch::Unknown
+                {
+                    return Some(h);
+                }
+            }
+            None
+        });
+    macos::inspect_app_bundle(bundle_name, plist_bytes.as_deref(), exe_head.as_deref())
+}
+
 /// The installer for `path`, with what the base root has.
 fn model_for(path: &str) -> Installer {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.ends_with(".app") && poly_rt::fs::metadata(trimmed).is_ok_and(|m| m.is_dir()) {
+        return Installer::for_mac(trimmed, read_mac_app_bundle(trimmed));
+    }
     if let Ok((head, _)) = read_package(path) {
+        if macos::inspect_macho_arch(&head) == macos::MacArch::Arm64Only {
+            return Installer::for_mac(path, Err(poly_pkg::Error::Arm64OnlyMacApp));
+        }
         match format::detect(&head) {
             Some(format::Format::AppImage) => return Installer::for_image(path, read_image(path, &head)),
             Some(format::Format::WindowsProgram) => return Installer::for_windows(path, read_windows(path)),

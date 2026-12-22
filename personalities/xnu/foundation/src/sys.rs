@@ -147,6 +147,7 @@ unsafe extern "C" {
     pub fn _NSGetEnviron() -> *mut *const *const c_char;
     pub fn _NSGetExecutablePath(buf: *mut c_char, size: *mut u32) -> i32;
     pub fn pthread_main_np() -> i32;
+    pub fn pthread_self() -> usize;
     pub fn _Block_copy(block: *const c_void) -> *mut c_void;
     pub fn _Block_release(block: *const c_void);
 
@@ -230,8 +231,11 @@ unsafe extern "C" {
     pub fn CFDataCreateMutableCopy(alloc: Ref, capacity: CFIndex, d: Ref) -> Ref;
     pub fn CFDataGetLength(d: Ref) -> CFIndex;
     pub fn CFDataGetBytePtr(d: Ref) -> *const u8;
+    pub fn CFDataGetMutableBytePtr(d: Ref) -> *mut u8;
     pub fn CFDataAppendBytes(d: Ref, bytes: *const u8, len: CFIndex);
     pub fn CFDataSetLength(d: Ref, len: CFIndex);
+    pub fn CFDataIncreaseLength(d: Ref, extra: CFIndex);
+    pub fn CFDataReplaceBytes(d: Ref, range: CFRange, bytes: *const u8, len: CFIndex);
 
     // CFArray
     pub fn CFArrayCreate(alloc: Ref, values: *const Ref, num: CFIndex, cb: *const CFArrayCallBacks) -> Ref;
@@ -254,6 +258,7 @@ unsafe extern "C" {
         kcb: *const CFDictionaryKeyCallBacks,
         vcb: *const CFDictionaryValueCallBacks,
     ) -> Ref;
+    pub fn CFDictionaryCreateCopy(alloc: Ref, d: Ref) -> Ref;
     pub fn CFDictionaryCreateMutable(
         alloc: Ref,
         capacity: CFIndex,

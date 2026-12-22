@@ -48,6 +48,8 @@ pub struct Ivar {
     pub types: u64,
     pub offset: u64,
     pub size: u64,
+    pub offset_ptr: u64,
+    pub alignment: u32,
 }
 
 /// A declared `@property`.
@@ -62,11 +64,16 @@ pub struct Property {
 pub struct Class {
     pub addr: u64,
     pub meta: bool,
+    /// True only for auto-generated stub framework classes (`abi::RO_POLY_STUB`).
+    pub stub: bool,
     /// The address of the name string.
     pub name: u64,
     pub isa: u64,
     pub superclass: u64,
+    pub instance_start: u64,
     pub instance_size: u64,
+    /// True once non-fragile ivar sliding against `superclass` has completed.
+    pub ivars_reconciled: bool,
     /// The methods, in lookup order (categories first, the last attached
     /// first), as `Method` handles.
     pub methods: Vec<u64>,
@@ -212,7 +219,11 @@ impl Runtime {
         if self.classes.contains_key(&cls) {
             return true;
         }
-        let name = m.u64(abi::class_ro(m, cls) + abi::RO_NAME);
+        let ro = abi::class_ro(m, cls);
+        if ro == 0 {
+            return false;
+        }
+        let name = m.u64(ro + abi::RO_NAME);
         let name_bytes = m.cstr(name);
         if self.by_name.contains_key(&name_bytes) {
             return false;
@@ -245,21 +256,27 @@ impl Runtime {
                 types: i.types,
                 offset: if i.offset_ptr == 0 { 0 } else { u64::from(m.u32(i.offset_ptr)) },
                 size: u64::from(i.size),
+                offset_ptr: i.offset_ptr,
+                alignment: i.alignment,
             })
             .collect();
         let properties = abi::property_list(m, m.u64(ro + abi::RO_BASE_PROPERTIES))
             .into_iter()
             .map(|p| Property { name: p.name, attributes: p.attributes })
             .collect();
+        let meta = flags & abi::RO_META != 0;
         self.classes.insert(
             cls,
             Class {
                 addr: cls,
-                meta: flags & abi::RO_META != 0,
+                meta,
+                stub: flags & abi::RO_POLY_STUB != 0,
                 name: m.u64(ro + abi::RO_NAME),
                 isa: m.u64(cls + abi::CLASS_ISA),
                 superclass: m.u64(cls + abi::CLASS_SUPERCLASS),
+                instance_start: u64::from(m.u32(ro + abi::RO_INSTANCE_START)),
                 instance_size: u64::from(m.u32(ro + abi::RO_INSTANCE_SIZE)),
+                ivars_reconciled: meta,
                 methods,
                 protocols,
                 registered: true,
@@ -270,6 +287,87 @@ impl Runtime {
             },
         );
         self.cache.clear();
+    }
+
+    /// Reconcile non-fragile ivar offsets and `instance_size` of `cls` against
+    /// its superclass chain: slides `OBJC_IVAR_$_*` offset globals in memory
+    /// whenever `cls.instance_start < superclass.instance_size`, and ensures
+    /// `cls.instance_size >= superclass.instance_size`.
+    fn reconcile_class(&mut self, m: &mut dyn Mem, cls: u64, depth: usize) {
+        if depth > 64 {
+            return;
+        }
+        let Some((superclass, reconciled, meta)) =
+            self.classes.get(&cls).map(|c| (c.superclass, c.ivars_reconciled, c.meta))
+        else {
+            return;
+        };
+        if reconciled || meta {
+            return;
+        }
+        if superclass == 0 {
+            if let Some(c) = self.classes.get_mut(&cls) {
+                c.ivars_reconciled = true;
+            }
+            return;
+        }
+        if !self.classes.contains_key(&superclass) {
+            return;
+        }
+        self.reconcile_class(m, superclass, depth + 1);
+        let Some((super_size, super_reconciled)) =
+            self.classes.get(&superclass).map(|s| (s.instance_size, s.ivars_reconciled))
+        else {
+            return;
+        };
+        if !super_reconciled {
+            return;
+        }
+        if let Some(c) = self.classes.get_mut(&cls) {
+            if c.instance_start < super_size {
+                if c.ivars.is_empty() {
+                    c.instance_start = super_size;
+                    c.instance_size = c.instance_size.max(super_size);
+                } else {
+                    let max_align = c
+                        .ivars
+                        .iter()
+                        .map(|iv| {
+                            if iv.alignment == u32::MAX || iv.alignment == 0 {
+                                1u64
+                            } else {
+                                1u64 << iv.alignment.min(12)
+                            }
+                        })
+                        .max()
+                        .unwrap_or(1)
+                        .max(1);
+                    let slide = (super_size - c.instance_start).next_multiple_of(max_align);
+                    for iv in &mut c.ivars {
+                        if iv.offset_ptr != 0 {
+                            let cur = m.u32(iv.offset_ptr);
+                            let next = cur.wrapping_add(slide as u32);
+                            m.write_u32(iv.offset_ptr, next);
+                            iv.offset = u64::from(next);
+                        } else {
+                            iv.offset = iv.offset.wrapping_add(slide);
+                        }
+                    }
+                    c.instance_start = c.instance_start.wrapping_add(slide);
+                    c.instance_size = c.instance_size.wrapping_add(slide).max(super_size);
+                }
+            } else {
+                c.instance_size = c.instance_size.max(super_size);
+            }
+            c.ivars_reconciled = true;
+        }
+    }
+
+    fn reconcile_all(&mut self, m: &mut dyn Mem) {
+        let all: Vec<u64> = self.order.clone();
+        for cls in all {
+            self.reconcile_class(m, cls, 0);
+        }
     }
 
     /// Attach the category at `cat` to its class (or wait for the class).
@@ -313,6 +411,9 @@ impl Runtime {
     /// register its protocols, classes and categories. Returns the `+load`
     /// calls to make, in order, and the image's sections.
     pub fn map_image(&mut self, m: &mut dyn Mem, header: u64, path: u64) -> (Vec<LoadCall>, ObjcSections) {
+        if self.images.iter().any(|im| im.header == header) {
+            return (Vec::new(), ObjcSections::default());
+        }
         let Some(s) = objc_sections(m, header) else { return (Vec::new(), ObjcSections::default()) };
         let index = self.images.len();
         self.images.push(Image { header, path });
@@ -342,6 +443,7 @@ impl Runtime {
                 self.add_compiled_class(m, cls, Some(index));
             }
         }
+        self.reconcile_all(m);
         for slot in s.catlist.pointers() {
             let cat = m.u64(slot);
             if cat != 0 {
@@ -554,10 +656,13 @@ impl Runtime {
         let base = Class {
             addr: cls,
             meta: false,
+            stub: false,
             name,
             isa: meta,
             superclass,
+            instance_start: size,
             instance_size: size,
+            ivars_reconciled: true,
             methods: Vec::new(),
             protocols: Vec::new(),
             registered: false,
@@ -587,7 +692,7 @@ impl Runtime {
         }
         let align = 1u64 << align_log2.min(12);
         let offset = c.instance_size.next_multiple_of(align);
-        c.ivars.push(Ivar { name, types, offset, size });
+        c.ivars.push(Ivar { name, types, offset, size, offset_ptr: 0, alignment: u32::from(align_log2) });
         c.instance_size = offset + size;
         true
     }

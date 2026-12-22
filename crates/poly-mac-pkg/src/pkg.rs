@@ -52,6 +52,111 @@ pub struct Distribution {
     pub pkg_refs: Vec<ComponentRef>,
 }
 
+/// User-facing message shown when an Apple Silicon (`arm64`-only) macOS app is
+/// opened or installed on x86_64 Poly without an x86_64 slice.
+pub const ARM64_ONLY_MESSAGE: &str = "ARM64-only macOS app; x86_64 or Universal binary required on x86_64 Poly";
+
+const MH_MAGIC_64_LE: [u8; 4] = [0xCF, 0xFA, 0xED, 0xFE];
+const MH_MAGIC_64_BE: [u8; 4] = [0xFE, 0xED, 0xFA, 0xCF];
+const FAT_MAGIC_32: [u8; 4] = [0xCA, 0xFE, 0xBA, 0xBE];
+const FAT_MAGIC_64: [u8; 4] = [0xCA, 0xFE, 0xBA, 0xBF];
+const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+const CPU_TYPE_ARM64: u32 = 0x0100_000C;
+
+/// Detected Mach-O CPU architecture(s) of a macOS `.app` executable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MacArch {
+    /// Contains an `x86_64` thin binary (or fat archive with only `x86_64`).
+    X86_64,
+    /// Universal binary containing both `x86_64` and `arm64` slices.
+    Universal,
+    /// Apple Silicon (`arm64`-only) binary with no `x86_64` slice.
+    Arm64Only,
+    /// Mach-O binary for another CPU architecture (e.g. `i386` / `ppc`).
+    Other,
+    /// Executable was not a recognized Mach-O binary (e.g. shell script or missing).
+    #[default]
+    Unknown,
+}
+
+impl MacArch {
+    /// Whether this binary can execute natively on x86_64 Poly.
+    pub const fn supports_x86_64(self) -> bool {
+        matches!(self, Self::X86_64 | Self::Universal)
+    }
+
+    /// Human-readable architecture label for installer UI.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Universal => "Universal (x86_64 + arm64)",
+            Self::Arm64Only => "arm64 (Apple Silicon only)",
+            Self::Other => "unsupported Mach-O architecture",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Inspect the leading bytes of a file to determine its Mach-O CPU architecture.
+///
+/// Handles thin 64-bit Mach-O (`MH_MAGIC_64`) and Universal/Fat archives
+/// (`FAT_MAGIC`, `FAT_MAGIC_64`) without panicking on short or corrupt input.
+pub fn inspect_macho_arch(bytes: &[u8]) -> MacArch {
+    if bytes.len() < 8 {
+        return MacArch::Unknown;
+    }
+    let magic: [u8; 4] = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    if magic == MH_MAGIC_64_LE {
+        return match u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) {
+            CPU_TYPE_X86_64 => MacArch::X86_64,
+            CPU_TYPE_ARM64 => MacArch::Arm64Only,
+            _ => MacArch::Other,
+        };
+    }
+    if magic == MH_MAGIC_64_BE {
+        return match u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) {
+            CPU_TYPE_X86_64 => MacArch::X86_64,
+            CPU_TYPE_ARM64 => MacArch::Arm64Only,
+            _ => MacArch::Other,
+        };
+    }
+    let entry_size = if magic == FAT_MAGIC_32 {
+        20usize
+    } else if magic == FAT_MAGIC_64 {
+        32usize
+    } else {
+        return MacArch::Unknown;
+    };
+    let nfat = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    // Guard against Java `.class` files (which share `0xCAFEBABE` with large minor/major version numbers).
+    if nfat == 0 || nfat > 32 {
+        return MacArch::Unknown;
+    }
+    let mut has_x86_64 = false;
+    let mut has_arm64 = false;
+    let mut saw_any = false;
+    for i in 0..nfat {
+        let off = 8 + i * entry_size;
+        if off + 4 > bytes.len() {
+            break;
+        }
+        saw_any = true;
+        let cpu = u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+        if cpu == CPU_TYPE_X86_64 {
+            has_x86_64 = true;
+        } else if cpu == CPU_TYPE_ARM64 {
+            has_arm64 = true;
+        }
+    }
+    match (has_x86_64, has_arm64, saw_any) {
+        (true, true, _) => MacArch::Universal,
+        (true, false, _) => MacArch::X86_64,
+        (false, true, _) => MacArch::Arm64Only,
+        (false, false, true) => MacArch::Other,
+        (false, false, false) => MacArch::Unknown,
+    }
+}
+
 /// Metadata extracted from a macOS `.app/Contents/Info.plist`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MacAppMetadata {
@@ -64,6 +169,8 @@ pub struct MacAppMetadata {
     pub icon_file: Option<String>,
     /// Directory name of the bundle (e.g. `"Demo.app"`).
     pub bundle_dir_name: String,
+    /// Detected Mach-O architecture of the bundle's primary executable.
+    pub arch: MacArch,
 }
 
 impl MacAppMetadata {
@@ -336,6 +443,7 @@ pub fn parse_info_plist(plist_bytes: &[u8], bundle_dir_name: &str) -> Result<Mac
         executable,
         icon_file,
         bundle_dir_name: String::from(bundle_dir_name),
+        arch: MacArch::Unknown,
     })
 }
 
@@ -582,7 +690,8 @@ fn is_under_applications(path: &str) -> bool {
     path == "Applications" || path.starts_with("Applications/")
 }
 
-/// Scan payload entries for `.app/Contents/Info.plist` and parse their metadata.
+/// Scan payload entries for `.app/Contents/Info.plist` and parse their metadata
+/// along with the Mach-O architecture of each bundle's primary executable.
 pub(crate) fn discover_apps(entries: &[PayloadEntry]) -> Result<Vec<MacAppMetadata>, Error> {
     let mut apps = Vec::new();
     for entry in entries {
@@ -592,7 +701,27 @@ pub(crate) fn discover_apps(entries: &[PayloadEntry]) -> Result<Vec<MacAppMetada
         if let Some(bundle_root) = entry.path.strip_suffix("/Contents/Info.plist") {
             let bundle_dir_name = bundle_root.rsplit('/').next().unwrap_or(bundle_root);
             if bundle_dir_name.ends_with(".app") {
-                apps.push(parse_info_plist(&entry.data, bundle_dir_name)?);
+                let mut meta = parse_info_plist(&entry.data, bundle_dir_name)?;
+                let exact_exe = meta
+                    .executable
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|exe| format!("{bundle_root}/Contents/MacOS/{exe}"));
+                let macos_prefix = format!("{bundle_root}/Contents/MacOS/");
+                let arch = exact_exe
+                    .as_deref()
+                    .and_then(|p| entries.iter().find(|e| e.kind == PayloadKind::File && e.path == p))
+                    .map(|e| inspect_macho_arch(&e.data))
+                    .unwrap_or_else(|| {
+                        entries
+                            .iter()
+                            .filter(|e| e.kind == PayloadKind::File && e.path.starts_with(&macos_prefix))
+                            .map(|e| inspect_macho_arch(&e.data))
+                            .find(|&a| a != MacArch::Unknown)
+                            .unwrap_or(MacArch::Unknown)
+                    });
+                meta.arch = arch;
+                apps.push(meta);
             }
         }
     }

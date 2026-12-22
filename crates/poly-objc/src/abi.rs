@@ -57,6 +57,8 @@ pub const RO_SIZE: u64 = 72;
 pub const RO_META: u32 = 1;
 /// `flags` bit of a root class (no superclass).
 pub const RO_ROOT: u32 = 2;
+/// Poly-internal `flags` bit set only on auto-generated stub framework classes.
+pub const RO_POLY_STUB: u32 = 0x0080_0000;
 
 pub const CAT_NAME: u64 = 0;
 pub const CAT_CLASS: u64 = 8;
@@ -125,6 +127,7 @@ pub struct IvarEntry {
     pub offset_ptr: u64,
     pub name: u64,
     pub types: u64,
+    pub alignment: u32,
     pub size: u32,
 }
 
@@ -138,7 +141,13 @@ pub fn ivar_list(m: &dyn Mem, list: u64) -> Vec<IvarEntry> {
     let count = u64::from(m.u32(list + 4)).min(1 << 16);
     for i in 0..count {
         let e = list + 8 + i * entsize;
-        out.push(IvarEntry { offset_ptr: m.u64(e), name: m.u64(e + 8), types: m.u64(e + 16), size: m.u32(e + 28) });
+        out.push(IvarEntry {
+            offset_ptr: m.u64(e),
+            name: m.u64(e + 8),
+            types: m.u64(e + 16),
+            alignment: m.u32(e + 24),
+            size: m.u32(e + 28),
+        });
     }
     out
 }

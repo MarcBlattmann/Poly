@@ -190,7 +190,6 @@ mach! {
     11 => ["mach_vm_purgable_control"],
     12 => ["_kernelrpc_mach_vm_deallocate_trap", "mach_vm_deallocate", "vm_deallocate"],
     14 => ["_kernelrpc_mach_vm_protect_trap", "mach_vm_protect", "vm_protect"],
-    15 => ["mach_vm_map", "vm_map"],
     16 => ["_kernelrpc_mach_port_allocate_trap", "mach_port_allocate"],
     18 => ["_kernelrpc_mach_port_deallocate_trap", "mach_port_deallocate"],
     19 => ["_kernelrpc_mach_port_mod_refs_trap", "mach_port_mod_refs"],
@@ -459,15 +458,58 @@ unsafe extern "C" fn mach_port_extract_right(
 #[unsafe(no_mangle)]
 unsafe extern "C" fn mach_port_peek(
     _task: u32,
-    _name: u32,
+    name: u32,
     _trailer_type: u32,
-    _request_seqnop: *mut u32,
-    _msg_sizep: *mut u32,
-    _msg_idp: *mut i32,
-    _trailer_infop: *mut u8,
-    _trailer_sizep: *mut u32,
+    request_seqnop: *mut u32,
+    msg_sizep: *mut u32,
+    msg_idp: *mut i32,
+    trailer_infop: *mut u8,
+    trailer_sizep: *mut u32,
 ) -> i32 {
-    KERN_NOT_SUPPORTED
+    const MACH_RCV_MSG: u32 = 0x0000_0002;
+    const MACH_RCV_LARGE: u32 = 0x0000_0004;
+    const MACH_RCV_TIMEOUT: u32 = 0x0000_0100;
+    const MACH_RCV_INVALID_NAME: i32 = 0x1000_4002;
+    const MACH_RCV_TIMED_OUT: i32 = 0x1000_4003;
+    const MACH_RCV_TOO_LARGE: i32 = 0x1000_4004;
+    const KERN_INVALID_NAME: i32 = 15;
+
+    let mut hdr = [0u8; 32];
+    // SAFETY: `rcv_size = 0` with `MACH_RCV_LARGE | MACH_RCV_TIMEOUT` peeks at
+    // the head message header without dequeuing it.
+    let kr = unsafe {
+        mach_msg(hdr.as_mut_ptr().cast(), MACH_RCV_MSG | MACH_RCV_LARGE | MACH_RCV_TIMEOUT, 0, 0, name, 0, 0)
+    };
+    if kr == MACH_RCV_TOO_LARGE || kr == KERN_SUCCESS {
+        let msg_size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let msg_id = i32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+        // SAFETY: caller provides optional output pointers.
+        unsafe {
+            if !request_seqnop.is_null() {
+                *request_seqnop = 0;
+            }
+            if !msg_sizep.is_null() {
+                *msg_sizep = msg_size;
+            }
+            if !msg_idp.is_null() {
+                *msg_idp = msg_id;
+            }
+            if !trailer_sizep.is_null() {
+                let cap = (*trailer_sizep as usize).min(8);
+                if !trailer_infop.is_null() && cap > 0 {
+                    core::ptr::write_bytes(trailer_infop, 0, cap);
+                }
+                *trailer_sizep = cap as u32;
+            }
+        }
+        KERN_SUCCESS
+    } else if kr == MACH_RCV_TIMED_OUT {
+        KERN_FAILURE
+    } else if kr == MACH_RCV_INVALID_NAME {
+        KERN_INVALID_NAME
+    } else {
+        KERN_FAILURE
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -481,16 +523,286 @@ unsafe extern "C" fn mach_port_set_attributes(
     KERN_SUCCESS
 }
 
+const MAX_MEM_ENTRIES: usize = 512;
+
+#[derive(Clone, Copy)]
+struct MemEntry {
+    port: u32,
+    fd: i32,
+    size: u64,
+    last_addr: u64,
+    base_off: u64,
+    max_prot: i32,
+}
+
+impl MemEntry {
+    const EMPTY: Self = Self { port: 0, fd: -1, size: 0, last_addr: 0, base_off: 0, max_prot: 0 };
+}
+
+static MEM_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static MEM_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+static MEM_ENTRIES: crate::Global<[MemEntry; MAX_MEM_ENTRIES]> = crate::Global::new([MemEntry::EMPTY; MAX_MEM_ENTRIES]);
+
+fn with_mem_entries<R>(f: impl FnOnce(&mut [MemEntry; MAX_MEM_ENTRIES]) -> R) -> R {
+    use core::sync::atomic::Ordering;
+    while MEM_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+    // SAFETY: protected by `MEM_LOCK`.
+    let r = f(unsafe { MEM_ENTRIES.get() });
+    MEM_LOCK.store(false, Ordering::Release);
+    r
+}
+
+unsafe extern "C" {
+    fn mach_task_self() -> u32;
+    fn mach_port_allocate(task: u32, right: u32, name: *mut u32) -> i32;
+    fn mach_port_insert_right(task: u32, name: u32, poly: u32, poly_poly: u32) -> i32;
+    fn mach_port_deallocate(task: u32, name: u32) -> i32;
+    fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+    fn pwrite(fd: i32, buf: *const c_void, n: usize, off: i64) -> isize;
+}
+
+fn create_shm_fd(size: u64) -> Option<i32> {
+    use core::sync::atomic::Ordering;
+    const O_RDWR_CREAT_TRUNC: i32 = 0x0002 | 0x0200 | 0x0400; // Darwin O_RDWR|O_CREAT|O_TRUNC
+    let seq = MEM_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut path = [0u8; 32];
+    let prefix = b"/dev/shm/pm_";
+    path[..prefix.len()].copy_from_slice(prefix);
+    let mut i = prefix.len();
+    let mut n = seq;
+    let mut digits = [0u8; 20];
+    let mut dlen = 0usize;
+    loop {
+        digits[dlen] = b'0' + (n % 10) as u8;
+        dlen += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    for k in (0..dlen).rev() {
+        path[i] = digits[k];
+        i += 1;
+    }
+    path[i] = 0;
+    // Darwin BSD `open(5)`, `unlink(10)`, `ftruncate(201)`.
+    let fd = match crate::raw3(5, path.as_ptr() as u64, O_RDWR_CREAT_TRUNC as u64, 0o600) {
+        Ok(f) => f as i32,
+        Err(_) => return None,
+    };
+    let _ = crate::raw3(10, path.as_ptr() as u64, 0, 0);
+    if crate::raw3(201, fd as u64, size, 0).is_err() {
+        let _ = crate::raw3(6, fd as u64, 0, 0);
+        return None;
+    }
+    Some(fd)
+}
+
 #[unsafe(no_mangle)]
-extern "C" fn mach_make_memory_entry_64(
-    _target_task: u32,
-    _size: *mut u64,
-    _offset: u64,
-    _permission: i32,
-    _object_handle: *mut u32,
-    _parent_entry: u32,
+unsafe extern "C" fn mach_make_memory_entry_64(
+    target_task: u32,
+    size: *mut u64,
+    offset: u64,
+    permission: i32,
+    object_handle: *mut u32,
+    parent_entry: u32,
 ) -> i32 {
-    KERN_NOT_SUPPORTED
+    const MAP_MEM_NAMED_CREATE: i32 = 0x0002_0000;
+    const MACH_PORT_RIGHT_RECEIVE: u32 = 1;
+    const MACH_MSG_TYPE_MAKE_SEND: u32 = 20;
+    if size.is_null() || object_handle.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    // SAFETY: caller provides writable `size` and `object_handle`.
+    let raw_size = unsafe { *size };
+    let aligned_size = raw_size.next_multiple_of(4096).max(4096);
+    let mut port = 0u32;
+    // SAFETY: Mach traps `mach_port_allocate` + `mach_port_insert_right`.
+    let kr = unsafe {
+        let task = mach_task_self();
+        let kr1 = mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &mut port);
+        if kr1 != KERN_SUCCESS { kr1 } else { mach_port_insert_right(task, port, port, MACH_MSG_TYPE_MAKE_SEND) }
+    };
+    if kr != KERN_SUCCESS {
+        return kr;
+    }
+    let named_create = (permission & MAP_MEM_NAMED_CREATE) != 0 || (target_task == 0 && parent_entry == 0);
+    // Reuse an existing backing fd when creating a sub/ro entry from a `parent_entry`
+    // or over an existing mapped address range.
+    let existing = if parent_entry != 0 {
+        with_mem_entries(|entries| {
+            entries.iter().find(|e| e.port == parent_entry).map(|e| (e.fd, e.base_off.saturating_add(offset)))
+        })
+    } else if !named_create && offset != 0 {
+        with_mem_entries(|entries| {
+            entries
+                .iter()
+                .rfind(|e| e.port != 0 && e.last_addr != 0 && offset >= e.last_addr && offset < e.last_addr + e.size)
+                .map(|e| (e.fd, e.base_off.saturating_add(offset - e.last_addr)))
+        })
+    } else {
+        None
+    };
+    let (fd, base_off) = if let Some((src_fd, src_off)) = existing {
+        (src_fd, src_off)
+    } else {
+        let Some(new_fd) = create_shm_fd(aligned_size) else {
+            // SAFETY: clean up port.
+            unsafe {
+                let _ = mach_port_deallocate(mach_task_self(), port);
+            }
+            return KERN_FAILURE;
+        };
+        if !named_create && offset != 0 {
+            // SAFETY: copy existing region bytes into the new shared memory object.
+            unsafe {
+                let _ = pwrite(new_fd, offset as *const c_void, aligned_size as usize, 0);
+            }
+        }
+        (new_fd, 0)
+    };
+    let stored = with_mem_entries(|entries| {
+        if let Some(slot) = entries.iter_mut().find(|e| e.port == 0) {
+            *slot = MemEntry { port, fd, size: aligned_size, last_addr: 0, base_off, max_prot: permission & 7 };
+            true
+        } else {
+            false
+        }
+    });
+    if !stored {
+        let _ = crate::raw3(6, fd as u64, 0, 0);
+        // SAFETY: clean up port.
+        unsafe {
+            let _ = mach_port_deallocate(mach_task_self(), port);
+        }
+        return KERN_FAILURE;
+    }
+    // SAFETY: caller provides writable `size` and `object_handle`.
+    unsafe {
+        *size = aligned_size;
+        *object_handle = port;
+    }
+    trace(
+        b"mach_make_memory_entry_64\0",
+        ((parent_entry as u64) << 32) | (aligned_size & 0xffff_ffff),
+        permission as u64,
+        offset,
+        port as u64,
+    );
+    KERN_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn mach_vm_map(
+    _target_task: u32,
+    address: *mut u64,
+    size: u64,
+    _mask: u64,
+    flags: i32,
+    object: u32,
+    offset: u64,
+    copy: i32,
+    cur_protection: i32,
+    max_protection: i32,
+    _inheritance: u32,
+) -> i32 {
+    const KERN_INVALID_RIGHT: i32 = 17;
+    const VM_FLAGS_ANYWHERE: i32 = 0x0001;
+    const VM_FLAGS_OVERWRITE: i32 = 0x4000;
+    const MAP_SHARED: i32 = 0x0001;
+    const MAP_PRIVATE: i32 = 0x0002;
+    const MAP_FIXED: i32 = 0x0010;
+    const MAP_ANON: i32 = 0x1000;
+    if address.is_null() || size == 0 {
+        return KERN_INVALID_ARGUMENT;
+    }
+    let aligned_size = size.next_multiple_of(4096);
+    // SAFETY: caller provides readable/writable `address`.
+    let hint = unsafe { *address };
+    let fixed = (flags & VM_FLAGS_ANYWHERE) == 0 || (flags & VM_FLAGS_OVERWRITE) != 0;
+    let prot = (cur_protection & 7).max(1);
+    let mut mflags = if fixed { MAP_FIXED } else { 0 };
+    let (fd, map_off) = if object != 0 {
+        let found = with_mem_entries(|entries| entries.iter().find(|e| e.port == object).copied());
+        let Some(entry) = found else {
+            trace(b"mach_vm_map:NOOBJ\0", object as u64, size, offset, KERN_INVALID_ARGUMENT as u64);
+            return KERN_INVALID_ARGUMENT;
+        };
+        if entry.max_prot != 0 && (((cur_protection | max_protection) & 7) & !entry.max_prot) != 0 {
+            trace(
+                b"mach_vm_map:PROT\0",
+                object as u64,
+                ((max_protection as u64) << 16) | (cur_protection as u64),
+                ((copy as u64) << 16) | (entry.max_prot as u64),
+                KERN_INVALID_RIGHT as u64,
+            );
+            return KERN_INVALID_RIGHT;
+        }
+        mflags |= if copy != 0 { MAP_PRIVATE } else { MAP_SHARED };
+        (entry.fd, entry.base_off.saturating_add(offset) as i64)
+    } else {
+        mflags |= MAP_PRIVATE | MAP_ANON;
+        (-1, 0)
+    };
+    let req_addr = if fixed { hint as *mut c_void } else { core::ptr::null_mut() };
+    // SAFETY: Darwin BSD `mmap(197)` via `libsystem_kernel`'s own syscall stub.
+    let ptr = unsafe { mmap(req_addr, aligned_size as usize, prot, mflags, fd, map_off) };
+    if ptr.is_null() || ptr as isize == -1 {
+        return KERN_FAILURE;
+    }
+    let mapped = ptr as u64;
+    if object != 0 {
+        with_mem_entries(|entries| {
+            if let Some(e) = entries.iter_mut().find(|e| e.port == object) {
+                e.last_addr = mapped;
+            }
+        });
+    }
+    // SAFETY: caller provides writable `address`.
+    unsafe { *address = mapped };
+    trace(b"mach_vm_map\0", object as u64, aligned_size, prot as u64, mapped);
+    KERN_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn vm_map(
+    target_task: u32,
+    address: *mut u64,
+    size: u64,
+    mask: u64,
+    flags: i32,
+    object: u32,
+    offset: u64,
+    copy: i32,
+    cur_protection: i32,
+    max_protection: i32,
+    inheritance: u32,
+) -> i32 {
+    // SAFETY: forwards directly to `mach_vm_map`.
+    unsafe {
+        mach_vm_map(
+            target_task,
+            address,
+            size,
+            mask,
+            flags,
+            object,
+            offset,
+            copy,
+            cur_protection,
+            max_protection,
+            inheritance,
+        )
+    }
+}
+
+const LIB_TAG: &[u8] = b"libsystem_kernel\0";
+
+#[inline]
+fn trace(tag: &'static [u8], a0: u64, a1: u64, a2: u64, ret: u64) {
+    crate::flight::record(LIB_TAG, tag, a0, a1, a2, ret);
 }
 
 /// Raw result of `SYS_POLY_VM_REGION` (`0x5000_0002`).
@@ -502,7 +814,7 @@ struct PolyVmRegion {
     prot: u32,
     max_prot: u32,
     shared: u32,
-    _pad: u32,
+    is_file: u32,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -542,6 +854,11 @@ unsafe fn write_vm_region_info(flavor: i32, reg: &PolyVmRegion, info: *mut i32, 
     unsafe {
         let cap = *info_cnt as usize;
         let inheritance: u32 = if reg.shared != 0 { 0 } else { 1 }; // VM_INHERIT_SHARE : VM_INHERIT_COPY
+        // Real macOS reports `R-X/R-X` for file-backed `__TEXT`, `RW-/RW-` for
+        // file-backed `__DATA` (e.g. `malloc_default_zone`), and `RW-/RWX` for
+        // anonymous `vm_allocate`/`mmap` regions (e.g. `malloc_default_purgeable_zone`).
+        let max_prot =
+            if reg.is_file != 0 { if reg.prot & 4 != 0 { reg.prot } else { reg.max_prot & 3 } } else { reg.max_prot };
         match flavor {
             9 | 10 => {
                 // VM_REGION_BASIC_INFO_64 (9 words) / VM_REGION_BASIC_INFO (8 words).
@@ -550,7 +867,6 @@ unsafe fn write_vm_region_info(flavor: i32, reg: &PolyVmRegion, info: *mut i32, 
                     return KERN_INVALID_ARGUMENT;
                 }
                 core::ptr::write_bytes(info, 0, need);
-                let max_prot = if reg.prot & 4 == 0 { reg.max_prot & 3 } else { reg.max_prot };
                 *info.add(0) = reg.prot as i32;
                 *info.add(1) = max_prot as i32;
                 *info.add(2) = inheritance as i32;
@@ -576,7 +892,7 @@ unsafe fn write_vm_region_info(flavor: i32, reg: &PolyVmRegion, info: *mut i32, 
                     *info.add(0) = reg.prot as i32;
                 }
                 if n >= 2 {
-                    *info.add(1) = reg.max_prot as i32;
+                    *info.add(1) = max_prot as i32;
                 }
                 if n >= 3 {
                     *info.add(2) = inheritance as i32;
@@ -637,19 +953,29 @@ unsafe extern "C" fn mach_vm_region(
     }
     let mut reg = PolyVmRegion::default();
     // SAFETY: `address` is non-null; `reg` is a valid stack struct.
-    let kr = unsafe { poly_vm_region_raw(*address, &mut reg) };
+    let in_addr = unsafe { *address };
+    let kr = unsafe { poly_vm_region_raw(in_addr, &mut reg) };
     if kr != KERN_SUCCESS {
+        trace(b"mach_vm_region\0", in_addr, flavor as u64, 0, kr as u64);
         return kr;
     }
     // SAFETY: caller provides writable output pointers.
-    unsafe {
+    let r = unsafe {
         *address = reg.start;
         *size = reg.len;
         if !object_name.is_null() {
             *object_name = 0;
         }
         write_vm_region_info(flavor, &reg, info, info_cnt)
-    }
+    };
+    trace(
+        b"mach_vm_region\0",
+        in_addr,
+        reg.start,
+        ((u64::from(flavor as u32)) << 16) | ((u64::from(reg.prot)) << 8) | u64::from(reg.max_prot),
+        ((r as u64) << 32) | (reg.len & 0xffff_ffff),
+    );
+    r
 }
 
 #[unsafe(no_mangle)]
@@ -698,16 +1024,17 @@ unsafe extern "C" fn mach_vm_region_recurse(
 extern "C" fn mach_vm_remap(
     _target_task: u32,
     _target_address: *mut u64,
-    _size: u64,
+    size: u64,
     _mask: u64,
     _flags: i32,
     _src_task: u32,
-    _src_address: u64,
+    src_address: u64,
     _copy: i32,
     _cur_protection: *mut i32,
     _max_protection: *mut i32,
     _inheritance: u32,
 ) -> i32 {
+    trace(b"mach_vm_remap\0", src_address, size, 0, KERN_NOT_SUPPORTED as u64);
     KERN_NOT_SUPPORTED
 }
 
@@ -751,33 +1078,84 @@ extern "C" fn semaphore_destroy(_task: u32, _semaphore: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn host_info(_host: u32, _flavor: i32, info: *mut i32, count: *mut u32) -> i32 {
+unsafe extern "C" fn host_info(_host: u32, flavor: i32, info: *mut i32, count: *mut u32) -> i32 {
+    const HOST_BASIC_INFO: i32 = 1;
     if info.is_null() || count.is_null() {
         return KERN_INVALID_ARGUMENT;
     }
-    // Zero-fill requested host_info words cleanly.
-    // SAFETY: caller provides `count` u32/i32 words.
-    unsafe { core::ptr::write_bytes(info, 0, *count as usize) };
+    // SAFETY: caller provides `*count` 32-bit words.
+    unsafe {
+        let cap = *count as usize;
+        core::ptr::write_bytes(info, 0, cap);
+        if flavor == HOST_BASIC_INFO && cap >= 12 {
+            // `host_basic_info` (12 words = 48 bytes):
+            // max_cpus, avail_cpus, memory_size (u32), cpu_type, cpu_subtype,
+            // cpu_threadtype, physical_cpu, physical_cpu_max, logical_cpu,
+            // logical_cpu_max, max_mem (u64, words 10..12).
+            *info.add(0) = 4;
+            *info.add(1) = 4;
+            *info.add(2) = 0x8000_0000u32 as i32;
+            *info.add(3) = 0x0100_0007; // CPU_TYPE_X86_64
+            *info.add(4) = 3; // CPU_SUBTYPE_X86_64_ALL
+            *info.add(5) = 0;
+            *info.add(6) = 4;
+            *info.add(7) = 4;
+            *info.add(8) = 4;
+            *info.add(9) = 4;
+            let mem: u64 = 4 * 1024 * 1024 * 1024;
+            *info.add(10) = (mem & 0xffff_ffff) as i32;
+            *info.add(11) = (mem >> 32) as i32;
+            *count = 12;
+        }
+    }
     KERN_SUCCESS
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn host_statistics(_host: u32, _flavor: i32, info: *mut i32, count: *mut u32) -> i32 {
+unsafe extern "C" fn host_statistics(_host: u32, flavor: i32, info: *mut i32, count: *mut u32) -> i32 {
+    const HOST_VM_INFO: i32 = 2;
     if info.is_null() || count.is_null() {
         return KERN_INVALID_ARGUMENT;
     }
-    // SAFETY: caller provides `count` words.
-    unsafe { core::ptr::write_bytes(info, 0, *count as usize) };
+    // SAFETY: caller provides `*count` 32-bit words.
+    unsafe {
+        let cap = *count as usize;
+        core::ptr::write_bytes(info, 0, cap);
+        if flavor == HOST_VM_INFO && cap >= 4 {
+            // `vm_statistics`: free_count, active_count, inactive_count, wire_count (4 KiB pages).
+            *info.add(0) = 512 * 1024; // 2 GiB free
+            *info.add(1) = 128 * 1024; // 512 MiB active
+            *info.add(2) = 128 * 1024; // 512 MiB inactive
+            *info.add(3) = 64 * 1024; // 256 MiB wired
+        }
+    }
     KERN_SUCCESS
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn host_statistics64(_host: u32, _flavor: i32, info: *mut i32, count: *mut u32) -> i32 {
+unsafe extern "C" fn host_statistics64(_host: u32, flavor: i32, info: *mut i32, count: *mut u32) -> i32 {
+    const HOST_VM_INFO64: i32 = 4;
     if info.is_null() || count.is_null() {
         return KERN_INVALID_ARGUMENT;
     }
-    // SAFETY: caller provides `count` words.
-    unsafe { core::ptr::write_bytes(info, 0, *count as usize) };
+    // SAFETY: caller provides `*count` 32-bit words.
+    unsafe {
+        let cap = *count as usize;
+        core::ptr::write_bytes(info, 0, cap);
+        if flavor == HOST_VM_INFO64 && cap >= 4 {
+            // `vm_statistics64`: free(0), active(1), inactive(2), wire(3),
+            // purgeable(22), speculative(23), compressor(32), throttled(33),
+            // external(34), internal(35).
+            *info.add(0) = 512 * 1024; // 2 GiB free
+            *info.add(1) = 128 * 1024; // 512 MiB active
+            *info.add(2) = 128 * 1024; // 512 MiB inactive
+            *info.add(3) = 64 * 1024; // 256 MiB wired
+            if cap >= 36 {
+                *info.add(34) = 64 * 1024; // 256 MiB external
+                *info.add(35) = 128 * 1024; // 512 MiB internal
+            }
+        }
+    }
     KERN_SUCCESS
 }
 

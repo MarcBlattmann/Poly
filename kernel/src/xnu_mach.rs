@@ -41,6 +41,41 @@ pub fn task_ended(pid: u32) {
     }
 }
 
+/// Non-destructively check whether `port_name` (or port set) in `pid` has a
+/// queued Mach message (for `kqueue` `EVFILT_MACHPORT`).
+pub fn port_has_message(pid: u32, port_name: u32) -> bool {
+    let mut guard = MACH.lock();
+    let Some(m) = guard.as_mut() else { return false };
+    matches!(
+        m.ipc.receive(u64::from(pid), port_name, 0, poly_mach::consts::msg::MACH_RCV_LARGE),
+        Ok((poly_mach::Received::TooLarge { .. } | poly_mach::Received::Message(_), _))
+    )
+}
+
+/// Non-blocking Mach message receive for `kqueue` `EVFILT_MACHPORT` when
+/// `MACH_RCV_MSG` is requested in `fflags`. Returns `None` if empty, or
+/// `Some((mach_msg_return, bytes))`.
+pub fn port_try_receive(pid: u32, port_name: u32, max_size: u32, options: u32) -> Option<(u32, Vec<u8>)> {
+    let (res, woken) = {
+        let mut guard = MACH.lock();
+        let m = guard.as_mut()?;
+        match m.ipc.receive(u64::from(pid), port_name, max_size, options) {
+            Ok((poly_mach::Received::Empty(_), _)) => return None,
+            Ok((poly_mach::Received::Message(bytes), w)) => ((poly_mach::consts::msg::MACH_MSG_SUCCESS, bytes), w),
+            Ok((poly_mach::Received::TooLarge { header, .. }, w)) => {
+                ((poly_mach::consts::msg::MACH_RCV_TOO_LARGE, header.to_vec()), w)
+            }
+            Err(kr) => ((kr, Vec::new()), Vec::new()),
+        }
+    };
+    for t in woken {
+        if let Some((_, flags)) = u32::try_from(t).ok().and_then(process::find_thread) {
+            process::unpark(&flags);
+        }
+    }
+    Some(res)
+}
+
 /// The calling thread of an XNU process, for one system call.
 pub struct MachThread<'a> {
     pub process: &'a Process,

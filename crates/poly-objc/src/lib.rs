@@ -46,6 +46,9 @@ pub trait Mem {
         u64::from_le_bytes(core::array::from_fn(|i| self.u8(addr.wrapping_add(i as u64))))
     }
 
+    /// Write a 32-bit word (non-fragile ivar offset globals).
+    fn write_u32(&mut self, addr: u64, value: u32);
+
     /// Write a pointer-sized word (selector references, class objects the
     /// runtime makes).
     fn write_u64(&mut self, addr: u64, value: u64);

@@ -287,7 +287,24 @@ extern "C" fn c_superclass(this: u64, _c: u64) -> u64 {
     lock().rt.class(this).map_or(0, |c| c.superclass)
 }
 extern "C" fn c_instances_respond(this: u64, _c: u64, s: u64) -> i8 {
-    i8::from(api::responds(this, s))
+    let ok = api::responds(this, s);
+    let sn = Raw.cstr(s);
+    let mut b0 = [0u8; 8];
+    let mut b1 = [0u8; 8];
+    let n0 = sn.len().min(8);
+    b0[..n0].copy_from_slice(&sn[..n0]);
+    if sn.len() > 8 {
+        let n1 = (sn.len() - 8).min(8);
+        b1[..n1].copy_from_slice(&sn[8..8 + n1]);
+    }
+    crate::flight::record(
+        b"instancesRespond\0",
+        u64::from_le_bytes(b0),
+        u64::from_le_bytes(b1),
+        sn.len() as u64,
+        u64::from(ok),
+    );
+    i8::from(ok)
 }
 extern "C" fn c_is_subclass(this: u64, _c: u64, other: u64) -> i8 {
     i8::from(lock().rt.is_subclass(this, other))

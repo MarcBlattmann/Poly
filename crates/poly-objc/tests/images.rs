@@ -51,6 +51,11 @@ impl Mem for Sim {
     fn u8(&self, addr: u64) -> u8 {
         self.bytes.get(&addr).copied().unwrap_or(0)
     }
+    fn write_u32(&mut self, addr: u64, value: u32) {
+        for (i, b) in value.to_le_bytes().into_iter().enumerate() {
+            self.bytes.insert(addr + i as u64, b);
+        }
+    }
     fn write_u64(&mut self, addr: u64, value: u64) {
         for (i, b) in value.to_le_bytes().into_iter().enumerate() {
             self.bytes.insert(addr + i as u64, b);

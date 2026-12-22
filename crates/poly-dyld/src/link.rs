@@ -513,6 +513,7 @@ pub fn link<FS: FileSystem + ?Sized>(fs: &mut FS, path: &str, opts: &Options) ->
 
 /// Read only the header, load commands, and `__LINKEDIT` export/fixup tables
 /// of one image (its CPU slice), not yet placed.
+#[inline(never)]
 fn open_image<F: File>(path: &str, file: F, parent: Option<usize>, opts: &Options) -> Result<Image<F>> {
     let macho_err = |error| Error::Macho { path: path.to_string(), error };
     let io_err = || Error::Io { path: path.to_string() };
@@ -732,6 +733,7 @@ fn find_library<FS: FileSystem + ?Sized>(
     find_library_inner(fs, images, index, from, name, opts, next, false)
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn find_library_inner<FS: FileSystem + ?Sized>(
     fs: &mut FS,

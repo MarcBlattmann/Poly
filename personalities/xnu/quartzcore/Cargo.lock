@@ -7,6 +7,8 @@ name = "poly-appkit"
 version = "0.0.1"
 dependencies = [
  "poly-bridge",
+ "poly-cg",
+ "poly-ct",
 ]
 
 [[package]]
@@ -23,6 +25,18 @@ dependencies = [
  "poly-iosurface",
  "poly-libm",
 ]
+
+[[package]]
+name = "poly-ct"
+version = "0.0.1"
+dependencies = [
+ "poly-cg",
+ "poly-font",
+]
+
+[[package]]
+name = "poly-font"
+version = "0.0.1"
 
 [[package]]
 name = "poly-iosurface"

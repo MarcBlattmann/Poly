@@ -104,12 +104,7 @@ pub mod cf {
     unsafe extern "C" {
         pub static __CFConstantStringClassReference: u8;
         pub static kCFTypeArrayCallBacks: c_void;
-        pub fn CFArrayCreate(
-            alloc: Ref,
-            values: *const Ref,
-            num_values: isize,
-            callbacks: *const c_void,
-        ) -> Ref;
+        pub fn CFArrayCreate(alloc: Ref, values: *const Ref, num_values: isize, callbacks: *const c_void) -> Ref;
     }
 
     #[repr(C)]
@@ -126,9 +121,7 @@ pub mod cf {
     #[allow(dead_code)]
     pub fn empty_array() -> Ref {
         // SAFETY: zero-element immutable CFArray with standard type callbacks.
-        unsafe {
-            CFArrayCreate(core::ptr::null(), core::ptr::null(), 0, &raw const kCFTypeArrayCallBacks)
-        }
+        unsafe { CFArrayCreate(core::ptr::null(), core::ptr::null(), 0, &raw const kCFTypeArrayCallBacks) }
     }
 
     /// Exports an `NSString * const` / `CFStringRef` constant pointing at a static `CFConstStr`.
@@ -143,8 +136,7 @@ pub mod cf {
                 len: $val.len() - 1,
             };
             #[unsafe(no_mangle)]
-            pub static $sym: $crate::Shared<*const $crate::cf::CFConstStr> =
-                $crate::Shared(&raw const $data);
+            pub static $sym: $crate::Shared<*const $crate::cf::CFConstStr> = $crate::Shared(&raw const $data);
         };
     }
 }
@@ -253,7 +245,7 @@ pub mod objc {
         ($name:literal, $cls_sym:ident, $meta_sym:ident, $cls_ro:ident, $meta_ro:ident,
          $inst_methods:expr, $cls_methods:expr) => {
             static $cls_ro: $crate::Shared<$crate::objc::Ro> = $crate::Shared($crate::objc::Ro {
-                flags: 0,
+                flags: 0x0080_0000, // RO_POLY_STUB: unimplemented selectors return nil/0
                 instance_start: 8,
                 instance_size: 8,
                 reserved: 0,
@@ -266,7 +258,7 @@ pub mod objc {
                 properties: 0,
             });
             static $meta_ro: $crate::Shared<$crate::objc::Ro> = $crate::Shared($crate::objc::Ro {
-                flags: 1,
+                flags: 0x0080_0001, // RO_META | RO_POLY_STUB
                 instance_start: 40,
                 instance_size: 40,
                 reserved: 0,
@@ -278,28 +270,31 @@ pub mod objc {
                 weak_ivar_layout: 0,
                 properties: 0,
             });
-            static $meta_sym: $crate::Shared<$crate::objc::ClassObj> =
-                $crate::Shared($crate::objc::ClassObj {
-                    isa: &raw const $crate::objc::OBJC_METACLASS_NSOBJECT,
-                    superclass: &raw const $crate::objc::OBJC_METACLASS_NSOBJECT,
-                    cache: &raw const $crate::objc::OBJC_EMPTY_CACHE,
-                    vtable: 0,
-                    data: &raw const $meta_ro.0,
-                });
+            static $meta_sym: $crate::Shared<$crate::objc::ClassObj> = $crate::Shared($crate::objc::ClassObj {
+                isa: &raw const $crate::objc::OBJC_METACLASS_NSOBJECT,
+                superclass: &raw const $crate::objc::OBJC_METACLASS_NSOBJECT,
+                cache: &raw const $crate::objc::OBJC_EMPTY_CACHE,
+                vtable: 0,
+                data: &raw const $meta_ro.0,
+            });
             #[unsafe(export_name = concat!("OBJC_CLASS_$_", $name))]
-            pub static $cls_sym: $crate::Shared<$crate::objc::ClassObj> =
-                $crate::Shared($crate::objc::ClassObj {
-                    isa: &raw const $meta_sym.0,
-                    superclass: &raw const $crate::objc::OBJC_CLASS_NSOBJECT,
-                    cache: &raw const $crate::objc::OBJC_EMPTY_CACHE,
-                    vtable: 0,
-                    data: &raw const $cls_ro.0,
-                });
+            pub static $cls_sym: $crate::Shared<$crate::objc::ClassObj> = $crate::Shared($crate::objc::ClassObj {
+                isa: &raw const $meta_sym.0,
+                superclass: &raw const $crate::objc::OBJC_CLASS_NSOBJECT,
+                cache: &raw const $crate::objc::OBJC_EMPTY_CACHE,
+                vtable: 0,
+                data: &raw const $cls_ro.0,
+            });
+            const _: () = {
+                #[used]
+                #[unsafe(link_section = "__DATA,__objc_classlist,regular,no_dead_strip")]
+                static ENTRY: $crate::Shared<*const $crate::objc::ClassObj> = $crate::Shared(&raw const $cls_sym.0);
+            };
         };
         (export_meta, $name:literal, $cls_sym:ident, $meta_sym:ident, $cls_ro:ident, $meta_ro:ident,
          $inst_methods:expr, $cls_methods:expr) => {
             static $cls_ro: $crate::Shared<$crate::objc::Ro> = $crate::Shared($crate::objc::Ro {
-                flags: 0,
+                flags: 0x0080_0000, // RO_POLY_STUB: unimplemented selectors return nil/0
                 instance_start: 8,
                 instance_size: 8,
                 reserved: 0,
@@ -312,7 +307,7 @@ pub mod objc {
                 properties: 0,
             });
             static $meta_ro: $crate::Shared<$crate::objc::Ro> = $crate::Shared($crate::objc::Ro {
-                flags: 1,
+                flags: 0x0080_0001, // RO_META | RO_POLY_STUB
                 instance_start: 40,
                 instance_size: 40,
                 reserved: 0,
@@ -325,23 +320,26 @@ pub mod objc {
                 properties: 0,
             });
             #[unsafe(export_name = concat!("OBJC_METACLASS_$_", $name))]
-            pub static $meta_sym: $crate::Shared<$crate::objc::ClassObj> =
-                $crate::Shared($crate::objc::ClassObj {
-                    isa: &raw const $crate::objc::OBJC_METACLASS_NSOBJECT,
-                    superclass: &raw const $crate::objc::OBJC_METACLASS_NSOBJECT,
-                    cache: &raw const $crate::objc::OBJC_EMPTY_CACHE,
-                    vtable: 0,
-                    data: &raw const $meta_ro.0,
-                });
+            pub static $meta_sym: $crate::Shared<$crate::objc::ClassObj> = $crate::Shared($crate::objc::ClassObj {
+                isa: &raw const $crate::objc::OBJC_METACLASS_NSOBJECT,
+                superclass: &raw const $crate::objc::OBJC_METACLASS_NSOBJECT,
+                cache: &raw const $crate::objc::OBJC_EMPTY_CACHE,
+                vtable: 0,
+                data: &raw const $meta_ro.0,
+            });
             #[unsafe(export_name = concat!("OBJC_CLASS_$_", $name))]
-            pub static $cls_sym: $crate::Shared<$crate::objc::ClassObj> =
-                $crate::Shared($crate::objc::ClassObj {
-                    isa: &raw const $meta_sym.0,
-                    superclass: &raw const $crate::objc::OBJC_CLASS_NSOBJECT,
-                    cache: &raw const $crate::objc::OBJC_EMPTY_CACHE,
-                    vtable: 0,
-                    data: &raw const $cls_ro.0,
-                });
+            pub static $cls_sym: $crate::Shared<$crate::objc::ClassObj> = $crate::Shared($crate::objc::ClassObj {
+                isa: &raw const $meta_sym.0,
+                superclass: &raw const $crate::objc::OBJC_CLASS_NSOBJECT,
+                cache: &raw const $crate::objc::OBJC_EMPTY_CACHE,
+                vtable: 0,
+                data: &raw const $cls_ro.0,
+            });
+            const _: () = {
+                #[used]
+                #[unsafe(link_section = "__DATA,__objc_classlist,regular,no_dead_strip")]
+                static ENTRY: $crate::Shared<*const $crate::objc::ClassObj> = $crate::Shared(&raw const $cls_sym.0);
+            };
         };
     }
 }

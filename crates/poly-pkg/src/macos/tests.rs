@@ -476,3 +476,64 @@ fn desktop_file_strips_newlines_from_metadata() {
     }
     assert_eq!(keys.get("Name").copied(), Some("Evil Exec=/bin/sh"));
 }
+
+#[test]
+fn arm64_only_pkg_and_app_bundle_refused_with_friendly_message() {
+    let plist = sample_info_plist("com.apple.silicon", "SiliconApp", "Silicon App", "1.0", "SiliconApp", "icon");
+    let arm64_exe = [0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0x00, 0x00, 0x01];
+    let x86_exe = [0xCF, 0xFA, 0xED, 0xFE, 0x07, 0x00, 0x00, 0x01];
+
+    // Direct `.app` bundle inspection rejects arm64-only with the exact friendly message.
+    let err = inspect_app_bundle("SiliconApp.app", Some(&plist), Some(&arm64_exe)).unwrap_err();
+    assert_eq!(err, Error::Arm64OnlyMacApp);
+    assert_eq!(err.describe(), "ARM64-only macOS app; x86_64 or Universal binary required on x86_64 Poly");
+
+    // Installer model surfaces Phase::Refused with the friendly message.
+    let model = crate::installer::Installer::for_mac("/Applications/SiliconApp.app", Err(err));
+    assert_eq!(
+        model.phase,
+        crate::installer::Phase::Refused(String::from(
+            "ARM64-only macOS app; x86_64 or Universal binary required on x86_64 Poly"
+        ))
+    );
+
+    // Direct `.app` bundle inspection accepts x86_64.
+    let ok = inspect_app_bundle("SiliconApp.app", Some(&plist), Some(&x86_exe)).expect("x86_64 accepted");
+    assert_eq!(ok.arch, MacArch::X86_64);
+
+    // Flat `.pkg` containing an arm64-only Mach-O executable is rejected cleanly.
+    let cpio = build_odc_cpio(&[
+        ("SiliconApp.app/Contents/Info.plist", 0o100644, &plist),
+        ("SiliconApp.app/Contents/MacOS/SiliconApp", 0o100755, &arm64_exe),
+    ]);
+    let pkg_info = b"<pkg-info format-version=\"2\" identifier=\"com.apple.silicon\" version=\"1.0\" install-location=\"/Applications\"/>";
+    let mut heap = Vec::new();
+    let mut toc = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><xar><toc>");
+    for (idx, (name, raw)) in [("PackageInfo", pkg_info.as_slice()), ("Payload", cpio.as_slice())].iter().enumerate() {
+        let offset = heap.len();
+        heap.extend_from_slice(raw);
+        toc.push_str(&format!(
+            "<file id=\"{}\"><name>{name}</name><type>file</type><mode>0644</mode>\
+             <data><offset>{offset}</offset><length>{}</length><size>{}</size>\
+             <encoding style=\"application/octet-stream\"/></data></file>",
+            idx + 1,
+            raw.len(),
+            raw.len()
+        ));
+    }
+    toc.push_str("</toc></xar>");
+    let toc_z = zlib_stored(toc.as_bytes());
+    let mut pkg_bytes = Vec::new();
+    pkg_bytes.extend_from_slice(&XAR_MAGIC);
+    pkg_bytes.extend_from_slice(&(XAR_MIN_HEADER_SIZE as u16).to_be_bytes());
+    pkg_bytes.extend_from_slice(&1u16.to_be_bytes());
+    pkg_bytes.extend_from_slice(&(toc_z.len() as u64).to_be_bytes());
+    pkg_bytes.extend_from_slice(&(toc.len() as u64).to_be_bytes());
+    pkg_bytes.extend_from_slice(&0u32.to_be_bytes());
+    pkg_bytes.extend_from_slice(&toc_z);
+    pkg_bytes.extend_from_slice(&heap);
+
+    let pkg_err = inspect_pkg(&pkg_bytes).unwrap_err();
+    assert_eq!(pkg_err, Error::Arm64OnlyMacApp);
+    assert_eq!(pkg_err.describe(), ARM64_ONLY_MESSAGE);
+}

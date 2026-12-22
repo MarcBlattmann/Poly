@@ -23,6 +23,7 @@
 //! fixup metadata into kernel heap.
 
 pub mod arm64;
+mod net;
 
 use crate::fs::cache::FileSource;
 use crate::fs::poll::ThreadBlocker;
@@ -32,6 +33,7 @@ use crate::sync::SpinLock;
 use crate::user::memory::{Layout, Memory, MemoryError, PageSource, Placement, Prot};
 use crate::user::{self, Entry, FileRef};
 use crate::{fs, program, thread};
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -51,14 +53,24 @@ pub struct Loaded {
     pub memory: Arc<Memory>,
     pub entry: Entry,
     pub dyld: Option<DyldState>,
+    pub boot_gs_base: u64,
 }
 
-/// Per-process dynamic loader state kept for runtime `dlopen`.
+/// Template metadata for one Mach-O image's thread-local storage (`__thread_data` + `__thread_bss`).
+#[derive(Clone, Copy, Debug)]
+pub struct TlvTemplate {
+    pub template: u64,
+    pub init_size: u64,
+    pub size: u64,
+}
+
+/// Per-process dynamic loader state kept for runtime `dlopen` and per-thread TLV.
 #[derive(Clone, Debug)]
 pub struct DyldState {
     program: Program<VfsFile>,
     opts: poly_dyld::Options,
     tlv_thunk: u64,
+    tlv_templates: Vec<TlvTemplate>,
 }
 
 /// An open VFS file handed to `poly_dyld`: serves random-access reads for
@@ -128,7 +140,8 @@ fn page_up(x: u64) -> u64 {
 
 /// Link and map the Mach-O program at `path`; its first thread is not
 /// started. Errors are dyld-style messages.
-pub fn prepare(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<Loaded, String> {
+#[inline(never)]
+pub fn prepare(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<Box<Loaded>, String> {
     let path = core::str::from_utf8(path).map_err(|_| "the path is not UTF-8".to_string())?;
     let program = poly_dyld::link(&mut VfsFiles, path, &poly_dyld::Options::X86_64).map_err(|e| e.to_string())?;
     let memory = Memory::new(Layout::default()).map_err(|e| format!("no memory: {e:?}"))?;
@@ -147,14 +160,21 @@ pub fn prepare(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<Loaded, St
     }
 
     let header = program.images[0].base;
+    let mut tlv_templates = Vec::new();
     let (rip, with_header, tlv_thunk) = match (program.dynamic, program.entry) {
         (false, poly_dyld::Entry::Thread { pc, .. }) => (pc, false, 0),
         (_, entry) => {
-            let code = map_start(&memory, &program, entry)?;
-            (code, true, code + start::X86_64_TLV_GET)
+            let code = map_start(&memory, &program, entry, &mut tlv_templates)?;
+            (code, true, code + X86_64_TLV_PER_THREAD_OFFSET)
         }
     };
     protect_images_range(&memory, &program, all)?;
+
+    // Allocate an initial 8 KiB TSD page for the main thread so `gs:[slot*8]`
+    // works immediately from the very first initializer (before `pthread_init`
+    // switches `GS_BASE` to `MAIN` and migrates slots 16..256).
+    let boot_gs_base =
+        memory.map_anonymous(Placement::Hint(0), 8192, Prot::RW).map_err(|e| format!("no boot tsd: {e:?}"))?;
 
     // The stack: the header address (when dyld runs), argc, argv, envp,
     // apple, the strings.
@@ -168,8 +188,13 @@ pub fn prepare(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<Loaded, St
         return Err("the arguments do not fit the stack".into());
     }
     memory.write(stack.sp, &stack.bytes).map_err(|_| "the stack cannot be written".to_string())?;
-    let dyld = with_header.then_some(DyldState { program, opts: poly_dyld::Options::X86_64, tlv_thunk });
-    Ok(Loaded { memory: Arc::new(memory), entry: Entry { rip, rsp: stack.sp, args: [0; 3] }, dyld })
+    let dyld = with_header.then_some(DyldState { program, opts: poly_dyld::Options::X86_64, tlv_thunk, tlv_templates });
+    Ok(Box::new(Loaded {
+        memory: Arc::new(memory),
+        entry: Entry { rip, rsp: stack.sp, args: [0; 3] },
+        dyld,
+        boot_gs_base,
+    }))
 }
 
 /// Map every segment of `program.images[range]` file-backed (demand-paged
@@ -217,25 +242,62 @@ fn protect_images_range(
     Ok(())
 }
 
+/// Offset inside the executable start page where the per-thread x86_64 TLV
+/// getter thunk sits (after `X86_64_START`, which is 169 bytes).
+const X86_64_TLV_PER_THREAD_OFFSET: u64 = 0x100;
+
+/// First reserved TSD slot index used for per-image TLV blocks (`16..256`).
+const TLV_TSD_BASE: u64 = 16;
+
+/// Per-thread x86_64 TLV thunk (`rdi = &tlv_descriptor { thunk, key, offset }`).
+/// Reads `gs:[key * 8]`; on first access for the calling thread, invokes
+/// `SYS_POLY_TLV_ALLOC` (`0x5000_0006`) to allocate & initialize a per-thread
+/// copy of that image's TLV template and caches it in `gs:[key * 8]`.
+/// Preserves every register except `rax` and `rflags`.
+#[rustfmt::skip]
+const X86_64_TLV_PER_THREAD: [u8; 67] = [
+    0x48, 0x8b, 0x47, 0x08,                               // mov rax, [rdi + 8]
+    0x65, 0x48, 0x8b, 0x04, 0xc5, 0x00, 0x00, 0x00, 0x00, // mov rax, gs:[rax*8 + 0]
+    0x48, 0x85, 0xc0,                                     // test rax, rax
+    0x74, 0x05,                                           // jz +5 (.alloc)
+    0x48, 0x03, 0x47, 0x10,                               // add rax, [rdi + 16]
+    0xc3,                                                 // ret
+    // .alloc:
+    0x51,                                                 // push rcx
+    0x41, 0x53,                                           // push r11
+    0x57,                                                 // push rdi
+    0x52,                                                 // push rdx
+    0x48, 0x8b, 0x7f, 0x08,                               // mov rdi, [rdi + 8]
+    0xb8, 0x06, 0x00, 0x00, 0x50,                         // mov eax, 0x50000006 (SYS_POLY_TLV_ALLOC)
+    0x0f, 0x05,                                           // syscall
+    0x48, 0x8b, 0x54, 0x24, 0x08,                         // mov rdx, [rsp + 8] (saved rdi)
+    0x48, 0x8b, 0x52, 0x08,                               // mov rdx, [rdx + 8] (key)
+    0x65, 0x48, 0x89, 0x04, 0xd5, 0x00, 0x00, 0x00, 0x00, // mov gs:[rdx*8 + 0], rax
+    0x5a,                                                 // pop rdx
+    0x5f,                                                 // pop rdi
+    0x41, 0x5b,                                           // pop r11
+    0x59,                                                 // pop rcx
+    0x48, 0x03, 0x47, 0x10,                               // add rax, [rdi + 16]
+    0xc3,                                                 // ret
+];
+
 fn setup_tlv_range<F>(
     memory: &Memory,
     program: &Program<F>,
     range: core::ops::Range<usize>,
     thunk: u64,
+    templates: &mut Vec<TlvTemplate>,
 ) -> Result<(), String> {
     for i in range {
         let im = &program.images[i];
         let Some(t) = &im.tlv else { continue };
-        let size = page_up(t.size.max(1));
-        let block =
-            memory.map_anonymous(Placement::Hint(0), size, Prot::RW).map_err(|e| format!("no memory: {e:?}"))?;
-        if t.init_size > 0 {
-            let mut init = alloc::vec![0u8; t.init_size as usize];
-            memory.read(t.template, &mut init).map_err(|_| format!("{}: thread-local template unreadable", im.path))?;
-            memory.write(block, &init).map_err(|_| format!("{}: thread-local block unwritable", im.path))?;
+        let key = TLV_TSD_BASE + templates.len() as u64;
+        if key >= 256 {
+            return Err(format!("{}: too many TLV images", im.path));
         }
+        templates.push(TlvTemplate { template: t.template, init_size: t.init_size, size: page_up(t.size.max(1)) });
         let mut failed = false;
-        program.tlv_writes(i, block, thunk, &mut |a, v| failed |= memory.write(a, &v.to_le_bytes()).is_err());
+        program.tlv_writes(i, key, thunk, &mut |a, v| failed |= memory.write(a, &v.to_le_bytes()).is_err());
         if failed {
             return Err(format!("{}: thread-local descriptors cannot be written", im.path));
         }
@@ -243,9 +305,14 @@ fn setup_tlv_range<F>(
     Ok(())
 }
 
-/// Map the start code and its data block, and the thread-local blocks of
-/// the main thread; returns where the thread starts.
-fn map_start<F>(memory: &Memory, program: &Program<F>, entry: poly_dyld::Entry) -> Result<u64, String> {
+/// Map the start code and its data block, and register the per-image TLV
+/// templates; returns where the thread starts.
+fn map_start<F>(
+    memory: &Memory,
+    program: &Program<F>,
+    entry: poly_dyld::Entry,
+    templates: &mut Vec<TlvTemplate>,
+) -> Result<u64, String> {
     let (target, mode) = match entry {
         poly_dyld::Entry::Main { addr, .. } => (addr, start::Mode::CallMain),
         poly_dyld::Entry::Thread { pc, .. } => (pc, start::Mode::Jump),
@@ -266,32 +333,60 @@ fn map_start<F>(memory: &Memory, program: &Program<F>, entry: poly_dyld::Entry) 
     let code = memory.map_anonymous(Placement::Hint(0), len, Prot::RW).map_err(|e| format!("no memory: {e:?}"))?;
     let w = |at: u64, bytes: &[u8]| memory.write(at, bytes).map_err(|_| "the start code cannot be written".to_string());
     w(code, &start::X86_64_START)?;
+    w(code + X86_64_TLV_PER_THREAD_OFFSET, &X86_64_TLV_PER_THREAD)?;
     w(code + start::DATA_OFFSET, &data)?;
     memory.protect(code, start::DATA_OFFSET, Prot::from_bits(0x5).expect("r-x")).map_err(|e| format!("{e:?}"))?;
     memory.protect(code + start::DATA_OFFSET, len - start::DATA_OFFSET, Prot::READ).map_err(|e| format!("{e:?}"))?;
 
-    // Thread-local variables: one block per image for the main thread, a
-    // copy of its template (as the fixups left it).
-    setup_tlv_range(memory, program, 0..program.images.len(), code + start::X86_64_TLV_GET)?;
+    // Thread-local variables: register each image's template and assign a TSD
+    // key so every thread gets its own isolated TLV block on first access.
+    setup_tlv_range(memory, program, 0..program.images.len(), code + X86_64_TLV_PER_THREAD_OFFSET, templates)?;
     Ok(code)
 }
 
-/// Compact ring buffer of recent XNU syscalls for fault diagnostics.
+const RECENT_SYSCALL_CAP: usize = 64;
+
+/// Compact 64-entry ring buffer of recent XNU syscalls for fault diagnostics.
 #[derive(Clone, Debug, Default)]
 pub struct RecentSyscalls {
-    entries: [(u64, u64, u64, u64, bool); 32],
+    entries: alloc::vec::Vec<(u64, u64, u64, u64, u64, bool)>,
     next: usize,
     count: usize,
 }
 
 impl RecentSyscalls {
-    fn push(&mut self, call: u64, a0: u64, a1: u64, ret: u64, err: bool) {
-        self.entries[self.next] = (call, a0, a1, ret, err);
+    fn push(&mut self, call: u64, a0: u64, a1: u64, a2: u64, ret: u64, err: bool) {
+        if self.entries.len() < RECENT_SYSCALL_CAP {
+            self.entries.resize(RECENT_SYSCALL_CAP, (0, 0, 0, 0, 0, false));
+        }
+        self.entries[self.next] = (call, a0, a1, a2, ret, err);
         self.next = (self.next + 1) % self.entries.len();
         if self.count < self.entries.len() {
             self.count += 1;
         }
     }
+}
+
+/// Registered kevent entry inside an XNU `kqueue`.
+#[derive(Debug, Clone)]
+pub struct KeventEntry {
+    pub ident: u64,
+    pub filter: i16,
+    pub flags: u16,
+    pub fflags: u32,
+    pub data: i64,
+    pub udata: u64,
+    pub ext: [u64; 2],
+    pub enabled: bool,
+    pub triggered: bool,
+    pub deadline_ns: Option<u64>,
+}
+
+/// Per-kqueue state stored in [`XnuState::kqueues`].
+#[derive(Debug, Default)]
+pub struct KqueueState {
+    pub events: alloc::vec::Vec<KeventEntry>,
+    pub waiters: alloc::vec::Vec<Arc<ThreadFlags>>,
 }
 
 /// The per-process state of the XNU personality: signals and the children
@@ -311,6 +406,10 @@ pub struct XnuState {
     pub dyld: crate::sync::Mutex<Option<DyldState>>,
     /// Recent syscalls ring buffer for post-mortem fault diagnostics.
     pub recent: SpinLock<RecentSyscalls>,
+    /// Registered userspace flight-recorder ring buffer addresses (one per dylib).
+    pub trace_rings: SpinLock<alloc::vec::Vec<u64>>,
+    /// Open kqueue descriptors keyed by fd number.
+    pub kqueues: SpinLock<BTreeMap<i32, KqueueState>>,
 }
 
 impl XnuState {
@@ -352,6 +451,8 @@ impl Default for XnuState {
             ids: SpinLock::new(None),
             dyld: crate::sync::Mutex::new(None),
             recent: SpinLock::new(RecentSyscalls::default()),
+            trace_rings: SpinLock::new(alloc::vec::Vec::new()),
+            kqueues: SpinLock::new(BTreeMap::new()),
         }
     }
 }
@@ -376,10 +477,41 @@ pub fn syscall(process: &Process, regs: &mut SyscallRegs) -> Outcome {
     let call_in = regs.rax;
     let a0 = regs.rdi;
     let a1 = regs.rsi;
+    let a2 = regs.rdx;
     let outcome = if regs.rax == start::SYS_POLY_DLOPEN {
         poly_dlopen_syscall(state, regs)
     } else if regs.rax == SYS_POLY_VM_REGION {
         poly_vm_region_syscall(regs)
+    } else if regs.rax == SYS_POLY_SET_TRACE_RING {
+        poly_set_trace_ring_syscall(state, regs)
+    } else if regs.rax == SYS_POLY_THREAD_SPAWN {
+        poly_thread_spawn_syscall(regs)
+    } else if regs.rax == SYS_POLY_THREAD_EXIT {
+        user::exit(0)
+    } else if regs.rax == SYS_POLY_TLV_ALLOC {
+        poly_tlv_alloc_syscall(state, regs)
+    } else if regs.rax == SYS_MDEP_SET_CTHREAD_SELF64 {
+        mdep_set_cthread_self64(regs)
+    } else if regs.rax == SYS_BSD_KQUEUE {
+        bsd_kqueue_syscall(process, state, regs)
+    } else if regs.rax == SYS_BSD_KEVENT || regs.rax == SYS_BSD_KEVENT64 || regs.rax == SYS_BSD_KEVENT_QOS {
+        bsd_kevent_syscall(process, state, &flags, regs)
+    } else if regs.rax == SYS_BSD_ACCESS {
+        bsd_access_syscall(process, regs)
+    } else if regs.rax == SYS_BSD_DUP {
+        bsd_dup_syscall(process, regs)
+    } else if regs.rax == SYS_BSD_FLOCK {
+        bsd_flock_syscall(process, regs)
+    } else if regs.rax == SYS_BSD_GETRLIMIT {
+        bsd_getrlimit_syscall(regs)
+    } else if regs.rax == SYS_BSD_SETRLIMIT || regs.rax == SYS_BSD_MAC_SYSCALL {
+        regs.rax = 0;
+        regs.rflags &= !RFLAGS_CF;
+        Outcome::Handled
+    } else if let Some(out) = net::try_dispatch(process, &flags, regs) {
+        out
+    } else if let Some(out) = bsd_extra_dispatch(process, state, &flags, regs) {
+        out
     } else {
         match bsd::dispatch_with(&mut Thread { process, state, flags: Arc::clone(&flags) }, regs) {
             Some(outcome) => outcome,
@@ -387,11 +519,27 @@ pub fn syscall(process: &Process, regs: &mut SyscallRegs) -> Outcome {
             // Mach core's (ADR 0238).
             None => {
                 let tid = user::current_tid().unwrap_or(0);
-                poly_personality_xnu::dispatch_with(&mut crate::xnu_mach::MachThread { process, flags, tid }, regs)
+                let out =
+                    poly_personality_xnu::dispatch_with(&mut crate::xnu_mach::MachThread { process, flags, tid }, regs);
+                // If `mach_msg_trap` sent a message, wake any threads parked in
+                // `kqueue` waiting on `EVFILT_MACHPORT`.
+                if call_in == 0x0100_001f && (a1 & u64::from(poly_mach::consts::msg::MACH_SEND_MSG) != 0) {
+                    wake_kqueue_waiters(state);
+                }
+                out
             }
         }
     };
-    state.recent.lock().push(call_in, a0, a1, regs.rax, regs.rflags & RFLAGS_CF != 0);
+    if call_in == (0x0200_0000 | 274) && (regs.rflags & RFLAGS_CF != 0) && regs.rax == u64::from(errno::ENOENT) {
+        let len = (a1 as usize).min(96);
+        let mut buf = [0u8; 96];
+        if user::copy_from_user(&mut buf[..len], a0).is_ok()
+            && let Ok(name) = core::str::from_utf8(&buf[..len])
+        {
+            crate::kprintln!("xnu: sysctlbyname ENOENT: {name:?}");
+        }
+    }
+    state.recent.lock().push(call_in, a0, a1, a2, regs.rax, regs.rflags & RFLAGS_CF != 0);
     outcome
 }
 
@@ -523,6 +671,7 @@ impl BsdKernel for Thread<'_> {
     }
 
     fn close(&mut self, fd: i32) -> Result<(), u32> {
+        self.state.kqueues.lock().remove(&fd);
         self.process.files.close(fd).map_err(de)
     }
 
@@ -977,7 +1126,11 @@ impl BsdKernel for Thread<'_> {
         };
         // The point of no return: the new program's memory and registers.
         let _old = user::replace_memory(loaded.memory);
+        let _ = user::set_gs_base(loaded.boot_gs_base);
         *self.state.dyld.lock() = loaded.dyld;
+        self.state.trace_rings.lock().clear();
+        self.state.kqueues.lock().clear();
+        *self.state.recent.lock() = RecentSyscalls::default();
         let mut regs = user::registers();
         regs.rip = loaded.entry.rip;
         regs.rsp = loaded.entry.rsp;
@@ -1095,13 +1248,143 @@ fn prepare_child_deep(
 }
 
 /// A new XNU process record for a Mach-O program.
+#[inline(never)]
 pub fn new_process(ppid: u32, format: poly_binfmt::Format, traced: bool) -> Arc<Process> {
     Arc::new(Process::new_xnu(process::alloc_pid(), ppid, format, traced))
 }
 
+/// Human-readable name for common XNU BSD syscalls, Mach traps, and Poly calls.
+fn xnu_call_name(call: u64) -> &'static str {
+    if call == start::SYS_POLY_DLOPEN {
+        return "poly_dlopen";
+    }
+    if call == SYS_POLY_VM_REGION {
+        return "poly_vm_region";
+    }
+    if call == SYS_POLY_SET_TRACE_RING {
+        return "poly_set_trace_ring";
+    }
+    if call == SYS_POLY_THREAD_SPAWN {
+        return "poly_thread_spawn";
+    }
+    if call == SYS_POLY_THREAD_EXIT {
+        return "poly_thread_exit";
+    }
+    if call == SYS_POLY_TLV_ALLOC {
+        return "poly_tlv_alloc";
+    }
+    let (cls, num) = poly_personality_xnu::decode(call);
+    match (cls, num) {
+        (poly_personality_xnu::Class::MachineDependent, 3) => "thread_fast_set_cthread_self64",
+        (poly_personality_xnu::Class::Mach, 24) => "mach_port_construct",
+        (poly_personality_xnu::Class::Bsd, 369) => "kevent64",
+        (poly_personality_xnu::Class::Bsd, 374) => "kevent_qos",
+        (poly_personality_xnu::Class::Bsd, 381) => "__mac_syscall",
+        (poly_personality_xnu::Class::Mach, 10) => "mach_vm_allocate",
+        (poly_personality_xnu::Class::Mach, 11) => "mach_vm_purgable_control",
+        (poly_personality_xnu::Class::Mach, 12) => "mach_vm_deallocate",
+        (poly_personality_xnu::Class::Mach, 14) => "mach_vm_protect",
+        (poly_personality_xnu::Class::Mach, 15) => "mach_vm_map",
+        (poly_personality_xnu::Class::Mach, 16) => "mach_port_allocate",
+        (poly_personality_xnu::Class::Mach, 18) => "mach_port_deallocate",
+        (poly_personality_xnu::Class::Mach, 19) => "mach_port_mod_refs",
+        (poly_personality_xnu::Class::Mach, 21) => "mach_port_insert_right",
+        (poly_personality_xnu::Class::Mach, 26) => "mach_reply_port",
+        (poly_personality_xnu::Class::Mach, 27) => "thread_self_trap",
+        (poly_personality_xnu::Class::Mach, 28) => "task_self_trap",
+        (poly_personality_xnu::Class::Mach, 29) => "host_self_trap",
+        (poly_personality_xnu::Class::Mach, 31) => "mach_msg_trap",
+        (poly_personality_xnu::Class::Mach, 76) => "mach_port_type",
+        (poly_personality_xnu::Class::Mach, 89) => "mach_timebase_info",
+        (poly_personality_xnu::Class::Bsd, 1) => "exit",
+        (poly_personality_xnu::Class::Bsd, 3) => "read",
+        (poly_personality_xnu::Class::Bsd, 4) => "write",
+        (poly_personality_xnu::Class::Bsd, 5) => "open",
+        (poly_personality_xnu::Class::Bsd, 6) => "close",
+        (poly_personality_xnu::Class::Bsd, 20) => "getpid",
+        (poly_personality_xnu::Class::Bsd, 27 | 401) => "recvmsg",
+        (poly_personality_xnu::Class::Bsd, 28 | 402) => "sendmsg",
+        (poly_personality_xnu::Class::Bsd, 29 | 403) => "recvfrom",
+        (poly_personality_xnu::Class::Bsd, 30 | 404) => "accept",
+        (poly_personality_xnu::Class::Bsd, 31) => "getpeername",
+        (poly_personality_xnu::Class::Bsd, 32) => "getsockname",
+        (poly_personality_xnu::Class::Bsd, 33) => "access",
+        (poly_personality_xnu::Class::Bsd, 46) => "sigaction",
+        (poly_personality_xnu::Class::Bsd, 48) => "sigprocmask",
+        (poly_personality_xnu::Class::Bsd, 58) => "readlink",
+        (poly_personality_xnu::Class::Bsd, 73) => "munmap",
+        (poly_personality_xnu::Class::Bsd, 74) => "mprotect",
+        (poly_personality_xnu::Class::Bsd, 75) => "madvise",
+        (poly_personality_xnu::Class::Bsd, 92) => "fcntl",
+        (poly_personality_xnu::Class::Bsd, 93 | 407) => "select",
+        (poly_personality_xnu::Class::Bsd, 95) => "fsync",
+        (poly_personality_xnu::Class::Bsd, 97) => "socket",
+        (poly_personality_xnu::Class::Bsd, 98 | 409) => "connect",
+        (poly_personality_xnu::Class::Bsd, 104) => "bind",
+        (poly_personality_xnu::Class::Bsd, 105) => "setsockopt",
+        (poly_personality_xnu::Class::Bsd, 106) => "listen",
+        (poly_personality_xnu::Class::Bsd, 116) => "gettimeofday",
+        (poly_personality_xnu::Class::Bsd, 118) => "getsockopt",
+        (poly_personality_xnu::Class::Bsd, 120) => "readv",
+        (poly_personality_xnu::Class::Bsd, 121) => "writev",
+        (poly_personality_xnu::Class::Bsd, 133 | 413) => "sendto",
+        (poly_personality_xnu::Class::Bsd, 134) => "shutdown",
+        (poly_personality_xnu::Class::Bsd, 135) => "socketpair",
+        (poly_personality_xnu::Class::Bsd, 169) => "csops",
+        (poly_personality_xnu::Class::Bsd, 194) => "getrlimit",
+        (poly_personality_xnu::Class::Bsd, 197) => "mmap",
+        (poly_personality_xnu::Class::Bsd, 199) => "lseek",
+        (poly_personality_xnu::Class::Bsd, 202) => "sysctl",
+        (poly_personality_xnu::Class::Bsd, 230 | 417) => "poll",
+        (poly_personality_xnu::Class::Bsd, 274) => "sysctlbyname",
+        (poly_personality_xnu::Class::Bsd, 294) => "shared_region_check_np",
+        (poly_personality_xnu::Class::Bsd, 327) => "issetugid",
+        (poly_personality_xnu::Class::Bsd, 336) => "proc_info",
+        (poly_personality_xnu::Class::Bsd, 338) => "stat64",
+        (poly_personality_xnu::Class::Bsd, 339) => "fstat64",
+        (poly_personality_xnu::Class::Bsd, 340) => "lstat64",
+        (poly_personality_xnu::Class::Bsd, 344) => "getdirentries64",
+        (poly_personality_xnu::Class::Bsd, 345) => "statfs64",
+        (poly_personality_xnu::Class::Bsd, 346) => "fstatfs64",
+        (poly_personality_xnu::Class::Bsd, 360) => "bsdthread_create",
+        (poly_personality_xnu::Class::Bsd, 362) => "kqueue",
+        (poly_personality_xnu::Class::Bsd, 363) => "kevent",
+        (poly_personality_xnu::Class::Bsd, 366) => "bsdthread_register",
+        (poly_personality_xnu::Class::Bsd, 372) => "thread_selfid",
+        (poly_personality_xnu::Class::Bsd, 463) => "openat",
+        (poly_personality_xnu::Class::Bsd, 470) => "fstatat64",
+        (poly_personality_xnu::Class::Bsd, 500) => "getentropy",
+        (poly_personality_xnu::Class::Bsd, 515) => "ulock_wait",
+        (poly_personality_xnu::Class::Bsd, 516) => "ulock_wake",
+        (poly_personality_xnu::Class::Bsd, 544) => "ulock_wait2",
+        _ => "",
+    }
+}
+
+fn read_user_cstr<'a>(mem: &Memory, ptr: u64, buf: &'a mut [u8]) -> &'a str {
+    if ptr == 0 || ptr >= 0x0000_8000_0000_0000 {
+        return "?";
+    }
+    if mem.read(ptr, buf).is_err() {
+        // Try shorter reads down to 16 bytes in case the string sits near page end.
+        let mut n = 0usize;
+        while n < buf.len() {
+            let mut b = [0u8; 1];
+            if mem.read(ptr + n as u64, &mut b).is_err() || b[0] == 0 {
+                break;
+            }
+            buf[n] = b[0];
+            n += 1;
+        }
+        return core::str::from_utf8(&buf[..n]).unwrap_or("?");
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    core::str::from_utf8(&buf[..len]).unwrap_or("?")
+}
+
 /// Log which loaded Mach-O image contains `rip`, the register state, a frame
-/// backtrace mapped to loaded images, and recent XNU syscalls when an XNU
-/// process faults.
+/// backtrace mapped to loaded images, recent XNU syscalls, and userspace
+/// libSystem flight-recorder rings when an XNU process faults.
 pub fn log_fault_image(process: &Process, rip: u64) {
     let Some(state) = process.xnu.as_ref() else { return };
     let guard = state.dyld.lock();
@@ -1133,9 +1416,22 @@ pub fn log_fault_image(process: &Process, rip: u64) {
         regs.rbp,
         regs.rsp,
     );
-    if let Some(mem) = user::current_memory() {
+    crate::kprintln!(
+        "xnu: regs r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x} rflags={:#x}",
+        regs.r8,
+        regs.r9,
+        regs.r10,
+        regs.r11,
+        regs.r12,
+        regs.r13,
+        regs.r14,
+        regs.r15,
+        regs.rflags,
+    );
+    let mem_opt = user::current_memory();
+    if let Some(mem) = &mem_opt {
         let mut fp = regs.rbp;
-        for depth in 0..12 {
+        for depth in 0..16 {
             if fp == 0 || fp & 7 != 0 || fp >= 0x0000_8000_0000_0000 {
                 break;
             }
@@ -1162,17 +1458,66 @@ pub fn log_fault_image(process: &Process, rip: u64) {
         crate::kprintln!("xnu: last {} syscalls:", rec.count);
         let start = if rec.count == rec.entries.len() { rec.next } else { 0 };
         for i in 0..rec.count {
-            let (call, a0, a1, ret, err) = rec.entries[(start + i) % rec.entries.len()];
+            let (call, a0, a1, a2, ret, err) = rec.entries[(start + i) % rec.entries.len()];
             let (cls, num) = poly_personality_xnu::decode(call);
-            crate::kprintln!(
-                "xnu:   {} #{} (a0={:#x}, a1={:#x}) -> {}{:#x}",
-                cls.name(),
-                num,
-                a0,
-                a1,
-                if err { "ERR " } else { "" },
-                ret,
-            );
+            let sym = xnu_call_name(call);
+            if sym.is_empty() {
+                crate::kprintln!(
+                    "xnu:   {} #{} (a0={:#x}, a1={:#x}, a2={:#x}) -> {}{:#x}",
+                    cls.name(),
+                    num,
+                    a0,
+                    a1,
+                    a2,
+                    if err { "ERR " } else { "" },
+                    ret,
+                );
+            } else {
+                crate::kprintln!(
+                    "xnu:   {sym} (a0={:#x}, a1={:#x}, a2={:#x}) -> {}{:#x}",
+                    a0,
+                    a1,
+                    a2,
+                    if err { "ERR " } else { "" },
+                    ret,
+                );
+            }
+        }
+    }
+    if let Some(mem) = &mem_opt {
+        let rings = state.trace_rings.lock().clone();
+        for ring_addr in rings {
+            let mut hdr = [0u8; 16];
+            if mem.read(ring_addr, &mut hdr).is_err() {
+                continue;
+            }
+            let head = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+            let cap = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+            let name_ptr = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+            if cap == 0 || cap > 256 || head == 0 {
+                continue;
+            }
+            let mut name_buf = [0u8; 48];
+            let ring_name = read_user_cstr(mem, name_ptr, &mut name_buf);
+            let total = head.min(cap);
+            let start_idx = if head >= cap { head % cap } else { 0 };
+            crate::kprintln!("xnu: flight[{ring_name}] last {total} event(s) (total={head}):");
+            for i in 0..total {
+                let slot = (start_idx + i) % cap;
+                let entry_addr = ring_addr + 16 + (slot as u64) * 40;
+                let mut eb = [0u8; 40];
+                if mem.read(entry_addr, &mut eb).is_err() {
+                    break;
+                }
+                let tag_ptr = u64::from_le_bytes(eb[0..8].try_into().unwrap());
+                let a0 = u64::from_le_bytes(eb[8..16].try_into().unwrap());
+                let a1 = u64::from_le_bytes(eb[16..24].try_into().unwrap());
+                let a2 = u64::from_le_bytes(eb[24..32].try_into().unwrap());
+                let ret = u64::from_le_bytes(eb[32..40].try_into().unwrap());
+                let mut tag_buf = [0u8; 48];
+                let tag = read_user_cstr(mem, tag_ptr, &mut tag_buf);
+                crate::kprintln!("xnu:   {tag}({a0:#x}, {a1:#x}, {a2:#x}) -> {ret:#x}");
+            }
         }
     }
 }
@@ -1182,7 +1527,8 @@ pub fn start(process: &Arc<Process>, loaded: Loaded) -> Result<(), thread::Spawn
     if let Some(state) = process.xnu.as_ref() {
         *state.dyld.lock() = loaded.dyld;
     }
-    let tid = user::spawn_in(Arc::clone(process), loaded.memory, loaded.entry, user::DEFAULT_HOOK)?;
+    let tid =
+        user::spawn_nt(Arc::clone(process), loaded.memory, loaded.entry, loaded.boot_gs_base, user::DEFAULT_HOOK)?;
     let _ = thread::detach(tid);
     Ok(())
 }
@@ -1238,7 +1584,11 @@ fn do_poly_dlopen(state: &XnuState, memory: &Memory, path: &str) -> Result<(u64,
         if let Some(addr) = failed {
             return Err(format!("a fixup at {addr:#x} is outside the mapped segments"));
         }
-        setup_tlv_range(memory, &dyld.program, range.clone(), dyld.tlv_thunk)?;
+        let old_tpls = dyld.tlv_templates.len();
+        if let Err(e) = setup_tlv_range(memory, &dyld.program, range.clone(), dyld.tlv_thunk, &mut dyld.tlv_templates) {
+            dyld.tlv_templates.truncate(old_tpls);
+            return Err(e);
+        }
         protect_images_range(memory, &dyld.program, range.clone())?;
         let data = start::DlopenData {
             first_index: range.start as u64,
@@ -1275,9 +1625,805 @@ fn do_poly_dlopen(state: &XnuState, memory: &Memory, path: &str) -> Result<(u64,
 }
 
 /// Poly-private XNU syscall `SYS_POLY_VM_REGION` (`0x5000_0002`):
-/// `rdi = address`, `rsi = out_ptr` (32 bytes: `[start: u64, len: u64, prot: u32, max_prot: u32, shared: u32, pad: u32]`).
+/// `rdi = address`, `rsi = out_ptr` (32 bytes: `[start: u64, len: u64, prot: u32, max_prot: u32, shared: u32, is_file: u32]`).
 /// Returns `0` (`KERN_SUCCESS`) or `1` (`KERN_INVALID_ADDRESS`) in `rax`.
 const SYS_POLY_VM_REGION: u64 = 0x5000_0002;
+
+/// Poly-private XNU syscall `SYS_POLY_SET_TRACE_RING` (`0x5000_0003`):
+/// `rdi = ring_ptr` (userspace `PolyTraceRing` header + 64 entries).
+/// Registers the ring for post-mortem fault dumps; returns `0`.
+const SYS_POLY_SET_TRACE_RING: u64 = 0x5000_0003;
+
+/// Poly-private XNU syscall `SYS_POLY_THREAD_SPAWN` (`0x5000_0004`):
+/// `rdi = entry_rip`, `rsi = stack_rsp`, `rdx = arg0`, `r10 = gs_base`.
+/// Spawns a real SMP thread inside the current XNU process and returns its `tid`.
+const SYS_POLY_THREAD_SPAWN: u64 = 0x5000_0004;
+
+/// Poly-private XNU syscall `SYS_POLY_THREAD_EXIT` (`0x5000_0005`):
+/// Exits only the calling thread (or the process if it is the last thread).
+const SYS_POLY_THREAD_EXIT: u64 = 0x5000_0005;
+
+/// Poly-private XNU syscall `SYS_POLY_TLV_ALLOC` (`0x5000_0006`):
+/// `rdi = key` (`16..255`). Allocates a fresh per-thread copy of the image's
+/// TLV template and returns its address in `rax`.
+const SYS_POLY_TLV_ALLOC: u64 = 0x5000_0006;
+
+/// Darwin x86_64 machine-dependent syscall #3 (`thread_fast_set_cthread_self64`).
+const SYS_MDEP_SET_CTHREAD_SELF64: u64 = 0x0300_0003;
+
+/// Darwin BSD syscalls handled directly by `kernel/src/xnu.rs`.
+const SYS_BSD_ACCESS: u64 = 0x0200_0000 | 33;
+const SYS_BSD_DUP: u64 = 0x0200_0000 | 41;
+const SYS_BSD_FLOCK: u64 = 0x0200_0000 | 131;
+const SYS_BSD_GETRLIMIT: u64 = 0x0200_0000 | 194;
+const SYS_BSD_SETRLIMIT: u64 = 0x0200_0000 | 195;
+const SYS_BSD_KQUEUE: u64 = 0x0200_0000 | 362;
+const SYS_BSD_KEVENT: u64 = 0x0200_0000 | 363;
+const SYS_BSD_KEVENT64: u64 = 0x0200_0000 | 369;
+const SYS_BSD_KEVENT_QOS: u64 = 0x0200_0000 | 374;
+const SYS_BSD_MAC_SYSCALL: u64 = 0x0200_0000 | 381;
+
+fn poly_tlv_alloc_syscall(state: &XnuState, regs: &mut SyscallRegs) -> Outcome {
+    let key = regs.rdi;
+    regs.rflags &= !RFLAGS_CF;
+    let alloc = || -> Option<u64> {
+        let idx = key.checked_sub(TLV_TSD_BASE)? as usize;
+        let tpl = {
+            let guard = state.dyld.lock();
+            *guard.as_ref()?.tlv_templates.get(idx)?
+        };
+        let memory = user::current_memory()?;
+        let block = memory.map_anonymous(Placement::Hint(0), tpl.size, Prot::RW).ok()?;
+        if tpl.init_size > 0 {
+            let mut init = alloc::vec![0u8; tpl.init_size as usize];
+            memory.read(tpl.template, &mut init).ok()?;
+            memory.write(block, &init).ok()?;
+        }
+        Some(block)
+    };
+    regs.rax = alloc().unwrap_or(0);
+    Outcome::Handled
+}
+
+fn wake_kqueue_waiters(state: &XnuState) {
+    let mut kqs = state.kqueues.lock();
+    for q in kqs.values_mut() {
+        for w in q.waiters.drain(..) {
+            process::unpark(&w);
+        }
+    }
+}
+
+fn bsd_extra_dispatch(
+    process: &Process,
+    state: &XnuState,
+    flags: &Arc<ThreadFlags>,
+    regs: &mut SyscallRegs,
+) -> Option<Outcome> {
+    let (cls, num) = poly_personality_xnu::decode(regs.rax);
+    if cls != poly_personality_xnu::Class::Bsd {
+        return None;
+    }
+    let res: Result<u64, u32> = match num {
+        // chown(16), chflags(34), setpriority(96), getpriority(100), fchown(123),
+        // utimes(138), futimes(139), setsid(147), change_fdguard_np(444)
+        16 | 34 | 96 | 100 | 123 | 138 | 139 | 147 | 444 => Ok(0),
+        // fsync(95)
+        95 => process.files.file(regs.rdi as i32).map(|_| 0).map_err(de),
+        // readv(120) / writev(121)
+        120 | 121 => (|| -> Result<u64, u32> {
+            let fd = regs.rdi as i32;
+            let iov_ptr = regs.rsi;
+            let iov_cnt = regs.rdx as i32;
+            if !(0..=1024).contains(&iov_cnt) {
+                return Err(errno::EINVAL);
+            }
+            let file = process.files.file(fd).map_err(de)?;
+            let mut total = 0usize;
+            let mut blocker = ThreadBlocker::new(process, Arc::clone(flags));
+            let mut err = None;
+            for i in 0..(iov_cnt as usize) {
+                let mut raw = [0u8; 16];
+                if user::copy_from_user(&mut raw, iov_ptr + (i * 16) as u64).is_err() {
+                    err = Some(errno::EFAULT);
+                    break;
+                }
+                let base = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                let len = u64::from_le_bytes(raw[8..16].try_into().unwrap()) as usize;
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = alloc::vec![0u8; len.min(1024 * 1024)];
+                if num == 121 {
+                    if user::copy_from_user(&mut buf, base).is_err() {
+                        err = Some(errno::EFAULT);
+                        break;
+                    }
+                    if let Err(e) = process.files.before_write(&file, buf.len()) {
+                        err = Some(de(e));
+                        break;
+                    }
+                    match file.write_wait(&buf, &mut blocker) {
+                        Ok(n) => {
+                            total += n;
+                            if n < buf.len() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            err = Some(de(e));
+                            break;
+                        }
+                    }
+                } else {
+                    match file.read_wait(&mut buf, &mut blocker) {
+                        Ok(n) => {
+                            if n > 0 && user::copy_to_user(base, &buf[..n]).is_err() {
+                                err = Some(errno::EFAULT);
+                                break;
+                            }
+                            total += n;
+                            if n < buf.len() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            err = Some(de(e));
+                            break;
+                        }
+                    }
+                }
+            }
+            if total > 0 {
+                Ok(total as u64)
+            } else if let Some(e) = err {
+                Err(e)
+            } else {
+                Ok(0)
+            }
+        })(),
+        // gethostuuid(142): write deterministic 16-byte host UUID.
+        142 => {
+            let uuid: [u8; 16] =
+                [0x50, 0x4f, 0x4c, 0x59, 0x4d, 0x41, 0x43, 0x30, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
+            user::copy_to_user(regs.rdi, &uuid).map(|()| 0).map_err(|_| errno::EFAULT)
+        }
+        // pathconf(191) / fpathconf(192)
+        191 | 192 => {
+            let name = regs.rsi as i32;
+            let val: i64 = match name {
+                4 => 255,   // _PC_NAME_MAX
+                5 => 1024,  // _PC_PATH_MAX
+                6 => 512,   // _PC_PIPE_BUF
+                1 => 32767, // _PC_LINK_MAX
+                _ => 1,
+            };
+            Ok(val as u64)
+        }
+        // statfs64(345) / fstatfs64(346): Darwin 64-bit `struct statfs` (2168 bytes).
+        345 | 346 => (|| -> Result<u64, u32> {
+            if num == 346 {
+                let _ = process.files.file(regs.rdi as i32).map_err(de)?;
+            }
+            let buf_ptr = regs.rsi;
+            let mut st = alloc::vec![0u8; 2168];
+            st[0..4].copy_from_slice(&4096u32.to_le_bytes()); // f_bsize
+            st[4..8].copy_from_slice(&(1024 * 1024i32).to_le_bytes()); // f_iosize
+            st[8..16].copy_from_slice(&(2u64 * 1024 * 1024).to_le_bytes()); // f_blocks (8 GiB)
+            st[16..24].copy_from_slice(&(1024u64 * 1024).to_le_bytes()); // f_bfree (4 GiB)
+            st[24..32].copy_from_slice(&(1024u64 * 1024).to_le_bytes()); // f_bavail (4 GiB)
+            st[32..40].copy_from_slice(&1_000_000u64.to_le_bytes()); // f_files
+            st[40..48].copy_from_slice(&900_000u64.to_le_bytes()); // f_ffree
+            st[72..77].copy_from_slice(b"apfs\0"); // f_fstypename
+            st[88..90].copy_from_slice(b"/\0"); // f_mntonname
+            st[1112..1123].copy_from_slice(b"/dev/disk0\0"); // f_mntfromname
+            user::copy_to_user(buf_ptr, &st).map(|()| 0).map_err(|_| errno::EFAULT)
+        })(),
+        // guarded_close_np(442)
+        442 => {
+            let fd = regs.rdi as i32;
+            state.kqueues.lock().remove(&fd);
+            process.files.close(fd).map(|()| 0).map_err(de)
+        }
+        _ => return None,
+    };
+    match res {
+        Ok(v) => {
+            regs.rax = v;
+            regs.rflags &= !RFLAGS_CF;
+        }
+        Err(e) => {
+            regs.rax = u64::from(e);
+            regs.rflags |= RFLAGS_CF;
+        }
+    }
+    Some(Outcome::Handled)
+}
+
+fn bsd_access_syscall(process: &Process, regs: &mut SyscallRegs) -> Outcome {
+    let path_ptr = regs.rdi;
+    let mut buf = [0u8; 1024];
+    let res = (|| -> Result<(), u32> {
+        let mem = user::current_memory().ok_or(errno::EFAULT)?;
+        let mut n = 0usize;
+        while n < buf.len() {
+            let mut b = [0u8; 1];
+            mem.read(path_ptr + n as u64, &mut b).map_err(|_| errno::EFAULT)?;
+            if b[0] == 0 {
+                break;
+            }
+            buf[n] = b[0];
+            n += 1;
+        }
+        let ctx = process.files.context();
+        let cred = process.files.cred();
+        fs::vfs().stat(&ctx, &cred, At::Cwd, &buf[..n], true).map_err(de)?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            regs.rax = 0;
+            regs.rflags &= !RFLAGS_CF;
+        }
+        Err(e) => {
+            regs.rax = u64::from(e);
+            regs.rflags |= RFLAGS_CF;
+        }
+    }
+    Outcome::Handled
+}
+
+fn bsd_dup_syscall(process: &Process, regs: &mut SyscallRegs) -> Outcome {
+    let fd = regs.rdi as i32;
+    let res = (|| -> Result<i32, u32> {
+        let file = process.files.file(fd).map_err(de)?;
+        process.files.install(file, false).map_err(de)
+    })();
+    match res {
+        Ok(new_fd) => {
+            regs.rax = new_fd as u64;
+            regs.rflags &= !RFLAGS_CF;
+        }
+        Err(e) => {
+            regs.rax = u64::from(e);
+            regs.rflags |= RFLAGS_CF;
+        }
+    }
+    Outcome::Handled
+}
+
+fn bsd_flock_syscall(process: &Process, regs: &mut SyscallRegs) -> Outcome {
+    let fd = regs.rdi as i32;
+    match process.files.file(fd) {
+        Ok(_) => {
+            regs.rax = 0;
+            regs.rflags &= !RFLAGS_CF;
+        }
+        Err(e) => {
+            regs.rax = u64::from(de(e));
+            regs.rflags |= RFLAGS_CF;
+        }
+    }
+    Outcome::Handled
+}
+
+fn bsd_getrlimit_syscall(regs: &mut SyscallRegs) -> Outcome {
+    const RLIM_INFINITY: u64 = 0x7fff_ffff_ffff_ffff;
+    const RLIMIT_STACK: u64 = 3;
+    const RLIMIT_NOFILE: u64 = 8;
+    let resource = regs.rdi & 0xff;
+    let rlp = regs.rsi;
+    let (cur, max) = match resource {
+        RLIMIT_STACK => (8 * 1024 * 1024, 64 * 1024 * 1024),
+        RLIMIT_NOFILE => (4096, 65536),
+        _ => (RLIM_INFINITY, RLIM_INFINITY),
+    };
+    let mut out = [0u8; 16];
+    out[0..8].copy_from_slice(&cur.to_le_bytes());
+    out[8..16].copy_from_slice(&max.to_le_bytes());
+    if user::copy_to_user(rlp, &out).is_err() {
+        regs.rax = u64::from(errno::EFAULT);
+        regs.rflags |= RFLAGS_CF;
+    } else {
+        regs.rax = 0;
+        regs.rflags &= !RFLAGS_CF;
+    }
+    Outcome::Handled
+}
+
+fn mdep_set_cthread_self64(regs: &mut SyscallRegs) -> Outcome {
+    match user::set_gs_base(regs.rdi) {
+        Ok(()) => {
+            regs.rax = 0;
+            regs.rflags &= !RFLAGS_CF;
+        }
+        Err(_) => {
+            regs.rax = u64::from(errno::EINVAL);
+            regs.rflags |= RFLAGS_CF;
+        }
+    }
+    Outcome::Handled
+}
+
+fn poly_thread_spawn_syscall(regs: &mut SyscallRegs) -> Outcome {
+    let rip = regs.rdi;
+    let rsp = regs.rsi;
+    let arg0 = regs.rdx;
+    let gs_base = regs.r10;
+    let spawn = || -> Result<u64, u32> {
+        let process = user::current_process().ok_or(errno::EINVAL)?;
+        let memory = user::current_memory().ok_or(errno::ENOMEM)?;
+        let hook = user::current_hook().unwrap_or(user::DEFAULT_HOOK);
+        let (fpu, _) = user::fpu_image().ok_or(errno::ENOMEM)?;
+        let mut child_regs = user::registers();
+        child_regs.rip = rip;
+        child_regs.rsp = rsp;
+        child_regs.rdi = arg0;
+        (child_regs.rax, child_regs.rbx, child_regs.rcx, child_regs.rdx) = (0, 0, 0, 0);
+        (child_regs.rsi, child_regs.rbp) = (0, 0);
+        (child_regs.r8, child_regs.r9, child_regs.r10, child_regs.r11) = (0, 0, 0, 0);
+        (child_regs.r12, child_regs.r13, child_regs.r14, child_regs.r15) = (0, 0, 0, 0);
+        child_regs.rflags = 0x202;
+        let (kthread, tid) =
+            user::spawn_child(process, memory, &child_regs, &fpu, 0, gs_base, hook, None).map_err(|_| errno::EAGAIN)?;
+        let _ = thread::detach(kthread);
+        Ok(u64::from(tid))
+    };
+    match spawn() {
+        Ok(tid) => {
+            regs.rax = tid;
+            regs.rflags &= !RFLAGS_CF;
+        }
+        Err(e) => {
+            regs.rax = u64::from(e);
+            regs.rflags |= RFLAGS_CF;
+        }
+    }
+    Outcome::Handled
+}
+
+fn bsd_kqueue_syscall(process: &Process, state: &XnuState, regs: &mut SyscallRegs) -> Outcome {
+    let create = || -> Result<i32, u32> {
+        let (r, _w) = poly_vfs::pipe::Pipe::pair(false);
+        let node = fs::vfs().anon_node(FileType::Fifo, 0o600, &process.files.cred()).map_err(de)?;
+        let file = Arc::new(OpenFile::on_object(node, Arc::new(r), OpenFlags::RDONLY));
+        let fd = process.files.install(file, true).map_err(de)?;
+        state.kqueues.lock().insert(fd, KqueueState::default());
+        Ok(fd)
+    };
+    match create() {
+        Ok(fd) => {
+            regs.rax = fd as u64;
+            regs.rflags &= !RFLAGS_CF;
+        }
+        Err(e) => {
+            regs.rax = u64::from(e);
+            regs.rflags |= RFLAGS_CF;
+        }
+    }
+    Outcome::Handled
+}
+
+fn decode_kevent(buf: &[u8], is64: bool) -> KeventEntry {
+    let ident = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+    let filter = i16::from_le_bytes(buf[8..10].try_into().unwrap());
+    let flags = u16::from_le_bytes(buf[10..12].try_into().unwrap());
+    let fflags = u32::from_le_bytes(buf[12..16].try_into().unwrap());
+    let data = i64::from_le_bytes(buf[16..24].try_into().unwrap());
+    let udata = u64::from_le_bytes(buf[24..32].try_into().unwrap());
+    let ext = if is64 {
+        [u64::from_le_bytes(buf[32..40].try_into().unwrap()), u64::from_le_bytes(buf[40..48].try_into().unwrap())]
+    } else {
+        [0, 0]
+    };
+    KeventEntry { ident, filter, flags, fflags, data, udata, ext, enabled: true, triggered: false, deadline_ns: None }
+}
+
+fn encode_kevent(e: &KeventEntry, is64: bool, out: &mut [u8]) {
+    out[0..8].copy_from_slice(&e.ident.to_le_bytes());
+    out[8..10].copy_from_slice(&e.filter.to_le_bytes());
+    out[10..12].copy_from_slice(&e.flags.to_le_bytes());
+    out[12..16].copy_from_slice(&e.fflags.to_le_bytes());
+    out[16..24].copy_from_slice(&e.data.to_le_bytes());
+    out[24..32].copy_from_slice(&e.udata.to_le_bytes());
+    if is64 {
+        out[32..40].copy_from_slice(&e.ext[0].to_le_bytes());
+        out[40..48].copy_from_slice(&e.ext[1].to_le_bytes());
+    }
+}
+
+fn bsd_kevent_syscall(
+    process: &Process,
+    state: &XnuState,
+    flags_arc: &Arc<ThreadFlags>,
+    regs: &mut SyscallRegs,
+) -> Outcome {
+    const EV_ADD: u16 = 0x0001;
+    const EV_DELETE: u16 = 0x0002;
+    const EV_ENABLE: u16 = 0x0004;
+    const EV_DISABLE: u16 = 0x0008;
+    const EV_ONESHOT: u16 = 0x0010;
+    const EV_CLEAR: u16 = 0x0020;
+    const EV_RECEIPT: u16 = 0x0040;
+    const EV_EOF: u16 = 0x8000;
+    const EV_ERROR: u16 = 0x4000;
+    const EVFILT_READ: i16 = -1;
+    const EVFILT_WRITE: i16 = -2;
+    const EVFILT_TIMER: i16 = -7;
+    const EVFILT_MACHPORT: i16 = -8;
+    const EVFILT_USER: i16 = -10;
+    const NOTE_TRIGGER: u32 = 0x0100_0000;
+    const NOTE_SECONDS: u32 = 0x0000_0001;
+    const NOTE_USECONDS: u32 = 0x0000_0002;
+    const NOTE_NSECONDS: u32 = 0x0000_0004;
+    const NOTE_ABSOLUTE: u32 = 0x0000_0008;
+    const KEVENT_FLAG_IMMEDIATE: u32 = 0x0000_0001;
+
+    let call = regs.rax;
+    let is64 = call == SYS_BSD_KEVENT64;
+    let is_qos = call == SYS_BSD_KEVENT_QOS;
+    let elem_size: usize = if is_qos {
+        64
+    } else if is64 {
+        48
+    } else {
+        32
+    };
+    let kq = regs.rdi as i32;
+    let changelist = regs.rsi;
+    let nchanges = (regs.rdx as i32).max(0) as usize;
+    let eventlist = regs.r10;
+    let nevents = (regs.r8 as i32).max(0) as usize;
+    let kflags = if is64 { regs.r9 as u32 } else { 0 };
+    let timeout_ptr = if is_qos {
+        0u64
+    } else if is64 {
+        let mut tptr_buf = [0u8; 8];
+        let sp = user::registers().rsp;
+        if user::copy_from_user(&mut tptr_buf, sp.wrapping_add(8)).is_ok() { u64::from_le_bytes(tptr_buf) } else { 0 }
+    } else {
+        regs.r9
+    };
+
+    let run = || -> Result<usize, u32> {
+        if !state.kqueues.lock().contains_key(&kq) {
+            return Err(errno::EBADF);
+        }
+        let now_ns = crate::time::now_ns();
+        let mut receipts: alloc::vec::Vec<KeventEntry> = alloc::vec::Vec::new();
+        // 1. Apply changelist.
+        if nchanges > 0 && changelist != 0 {
+            let mut kqs = state.kqueues.lock();
+            let q = kqs.get_mut(&kq).ok_or(errno::EBADF)?;
+            let mut wake_waiters = false;
+            for i in 0..nchanges.min(1024) {
+                let mut raw = [0u8; 64];
+                user::copy_from_user(&mut raw[..elem_size], changelist + (i * elem_size) as u64)
+                    .map_err(|_| errno::EFAULT)?;
+                let mut ev = if is_qos {
+                    // kevent_qos_s: ident(0..8), filter(8..10), flags(10..12), qos(12..16),
+                    // udata(16..24), fflags(24..28), xflags(28..32), data(32..40), ext(40..72)
+                    KeventEntry {
+                        ident: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
+                        filter: i16::from_le_bytes(raw[8..10].try_into().unwrap()),
+                        flags: u16::from_le_bytes(raw[10..12].try_into().unwrap()),
+                        fflags: u32::from_le_bytes(raw[24..28].try_into().unwrap()),
+                        data: i64::from_le_bytes(raw[32..40].try_into().unwrap()),
+                        udata: u64::from_le_bytes(raw[16..24].try_into().unwrap()),
+                        ext: [
+                            u64::from_le_bytes(raw[40..48].try_into().unwrap()),
+                            u64::from_le_bytes(raw[48..56].try_into().unwrap()),
+                        ],
+                        enabled: true,
+                        triggered: false,
+                        deadline_ns: None,
+                    }
+                } else {
+                    decode_kevent(&raw[..elem_size], is64)
+                };
+                if ev.filter == EVFILT_TIMER && ev.flags & EV_ADD != 0 {
+                    let mult = if ev.fflags & NOTE_SECONDS != 0 {
+                        1_000_000_000u64
+                    } else if ev.fflags & NOTE_USECONDS != 0 {
+                        1_000u64
+                    } else if ev.fflags & NOTE_NSECONDS != 0 {
+                        1u64
+                    } else {
+                        1_000_000u64 // milliseconds default
+                    };
+                    let val = (ev.data.max(0) as u64).saturating_mul(mult);
+                    ev.deadline_ns =
+                        Some(if ev.fflags & NOTE_ABSOLUTE != 0 { val } else { now_ns.saturating_add(val) });
+                }
+                let mut status_err = 0i64;
+                if ev.flags & EV_DELETE != 0 {
+                    let before = q.events.len();
+                    q.events.retain(|e| !(e.ident == ev.ident && e.filter == ev.filter));
+                    if q.events.len() == before {
+                        status_err = i64::from(errno::ENOENT);
+                    }
+                } else if ev.flags & EV_ADD != 0 {
+                    let triggered = ev.filter == EVFILT_USER && (ev.fflags & NOTE_TRIGGER != 0);
+                    ev.triggered = triggered;
+                    ev.enabled = ev.flags & EV_DISABLE == 0;
+                    if let Some(slot) = q.events.iter_mut().find(|e| e.ident == ev.ident && e.filter == ev.filter) {
+                        *slot = ev.clone();
+                    } else {
+                        q.events.push(ev.clone());
+                    }
+                    if triggered {
+                        wake_waiters = true;
+                    }
+                } else if let Some(slot) = q.events.iter_mut().find(|e| e.ident == ev.ident && e.filter == ev.filter) {
+                    if ev.flags & EV_ENABLE != 0 {
+                        slot.enabled = true;
+                    }
+                    if ev.flags & EV_DISABLE != 0 {
+                        slot.enabled = false;
+                    }
+                    if ev.filter == EVFILT_USER && (ev.fflags & NOTE_TRIGGER != 0) {
+                        slot.triggered = true;
+                        wake_waiters = true;
+                    }
+                }
+                if ev.flags & EV_RECEIPT != 0 || status_err != 0 {
+                    let mut r = ev;
+                    r.flags |= EV_ERROR;
+                    r.data = status_err;
+                    receipts.push(r);
+                }
+            }
+            if wake_waiters {
+                for w in q.waiters.drain(..) {
+                    process::unpark(&w);
+                }
+            }
+        }
+        if nevents == 0 || eventlist == 0 {
+            return Ok(0);
+        }
+        if !receipts.is_empty() {
+            let n = receipts.len().min(nevents);
+            for (i, r) in receipts.iter().take(n).enumerate() {
+                let mut raw = [0u8; 64];
+                if is_qos {
+                    raw[0..8].copy_from_slice(&r.ident.to_le_bytes());
+                    raw[8..10].copy_from_slice(&r.filter.to_le_bytes());
+                    raw[10..12].copy_from_slice(&r.flags.to_le_bytes());
+                    raw[16..24].copy_from_slice(&r.udata.to_le_bytes());
+                    raw[24..28].copy_from_slice(&r.fflags.to_le_bytes());
+                    raw[32..40].copy_from_slice(&r.data.to_le_bytes());
+                } else {
+                    encode_kevent(r, is64, &mut raw[..elem_size]);
+                }
+                user::copy_to_user(eventlist + (i * elem_size) as u64, &raw[..elem_size]).map_err(|_| errno::EFAULT)?;
+            }
+            return Ok(n);
+        }
+
+        // 2. Compute timeout deadline.
+        let deadline_ns: Option<u64> = if kflags & KEVENT_FLAG_IMMEDIATE != 0 {
+            Some(now_ns)
+        } else if timeout_ptr != 0 {
+            let mut ts = [0u8; 16];
+            user::copy_from_user(&mut ts, timeout_ptr).map_err(|_| errno::EFAULT)?;
+            let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap());
+            let nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap());
+            if sec < 0 || nsec < 0 {
+                return Err(errno::EINVAL);
+            }
+            Some(now_ns.saturating_add((sec as u64).saturating_mul(1_000_000_000)).saturating_add(nsec as u64))
+        } else {
+            None
+        };
+
+        // 3. Poll & wait until at least one event fires or timeout expires.
+        loop {
+            let now = crate::time::now_ns();
+            let mut ready: alloc::vec::Vec<KeventEntry> = alloc::vec::Vec::new();
+            let mut mach_copies: alloc::vec::Vec<(u64, alloc::vec::Vec<u8>)> = alloc::vec::Vec::new();
+            let mut next_timer: Option<u64> = None;
+            let mut watch_files: alloc::vec::Vec<(Arc<OpenFile>, poly_vfs::PollEvents)> = alloc::vec::Vec::new();
+            // Snapshot watched fds under the spinlock, then resolve `OpenFile`s and
+            // call `file.poll()` outside the spinlock (both may take sleeping Mutexes).
+            let fd_list: alloc::vec::Vec<i32> = {
+                let kqs = state.kqueues.lock();
+                let q = kqs.get(&kq).ok_or(errno::EBADF)?;
+                let mut fds = alloc::vec::Vec::new();
+                for ev in &q.events {
+                    if ev.enabled && matches!(ev.filter, EVFILT_READ | EVFILT_WRITE) {
+                        let fd = ev.ident as i32;
+                        if !fds.contains(&fd) {
+                            fds.push(fd);
+                        }
+                    }
+                }
+                fds
+            };
+            let mut polled_fds: alloc::vec::Vec<(i32, Arc<OpenFile>, poly_vfs::PollEvents)> =
+                alloc::vec::Vec::with_capacity(fd_list.len());
+            for fd in fd_list {
+                if let Ok(file) = process.files.file(fd) {
+                    let pe = file.poll();
+                    polled_fds.push((fd, file, pe));
+                }
+            }
+            {
+                let mut kqs = state.kqueues.lock();
+                let q = kqs.get_mut(&kq).ok_or(errno::EBADF)?;
+                let mut remove_indices: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
+                for (idx, ev) in q.events.iter_mut().enumerate() {
+                    if !ev.enabled {
+                        continue;
+                    }
+                    let mut fired = false;
+                    let mut out_ev = ev.clone();
+                    match ev.filter {
+                        EVFILT_USER => {
+                            if ev.triggered {
+                                fired = true;
+                                if ev.flags & EV_CLEAR != 0 {
+                                    ev.triggered = false;
+                                }
+                            }
+                        }
+                        EVFILT_TIMER => {
+                            if let Some(dl) = ev.deadline_ns {
+                                if now >= dl {
+                                    fired = true;
+                                    out_ev.data = 1;
+                                    if ev.flags & EV_ONESHOT != 0 {
+                                        ev.deadline_ns = None;
+                                    } else {
+                                        let mult = if ev.fflags & NOTE_SECONDS != 0 {
+                                            1_000_000_000u64
+                                        } else if ev.fflags & NOTE_USECONDS != 0 {
+                                            1_000u64
+                                        } else if ev.fflags & NOTE_NSECONDS != 0 {
+                                            1u64
+                                        } else {
+                                            1_000_000u64
+                                        };
+                                        let period = (ev.data.max(1) as u64).saturating_mul(mult);
+                                        ev.deadline_ns = Some(now.saturating_add(period));
+                                    }
+                                } else {
+                                    next_timer = Some(next_timer.map_or(dl, |m| m.min(dl)));
+                                }
+                            }
+                        }
+                        EVFILT_READ | EVFILT_WRITE => {
+                            let fd = ev.ident as i32;
+                            if let Some((_, file, pe)) = polled_fds.iter().find(|(f, _, _)| *f == fd) {
+                                let want = if ev.filter == EVFILT_READ {
+                                    poly_vfs::PollEvents::READABLE
+                                        | poly_vfs::PollEvents::HUP
+                                        | poly_vfs::PollEvents::ERR
+                                } else {
+                                    poly_vfs::PollEvents::WRITABLE | poly_vfs::PollEvents::ERR
+                                };
+                                if pe.intersects(want) {
+                                    fired = true;
+                                    out_ev.data = 1;
+                                    if pe.intersects(poly_vfs::PollEvents::HUP) {
+                                        out_ev.flags |= EV_EOF;
+                                    }
+                                } else {
+                                    watch_files.push((Arc::clone(file), want));
+                                }
+                            }
+                        }
+                        EVFILT_MACHPORT => {
+                            let port = ev.ident as u32;
+                            let rcv_msg = (ev.fflags & poly_mach::consts::msg::MACH_RCV_MSG != 0)
+                                && ev.ext[0] != 0
+                                && ev.ext[1] > 0;
+                            if rcv_msg {
+                                if let Some((kr, bytes)) =
+                                    crate::xnu_mach::port_try_receive(process.pid, port, ev.ext[1] as u32, ev.fflags)
+                                {
+                                    fired = true;
+                                    out_ev.fflags = kr;
+                                    out_ev.data = bytes.len() as i64;
+                                    if !bytes.is_empty() {
+                                        mach_copies.push((ev.ext[0], bytes));
+                                    }
+                                }
+                            } else if crate::xnu_mach::port_has_message(process.pid, port) {
+                                fired = true;
+                                out_ev.data = 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if fired {
+                        ready.push(out_ev);
+                        if ev.flags & EV_ONESHOT != 0 {
+                            remove_indices.push(idx);
+                        }
+                        if ready.len() >= nevents {
+                            break;
+                        }
+                    }
+                }
+                for idx in remove_indices.into_iter().rev() {
+                    q.events.remove(idx);
+                }
+                if ready.is_empty() {
+                    q.waiters.push(Arc::clone(flags_arc));
+                }
+            }
+            for (dst, bytes) in mach_copies {
+                user::copy_to_user(dst, &bytes).map_err(|_| errno::EFAULT)?;
+            }
+            if !ready.is_empty() {
+                let n = ready.len().min(nevents);
+                for (i, r) in ready.iter().take(n).enumerate() {
+                    let mut raw = [0u8; 64];
+                    if is_qos {
+                        raw[0..8].copy_from_slice(&r.ident.to_le_bytes());
+                        raw[8..10].copy_from_slice(&r.filter.to_le_bytes());
+                        raw[10..12].copy_from_slice(&r.flags.to_le_bytes());
+                        raw[16..24].copy_from_slice(&r.udata.to_le_bytes());
+                        raw[24..28].copy_from_slice(&r.fflags.to_le_bytes());
+                        raw[32..40].copy_from_slice(&r.data.to_le_bytes());
+                    } else {
+                        encode_kevent(r, is64, &mut raw[..elem_size]);
+                    }
+                    user::copy_to_user(eventlist + (i * elem_size) as u64, &raw[..elem_size])
+                        .map_err(|_| errno::EFAULT)?;
+                }
+                return Ok(n);
+            }
+            if let Some(dl) = deadline_ns
+                && now >= dl
+            {
+                return Ok(0);
+            }
+            let wait_until = match (deadline_ns, next_timer) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            let blocker = ThreadBlocker::new(process, Arc::clone(flags_arc));
+            let waker = poly_vfs::Blocker::waker(&blocker);
+            let _regs: alloc::vec::Vec<_> = watch_files
+                .iter()
+                .filter_map(|(f, evs)| f.wait_queue().map(|q| q.register(*evs, Arc::clone(&waker))))
+                .collect();
+            match process::park(process, flags_arc, wait_until) {
+                process::Unparked::Interrupted => return Err(errno::EINTR),
+                process::Unparked::Woken | process::Unparked::TimedOut => {}
+            }
+        }
+    };
+
+    match run() {
+        Ok(n) => {
+            regs.rax = n as u64;
+            regs.rflags &= !RFLAGS_CF;
+        }
+        Err(e) => {
+            regs.rax = u64::from(e);
+            regs.rflags |= RFLAGS_CF;
+        }
+    }
+    Outcome::Handled
+}
+
+fn poly_set_trace_ring_syscall(state: &XnuState, regs: &mut SyscallRegs) -> Outcome {
+    let ring_ptr = regs.rdi;
+    regs.rflags &= !RFLAGS_CF;
+    if ring_ptr != 0 && ring_ptr < 0x0000_8000_0000_0000 {
+        let mut rings = state.trace_rings.lock();
+        if !rings.contains(&ring_ptr) && rings.len() < 16 {
+            rings.push(ring_ptr);
+        }
+    }
+    regs.rax = 0;
+    Outcome::Handled
+}
 
 fn poly_vm_region_syscall(regs: &mut SyscallRegs) -> Outcome {
     let addr = regs.rdi;
@@ -1287,14 +2433,18 @@ fn poly_vm_region_syscall(regs: &mut SyscallRegs) -> Outcome {
         regs.rax = 1; // KERN_INVALID_ADDRESS
         return Outcome::Handled;
     };
-    let found = memory.regions().into_iter().find(|v| v.end > addr);
+    // Skip `__PAGEZERO` (`start == 0` with zero prot/max_prot) to match macOS `vm_region_64`.
+    let found = memory
+        .regions()
+        .into_iter()
+        .find(|v| v.end > addr && !(v.start == 0 && v.prot.bits() == 0 && v.max_prot.bits() == 0));
     let Some(v) = found else {
         regs.rax = 1; // KERN_INVALID_ADDRESS
         return Outcome::Handled;
     };
-    let shared = match &v.backing {
-        crate::user::memory::Backing::File { shared, .. } => u32::from(*shared),
-        crate::user::memory::Backing::Anonymous => 0,
+    let (shared, is_file) = match &v.backing {
+        crate::user::memory::Backing::File { shared, .. } => (u32::from(*shared), 1u32),
+        crate::user::memory::Backing::Anonymous => (0u32, 0u32),
     };
     let mut out = [0u8; 32];
     out[0..8].copy_from_slice(&v.start.to_le_bytes());
@@ -1302,6 +2452,7 @@ fn poly_vm_region_syscall(regs: &mut SyscallRegs) -> Outcome {
     out[16..20].copy_from_slice(&(u32::from(v.prot.bits())).to_le_bytes());
     out[20..24].copy_from_slice(&(u32::from(v.max_prot.bits())).to_le_bytes());
     out[24..28].copy_from_slice(&shared.to_le_bytes());
+    out[28..32].copy_from_slice(&is_file.to_le_bytes());
     if user::copy_to_user(out_ptr, &out).is_err() {
         regs.rax = 1; // KERN_INVALID_ADDRESS
     } else {

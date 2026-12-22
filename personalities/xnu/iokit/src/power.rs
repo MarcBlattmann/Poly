@@ -172,6 +172,7 @@ pub extern "C" fn IOPSNotificationCreateRunLoopSource(
     _callback: *const c_void,
     _context: *mut c_void,
 ) -> CFRunLoopSourceRef {
-    // SAFETY: creating a minimal run loop source with null context.
-    unsafe { cf::CFRunLoopSourceCreate(core::ptr::null(), 0, core::ptr::null_mut()) }
+    let mut ctx = [0usize; 10];
+    // SAFETY: valid zeroed version-0 `CFRunLoopSourceContext` (10 words).
+    unsafe { cf::CFRunLoopSourceCreate(core::ptr::null(), 0, ctx.as_mut_ptr().cast()) }
 }

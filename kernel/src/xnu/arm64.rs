@@ -121,5 +121,5 @@ pub fn prepare(
     memory.write(layout::HANDOFF, &bytes).map_err(|_| "the hand-off block cannot be written".to_string())?;
     memory.protect(layout::HANDOFF, len, Prot::READ).map_err(|e| format!("{e:?}"))?;
     entry.args[0] = layout::HANDOFF;
-    Ok(Loaded { memory, entry, dyld: None })
+    Ok(Loaded { memory, entry, dyld: None, boot_gs_base: 0 })
 }
