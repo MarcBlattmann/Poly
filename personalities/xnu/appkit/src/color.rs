@@ -17,6 +17,26 @@ unsafe extern "C" {
 static CG_COLOR_CREATE_FN: AtomicUsize = AtomicUsize::new(0);
 static CG_CS_CREATE_NAME_FN: AtomicUsize = AtomicUsize::new(0);
 static CG_CS_SRGB_KEY: AtomicUsize = AtomicUsize::new(0);
+static CG_CTX_SET_FILL_FN: AtomicUsize = AtomicUsize::new(0);
+static CG_CTX_SET_STROKE_FN: AtomicUsize = AtomicUsize::new(0);
+
+static CUR_FILL_R: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static CUR_FILL_G: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static CUR_FILL_B: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static CUR_FILL_A: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0x3ff0_0000_0000_0000); // 1.0
+
+pub(crate) fn current_fill_rgba() -> (f64, f64, f64, f64) {
+    (
+        f64::from_bits(CUR_FILL_R.load(Ordering::Acquire)),
+        f64::from_bits(CUR_FILL_G.load(Ordering::Acquire)),
+        f64::from_bits(CUR_FILL_B.load(Ordering::Acquire)),
+        f64::from_bits(CUR_FILL_A.load(Ordering::Acquire)),
+    )
+}
+
+pub(crate) fn color_rgba_of(obj: u64) -> (f64, f64, f64, f64) {
+    color_rgba(obj)
+}
 
 fn cg_srgb_color_space() -> *const c_void {
     let mut fptr = CG_CS_CREATE_NAME_FN.load(Ordering::Acquire);
@@ -295,7 +315,63 @@ extern "C" fn i_copy(this: u64, _cmd: u64, _zone: u64) -> u64 {
     // SAFETY: `copyWithZone:` returns a +1 retained object.
     unsafe { objc_retain(this) }
 }
-extern "C" fn i_set(_this: u64, _cmd: u64) {}
+fn apply_cg_fill(r: f64, g: f64, b: f64, a: f64) {
+    CUR_FILL_R.store(r.to_bits(), Ordering::Release);
+    CUR_FILL_G.store(g.to_bits(), Ordering::Release);
+    CUR_FILL_B.store(b.to_bits(), Ordering::Release);
+    CUR_FILL_A.store(a.to_bits(), Ordering::Release);
+    let ctx = crate::ui::current_cg_context();
+    if ctx.is_null() {
+        return;
+    }
+    let mut ptr = CG_CTX_SET_FILL_FN.load(Ordering::Acquire);
+    if ptr == 0 {
+        // SAFETY: RTLD_DEFAULT (-2) looks up already-loaded CoreGraphics symbol.
+        ptr = unsafe { dlsym((-2isize) as *mut c_void, b"CGContextSetRGBFillColor\0".as_ptr()) as usize };
+        if ptr != 0 {
+            CG_CTX_SET_FILL_FN.store(ptr, Ordering::Release);
+        }
+    }
+    if ptr != 0 {
+        // SAFETY: `CGContextSetRGBFillColor` takes `(CGContextRef, f64, f64, f64, f64)`.
+        let f: extern "C" fn(*const c_void, f64, f64, f64, f64) = unsafe { core::mem::transmute(ptr) };
+        f(ctx, r, g, b, a);
+    }
+}
+
+fn apply_cg_stroke(r: f64, g: f64, b: f64, a: f64) {
+    let ctx = crate::ui::current_cg_context();
+    if ctx.is_null() {
+        return;
+    }
+    let mut ptr = CG_CTX_SET_STROKE_FN.load(Ordering::Acquire);
+    if ptr == 0 {
+        // SAFETY: RTLD_DEFAULT (-2) looks up already-loaded CoreGraphics symbol.
+        ptr = unsafe { dlsym((-2isize) as *mut c_void, b"CGContextSetRGBStrokeColor\0".as_ptr()) as usize };
+        if ptr != 0 {
+            CG_CTX_SET_STROKE_FN.store(ptr, Ordering::Release);
+        }
+    }
+    if ptr != 0 {
+        // SAFETY: `CGContextSetRGBStrokeColor` takes `(CGContextRef, f64, f64, f64, f64)`.
+        let f: extern "C" fn(*const c_void, f64, f64, f64, f64) = unsafe { core::mem::transmute(ptr) };
+        f(ctx, r, g, b, a);
+    }
+}
+
+extern "C" fn i_set(this: u64, _cmd: u64) {
+    let (r, g, b, a) = color_rgba(this);
+    apply_cg_fill(r, g, b, a);
+    apply_cg_stroke(r, g, b, a);
+}
+extern "C" fn i_set_fill(this: u64, _cmd: u64) {
+    let (r, g, b, a) = color_rgba(this);
+    apply_cg_fill(r, g, b, a);
+}
+extern "C" fn i_set_stroke(this: u64, _cmd: u64) {
+    let (r, g, b, a) = color_rgba(this);
+    apply_cg_stroke(r, g, b, a);
+}
 
 // NSColorSpace
 extern "C" fn cs_srgb(_cls: u64, _cmd: u64) -> u64 {
@@ -545,9 +621,9 @@ pub static NSCOLOR_CLS_METHODS: Shared<List<75>> = Shared(List {
     ],
 });
 
-pub static NSCOLOR_INST_METHODS: Shared<List<19>> = Shared(List {
+pub static NSCOLOR_INST_METHODS: Shared<List<21>> = Shared(List {
     entsize: 24,
-    count: 19,
+    count: 21,
     entries: [
         m!("colorUsingColorSpace:", "@24@0:8@16", i_using_space),
         m!("colorUsingColorSpaceName:", "@24@0:8@16", i_using_space),
@@ -568,6 +644,8 @@ pub static NSCOLOR_INST_METHODS: Shared<List<19>> = Shared(List {
         m!("type", "q16@0:8", i_type),
         m!("copyWithZone:", "@24@0:8^{_NSZone=}16", i_copy),
         m!("set", "v16@0:8", i_set),
+        m!("setFill", "v16@0:8", i_set_fill),
+        m!("setStroke", "v16@0:8", i_set_stroke),
     ],
 });
 

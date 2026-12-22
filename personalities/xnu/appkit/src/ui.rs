@@ -24,6 +24,7 @@ struct UiState {
     win_content_views: BTreeMap<u64, u64>,
     win_delegates: BTreeMap<u64, u64>,
     win_titles: BTreeMap<u64, u64>,
+    win_bg_colors: BTreeMap<u64, u64>,
     win_levels: BTreeMap<u64, i64>,
     win_appearances: BTreeMap<u64, u64>,
     win_first_responders: BTreeMap<u64, u64>,
@@ -36,6 +37,8 @@ struct UiState {
     view_appearances: BTreeMap<u64, u64>,
     view_autoresizing: BTreeMap<u64, u64>,
     next_responders: BTreeMap<u64, u64>,
+    gfx_cg_contexts: BTreeMap<u64, usize>,
+    gfx_flipped: BTreeMap<u64, bool>,
 }
 
 impl UiState {
@@ -44,6 +47,7 @@ impl UiState {
             win_content_views: BTreeMap::new(),
             win_delegates: BTreeMap::new(),
             win_titles: BTreeMap::new(),
+            win_bg_colors: BTreeMap::new(),
             win_levels: BTreeMap::new(),
             win_appearances: BTreeMap::new(),
             win_first_responders: BTreeMap::new(),
@@ -56,6 +60,8 @@ impl UiState {
             view_appearances: BTreeMap::new(),
             view_autoresizing: BTreeMap::new(),
             next_responders: BTreeMap::new(),
+            gfx_cg_contexts: BTreeMap::new(),
+            gfx_flipped: BTreeMap::new(),
         }
     }
 }
@@ -263,6 +269,7 @@ pub extern "C" fn win_title(this: u64, _cmd: u64) -> u64 {
 }
 pub extern "C" fn win_set_title(this: u64, _cmd: u64, t: u64) {
     swap_retained(&mut ui_lock().win_titles, this, t);
+    crate::on_window_title_changed(this, t);
 }
 pub extern "C" fn win_screen(_this: u64, _cmd: u64) -> u64 {
     screen_main(0, 0)
@@ -310,11 +317,31 @@ pub extern "C" fn win_set_collection_behavior(this: u64, _cmd: u64, b: u64) {
 pub extern "C" fn win_occlusion_state(_this: u64, _cmd: u64) -> u64 {
     2 // NSWindowOcclusionStateVisible
 }
-pub extern "C" fn win_bg_color(_this: u64, _cmd: u64) -> u64 {
+pub extern "C" fn win_bg_color(this: u64, _cmd: u64) -> u64 {
+    if let Some(&c) = ui_lock().win_bg_colors.get(&this)
+        && c != 0
+    {
+        return c;
+    }
     // SAFETY: invoke `+[NSColor windowBackgroundColor]`.
     unsafe {
         objc_msgSend((&raw const crate::NSCOLOR_CLASS.0) as u64, sel_registerName(b"windowBackgroundColor\0".as_ptr()))
     }
+}
+pub extern "C" fn win_set_bg_color(this: u64, _cmd: u64, color: u64) {
+    swap_retained(&mut ui_lock().win_bg_colors, this, color);
+}
+pub(crate) fn window_bg_color_obj(win: u64) -> Option<u64> {
+    ui_lock().win_bg_colors.get(&win).copied().filter(|&c| c != 0)
+}
+pub(crate) fn window_content_view_opt(win: u64) -> u64 {
+    ui_lock().win_content_views.get(&win).copied().unwrap_or(0)
+}
+pub(crate) fn view_subviews_vec(view: u64) -> Vec<u64> {
+    ui_lock().view_subviews.get(&view).cloned().unwrap_or_default()
+}
+pub(crate) fn view_layer_opt(view: u64) -> u64 {
+    ui_lock().view_layers.get(&view).copied().unwrap_or(0)
 }
 pub extern "C" fn win_backing_aligned(_this: u64, _cmd: u64, r: Rect, _opts: u64) -> Rect {
     r
@@ -412,7 +439,26 @@ pub extern "C" fn view_set_autoresizing(this: u64, _cmd: u64, mask: u64) {
     ui_lock().view_autoresizing.insert(this, mask);
 }
 pub extern "C" fn view_layer(this: u64, _cmd: u64) -> u64 {
-    ui_lock().view_layers.get(&this).copied().unwrap_or(0)
+    if let Some(&l) = ui_lock().view_layers.get(&this)
+        && l != 0
+    {
+        return l;
+    }
+    let wants = {
+        let st = lock();
+        st.obj_to_view.get(&this).and_then(|id| st.views.get(*id)).is_some_and(|v| v.wants_layer)
+    };
+    if wants {
+        // SAFETY: lazily materialize a backing CALayer when `wantsLayer` is true.
+        unsafe {
+            let layer = objc_msgSend(this, sel_registerName(b"makeBackingLayer\0".as_ptr()));
+            if layer != 0 {
+                swap_retained(&mut ui_lock().view_layers, this, layer);
+                return layer;
+            }
+        }
+    }
+    0
 }
 pub extern "C" fn view_set_layer(this: u64, _cmd: u64, layer: u64) {
     swap_retained(&mut ui_lock().view_layers, this, layer);
@@ -493,16 +539,58 @@ extern "C" fn ev_chars(_this: u64, _cmd: u64) -> u64 {
 
 static CURRENT_GFX_CTX: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn current_cg_context() -> *const c_void {
+    let cur = CURRENT_GFX_CTX.load(Ordering::Acquire);
+    if cur == 0 {
+        return core::ptr::null();
+    }
+    ui_lock().gfx_cg_contexts.get(&cur).copied().unwrap_or(0) as *const c_void
+}
+
+pub(crate) fn push_cg_context(cg: *const c_void, flipped: bool) -> (u64, u64) {
+    let obj = alloc_obj(&NSGRAPHICSCONTEXT_CLASS.0);
+    if obj != 0 {
+        let mut ui = ui_lock();
+        ui.gfx_cg_contexts.insert(obj, cg as usize);
+        ui.gfx_flipped.insert(obj, flipped);
+    }
+    let prev = CURRENT_GFX_CTX.swap(obj, Ordering::AcqRel);
+    (obj, prev)
+}
+
+pub(crate) fn pop_cg_context(obj: u64, prev: u64) {
+    CURRENT_GFX_CTX.store(prev, Ordering::Release);
+    if obj != 0 {
+        let mut ui = ui_lock();
+        ui.gfx_cg_contexts.remove(&obj);
+        ui.gfx_flipped.remove(&obj);
+        drop(ui);
+        // SAFETY: release our internal NSGraphicsContext wrapper.
+        unsafe { objc_release(obj) };
+    }
+}
+
 extern "C" fn gfx_current(_cls: u64, _cmd: u64) -> u64 {
     CURRENT_GFX_CTX.load(Ordering::Acquire)
 }
 extern "C" fn gfx_set_current(_cls: u64, _cmd: u64, ctx: u64) {
     CURRENT_GFX_CTX.store(ctx, Ordering::Release);
 }
-extern "C" fn gfx_with_cg(_cls: u64, _cmd: u64, _cg: *const c_void, _flipped: i8) -> u64 {
+extern "C" fn gfx_with_cg(_cls: u64, _cmd: u64, cg: *const c_void, flipped: i8) -> u64 {
     let obj = alloc_obj(&NSGRAPHICSCONTEXT_CLASS.0);
+    if obj != 0 {
+        let mut ui = ui_lock();
+        ui.gfx_cg_contexts.insert(obj, cg as usize);
+        ui.gfx_flipped.insert(obj, flipped != 0);
+    }
     // SAFETY: autorelease NSGraphicsContext.
     unsafe { objc_msgSend(obj, sel_registerName(b"autorelease\0".as_ptr())) }
+}
+extern "C" fn gfx_cg_context(this: u64, _cmd: u64) -> *const c_void {
+    ui_lock().gfx_cg_contexts.get(&this).copied().unwrap_or(0) as *const c_void
+}
+extern "C" fn gfx_is_flipped(this: u64, _cmd: u64) -> i8 {
+    i8::from(ui_lock().gfx_flipped.get(&this).copied().unwrap_or(false))
 }
 
 // ---- NSBitmapImageRep / NSAnimationContext / NSTrackingArea / Controllers --
@@ -760,12 +848,13 @@ pub static NSGFXCTX_CLS_METHODS: Shared<List<5>> = Shared(List {
     ],
 });
 
-pub static NSGFXCTX_INST_METHODS: Shared<List<7>> = Shared(List {
+pub static NSGFXCTX_INST_METHODS: Shared<List<8>> = Shared(List {
     entsize: 24,
-    count: 7,
+    count: 8,
     entries: [
-        m!("CGContext", "^{CGContext=}16@0:8", ret_nil),
-        m!("isFlipped", "c16@0:8", ret_no),
+        m!("CGContext", "^{CGContext=}16@0:8", gfx_cg_context),
+        m!("graphicsPort", "^v16@0:8", gfx_cg_context),
+        m!("isFlipped", "c16@0:8", gfx_is_flipped),
         m!("saveGraphicsState", "v16@0:8", noop0),
         m!("restoreGraphicsState", "v16@0:8", noop0),
         m!("flushGraphics", "v16@0:8", noop0),

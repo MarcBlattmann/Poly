@@ -622,6 +622,7 @@ fn client_env(socket: &str, dir: &str, dump: &str, bus: Option<&str>, display: O
     let ours = [
         "WAYLAND_DISPLAY",
         "XDG_RUNTIME_DIR",
+        "POLY_MACOS_WS",
         "POLY_COMPOSITOR_DUMP",
         "POLY_COMPOSITOR_CONTROL",
         "DBUS_SESSION_BUS_ADDRESS",
@@ -633,6 +634,7 @@ fn client_env(socket: &str, dir: &str, dump: &str, bus: Option<&str>, display: O
     env.extend(display);
     env.push(format!("WAYLAND_DISPLAY={socket}"));
     env.push(format!("XDG_RUNTIME_DIR={dir}"));
+    env.push(format!("POLY_MACOS_WS={}", fs::join(dir, poly_appkit::window_server::DEFAULT_SOCKET_NAME)));
     // Where a `dump` request puts the picture, and where to ask, for a
     // client that checks it.
     env.push(format!("POLY_COMPOSITOR_DUMP={dump}"));
@@ -643,6 +645,72 @@ fn client_env(socket: &str, dir: &str, dump: &str, bus: Option<&str>, display: O
     env
 }
 
+/// Friendly message displayed when launching an Apple Silicon (`arm64`-only)
+/// macOS app on x86_64 Poly without an `x86_64` slice or arm64 translator runtime.
+const ARM64_ONLY_MAC_MSG: &str = "ARM64-only macOS app; x86_64 or Universal binary required on x86_64 Poly";
+
+/// Returns `true` if `bytes` is a thin `arm64` Mach-O or a Fat/Universal Mach-O
+/// containing `arm64` without an `x86_64` slice.
+pub(crate) fn is_arm64_only_macho(bytes: &[u8]) -> bool {
+    const CPU_X86_64: u32 = 0x0100_0007;
+    const CPU_ARM64: u32 = 0x0100_000C;
+    if bytes.len() < 8 {
+        return false;
+    }
+    let magic = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    if magic == [0xCF, 0xFA, 0xED, 0xFE] {
+        return u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) == CPU_ARM64;
+    }
+    if magic == [0xFE, 0xED, 0xFA, 0xCF] {
+        return u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) == CPU_ARM64;
+    }
+    let entry_size = if magic == [0xCA, 0xFE, 0xBA, 0xBE] {
+        20usize
+    } else if magic == [0xCA, 0xFE, 0xBA, 0xBF] {
+        32usize
+    } else {
+        return false;
+    };
+    let nfat = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if nfat == 0 || nfat > 32 {
+        return false;
+    }
+    let mut has_x86_64 = false;
+    let mut has_arm64 = false;
+    for i in 0..nfat {
+        let off = 8 + i * entry_size;
+        if off + 4 > bytes.len() {
+            break;
+        }
+        let cpu = u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+        if cpu == CPU_X86_64 {
+            has_x86_64 = true;
+        } else if cpu == CPU_ARM64 {
+            has_arm64 = true;
+        }
+    }
+    has_arm64 && !has_x86_64
+}
+
+fn check_arm64_only_mac_app(program: &str) -> bool {
+    // If an arm64 translator runtime is installed on this disk, let the kernel handle it.
+    if fs::exists("/bin/poly-a64-runtime") || fs::exists("/usr/libexec/poly-a64-runtime") {
+        return false;
+    }
+    let Ok(mut f) = fs::File::open(program) else { return false };
+    let mut head = [0u8; 512];
+    let mut got = 0usize;
+    while got < head.len() {
+        match poly_rt::io::Read::read(&mut f, &mut head[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(poly_rt::Error::Interrupted) => {}
+            Err(_) => break,
+        }
+    }
+    is_arm64_only_macho(&head[..got])
+}
+
 /// Start `app` as the launcher does, whoever chose it (the launcher, a
 /// shortcut, Files' Applications folder): the shell's own parts open in the
 /// shell, a program is spawned with its launch's token in its environment
@@ -650,6 +718,25 @@ fn client_env(socket: &str, dir: &str, dump: &str, bus: Option<&str>, display: O
 /// busy until it has a window (ADR 0167).
 fn start_app(d: &mut desk::Desktop, server: &mut Server, env: &[String], app: &poly_shell::App) {
     if d.open_internal(app, server) {
+        return;
+    }
+    if let Some(program) = app.argv.first()
+        && check_arm64_only_mac_app(program)
+    {
+        eprintln!("poly-compositor: {}: {ARM64_ONLY_MAC_MSG}", app.name);
+        let _ = d.shell.notify(poly_dbus::notifications::Notify {
+            app_name: String::from("Poly Launcher"),
+            replaces_id: 0,
+            app_icon: String::new(),
+            summary: format!("Cannot open {}", app.name),
+            body: String::from(ARM64_ONLY_MAC_MSG),
+            actions: Vec::new(),
+            urgency: poly_dbus::notifications::Urgency::Normal,
+            category: None,
+            transient: false,
+            resident: false,
+            expire_timeout: 8000,
+        });
         return;
     }
     let (launch, token) = server.begin_launch(&app.name);
@@ -1606,9 +1693,27 @@ mod tests {
     fn a_client_environment() {
         let env = client_env("wayland-0", "/run/user/0", "/run/user/0/p.ppm", Some("unix:path=/b"), None);
         assert!(env.contains(&"WAYLAND_DISPLAY=wayland-0".to_string()));
+        assert!(env.contains(&"POLY_MACOS_WS=/run/user/0/poly-macos-ws".to_string()));
         assert!(env.contains(&"POLY_COMPOSITOR_CONTROL=/run/user/0/poly-compositor.ctl".to_string()));
         assert!(env.contains(&"DBUS_SESSION_BUS_ADDRESS=unix:path=/b".to_string()));
         assert_eq!(env.iter().filter(|v| v.starts_with("WAYLAND_DISPLAY=")).count(), 1);
+    }
+
+    #[test]
+    fn arm64_only_macho_detector_accepts_x86_64_and_universal() {
+        let arm64 = [0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0x00, 0x00, 0x01];
+        let x86 = [0xCF, 0xFA, 0xED, 0xFE, 0x07, 0x00, 0x00, 0x01];
+        assert!(is_arm64_only_macho(&arm64));
+        assert!(!is_arm64_only_macho(&x86));
+        assert!(!is_arm64_only_macho(b"\x7fELF\x02\x01\x01\x00"));
+        let mut universal = Vec::new();
+        universal.extend_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
+        universal.extend_from_slice(&2u32.to_be_bytes());
+        universal.extend_from_slice(&0x0100_000Cu32.to_be_bytes());
+        universal.extend_from_slice(&[0u8; 16]);
+        universal.extend_from_slice(&0x0100_0007u32.to_be_bytes());
+        universal.extend_from_slice(&[0u8; 16]);
+        assert!(!is_arm64_only_macho(&universal));
     }
 
     /// The screen's size changes (ADR 0145): the server's output, the

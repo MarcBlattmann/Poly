@@ -828,6 +828,7 @@ fn mac_app(kind: poly_pkg::macos::MacKind) -> (InstallerApp, Rc<RefCell<Fake>>) 
         app_count: 1,
         executable: Some("HelloMac".into()),
         icon_file: Some("hello.icns".into()),
+        arch: poly_pkg::macos::MacArch::X86_64,
     };
     let path = match kind {
         poly_pkg::macos::MacKind::Pkg => "/home/poly/Downloads/HelloMac.pkg",

@@ -686,6 +686,26 @@ impl LayerTree {
         self.composite_inner(dst, width, height, surfaces, scale);
     }
 
+    /// Composite a single subtree rooted at `root_id` at display scale `fb_scale`
+    /// onto `dst` (alpha-blending over existing pixels in `dst`).
+    pub fn composite_subtree_scaled(
+        &self,
+        root_id: LayerId,
+        dst: &mut [u32],
+        width: usize,
+        height: usize,
+        surfaces: Option<&SurfaceStore>,
+        fb_scale: f64,
+    ) {
+        if width == 0 || height == 0 || dst.len() < width.saturating_mul(height) {
+            return;
+        }
+        let scale = if fb_scale > 0.0 && fb_scale.is_finite() { fb_scale } else { 1.0 };
+        let fb_clip = Rect::new(0.0, 0.0, width as f64, height as f64);
+        let root_clips: Vec<RoundedClip> = Vec::new();
+        self.composite_layer(root_id, Point::ZERO, 1.0, fb_clip, &root_clips, dst, width, height, surfaces, scale);
+    }
+
     fn composite_inner(
         &self,
         dst: &mut [u32],

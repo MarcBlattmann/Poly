@@ -1544,7 +1544,7 @@ pub fn check_link() -> Result {
     Ok(())
 }
 
-/// `cargo xtask chrome-mac <fetch | stubs [--out DIR] | check-link | disk [--fresh-disk] | run ...>`.
+/// `cargo xtask chrome-mac <fetch | stubs [--out DIR] | check-link | disk [--fresh-disk] | run ... | desktop ...>`.
 pub fn command(args: &[String]) -> Result {
     match args.first().map(String::as_str) {
         Some("fetch") => fetch().map(|dir| println!("{}", dir.display())),
@@ -1572,9 +1572,486 @@ pub fn command(args: &[String]) -> Result {
         Some("check-link") => check_link(),
         Some("disk") => disk(args.iter().any(|a| a == "--fresh-disk")).map(|p| println!("{}", p.display())),
         Some("run") => run_command(&args[1..]),
+        Some("desktop") => desktop_command(&args[1..]),
         _ => Err("usage: cargo xtask chrome-mac <fetch | stubs [--out DIR] | check-link | disk [--fresh-disk] | \
-             run [--headless] [--args \"...\"] [--seconds N] [--fresh-disk] [--release] [--memory=SIZE] [--cpus=N]>"
+             run [--headless] [--args \"...\"] [--seconds N] [--fresh-disk] [--release] [--memory=SIZE] [--cpus=N] | \
+             desktop [--mode cocoa|chrome] [--seconds N] [--fresh-disk] [--release] [--args \"...\"]>"
             .into()),
+    }
+}
+
+/// Compile a tiny native x86_64 Mach-O Cocoa `.app` binary (`PolyCocoaDemo`)
+/// using `llc` + `rust-lld -flavor darwin`. Opens a titled `NSWindow`, sets a
+/// vibrant ocean-blue background, adds a coral `CALayer` sublayer, orders the
+/// window front, and runs `[NSApp run]`.
+pub fn build_cocoa_demo_macho(work_dir: &Path, staged: &StagedSystem) -> Result<Vec<u8>> {
+    let llc = rust_tool("llc")?;
+    let lld = rust_tool("rust-lld")?;
+    let dir = work_dir.join("cocoa-demo");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let sysroot = dir.join("sysroot");
+    write_staged_to_dir(staged, &sysroot)?;
+
+    let strings: &[(&str, &str)] = &[
+        ("s_NSApplication", "NSApplication"),
+        ("s_NSWindow", "NSWindow"),
+        ("s_NSColor", "NSColor"),
+        ("s_CALayer", "CALayer"),
+        ("s_sharedApp", "sharedApplication"),
+        ("s_setActPol", "setActivationPolicy:"),
+        ("s_alloc", "alloc"),
+        ("s_initWin", "initWithContentRect:styleMask:backing:defer:"),
+        ("s_setTitle", "setTitle:"),
+        ("s_colorSrgb", "colorWithSRGBRed:green:blue:alpha:"),
+        ("s_setBg", "setBackgroundColor:"),
+        ("s_contentView", "contentView"),
+        ("s_setWantsLayer", "setWantsLayer:"),
+        ("s_layer", "layer"),
+        ("s_setLayer", "setLayer:"),
+        ("s_setFrame", "setFrame:"),
+        ("s_addSublayer", "addSublayer:"),
+        ("s_makeKey", "makeKeyAndOrderFront:"),
+        ("s_run", "run"),
+        ("s_title", "Poly Cocoa Demo"),
+    ];
+    let mut consts = String::new();
+    for &(sym, val) in strings {
+        let _ = writeln!(consts, "@{sym} = private unnamed_addr constant [{} x i8] c\"{val}\\00\"", val.len() + 1);
+    }
+    consts.push_str("@s_log = private unnamed_addr constant [29 x i8] c\"PolyCocoaDemo: window shown\\0A\\00\"\n");
+
+    let ir = format!(
+        r#"; Native x86_64 Mach-O AppKit + QuartzCore demo app for Poly Desktop
+target datalayout = "{LLVM_DATALAYOUT}"
+target triple = "{LLVM_TRIPLE}"
+
+%CGRect = type {{ double, double, double, double }}
+
+{consts}
+declare i64 @objc_getClass(ptr)
+declare i64 @sel_registerName(ptr)
+declare i64 @objc_msgSend(i64, i64, ...)
+declare ptr @CFStringCreateWithCString(ptr, ptr, i32)
+declare ptr @CGColorCreateGenericRGB(double, double, double, double)
+declare i64 @write(i32, ptr, i64)
+
+define i32 @main(i32 %argc, ptr %argv) {{
+entry:
+  %win_rect = alloca %CGRect, align 8
+  store %CGRect {{ double 120.0, double 120.0, double 520.0, double 340.0 }}, ptr %win_rect, align 8
+  %root_rect = alloca %CGRect, align 8
+  store %CGRect {{ double 0.0, double 0.0, double 520.0, double 340.0 }}, ptr %root_rect, align 8
+  %card_rect = alloca %CGRect, align 8
+  store %CGRect {{ double 40.0, double 40.0, double 240.0, double 140.0 }}, ptr %card_rect, align 8
+
+  %cls_app = call i64 @objc_getClass(ptr @s_NSApplication)
+  %sel_shared = call i64 @sel_registerName(ptr @s_sharedApp)
+  %app = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_app, i64 %sel_shared)
+
+  %sel_pol = call i64 @sel_registerName(ptr @s_setActPol)
+  %r_pol = call i64 (i64, i64, ...) @objc_msgSend(i64 %app, i64 %sel_pol, i64 0)
+
+  %cls_win = call i64 @objc_getClass(ptr @s_NSWindow)
+  %sel_alloc = call i64 @sel_registerName(ptr @s_alloc)
+  %win_raw = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_win, i64 %sel_alloc)
+
+  %sel_init = call i64 @sel_registerName(ptr @s_initWin)
+  %win = call i64 (i64, i64, ...) @objc_msgSend(i64 %win_raw, i64 %sel_init, ptr byval(%CGRect) align 8 %win_rect, i64 15, i64 2, i8 0)
+
+  %title_cf = call ptr @CFStringCreateWithCString(ptr null, ptr @s_title, i32 134217984)
+  %sel_title = call i64 @sel_registerName(ptr @s_setTitle)
+  %r_title = call i64 (i64, i64, ...) @objc_msgSend(i64 %win, i64 %sel_title, ptr %title_cf)
+
+  %cls_col = call i64 @objc_getClass(ptr @s_NSColor)
+  %sel_srgb = call i64 @sel_registerName(ptr @s_colorSrgb)
+  %bg_col = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_col, i64 %sel_srgb, double 0.12, double 0.55, double 0.78, double 1.0)
+  %sel_bg = call i64 @sel_registerName(ptr @s_setBg)
+  %r_bg = call i64 (i64, i64, ...) @objc_msgSend(i64 %win, i64 %sel_bg, i64 %bg_col)
+
+  %sel_cv = call i64 @sel_registerName(ptr @s_contentView)
+  %cv = call i64 (i64, i64, ...) @objc_msgSend(i64 %win, i64 %sel_cv)
+  %sel_wl = call i64 @sel_registerName(ptr @s_setWantsLayer)
+  %r_wl = call i64 (i64, i64, ...) @objc_msgSend(i64 %cv, i64 %sel_wl, i8 1)
+
+  %cls_layer = call i64 @objc_getClass(ptr @s_CALayer)
+  %sel_layer = call i64 @sel_registerName(ptr @s_layer)
+  %root_layer = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_layer, i64 %sel_layer)
+  %sel_frame = call i64 @sel_registerName(ptr @s_setFrame)
+  %r_rf = call i64 (i64, i64, ...) @objc_msgSend(i64 %root_layer, i64 %sel_frame, ptr byval(%CGRect) align 8 %root_rect)
+  %sel_set_layer = call i64 @sel_registerName(ptr @s_setLayer)
+  %r_sl = call i64 (i64, i64, ...) @objc_msgSend(i64 %cv, i64 %sel_set_layer, i64 %root_layer)
+
+  %card = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_layer, i64 %sel_layer)
+  %r_cf = call i64 (i64, i64, ...) @objc_msgSend(i64 %card, i64 %sel_frame, ptr byval(%CGRect) align 8 %card_rect)
+  %coral = call ptr @CGColorCreateGenericRGB(double 0.95, double 0.35, double 0.25, double 1.0)
+  %r_cbg = call i64 (i64, i64, ...) @objc_msgSend(i64 %card, i64 %sel_bg, ptr %coral)
+  %sel_add = call i64 @sel_registerName(ptr @s_addSublayer)
+  %r_add = call i64 (i64, i64, ...) @objc_msgSend(i64 %root_layer, i64 %sel_add, i64 %card)
+
+  %sel_front = call i64 @sel_registerName(ptr @s_makeKey)
+  %r_front = call i64 (i64, i64, ...) @objc_msgSend(i64 %win, i64 %sel_front, i64 0)
+
+  %r_wr = call i64 @write(i32 2, ptr @s_log, i64 28)
+
+  %sel_run = call i64 @sel_registerName(ptr @s_run)
+  %r_run = call i64 (i64, i64, ...) @objc_msgSend(i64 %app, i64 %sel_run)
+  ret i32 0
+}}
+"#
+    );
+
+    let ll_path = dir.join("cocoa_demo.ll");
+    let obj_path = dir.join("cocoa_demo.o");
+    let bin_path = dir.join("PolyCocoaDemo");
+    std::fs::write(&ll_path, ir).map_err(|e| format!("{}: {e}", ll_path.display()))?;
+
+    let status = Command::new(&llc)
+        .args(["-filetype=obj", "-mtriple", LLVM_TRIPLE, "-o"])
+        .arg(&obj_path)
+        .arg(&ll_path)
+        .status()
+        .map_err(|e| format!("llc: {e}"))?;
+    if !status.success() {
+        return Err("llc failed compiling PolyCocoaDemo".into());
+    }
+
+    let mut link = Command::new(&lld);
+    link.args([
+        "-flavor",
+        "darwin",
+        "-arch",
+        "x86_64",
+        "-platform_version",
+        "macos",
+        MIN_MACOS,
+        MIN_MACOS,
+        "-fixup_chains",
+    ])
+    .arg("-syslibroot")
+    .arg(&sysroot)
+    .arg("-o")
+    .arg(&bin_path)
+    .arg(&obj_path);
+    for rel in [
+        "usr/lib/libSystem.B.dylib",
+        "usr/lib/libobjc.A.dylib",
+        "System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        "System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics",
+        "System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
+        "System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore",
+    ] {
+        link.arg(sysroot.join(rel));
+    }
+    let status = link.status().map_err(|e| format!("rust-lld: {e}"))?;
+    if !status.success() {
+        return Err("rust-lld failed linking PolyCocoaDemo".into());
+    }
+    std::fs::read(&bin_path).map_err(|e| format!("{}: {e}", bin_path.display()))
+}
+
+const COCOA_DEMO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Poly Cocoa Demo</string>
+  <key>CFBundleDisplayName</key><string>Poly Cocoa Demo</string>
+  <key>CFBundleIdentifier</key><string>org.polyos.PolyCocoaDemo</string>
+  <key>CFBundleExecutable</key><string>PolyCocoaDemo</string>
+  <key>CFBundleVersion</key><string>1.0</string>
+</dict>
+</plist>
+"#;
+
+const COCOA_DEMO_DESKTOP: &str = "\
+[Desktop Entry]
+Type=Application
+Name=Poly Cocoa Demo
+Comment=Native macOS AppKit and QuartzCore demo window
+Exec=/Applications/PolyCocoaDemo.app/Contents/MacOS/PolyCocoaDemo
+Categories=Utility;
+";
+
+const CHROME_MAC_DESKTOP: &str = "\
+[Desktop Entry]
+Type=Application
+Name=Google Chrome (macOS)
+Comment=Unmodified macOS Chrome for Testing on Poly OS
+Exec=/bin/chrome-mac --single-process --no-sandbox --disable-gpu --no-first-run --user-data-dir=/tmp/chrome data:text/html,<h1>PolyOS</h1>
+Categories=Network;WebBrowser;
+";
+
+/// Build (or reuse) a desktop ext4 disk with Poly Desktop (`poly-compositor`,
+/// fonts, wallpapers, cursors), all 52 real macOS frameworks, `PolyCocoaDemo.app`,
+/// and unmodified macOS Chrome for Testing.
+pub fn desktop_disk(fresh: bool) -> Result<PathBuf> {
+    let image = crate::root().join("target").join("poly-chrome-mac-desktop-disk.img");
+    let stamp = image.with_extension("stamp");
+    let work_dir = crate::root().join("target").join("chrome-mac-stubs");
+    let staged = stage_system(&work_dir)?;
+    let demo_bin = build_cocoa_demo_macho(&work_dir, &staged)?;
+    let native_progs = crate::native::build()?;
+    let desk_tree = crate::desktop::image_files(false, false)?;
+
+    let mut parts: Vec<&[u8]> = vec![VERSION.as_bytes(), b"desktop-v1", &demo_bin];
+    for f in &staged.files {
+        parts.push(f.path.as_bytes());
+        parts.push(&f.bytes);
+    }
+    for (name, bytes) in &native_progs {
+        if crate::desktop::PROGRAMS.contains(&name.as_str()) {
+            parts.push(name.as_bytes());
+            parts.push(bytes);
+        }
+    }
+    let print = crate::chromewin::fingerprint(&parts);
+    if !fresh && image.exists() && std::fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == print) {
+        return Ok(image);
+    }
+
+    let mut tree = build_tree(&staged)?;
+    for dir in ["usr/share/applications", "run/user/0", "root"] {
+        tree.dir(dir, 0o755);
+    }
+    for name in crate::desktop::PROGRAMS {
+        if let Some((_, bytes)) = native_progs.iter().find(|(n, _)| n == name) {
+            tree.file(&format!("bin/{name}"), 0o755, bytes);
+        }
+    }
+    for (path, mode, bytes) in desk_tree.files {
+        tree.file(&path, mode, &bytes);
+    }
+    for (link, target) in desk_tree.symlinks {
+        tree.symlink(&link, &target);
+    }
+    tree.file("Applications/PolyCocoaDemo.app/Contents/Info.plist", 0o644, COCOA_DEMO_PLIST.as_bytes());
+    tree.file("Applications/PolyCocoaDemo.app/Contents/MacOS/PolyCocoaDemo", 0o755, &demo_bin);
+    tree.file("usr/share/applications/poly-cocoa-demo.desktop", 0o644, COCOA_DEMO_DESKTOP.as_bytes());
+    tree.file("usr/share/applications/google-chrome-mac.desktop", 0o644, CHROME_MAC_DESKTOP.as_bytes());
+
+    let started = std::time::Instant::now();
+    crate::rootdisk::write_image_poly_ext2(&tree, &image)?;
+    std::fs::write(&stamp, &print).map_err(|e| format!("{}: {e}", stamp.display()))?;
+    eprintln!(
+        "==> chrome-mac desktop disk {} ({} entries, {:.0?})",
+        image.display(),
+        tree.entries.len(),
+        started.elapsed()
+    );
+    Ok(image)
+}
+
+/// Boot Poly Desktop on virtio-gpu 1280x800 with QMP screenshot capture,
+/// auto-launching either `PolyCocoaDemo.app` (`--mode cocoa`) or unmodified
+/// macOS Chrome (`--mode chrome`).
+fn desktop_command(args: &[String]) -> Result {
+    let mut mode = String::from("cocoa");
+    let mut seconds: u64 = 35;
+    let mut fresh_disk = false;
+    let mut release = false;
+    let mut extra_args: Vec<String> = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--mode" => mode = it.next().ok_or("--mode needs cocoa or chrome")?.clone(),
+            "--seconds" => {
+                seconds =
+                    it.next().ok_or("--seconds needs a number")?.parse().map_err(|e| format!("--seconds: {e}"))?;
+            }
+            "--fresh-disk" => fresh_disk = true,
+            "--release" => release = true,
+            "--args" => {
+                let raw = it.next().ok_or("--args needs a value")?;
+                extra_args.extend(raw.split_ascii_whitespace().map(str::to_string));
+            }
+            other => return Err(format!("chrome-mac desktop: unknown argument {other}")),
+        }
+    }
+
+    let image = desktop_disk(fresh_disk)?;
+    let kernel = crate::build_kernel(release)?;
+    let work = crate::root().join("target/chrome-mac-desktop");
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let run_image = work.join("poly-chrome-mac-desktop-disk.img");
+    std::fs::copy(&image, &run_image).map_err(|e| format!("{}: {e}", run_image.display()))?;
+    let log = work.join(format!("desktop-{mode}.serial.log"));
+    let shot_png = work.join(format!("desktop-{mode}.png"));
+    let shot_ppm = work.join(format!("desktop-{mode}.ppm"));
+    let _ = std::fs::remove_file(&log);
+    let _ = std::fs::remove_file(&shot_png);
+    let _ = std::fs::remove_file(&shot_ppm);
+
+    let qmp_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind QMP port: {e}"))?;
+        l.local_addr().map_err(|e| format!("QMP local_addr: {e}"))?.port()
+    };
+
+    let mut append = String::from(
+        "poly.mount=virtio0:/ poly.init=/bin/poly-compositor poly.init.arg=--desktop \
+         poly.init.arg=--exec console=ttyS0 poly.terminal=off poly.net=qemu",
+    );
+    match mode.as_str() {
+        "cocoa" => {
+            append.push_str(" poly.init.arg=/Applications/PolyCocoaDemo.app/Contents/MacOS/PolyCocoaDemo");
+        }
+        "chrome" => {
+            append.push_str(" poly.init.arg=/bin/chrome-mac");
+            let chrome_args: Vec<String> = if extra_args.is_empty() {
+                vec![
+                    "--single-process".into(),
+                    "--no-sandbox".into(),
+                    "--disable-gpu".into(),
+                    "--no-first-run".into(),
+                    "--user-data-dir=/tmp/chrome".into(),
+                    "--enable-logging=stderr".into(),
+                    "--v=1".into(),
+                    "data:text/html,<h1>PolyOS</h1>".into(),
+                ]
+            } else {
+                extra_args
+            };
+            for a in chrome_args {
+                append.push_str(" poly.init.arg=");
+                append.push_str(&a);
+            }
+        }
+        other => return Err(format!("chrome-mac desktop: unknown --mode {other} (expected cocoa or chrome)")),
+    }
+
+    let mut cmd =
+        crate::qemu_with(&kernel, MEMORY, CPUS, &append, crate::Devices::None, &format!("file:{}", log.display()));
+    cmd.args(crate::desktop::devices());
+    cmd.args(crate::rootdisk::drive_args(&run_image));
+    cmd.args(crate::net::nic_args(None, false));
+    cmd.args(["-qmp", &format!("tcp:127.0.0.1:{qmp_port},server=on,wait=off"), "-display", "none"])
+        .stdin(std::process::Stdio::null());
+
+    let started = std::time::Instant::now();
+    let mut child = cmd.spawn().map_err(|e| format!("qemu failed: {e}"))?;
+    let mut qmp = TcpQmp::connect(qmp_port, std::time::Duration::from_secs(20))?;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    let mut captured = false;
+    while std::time::Instant::now() < deadline {
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            break;
+        }
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let ready = if mode == "cocoa" {
+            text.contains("PolyCocoaDemo: window shown") && text.contains("shown at")
+        } else {
+            text.contains("shown at")
+        };
+        if ready {
+            let wait_ms = if mode == "cocoa" { 1500 } else { 8000 };
+            std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+            qmp.screendump(&shot_png)?;
+            qmp.screendump(&shot_ppm)?;
+            captured = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    if !captured {
+        let _ = qmp.screendump(&shot_png);
+        let _ = qmp.screendump(&shot_ppm);
+    }
+    qmp.quit();
+    let _ = child.wait();
+
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    println!("chrome-mac desktop ({mode}): {:.1?}", started.elapsed());
+    println!("serial log: {}", log.display());
+    println!("screenshot: {}", shot_png.display());
+    for line in text.lines() {
+        if line.contains("macOS Window Server")
+            || line.contains("shown at")
+            || line.contains("PolyCocoaDemo")
+            || line.contains("ClearFirstBrowserWindowKeepAlive")
+            || line.contains("fault")
+            || line.contains("panic")
+        {
+            println!("  log: {}", crate::console::strip_ansi(line).trim());
+        }
+    }
+    if shot_ppm.is_file() {
+        let img = crate::screen::Image::read_ppm(&shot_ppm)?;
+        let _ = std::fs::remove_file(&shot_ppm);
+        let mut ocean_blue = 0usize;
+        let mut coral_red = 0usize;
+        let mut light_surface = 0usize;
+        for px in img.rgb.chunks_exact(3) {
+            let (r, g, b) = (px[0], px[1], px[2]);
+            if (20..=45).contains(&r) && (125..=155).contains(&g) && (185..=215).contains(&b) {
+                ocean_blue += 1;
+            }
+            if (225..=255).contains(&r) && (75..=105).contains(&g) && (50..=80).contains(&b) {
+                coral_red += 1;
+            }
+            if r >= 235 && g >= 235 && b >= 235 {
+                light_surface += 1;
+            }
+        }
+        println!(
+            "pixels ({}x{}): ocean_blue={ocean_blue}, coral_red={coral_red}, light_surface={light_surface}",
+            img.width, img.height
+        );
+    }
+    Ok(())
+}
+
+struct TcpQmp {
+    reader: std::io::BufReader<std::net::TcpStream>,
+    writer: std::net::TcpStream,
+}
+
+impl TcpQmp {
+    fn connect(port: u16, timeout: std::time::Duration) -> Result<Self> {
+        use std::io::BufRead;
+        let deadline = std::time::Instant::now() + timeout;
+        let stream = loop {
+            match std::net::TcpStream::connect(("127.0.0.1", port)) {
+                Ok(s) => break s,
+                Err(e) if std::time::Instant::now() > deadline => return Err(format!("QMP tcp:{port}: {e}")),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        };
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(20))).map_err(|e| e.to_string())?;
+        let writer = stream.try_clone().map_err(|e| e.to_string())?;
+        let mut qmp = Self { reader: std::io::BufReader::new(stream), writer };
+        let mut greeting = String::new();
+        qmp.reader.read_line(&mut greeting).map_err(|e| format!("QMP greeting: {e}"))?;
+        if !greeting.contains("\"QMP\"") {
+            return Err(format!("not a QMP greeting: {greeting:?}"));
+        }
+        qmp.execute("qmp_capabilities", "{}")?;
+        Ok(qmp)
+    }
+
+    fn execute(&mut self, command: &str, arguments: &str) -> Result<String> {
+        use std::io::{BufRead, Write};
+        writeln!(self.writer, "{{\"execute\": \"{command}\", \"arguments\": {arguments}}}")
+            .map_err(|e| format!("QMP {command}: {e}"))?;
+        loop {
+            let mut line = String::new();
+            match self.reader.read_line(&mut line) {
+                Ok(0) => return Err(format!("QMP {command}: QEMU closed connection")),
+                Ok(_) if line.contains("\"return\"") => return Ok(line),
+                Ok(_) if line.contains("\"error\"") => return Err(format!("QMP {command}: {}", line.trim())),
+                Ok(_) => {}
+                Err(e) => return Err(format!("QMP {command}: {e}")),
+            }
+        }
+    }
+
+    fn screendump(&mut self, file: &Path) -> Result {
+        let name = file.to_str().ok_or("screenshot path is not UTF-8")?;
+        let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+        let format = if name.ends_with(".png") { ", \"format\": \"png\"" } else { "" };
+        self.execute("screendump", &format!("{{\"filename\": \"{escaped}\"{format}}}")).map(drop)
+    }
+
+    fn quit(&mut self) {
+        let _ = self.execute("quit", "{}");
     }
 }
 

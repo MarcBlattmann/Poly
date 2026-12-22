@@ -403,7 +403,7 @@ fn build_image(
 
 /// The desktop image's files besides the programs: the desktop files, the
 /// fonts, the wallpapers, and Phase 12 Wayland session configuration.
-fn image_files(test_apps: bool, installer: bool) -> Result<initramfs::Tree> {
+pub(crate) fn image_files(test_apps: bool, installer: bool) -> Result<initramfs::Tree> {
     let mut tree = initramfs::Tree::default();
     tree.files.extend(application_files(test_apps));
     // Phase 12 session discovery & foreign-desktop bridge autostart.

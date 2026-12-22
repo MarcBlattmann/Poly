@@ -14,6 +14,7 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +23,9 @@ use poly_appkit::quartzcore::{
     CA_DYNAMIC_RANGE_HIGH, CA_DYNAMIC_RANGE_STANDARD, CA_FILTER_LINEAR, CA_FILTER_NEAREST, CA_GRAVITY_TOP_LEFT,
     CA_TRANSACTION_DISABLE_ACTIONS,
 };
-use poly_cg::ca_layer::{LayerId, LayerTree};
+use poly_cg::ca_layer::{LayerContents, LayerId, LayerTree};
+use poly_cg::color::Rgba;
+use poly_cg::context::Image;
 use poly_cg::geom::{Point, Rect, Size};
 use poly_iosurface::SurfaceStore;
 
@@ -32,7 +35,12 @@ unsafe extern "C" {
     fn free(p: *mut c_void);
     fn write(fd: i32, buf: *const c_void, n: usize) -> isize;
     fn abort() -> !;
+    fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
     fn CFAbsoluteTimeGetCurrent() -> f64;
+    fn CFGetTypeID(cf: *const c_void) -> usize;
+    fn CFRelease(cf: *const c_void);
+    fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
+    fn CFDataGetLength(data: *const c_void) -> isize;
     fn class_createInstance(cls: u64, extra_bytes: usize) -> u64;
     fn sel_registerName(name: *const u8) -> u64;
     fn objc_msgSend(obj: u64, sel: u64) -> u64;
@@ -43,6 +51,13 @@ unsafe extern "C" {
     static OBJC_METACLASS_NSOBJECT: ClassObj;
     #[link_name = "_objc_empty_cache"]
     static OBJC_EMPTY_CACHE: u64;
+}
+
+const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
+
+unsafe fn resolve_sym(name: &[u8]) -> *mut c_void {
+    // SAFETY: `name` is NUL-terminated; `RTLD_DEFAULT` searches loaded Mach-O images.
+    unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) }
 }
 
 struct Malloc;
@@ -210,6 +225,7 @@ struct CaState {
     layer_to_obj: BTreeMap<LayerId, u64>,
     contents_handles: BTreeMap<LayerId, u64>,
     bg_color_handles: BTreeMap<LayerId, u64>,
+    host_context_ids: BTreeMap<LayerId, u32>,
     metal_devices: BTreeMap<LayerId, u64>,
     drawable_objs: BTreeMap<(LayerId, u32), Box<DrawableObj>>,
     contexts: BTreeMap<u64, ContextState>,
@@ -258,6 +274,7 @@ fn lock() -> Guard {
                 layer_to_obj: BTreeMap::new(),
                 contents_handles: BTreeMap::new(),
                 bg_color_handles: BTreeMap::new(),
+                host_context_ids: BTreeMap::new(),
                 metal_devices: BTreeMap::new(),
                 drawable_objs: BTreeMap::new(),
                 contexts: BTreeMap::new(),
@@ -378,6 +395,145 @@ extern "C" fn ca_layer_set_z_position(this: u64, _cmd: u64, z: f64) {
     st.layers.set_z_position(id, z);
 }
 
+fn decode_cg_color(color: u64) -> Option<Rgba> {
+    if color == 0 {
+        return None;
+    }
+    // SAFETY: dynamically resolve CoreGraphics `CGColorGetNumberOfComponents` / `CGColorGetComponents`.
+    unsafe {
+        let n_fn = resolve_sym(b"CGColorGetNumberOfComponents\0");
+        let c_fn = resolve_sym(b"CGColorGetComponents\0");
+        if n_fn.is_null() || c_fn.is_null() {
+            return None;
+        }
+        let get_n: extern "C" fn(*const c_void) -> usize = core::mem::transmute(n_fn);
+        let get_c: extern "C" fn(*const c_void) -> *const f64 = core::mem::transmute(c_fn);
+        let n = get_n(color as *const c_void);
+        let ptr = get_c(color as *const c_void);
+        if ptr.is_null() || n == 0 {
+            return None;
+        }
+        let comps = core::slice::from_raw_parts(ptr, n.min(4));
+        match comps.len() {
+            1 => Some(Rgba::new(comps[0], comps[0], comps[0], 1.0)),
+            2 => Some(Rgba::new(comps[0], comps[0], comps[0], comps[1])),
+            3 => Some(Rgba::new(comps[0], comps[1], comps[2], 1.0)),
+            _ => Some(Rgba::new(comps[0], comps[1], comps[2], comps[3])),
+        }
+    }
+}
+
+fn decode_contents_image(handle: u64) -> Option<Image> {
+    if handle == 0 {
+        return None;
+    }
+    let cf = handle as *const c_void;
+    // SAFETY: query `CFGetTypeID` and inspect `IOSurfaceRef` or `CGImageRef` via loaded frameworks.
+    unsafe {
+        let tid = CFGetTypeID(cf);
+        let io_tid_fn = resolve_sym(b"IOSurfaceGetTypeID\0");
+        if !io_tid_fn.is_null() {
+            let io_tid: extern "C" fn() -> usize = core::mem::transmute(io_tid_fn);
+            if tid == io_tid() {
+                let w_fn = resolve_sym(b"IOSurfaceGetWidth\0");
+                let h_fn = resolve_sym(b"IOSurfaceGetHeight\0");
+                let bpr_fn = resolve_sym(b"IOSurfaceGetBytesPerRow\0");
+                let base_fn = resolve_sym(b"IOSurfaceGetBaseAddress\0");
+                if !w_fn.is_null() && !h_fn.is_null() && !bpr_fn.is_null() && !base_fn.is_null() {
+                    let get_w: extern "C" fn(*const c_void) -> usize = core::mem::transmute(w_fn);
+                    let get_h: extern "C" fn(*const c_void) -> usize = core::mem::transmute(h_fn);
+                    let get_bpr: extern "C" fn(*const c_void) -> usize = core::mem::transmute(bpr_fn);
+                    let get_base: extern "C" fn(*const c_void) -> *const u8 = core::mem::transmute(base_fn);
+                    let w = get_w(cf);
+                    let h = get_h(cf);
+                    let bpr = get_bpr(cf);
+                    let base = get_base(cf);
+                    if w > 0 && h > 0 && w <= 4096 && h <= 4096 && bpr >= w * 4 && !base.is_null() {
+                        let total = bpr.checked_mul(h)?;
+                        let data = core::slice::from_raw_parts(base, total).to_vec();
+                        return Image::from_bgra8(w, h, bpr, data);
+                    }
+                }
+                return None;
+            }
+        }
+        let img_tid_fn = resolve_sym(b"CGImageGetTypeID\0");
+        if !img_tid_fn.is_null() {
+            let img_tid: extern "C" fn() -> usize = core::mem::transmute(img_tid_fn);
+            if tid == img_tid() {
+                let w_fn = resolve_sym(b"CGImageGetWidth\0");
+                let h_fn = resolve_sym(b"CGImageGetHeight\0");
+                let bpr_fn = resolve_sym(b"CGImageGetBytesPerRow\0");
+                let prov_fn = resolve_sym(b"CGImageGetDataProvider\0");
+                let copy_fn = resolve_sym(b"CGDataProviderCopyData\0");
+                if !w_fn.is_null() && !h_fn.is_null() && !bpr_fn.is_null() && !prov_fn.is_null() && !copy_fn.is_null() {
+                    let get_w: extern "C" fn(*const c_void) -> usize = core::mem::transmute(w_fn);
+                    let get_h: extern "C" fn(*const c_void) -> usize = core::mem::transmute(h_fn);
+                    let get_bpr: extern "C" fn(*const c_void) -> usize = core::mem::transmute(bpr_fn);
+                    let get_prov: extern "C" fn(*const c_void) -> *const c_void = core::mem::transmute(prov_fn);
+                    let copy_data: extern "C" fn(*const c_void) -> *const c_void = core::mem::transmute(copy_fn);
+                    let w = get_w(cf);
+                    let h = get_h(cf);
+                    let bpr = get_bpr(cf);
+                    let prov = get_prov(cf);
+                    if w > 0 && h > 0 && w <= 4096 && h <= 4096 && bpr >= w * 4 && !prov.is_null() {
+                        let cf_data = copy_data(prov);
+                        if !cf_data.is_null() {
+                            let ptr = CFDataGetBytePtr(cf_data);
+                            let len = CFDataGetLength(cf_data).max(0) as usize;
+                            let need = bpr.saturating_mul(h);
+                            let img = if !ptr.is_null() && len >= need {
+                                let data = core::slice::from_raw_parts(ptr, need).to_vec();
+                                Image::from_bgra8(w, h, bpr, data)
+                            } else {
+                                None
+                            };
+                            CFRelease(cf_data);
+                            return img;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn refresh_subtree_contents(st: &mut CaState, id: LayerId, hosted_roots: &mut Vec<LayerId>, depth: usize) {
+    if depth >= 32 {
+        return;
+    }
+    if let Some(&handle) = st.contents_handles.get(&id) {
+        if handle == 0 {
+            if let Some(l) = st.layers.get_mut(id) {
+                l.contents = LayerContents::None;
+            }
+        } else if let Some(img) = decode_contents_image(handle) {
+            st.layers.set_contents_image(id, img);
+        }
+    }
+    if let Some(&cid) = st.host_context_ids.get(&id)
+        && cid != 0
+    {
+        let remote_obj = st
+            .contexts
+            .values()
+            .find(|c| c.context_id == cid && !c.invalidated && c.layer_obj != 0)
+            .map(|c| c.layer_obj);
+        if let Some(obj) = remote_obj {
+            let remote_id = ensure_layer(st, obj);
+            if remote_id != id && !hosted_roots.contains(&remote_id) {
+                hosted_roots.push(remote_id);
+                refresh_subtree_contents(st, remote_id, hosted_roots, depth + 1);
+            }
+        }
+    }
+    let children: Vec<LayerId> = st.layers.get(id).map(|l| l.sublayers.clone()).unwrap_or_default();
+    for child in children {
+        refresh_subtree_contents(st, child, hosted_roots, depth + 1);
+    }
+}
+
 extern "C" fn ca_layer_contents(this: u64, _cmd: u64) -> u64 {
     let mut st = lock();
     let id = ensure_layer(&mut st, this);
@@ -388,7 +544,71 @@ extern "C" fn ca_layer_set_contents(this: u64, _cmd: u64, contents: u64) {
     let mut st = lock();
     let id = ensure_layer(&mut st, this);
     st.contents_handles.insert(id, contents);
+    if contents == 0 {
+        if let Some(l) = st.layers.get_mut(id) {
+            l.contents = LayerContents::None;
+        }
+    } else if let Some(img) = decode_contents_image(contents) {
+        st.layers.set_contents_image(id, img);
+    }
     st.layers.mark_dirty(id);
+}
+
+extern "C" fn ca_layer_sublayers(this: u64, _cmd: u64) -> u64 {
+    let subs: Vec<u64> = {
+        let mut st = lock();
+        let id = ensure_layer(&mut st, this);
+        st.layers
+            .get(id)
+            .map(|l| l.sublayers.iter().filter_map(|cid| st.layer_to_obj.get(cid).copied()).collect())
+            .unwrap_or_default()
+    };
+    if subs.is_empty() {
+        return 0;
+    }
+    // SAFETY: construct an autoreleased NSArray via `+[NSArray arrayWithObjects:count:]`.
+    unsafe {
+        let get_cls = resolve_sym(b"objc_getClass\0");
+        if get_cls.is_null() {
+            return 0;
+        }
+        let f_cls: extern "C" fn(*const u8) -> u64 = core::mem::transmute(get_cls);
+        let arr_cls = f_cls(b"NSArray\0".as_ptr());
+        if arr_cls == 0 {
+            return 0;
+        }
+        let sel = sel_registerName(b"arrayWithObjects:count:\0".as_ptr());
+        let f_arr: extern "C" fn(u64, u64, *const u64, usize) -> u64 = core::mem::transmute(objc_msgSend as *const ());
+        f_arr(arr_cls, sel, subs.as_ptr(), subs.len())
+    }
+}
+
+extern "C" fn ca_layer_set_sublayers(this: u64, _cmd: u64, arr: u64) {
+    let mut new_children: Vec<u64> = Vec::new();
+    if arr != 0 {
+        // SAFETY: read elements from `NSArray` via `-count` and `-objectAtIndex:`.
+        unsafe {
+            let count = objc_msgSend(arr, sel_registerName(b"count\0".as_ptr())) as usize;
+            let sel_at = sel_registerName(b"objectAtIndex:\0".as_ptr());
+            let f_at: extern "C" fn(u64, u64, usize) -> u64 = core::mem::transmute(objc_msgSend as *const ());
+            for i in 0..count.min(4096) {
+                let c = f_at(arr, sel_at, i);
+                if c != 0 {
+                    new_children.push(c);
+                }
+            }
+        }
+    }
+    let mut st = lock();
+    let p = ensure_layer(&mut st, this);
+    let old_children: Vec<LayerId> = st.layers.get(p).map(|l| l.sublayers.clone()).unwrap_or_default();
+    for old in old_children {
+        st.layers.remove_from_superlayer(old);
+    }
+    for c_obj in new_children {
+        let c = ensure_layer(&mut st, c_obj);
+        st.layers.add_sublayer(p, c);
+    }
 }
 
 extern "C" fn ca_layer_background_color(this: u64, _cmd: u64) -> u64 {
@@ -401,6 +621,90 @@ extern "C" fn ca_layer_set_background_color(this: u64, _cmd: u64, color: u64) {
     let mut st = lock();
     let id = ensure_layer(&mut st, this);
     st.bg_color_handles.insert(id, color);
+    st.layers.set_background_color(id, decode_cg_color(color));
+}
+
+extern "C" fn ca_layer_render_in_context(this: u64, _cmd: u64, cg_ctx: *const c_void) {
+    if this == 0 || cg_ctx.is_null() {
+        return;
+    }
+    // SAFETY: query `CGBitmapContext` backing storage via loaded `CoreGraphics`.
+    let (data_ptr, width, height, bpr) = unsafe {
+        let d_fn = resolve_sym(b"CGBitmapContextGetData\0");
+        let w_fn = resolve_sym(b"CGBitmapContextGetWidth\0");
+        let h_fn = resolve_sym(b"CGBitmapContextGetHeight\0");
+        let b_fn = resolve_sym(b"CGBitmapContextGetBytesPerRow\0");
+        if d_fn.is_null() || w_fn.is_null() || h_fn.is_null() || b_fn.is_null() {
+            return;
+        }
+        let get_d: extern "C" fn(*const c_void) -> *mut u8 = core::mem::transmute(d_fn);
+        let get_w: extern "C" fn(*const c_void) -> usize = core::mem::transmute(w_fn);
+        let get_h: extern "C" fn(*const c_void) -> usize = core::mem::transmute(h_fn);
+        let get_b: extern "C" fn(*const c_void) -> usize = core::mem::transmute(b_fn);
+        (get_d(cg_ctx), get_w(cg_ctx), get_h(cg_ctx), get_b(cg_ctx))
+    };
+    if data_ptr.is_null() || width == 0 || height == 0 || width > 4096 || height > 4096 || bpr < width * 4 {
+        return;
+    }
+    let Some(total) = width.checked_mul(height) else {
+        return;
+    };
+
+    let mut st = lock();
+    let root_id = ensure_layer(&mut st, this);
+    let mut hosted_roots = Vec::new();
+    refresh_subtree_contents(&mut st, root_id, &mut hosted_roots, 0);
+
+    // Seed framebuffer with current CGBitmapContext contents so transparent layers blend over it.
+    let mut fb = vec![0u32; total];
+    for y in 0..height {
+        let row_off = y * bpr;
+        // SAFETY: `data_ptr` holds `height * bpr` bytes owned by the caller's `CGBitmapContext`.
+        let src_row = unsafe { core::slice::from_raw_parts(data_ptr.add(row_off), width * 4) };
+        let dst_row = &mut fb[y * width..(y + 1) * width];
+        for (x, slot) in dst_row.iter_mut().enumerate() {
+            let o = x * 4;
+            *slot = u32::from_le_bytes([src_row[o], src_row[o + 1], src_row[o + 2], src_row[o + 3]]);
+        }
+    }
+
+    let fb_scale = st.layers.get(root_id).map_or(1.0, |l| {
+        if l.bounds.size.width > 1.0 {
+            (width as f64 / l.bounds.size.width).clamp(1.0, 4.0)
+        } else {
+            l.contents_scale.clamp(1.0, 4.0)
+        }
+    });
+
+    let st_ref = &*st;
+    st_ref.layers.composite_subtree_scaled(root_id, &mut fb, width, height, Some(&st_ref.surfaces), fb_scale);
+    for hosted in hosted_roots {
+        st_ref.layers.composite_subtree_scaled(hosted, &mut fb, width, height, Some(&st_ref.surfaces), fb_scale);
+    }
+
+    for y in 0..height {
+        let row_off = y * bpr;
+        // SAFETY: `data_ptr` holds `height * bpr` writable bytes owned by the caller's `CGBitmapContext`.
+        let dst_row = unsafe { core::slice::from_raw_parts_mut(data_ptr.add(row_off), width * 4) };
+        let src_row = &fb[y * width..(y + 1) * width];
+        for (x, &px) in src_row.iter().enumerate() {
+            let b = px.to_le_bytes();
+            let o = x * 4;
+            dst_row[o..o + 4].copy_from_slice(&b);
+        }
+    }
+}
+
+extern "C" fn ca_layer_host_context_id(this: u64, _cmd: u64) -> u32 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.host_context_ids.get(&id).copied().unwrap_or(0)
+}
+
+extern "C" fn ca_layer_host_set_context_id(this: u64, _cmd: u64, cid: u32) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.host_context_ids.insert(id, cid);
     st.layers.mark_dirty(id);
 }
 
@@ -872,11 +1176,12 @@ macro_rules! m {
     };
 }
 
-static CALAYER_INSTANCE_METHODS: Shared<List<94>> = Shared(List {
+static CALAYER_INSTANCE_METHODS: Shared<List<95>> = Shared(List {
     entsize: 24,
-    count: 94,
+    count: 95,
     entries: [
         m!("init", "@16@0:8", ca_layer_init),
+        m!("renderInContext:", "v24@0:8^{CGContext=}16", ca_layer_render_in_context),
         m!("frame", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", ca_layer_frame),
         m!("setFrame:", "v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16", ca_layer_set_frame),
         m!("bounds", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", ca_layer_bounds),
@@ -911,8 +1216,8 @@ static CALAYER_INSTANCE_METHODS: Shared<List<94>> = Shared(List {
         m!("display", "v16@0:8", ca_layer_display_if_needed),
         m!("displayIfNeeded", "v16@0:8", ca_layer_display_if_needed),
         m!("superlayer", "@16@0:8", ca_layer_superlayer),
-        m!("sublayers", "@16@0:8", ca_ret_nil),
-        m!("setSublayers:", "v24@0:8@16", ca_noop1),
+        m!("sublayers", "@16@0:8", ca_layer_sublayers),
+        m!("setSublayers:", "v24@0:8@16", ca_layer_set_sublayers),
         m!("addSublayer:", "v24@0:8@16", ca_layer_add_sublayer),
         m!("insertSublayer:atIndex:", "v28@0:8@16I24", ca_layer_insert_sublayer),
         m!("insertSublayer:below:", "v32@0:8@16@24", ca_layer_insert_sublayer),
@@ -981,8 +1286,8 @@ static CALAYERHOST_INSTANCE_METHODS: Shared<List<4>> = Shared(List {
     entsize: 24,
     count: 4,
     entries: [
-        m!("contextId", "I16@0:8", ca_ret_zero_u32),
-        m!("setContextId:", "v20@0:8I16", ca_noop1),
+        m!("contextId", "I16@0:8", ca_layer_host_context_id),
+        m!("setContextId:", "v20@0:8I16", ca_layer_host_set_context_id),
         m!("preservesFlip", "c16@0:8", ca_ret_no),
         m!("setPreservesFlip:", "v20@0:8c16", ca_noop1),
     ],

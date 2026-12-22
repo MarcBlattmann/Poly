@@ -15,10 +15,12 @@ mod color;
 mod extra;
 mod menu;
 mod ui;
+mod ws_transport;
 
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use poly_appkit::accessibility::AccessibilityLog;
 use poly_appkit::appearance::{
     APPEARANCE_NAME_ACCESSIBILITY_HIGH_CONTRAST_AQUA, APPEARANCE_NAME_ACCESSIBILITY_HIGH_CONTRAST_DARK_AQUA,
@@ -43,7 +45,8 @@ use poly_appkit::window::{
     BackingStoreType, Window, WindowId, WindowOrderingMode, WindowStyleMask, content_rect_for_frame_rect,
     frame_rect_for_content_rect,
 };
-use poly_appkit::window_server::{BackingStore, NullTransport, PixelFormat, WindowServerBridge};
+use poly_appkit::window_server::{BackingStore, BridgeNotification, PixelFormat, WindowServerBridge};
+use ws_transport::UnixWsTransport;
 
 unsafe extern "C" {
     fn malloc(n: usize) -> *mut c_void;
@@ -52,12 +55,15 @@ unsafe extern "C" {
     fn free(p: *mut c_void);
     fn write(fd: i32, buf: *const c_void, n: usize) -> isize;
     fn abort() -> !;
+    fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
+    fn usleep(usec: u32) -> i32;
     fn class_createInstance(cls: u64, extra_bytes: usize) -> u64;
     fn objc_getClass(name: *const u8) -> u64;
     fn sel_registerName(name: *const u8) -> u64;
     fn objc_msgSend(obj: u64, sel: u64) -> u64;
     fn objc_retain(obj: u64) -> u64;
     fn objc_release(obj: u64);
+    fn CFAbsoluteTimeGetCurrent() -> f64;
     fn CFRunLoopGetMain() -> *const c_void;
     fn CFRunLoopStop(rl: *const c_void);
     fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, return_after_source_handled: u8) -> i32;
@@ -310,7 +316,49 @@ pub extern "C" fn NSBeep() {}
 
 /// `_NSRectFill`.
 #[unsafe(no_mangle)]
-pub extern "C" fn NSRectFill(_rect: Rect) {}
+pub extern "C" fn NSRectFill(rect: Rect) {
+    let cg = ui::current_cg_context();
+    if cg.is_null() {
+        return;
+    }
+    let (r, g, b, a) = color::current_fill_rgba();
+    let set_fn = cached_cg_sym(&CG_SET_FILL_FN, b"CGContextSetRGBFillColor\0");
+    let fill_fn = cached_cg_sym(&CG_FILL_RECT_FN, b"CGContextFillRect\0");
+    if set_fn != 0 && fill_fn != 0 {
+        // SAFETY: CoreGraphics `CGContextSetRGBFillColor` and `CGContextFillRect` match these exact C ABIs.
+        unsafe {
+            let f_set: extern "C" fn(*const c_void, f64, f64, f64, f64) = core::mem::transmute(set_fn);
+            let f_fill: extern "C" fn(*const c_void, Rect) = core::mem::transmute(fill_fn);
+            f_set(cg, r, g, b, a);
+            f_fill(cg, rect);
+        }
+    }
+}
+
+const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
+static CG_SET_FILL_FN: AtomicUsize = AtomicUsize::new(0);
+static CG_FILL_RECT_FN: AtomicUsize = AtomicUsize::new(0);
+static CG_CS_RGB_FN: AtomicUsize = AtomicUsize::new(0);
+static CG_CS_REL_FN: AtomicUsize = AtomicUsize::new(0);
+static CG_BMP_CREATE_FN: AtomicUsize = AtomicUsize::new(0);
+static CG_SCALE_CTM_FN: AtomicUsize = AtomicUsize::new(0);
+static CG_TRANS_CTM_FN: AtomicUsize = AtomicUsize::new(0);
+static CG_SAVE_FN: AtomicUsize = AtomicUsize::new(0);
+static CG_RESTORE_FN: AtomicUsize = AtomicUsize::new(0);
+static CG_CTX_REL_FN: AtomicUsize = AtomicUsize::new(0);
+
+fn cached_cg_sym(slot: &AtomicUsize, name: &[u8]) -> usize {
+    let cur = slot.load(Ordering::Acquire);
+    if cur != 0 {
+        return cur;
+    }
+    // SAFETY: `name` is NUL-terminated; `RTLD_DEFAULT` looks up symbols in loaded CoreGraphics.
+    let ptr = unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) as usize };
+    if ptr != 0 {
+        slot.store(ptr, Ordering::Release);
+    }
+    ptr
+}
 
 // ---------------------------------------------------------------------------
 // Global AppKit state
@@ -327,7 +375,8 @@ struct AppKitState {
     windows: BTreeMap<WindowId, Window>,
     backings: BTreeMap<WindowId, BackingStore>,
     bridge: WindowServerBridge,
-    transport: NullTransport,
+    transport: UnixWsTransport,
+    last_pump_flush: f64,
     events: BTreeMap<u64, Event>,
     current_event_obj: u64,
     views: ViewTree,
@@ -392,7 +441,8 @@ pub(crate) fn lock() -> Guard {
                 windows: BTreeMap::new(),
                 backings: BTreeMap::new(),
                 bridge: WindowServerBridge::new(),
-                transport: NullTransport,
+                transport: UnixWsTransport::new(),
+                last_pump_flush: 0.0,
                 events: BTreeMap::new(),
                 current_event_obj: 0,
                 views: ViewTree::new(),
@@ -431,10 +481,271 @@ pub(crate) fn alloc_obj(cls: &ClassObj) -> u64 {
 fn alloc_backing_for(w: &Window) -> Option<BackingStore> {
     let cr = w.content_rect_for_frame_rect(w.frame);
     let scale = w.backing_scale_factor().max(1.0);
-    let pw = (cr.size.width * scale) as u32;
-    let ph = (cr.size.height * scale) as u32;
+    let pw = ((cr.size.width * scale) as u32).clamp(1, 2560);
+    let ph = ((cr.size.height * scale) as u32).clamp(1, 2048);
     let fmt = if w.opaque { PixelFormat::Bgrx8888 } else { PixelFormat::Bgra8888 };
     BackingStore::new(pw, ph, fmt)
+}
+
+fn apply_bridge_notes(st: &mut AppKitState, notes: Vec<BridgeNotification>) {
+    for note in notes {
+        match note {
+            BridgeNotification::Connected { width, height, scale } => {
+                let w = f64::from(width.max(1));
+                let h = f64::from(height.max(1));
+                st.main_screen.frame = Rect::new(0.0, 0.0, w, h);
+                st.main_screen.visible_frame = Rect::new(0.0, 0.0, w, (h - 24.0).max(1.0));
+                st.main_screen.backing_scale_factor = f64::from(scale.max(1));
+            }
+            BridgeNotification::BufferReleased { buffer } => {
+                st.transport.release_buffer(buffer);
+            }
+            BridgeNotification::Resized { window, .. } => {
+                if let Some(w) = st.windows.get(&window)
+                    && let Some(buf) = alloc_backing_for(w)
+                {
+                    st.backings.insert(window, buf);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn ensure_ws_connected(st: &mut AppKitState) {
+    let was_connected = st.transport.is_connected();
+    if st.transport.try_connect() {
+        let pid = st.transport.pid();
+        st.bridge.connect(pid, &mut st.transport);
+        if !was_connected {
+            // Briefly wait for the compositor's `Welcome` record so `NSScreen.mainScreen`
+            // and initial window coordinates use the real output size and scale.
+            for _ in 0..20 {
+                let notes = st.bridge.poll_events(&mut st.app, &mut st.windows, &mut st.transport);
+                let got_welcome = notes.iter().any(|n| matches!(n, BridgeNotification::Connected { .. }));
+                apply_bridge_notes(st, notes);
+                if got_welcome {
+                    break;
+                }
+                // SAFETY: brief 2ms sleep awaiting immediate compositor Welcome reply.
+                unsafe { usleep(2_000) };
+            }
+        }
+    }
+}
+
+pub(crate) fn on_window_title_changed(win_obj: u64, title_obj: u64) {
+    let title = ax::cfstring_to_rust(title_obj as *const c_void).unwrap_or_default();
+    let mut st = lock();
+    let st = &mut *st;
+    ensure_ws_connected(st);
+    if let Some(&id) = st.obj_to_window.get(&win_obj)
+        && let Some(w) = st.windows.get_mut(&id)
+    {
+        w.title = title;
+        st.bridge.update_title(w, &mut st.transport);
+    }
+}
+
+fn rgba_to_argb_premul(r: f64, g: f64, b: f64, a: f64, force_opaque: bool) -> u32 {
+    let a = if force_opaque { 1.0 } else { a.clamp(0.0, 1.0) };
+    let pr = (r.clamp(0.0, 1.0) * a * 255.0 + 0.5) as u32;
+    let pg = (g.clamp(0.0, 1.0) * a * 255.0 + 0.5) as u32;
+    let pb = (b.clamp(0.0, 1.0) * a * 255.0 + 0.5) as u32;
+    let pa = (a * 255.0 + 0.5) as u32;
+    ((pa & 0xff) << 24) | ((pr & 0xff) << 16) | ((pg & 0xff) << 8) | (pb & 0xff)
+}
+
+fn render_view_tree(view_obj: u64, cg_ctx: *const c_void, fallback_size: Size, depth: usize) {
+    if view_obj == 0 || depth >= 32 {
+        return;
+    }
+    if view_is_hidden(view_obj, 0) != 0 {
+        return;
+    }
+    let frame = view_frame(view_obj, 0);
+    let mut bounds = view_bounds(view_obj, 0);
+    if depth == 0 && (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) {
+        bounds = Rect::new(0.0, 0.0, fallback_size.width, fallback_size.height);
+    }
+    let save_fn = cached_cg_sym(&CG_SAVE_FN, b"CGContextSaveGState\0");
+    let rest_fn = cached_cg_sym(&CG_RESTORE_FN, b"CGContextRestoreGState\0");
+    let trans_fn = cached_cg_sym(&CG_TRANS_CTM_FN, b"CGContextTranslateCTM\0");
+
+    // SAFETY: invoke CoreGraphics CTM save/translate and ObjC `drawRect:` / `renderInContext:`.
+    unsafe {
+        if save_fn != 0 {
+            let f_save: extern "C" fn(*const c_void) = core::mem::transmute(save_fn);
+            f_save(cg_ctx);
+        }
+        if depth > 0 && trans_fn != 0 && (frame.origin.x != 0.0 || frame.origin.y != 0.0) {
+            let f_trans: extern "C" fn(*const c_void, f64, f64) = core::mem::transmute(trans_fn);
+            f_trans(cg_ctx, frame.origin.x, frame.origin.y);
+        }
+
+        let sel_draw = sel_registerName(b"drawRect:\0".as_ptr());
+        let f_draw: extern "C" fn(u64, u64, Rect) = core::mem::transmute(objc_msgSend as *const ());
+        f_draw(view_obj, sel_draw, bounds);
+
+        let layer = ui::view_layer_opt(view_obj);
+        if layer != 0 {
+            let sel_render = sel_registerName(b"renderInContext:\0".as_ptr());
+            let f_render: extern "C" fn(u64, u64, *const c_void) = core::mem::transmute(objc_msgSend as *const ());
+            f_render(layer, sel_render, cg_ctx);
+        }
+    }
+
+    for sub in ui::view_subviews_vec(view_obj) {
+        render_view_tree(sub, cg_ctx, fallback_size, depth + 1);
+    }
+
+    if rest_fn != 0 {
+        // SAFETY: balanced with `CGContextSaveGState` above.
+        unsafe {
+            let f_rest: extern "C" fn(*const c_void) = core::mem::transmute(rest_fn);
+            f_rest(cg_ctx);
+        }
+    }
+}
+
+static RENDERING_WINDOW: AtomicBool = AtomicBool::new(false);
+
+struct RenderGuard;
+impl Drop for RenderGuard {
+    fn drop(&mut self) {
+        RENDERING_WINDOW.store(false, Ordering::Release);
+    }
+}
+
+fn render_and_flush_window(win_obj: u64) {
+    if win_obj == 0 {
+        return;
+    }
+    if RENDERING_WINDOW.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let _guard = RenderGuard;
+
+    let (id, cw, ch, scale, opaque, mut backing) = {
+        let mut st = lock();
+        let st = &mut *st;
+        ensure_ws_connected(st);
+        if !st.transport.is_connected() {
+            return;
+        }
+        let Some(&id) = st.obj_to_window.get(&win_obj) else { return };
+        let Some(w) = st.windows.get(&id) else { return };
+        let cr = w.content_rect_for_frame_rect(w.frame);
+        let scale = w.backing_scale_factor().max(1.0);
+        let pw = ((cr.size.width * scale) as u32).clamp(1, 2560);
+        let ph = ((cr.size.height * scale) as u32).clamp(1, 2048);
+        let fmt = if w.opaque { PixelFormat::Bgrx8888 } else { PixelFormat::Bgra8888 };
+        let existing = st.backings.remove(&id);
+        let backing = match existing {
+            Some(b) if b.width == pw && b.height == ph && b.format == fmt => b,
+            _ => match BackingStore::new(pw, ph, fmt) {
+                Some(b) => b,
+                None => return,
+            },
+        };
+        (id, cr.size.width.max(1.0), cr.size.height.max(1.0), scale, w.opaque, backing)
+    };
+
+    // Paint opaque/window background color before running `drawRect:` and `CALayer` compositing.
+    let bg_argb = if let Some(c_obj) = ui::window_bg_color_obj(win_obj) {
+        let (r, g, b, a) = color::color_rgba_of(c_obj);
+        rgba_to_argb_premul(r, g, b, a, opaque)
+    } else {
+        0xFFF6_F6F6 // Aqua light window background
+    };
+    backing.clear(bg_argb);
+
+    let cs_fn = cached_cg_sym(&CG_CS_RGB_FN, b"CGColorSpaceCreateDeviceRGB\0");
+    let cs_rel_fn = cached_cg_sym(&CG_CS_REL_FN, b"CGColorSpaceRelease\0");
+    let bmp_fn = cached_cg_sym(&CG_BMP_CREATE_FN, b"CGBitmapContextCreate\0");
+    let scale_fn = cached_cg_sym(&CG_SCALE_CTM_FN, b"CGContextScaleCTM\0");
+    let ctx_rel_fn = cached_cg_sym(&CG_CTX_REL_FN, b"CGContextRelease\0");
+
+    if cs_fn != 0 && bmp_fn != 0 {
+        // SAFETY: create a `CGBitmapContext` over `backing.pixels` (kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little = 0x2002).
+        let (cs, cg_ctx) = unsafe {
+            let mk_cs: extern "C" fn() -> *mut c_void = core::mem::transmute(cs_fn);
+            let mk_bmp: extern "C" fn(*mut c_void, usize, usize, usize, usize, *mut c_void, u32) -> *mut c_void =
+                core::mem::transmute(bmp_fn);
+            let cs = mk_cs();
+            let ctx = mk_bmp(
+                backing.pixels.as_mut_ptr().cast(),
+                backing.width as usize,
+                backing.height as usize,
+                8,
+                backing.stride as usize,
+                cs,
+                0x2002,
+            );
+            if !ctx.is_null() && scale_fn != 0 && (scale - 1.0).abs() > 0.001 {
+                let f_scale: extern "C" fn(*const c_void, f64, f64) = core::mem::transmute(scale_fn);
+                f_scale(ctx.cast_const(), scale, scale);
+            }
+            (cs, ctx)
+        };
+
+        if !cg_ctx.is_null() {
+            let (gfx_obj, prev_gfx) = ui::push_cg_context(cg_ctx.cast_const(), false);
+            let content_view = ui::window_content_view_opt(win_obj);
+            if content_view != 0 {
+                render_view_tree(content_view, cg_ctx.cast_const(), Size::new(cw, ch), 0);
+            }
+            ui::pop_cg_context(gfx_obj, prev_gfx);
+            if ctx_rel_fn != 0 {
+                // SAFETY: release `CGBitmapContext` created above.
+                unsafe {
+                    let f_rel: extern "C" fn(*mut c_void) = core::mem::transmute(ctx_rel_fn);
+                    f_rel(cg_ctx);
+                }
+            }
+        }
+        if !cs.is_null() && cs_rel_fn != 0 {
+            // SAFETY: release `CGColorSpace` created above.
+            unsafe {
+                let f_rel: extern "C" fn(*mut c_void) = core::mem::transmute(cs_rel_fn);
+                f_rel(cs);
+            }
+        }
+    }
+
+    let mut st = lock();
+    let st = &mut *st;
+    st.backings.insert(id, backing);
+    if let (Some(w), Some(buf)) = (st.windows.get(&id), st.backings.get(&id)) {
+        st.bridge.flush_window(w, buf, None, &mut st.transport);
+    }
+}
+
+fn pump_bridge_and_flush() {
+    let visible_wins: Vec<u64> = {
+        let mut st = lock();
+        let st = &mut *st;
+        ensure_ws_connected(st);
+        let notes = st.bridge.poll_events(&mut st.app, &mut st.windows, &mut st.transport);
+        apply_bridge_notes(st, notes);
+        if !st.transport.is_connected() {
+            return;
+        }
+        // SAFETY: plain CoreFoundation monotonic wall clock query.
+        let now = unsafe { CFAbsoluteTimeGetCurrent() };
+        if now - st.last_pump_flush < 0.05 {
+            return;
+        }
+        st.last_pump_flush = now;
+        st.obj_to_window
+            .iter()
+            .filter_map(|(&obj, &id)| st.windows.get(&id).and_then(|w| w.visible.then_some(obj)))
+            .collect()
+    };
+
+    for win_obj in visible_wins {
+        render_and_flush_window(win_obj);
+    }
 }
 
 fn ensure_view(st: &mut AppKitState, obj: u64, frame: Rect) -> ViewId {
@@ -535,8 +846,9 @@ extern "C" fn app_run(this: u64, _cmd: u64) {
     app_finish_launching(this, _cmd);
     lock().app.is_running = true;
     while lock().app.is_running {
+        pump_bridge_and_flush();
         // SAFETY: runs the main CFRunLoop until `[NSApp stop:]` clears `is_running`.
-        unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, 0) };
+        unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.016, 0) };
     }
 }
 extern "C" fn app_terminate(this: u64, _cmd: u64, sender: u64) {
@@ -601,7 +913,7 @@ extern "C" fn app_finish_launching(this: u64, _cmd: u64) {
         let mut st = lock();
         st.app.finish_launching();
         let st = &mut *st;
-        st.bridge.connect(0, &mut st.transport);
+        ensure_ws_connected(st);
     }
     notify_app_launch(this, &raw const DATA_N_APP_DID_LAUNCH, b"applicationWillFinishLaunching:\0");
     notify_app_launch(this, &raw const DATA_N_APP_DID_LAUNCH, b"applicationDidFinishLaunching:\0");
@@ -628,9 +940,9 @@ extern "C" fn app_send_event(_this: u64, _cmd: u64, ev_obj: u64) {
     }
 }
 extern "C" fn app_next_event(_this: u64, _cmd: u64, mask: u64, _until_date: u64, _in_mode: u64, dequeue: i8) -> u64 {
+    pump_bridge_and_flush();
     let mut st = lock();
     let st = &mut *st;
-    let _ = st.bridge.poll_events(&mut st.app, &mut st.windows, &mut st.transport);
     let Some(ev) = st.app.next_event_matching_mask(mask, dequeue != 0) else {
         return 0;
     };
@@ -645,6 +957,7 @@ extern "C" fn app_next_event(_this: u64, _cmd: u64, mask: u64, _until_date: u64,
 // NSScreen
 extern "C" fn screen_main(_cls: u64, _cmd: u64) -> u64 {
     let mut st = lock();
+    ensure_ws_connected(&mut st);
     if st.main_screen_obj == 0 {
         st.main_screen_obj = alloc_obj(&NSSCREEN_CLASS.0);
     }
@@ -684,6 +997,7 @@ extern "C" fn win_init(this: u64, _cmd: u64, content: Rect, mask: u64, backing: 
     }
     let mut st = lock();
     let st = &mut *st;
+    ensure_ws_connected(st);
     let num = st.next_window_num;
     st.next_window_num += 1;
     let id = WindowId(num);
@@ -701,6 +1015,17 @@ extern "C" fn win_init(this: u64, _cmd: u64, content: Rect, mask: u64, backing: 
     st.obj_to_window.insert(this, id);
     st.windows.insert(id, w);
     this
+}
+extern "C" fn win_init_screen(
+    this: u64,
+    cmd: u64,
+    content: Rect,
+    mask: u64,
+    backing: u64,
+    defer: i8,
+    _screen: u64,
+) -> u64 {
+    win_init(this, cmd, content, mask, backing, defer)
 }
 extern "C" fn win_frame(this: u64, _cmd: u64) -> Rect {
     win_of(&lock(), this).map_or(Rect::ZERO, |w| w.frame)
@@ -730,40 +1055,55 @@ extern "C" fn win_set_frame_origin(this: u64, _cmd: u64, origin: Point) {
     }
 }
 extern "C" fn win_set_frame_display(this: u64, _cmd: u64, frame: Rect, display: i8) {
-    let mut st = lock();
-    let st = &mut *st;
-    let Some(&id) = st.obj_to_window.get(&this) else { return };
-    if let Some(w) = st.windows.get_mut(&id) {
-        w.set_frame(frame);
-        if let Some(buf) = alloc_backing_for(w) {
-            st.backings.insert(id, buf);
+    {
+        let mut st = lock();
+        let st = &mut *st;
+        let Some(&id) = st.obj_to_window.get(&this) else { return };
+        if let Some(w) = st.windows.get_mut(&id) {
+            w.set_frame(frame);
+            if let Some(buf) = alloc_backing_for(w) {
+                st.backings.insert(id, buf);
+            }
+            st.bridge.update_geometry(w, &mut st.transport);
         }
-        st.bridge.update_geometry(w, &mut st.transport);
-        if display != 0
-            && let Some(buf) = st.backings.get(&id)
-        {
-            st.bridge.flush_window(w, buf, None, &mut st.transport);
-        }
+    }
+    if display != 0 {
+        render_and_flush_window(this);
     }
 }
 extern "C" fn win_flush_window(this: u64, _cmd: u64) {
-    let mut st = lock();
-    let st = &mut *st;
-    let Some(&id) = st.obj_to_window.get(&this) else { return };
-    if let (Some(w), Some(buf)) = (st.windows.get(&id), st.backings.get(&id)) {
-        st.bridge.flush_window(w, buf, None, &mut st.transport);
-    }
+    render_and_flush_window(this);
 }
 extern "C" fn win_display_if_needed(this: u64, _cmd: u64) {
+    render_and_flush_window(this);
+}
+extern "C" fn win_set_background_color(this: u64, cmd: u64, color: u64) {
+    ui::win_set_bg_color(this, cmd, color);
+    let visible = win_of(&lock(), this).is_some_and(|w| w.visible);
+    if visible {
+        render_and_flush_window(this);
+    }
+}
+extern "C" fn win_is_opaque(this: u64, _cmd: u64) -> i8 {
+    i8::from(win_of(&lock(), this).map_or(true, |w| w.opaque))
+}
+extern "C" fn win_set_opaque(this: u64, _cmd: u64, opaque: i8) {
     let mut st = lock();
-    let st = &mut *st;
-    let Some(&id) = st.obj_to_window.get(&this) else { return };
-    if let (Some(w), Some(buf)) = (st.windows.get(&id), st.backings.get(&id)) {
-        if let Some(root_id) = w.content_view_id {
-            let _ = st.bridge.display_if_needed(w, &mut st.views, ViewId(root_id), buf, &mut st.transport);
-        } else {
-            st.bridge.flush_window(w, buf, None, &mut st.transport);
-        }
+    if let Some(&id) = st.obj_to_window.get(&this)
+        && let Some(w) = st.windows.get_mut(&id)
+    {
+        w.opaque = opaque != 0;
+    }
+}
+extern "C" fn win_alpha_value(this: u64, _cmd: u64) -> f64 {
+    win_of(&lock(), this).map_or(1.0, |w| w.alpha_value)
+}
+extern "C" fn win_set_alpha_value(this: u64, _cmd: u64, alpha: f64) {
+    let mut st = lock();
+    if let Some(&id) = st.obj_to_window.get(&this)
+        && let Some(w) = st.windows.get_mut(&id)
+    {
+        w.alpha_value = alpha;
     }
 }
 extern "C" fn win_number(this: u64, _cmd: u64) -> i64 {
@@ -788,41 +1128,53 @@ extern "C" fn win_can_become_key(this: u64, _cmd: u64) -> i8 {
     i8::from(win_of(&lock(), this).is_some_and(|w| w.can_become_key_window()))
 }
 extern "C" fn win_make_key_and_order_front(this: u64, _cmd: u64, _sender: u64) {
-    let mut st = lock();
-    let st = &mut *st;
-    let policy = st.app.activation_policy;
-    let Some(&id) = st.obj_to_window.get(&this) else { return };
-    if let Some(w) = st.windows.get_mut(&id) {
-        w.make_key_and_order_front(policy);
-        if w.key {
-            st.app.key_window = Some(id);
-        }
-        if w.main {
-            st.app.main_window = Some(id);
-        }
-        st.bridge.set_visible(w, true, &mut st.transport);
-        if let Some(buf) = st.backings.get(&id) {
-            st.bridge.flush_window(w, buf, None, &mut st.transport);
+    {
+        let mut st = lock();
+        let st = &mut *st;
+        ensure_ws_connected(st);
+        let policy = st.app.activation_policy;
+        let Some(&id) = st.obj_to_window.get(&this) else { return };
+        if let Some(w) = st.windows.get_mut(&id) {
+            w.make_key_and_order_front(policy);
+            if w.key {
+                st.app.key_window = Some(id);
+            }
+            if w.main {
+                st.app.main_window = Some(id);
+            }
+            st.bridge.set_visible(w, true, &mut st.transport);
         }
     }
+    render_and_flush_window(this);
 }
 extern "C" fn win_order_front(this: u64, _cmd: u64, _sender: u64) {
-    let mut st = lock();
-    let st = &mut *st;
-    let Some(&id) = st.obj_to_window.get(&this) else { return };
-    if let Some(w) = st.windows.get_mut(&id) {
-        w.order_front();
-        st.bridge.set_visible(w, true, &mut st.transport);
+    {
+        let mut st = lock();
+        let st = &mut *st;
+        ensure_ws_connected(st);
+        let Some(&id) = st.obj_to_window.get(&this) else { return };
+        if let Some(w) = st.windows.get_mut(&id) {
+            w.order_front();
+            st.bridge.set_visible(w, true, &mut st.transport);
+        }
     }
+    render_and_flush_window(this);
+}
+extern "C" fn win_order_front_regardless(this: u64, cmd: u64) {
+    win_order_front(this, cmd, 0);
 }
 extern "C" fn win_order_back(this: u64, _cmd: u64, _sender: u64) {
-    let mut st = lock();
-    let st = &mut *st;
-    let Some(&id) = st.obj_to_window.get(&this) else { return };
-    if let Some(w) = st.windows.get_mut(&id) {
-        w.order_back();
-        st.bridge.set_visible(w, true, &mut st.transport);
+    {
+        let mut st = lock();
+        let st = &mut *st;
+        ensure_ws_connected(st);
+        let Some(&id) = st.obj_to_window.get(&this) else { return };
+        if let Some(w) = st.windows.get_mut(&id) {
+            w.order_back();
+            st.bridge.set_visible(w, true, &mut st.transport);
+        }
     }
+    render_and_flush_window(this);
 }
 extern "C" fn win_order_out(this: u64, _cmd: u64, _sender: u64) {
     let mut st = lock();
@@ -839,12 +1191,21 @@ extern "C" fn win_order_window(this: u64, _cmd: u64, mode: i64, _other: i64) {
         1 => WindowOrderingMode::Above,
         _ => WindowOrderingMode::Out,
     };
-    let mut st = lock();
-    let st = &mut *st;
-    let Some(&id) = st.obj_to_window.get(&this) else { return };
-    if let Some(w) = st.windows.get_mut(&id) {
-        w.order_window(m);
-        st.bridge.set_visible(w, w.visible, &mut st.transport);
+    let became_visible = {
+        let mut st = lock();
+        let st = &mut *st;
+        ensure_ws_connected(st);
+        let Some(&id) = st.obj_to_window.get(&this) else { return };
+        if let Some(w) = st.windows.get_mut(&id) {
+            w.order_window(m);
+            st.bridge.set_visible(w, w.visible, &mut st.transport);
+            w.visible
+        } else {
+            false
+        }
+    };
+    if became_visible {
+        render_and_flush_window(this);
     }
 }
 extern "C" fn win_close(this: u64, _cmd: u64) {
@@ -943,9 +1304,29 @@ extern "C" fn view_wants_layer(this: u64, _cmd: u64) -> i8 {
     i8::from(st.views.get(id).is_some_and(|v| v.wants_layer))
 }
 extern "C" fn view_set_wants_layer(this: u64, _cmd: u64, flag: i8) {
-    let mut st = lock();
-    let id = ensure_view(&mut st, this, Rect::ZERO);
-    st.views.set_wants_layer(id, flag != 0);
+    let bounds = {
+        let mut st = lock();
+        let id = ensure_view(&mut st, this, Rect::ZERO);
+        st.views.set_wants_layer(id, flag != 0);
+        st.views.get(id).map_or(Rect::ZERO, |v| v.bounds)
+    };
+    if flag != 0 && ui::view_layer_opt(this) == 0 {
+        // SAFETY: on macOS AppKit, enabling `wantsLayer` creates a backing `CALayer`
+        // via `[view makeBackingLayer]` and installs it via `[view setLayer:]`.
+        unsafe {
+            let layer = objc_msgSend(this, sel_registerName(b"makeBackingLayer\0".as_ptr()));
+            if layer != 0 {
+                if bounds.size.width > 0.0 && bounds.size.height > 0.0 {
+                    let sel_frame = sel_registerName(b"setFrame:\0".as_ptr());
+                    let f_frame: extern "C" fn(u64, u64, Rect) = core::mem::transmute(objc_msgSend as *const ());
+                    f_frame(layer, sel_frame, bounds);
+                }
+                let sel_set = sel_registerName(b"setLayer:\0".as_ptr());
+                let f_set: extern "C" fn(u64, u64, u64) = core::mem::transmute(objc_msgSend as *const ());
+                f_set(this, sel_set, layer);
+            }
+        }
+    }
 }
 extern "C" fn view_tag(this: u64, _cmd: u64) -> i64 {
     let mut st = lock();
@@ -1249,14 +1630,19 @@ static NSWIN_CLS_METHODS: Shared<List<8>> = Shared(List {
         m!("removeFrameUsingName:", "v24@0:8@16", ui::noop1),
     ],
 });
-static NSWIN_INST_METHODS: Shared<List<177>> = Shared(List {
+static NSWIN_INST_METHODS: Shared<List<178>> = Shared(List {
     entsize: 24,
-    count: 177,
+    count: 178,
     entries: [
         m!(
             "initWithContentRect:styleMask:backing:defer:",
             "@68@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16Q48Q56c64",
             win_init
+        ),
+        m!(
+            "initWithContentRect:styleMask:backing:defer:screen:",
+            "@76@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16Q48Q56c64@68",
+            win_init_screen
         ),
         m!("frame", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", win_frame),
         m!("contentLayoutRect", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", win_content_layout_rect),
@@ -1280,7 +1666,7 @@ static NSWIN_INST_METHODS: Shared<List<177>> = Shared(List {
         m!("canBecomeMainWindow", "c16@0:8", win_can_become_key),
         m!("makeKeyAndOrderFront:", "v24@0:8@16", win_make_key_and_order_front),
         m!("orderFront:", "v24@0:8@16", win_order_front),
-        m!("orderFrontRegardless", "v16@0:8", ui::noop0),
+        m!("orderFrontRegardless", "v16@0:8", win_order_front_regardless),
         m!("orderBack:", "v24@0:8@16", win_order_back),
         m!("orderOut:", "v24@0:8@16", win_order_out),
         m!("orderWindow:relativeTo:", "v32@0:8q16q24", win_order_window),
@@ -1297,12 +1683,12 @@ static NSWIN_INST_METHODS: Shared<List<177>> = Shared(List {
         m!("isZoomed", "c16@0:8", ui::ret_no),
         m!("level", "q16@0:8", ui::win_level),
         m!("setLevel:", "v24@0:8q16", ui::win_set_level),
-        m!("isOpaque", "c16@0:8", ui::ret_yes),
-        m!("setOpaque:", "v20@0:8c16", ui::noop1),
+        m!("isOpaque", "c16@0:8", win_is_opaque),
+        m!("setOpaque:", "v20@0:8c16", win_set_opaque),
         m!("backgroundColor", "@16@0:8", ui::win_bg_color),
-        m!("setBackgroundColor:", "v24@0:8@16", ui::noop1),
-        m!("alphaValue", "d16@0:8", ui::ret_one_f64),
-        m!("setAlphaValue:", "v24@0:8d16", ui::noop_f64),
+        m!("setBackgroundColor:", "v24@0:8@16", win_set_background_color),
+        m!("alphaValue", "d16@0:8", win_alpha_value),
+        m!("setAlphaValue:", "v24@0:8d16", win_set_alpha_value),
         m!("hasShadow", "c16@0:8", ui::ret_yes),
         m!("setHasShadow:", "v20@0:8c16", ui::noop1),
         m!("isReleasedWhenClosed", "c16@0:8", ui::ret_no),

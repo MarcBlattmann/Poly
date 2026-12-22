@@ -699,3 +699,40 @@ fn corrupt_and_truncated_inputs_never_panic() {
         let _ = DmgArchive::parse_with_limits(&mutated, &limits);
     }
 }
+
+#[test]
+fn inspect_macho_arch_distinguishes_x86_64_arm64_and_universal() {
+    // Thin x86_64 Mach-O (`MH_MAGIC_64` LE, `CPU_TYPE_X86_64` = 0x01000007).
+    let x86 = [0xCF, 0xFA, 0xED, 0xFE, 0x07, 0x00, 0x00, 0x01];
+    assert_eq!(inspect_macho_arch(&x86), MacArch::X86_64);
+    assert!(inspect_macho_arch(&x86).supports_x86_64());
+
+    // Thin arm64 Mach-O (`MH_MAGIC_64` LE, `CPU_TYPE_ARM64` = 0x0100000C).
+    let arm64 = [0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0x00, 0x00, 0x01];
+    assert_eq!(inspect_macho_arch(&arm64), MacArch::Arm64Only);
+    assert!(!inspect_macho_arch(&arm64).supports_x86_64());
+
+    // Universal Fat32 with both arm64 + x86_64 slices.
+    let mut universal = Vec::new();
+    universal.extend_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
+    universal.extend_from_slice(&2u32.to_be_bytes());
+    universal.extend_from_slice(&0x0100_000Cu32.to_be_bytes());
+    universal.extend_from_slice(&[0u8; 16]);
+    universal.extend_from_slice(&0x0100_0007u32.to_be_bytes());
+    universal.extend_from_slice(&[0u8; 16]);
+    assert_eq!(inspect_macho_arch(&universal), MacArch::Universal);
+    assert!(inspect_macho_arch(&universal).supports_x86_64());
+
+    // Fat32 containing only arm64.
+    let mut fat_arm64 = Vec::new();
+    fat_arm64.extend_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
+    fat_arm64.extend_from_slice(&1u32.to_be_bytes());
+    fat_arm64.extend_from_slice(&0x0100_000Cu32.to_be_bytes());
+    fat_arm64.extend_from_slice(&[0u8; 16]);
+    assert_eq!(inspect_macho_arch(&fat_arm64), MacArch::Arm64Only);
+
+    // Non-Mach-O and truncated buffers never panic.
+    assert_eq!(inspect_macho_arch(b""), MacArch::Unknown);
+    assert_eq!(inspect_macho_arch(b"#!/bin/sh\n"), MacArch::Unknown);
+    assert_eq!(inspect_macho_arch(&[0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x41]), MacArch::Unknown);
+}

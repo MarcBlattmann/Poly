@@ -11,8 +11,8 @@ use poly_mac_pkg::install::{
     DEFAULT_APPLICATIONS_DIR, DEFAULT_LAUNCHERS_DIR, DEFAULT_RECEIPTS_DIR, InstallConfig, UninstallReport, install_dmg,
     install_pkg, uninstall_by_id,
 };
-use poly_mac_pkg::{DmgArchive, LauncherEntry, Limits, MacAppMetadata, PkgPackage};
-pub use poly_mac_pkg::{FsError, TargetFs};
+pub use poly_mac_pkg::{ARM64_ONLY_MESSAGE, FsError, MacArch, TargetFs, inspect_macho_arch};
+use poly_mac_pkg::{DmgArchive, LauncherEntry, Limits, MacAppMetadata, PkgPackage, parse_info_plist};
 
 /// Default installation root for macOS `.app` bundles.
 pub const APPLICATIONS_DIR: &str = DEFAULT_APPLICATIONS_DIR;
@@ -108,6 +108,8 @@ pub struct MacPackageInfo {
     pub executable: Option<String>,
     /// Primary bundle icon file name, if declared.
     pub icon_file: Option<String>,
+    /// Detected Mach-O CPU architecture of the primary `.app` executable.
+    pub arch: MacArch,
 }
 
 impl MacPackageInfo {
@@ -158,6 +160,7 @@ pub fn inspect_pkg(bytes: &[u8]) -> Result<MacPackageInfo, Error> {
     if plan.apps.is_empty() {
         return Err(Error::Corrupt);
     }
+    check_apps_arch(&plan.apps)?;
     let installed_size = total_entry_bytes(&plan.entries);
     Ok(info_from_plan(
         MacKind::Pkg,
@@ -178,6 +181,7 @@ pub fn inspect_dmg(bytes: &[u8]) -> Result<MacPackageInfo, Error> {
     if plan.apps.is_empty() {
         return Err(Error::Corrupt);
     }
+    check_apps_arch(&plan.apps)?;
     let installed_size = total_entry_bytes(&plan.entries);
     Ok(info_from_plan(
         MacKind::Dmg,
@@ -188,6 +192,56 @@ pub fn inspect_dmg(bytes: &[u8]) -> Result<MacPackageInfo, Error> {
         bytes.len() as u64,
         installed_size,
     ))
+}
+
+/// Inspect a standalone `.app` bundle directory from its `Contents/Info.plist`
+/// and primary Mach-O executable header bytes.
+pub fn inspect_app_bundle(
+    bundle_dir_name: &str,
+    plist_bytes: Option<&[u8]>,
+    exe_head: Option<&[u8]>,
+) -> Result<MacPackageInfo, Error> {
+    let mut meta = match plist_bytes {
+        Some(data) => parse_info_plist(data, bundle_dir_name).map_err(map_error)?,
+        None => MacAppMetadata {
+            bundle_name: bundle_dir_name.strip_suffix(".app").unwrap_or(bundle_dir_name).to_string(),
+            bundle_dir_name: bundle_dir_name.to_string(),
+            ..MacAppMetadata::default()
+        },
+    };
+    if let Some(head) = exe_head {
+        meta.arch = inspect_macho_arch(head);
+    }
+    if meta.arch == MacArch::Arm64Only {
+        return Err(Error::Arm64OnlyMacApp);
+    }
+    let name = meta.label().to_string();
+    let version = meta.version().unwrap_or_default().to_string();
+    let bundle_id = if !meta.identifier.is_empty() { meta.identifier.clone() } else { bundle_dir_name.to_string() };
+    Ok(MacPackageInfo {
+        kind: MacKind::Dmg,
+        name,
+        version,
+        bundle_id: bundle_id.clone(),
+        package_id: bundle_id,
+        bundle_name: meta.bundle_dir_name.clone(),
+        summary: format!("macOS application bundle ({})", meta.arch.label()),
+        size: 0,
+        installed_size: 0,
+        app_count: 1,
+        executable: meta.executable,
+        icon_file: meta.icon_file,
+        arch: meta.arch,
+    })
+}
+
+fn check_apps_arch(apps: &[MacAppMetadata]) -> Result<(), Error> {
+    let has_arm64_only = apps.iter().any(|a| a.arch == MacArch::Arm64Only);
+    let has_x86_64 = apps.iter().any(|a| a.arch.supports_x86_64());
+    if has_arm64_only && !has_x86_64 {
+        return Err(Error::Arm64OnlyMacApp);
+    }
+    Ok(())
 }
 
 fn total_entry_bytes(entries: &[poly_mac_pkg::PayloadEntry]) -> u64 {
@@ -231,6 +285,7 @@ fn info_from_plan(
         app_count: apps.len(),
         executable: primary.executable.clone(),
         icon_file: primary.icon_file.clone(),
+        arch: primary.arch,
     }
 }
 

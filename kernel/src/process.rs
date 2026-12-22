@@ -70,7 +70,7 @@ pub struct Process {
     /// The XNU personality's state of a Mach-O program started by Poly's
     /// dyld (`crate::xnu`, ADR 0237): its system calls get the kernel's
     /// services.
-    pub xnu: Option<crate::xnu::XnuState>,
+    pub xnu: Option<alloc::boxed::Box<crate::xnu::XnuState>>,
     /// The process reports its system calls, output, signals and exit on
     /// the serial port (`poly.test.capture`, ADR 0027).
     pub traced: bool,
@@ -264,7 +264,7 @@ impl Process {
     pub fn new_xnu(pid: u32, ppid: u32, format: binfmt::Format, traced: bool) -> Process {
         let files = if traced { crate::tty::log_console_files() } else { crate::fs::Files::with_console() };
         let mut p = Process::with_state(pid, ppid, Personality::Xnu, format, None, traced, files);
-        p.xnu = Some(crate::xnu::XnuState::default());
+        p.xnu = Some(alloc::boxed::Box::new(crate::xnu::XnuState::default()));
         p
     }
 
@@ -279,7 +279,7 @@ impl Process {
         files: crate::fs::Files,
     ) -> Process {
         let mut p = Process::with_state(pid, ppid, Personality::Xnu, format, None, traced, files);
-        p.xnu = Some(crate::xnu::XnuState::default());
+        p.xnu = Some(alloc::boxed::Box::new(crate::xnu::XnuState::default()));
         p
     }
 

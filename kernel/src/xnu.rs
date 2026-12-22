@@ -33,6 +33,7 @@ use crate::sync::SpinLock;
 use crate::user::memory::{Layout, Memory, MemoryError, PageSource, Placement, Prot};
 use crate::user::{self, Entry, FileRef};
 use crate::{fs, program, thread};
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -139,7 +140,8 @@ fn page_up(x: u64) -> u64 {
 
 /// Link and map the Mach-O program at `path`; its first thread is not
 /// started. Errors are dyld-style messages.
-pub fn prepare(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<Loaded, String> {
+#[inline(never)]
+pub fn prepare(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<Box<Loaded>, String> {
     let path = core::str::from_utf8(path).map_err(|_| "the path is not UTF-8".to_string())?;
     let program = poly_dyld::link(&mut VfsFiles, path, &poly_dyld::Options::X86_64).map_err(|e| e.to_string())?;
     let memory = Memory::new(Layout::default()).map_err(|e| format!("no memory: {e:?}"))?;
@@ -187,7 +189,12 @@ pub fn prepare(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<Loaded, St
     }
     memory.write(stack.sp, &stack.bytes).map_err(|_| "the stack cannot be written".to_string())?;
     let dyld = with_header.then_some(DyldState { program, opts: poly_dyld::Options::X86_64, tlv_thunk, tlv_templates });
-    Ok(Loaded { memory: Arc::new(memory), entry: Entry { rip, rsp: stack.sp, args: [0; 3] }, dyld, boot_gs_base })
+    Ok(Box::new(Loaded {
+        memory: Arc::new(memory),
+        entry: Entry { rip, rsp: stack.sp, args: [0; 3] },
+        dyld,
+        boot_gs_base,
+    }))
 }
 
 /// Map every segment of `program.images[range]` file-backed (demand-paged
@@ -337,22 +344,21 @@ fn map_start<F>(
     Ok(code)
 }
 
+const RECENT_SYSCALL_CAP: usize = 64;
+
 /// Compact 64-entry ring buffer of recent XNU syscalls for fault diagnostics.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct RecentSyscalls {
-    entries: [(u64, u64, u64, u64, u64, bool); 64],
+    entries: alloc::vec::Vec<(u64, u64, u64, u64, u64, bool)>,
     next: usize,
     count: usize,
 }
 
-impl Default for RecentSyscalls {
-    fn default() -> Self {
-        Self { entries: [(0, 0, 0, 0, 0, false); 64], next: 0, count: 0 }
-    }
-}
-
 impl RecentSyscalls {
     fn push(&mut self, call: u64, a0: u64, a1: u64, a2: u64, ret: u64, err: bool) {
+        if self.entries.len() < RECENT_SYSCALL_CAP {
+            self.entries.resize(RECENT_SYSCALL_CAP, (0, 0, 0, 0, 0, false));
+        }
         self.entries[self.next] = (call, a0, a1, a2, ret, err);
         self.next = (self.next + 1) % self.entries.len();
         if self.count < self.entries.len() {
@@ -1242,6 +1248,7 @@ fn prepare_child_deep(
 }
 
 /// A new XNU process record for a Mach-O program.
+#[inline(never)]
 pub fn new_process(ppid: u32, format: poly_binfmt::Format, traced: bool) -> Arc<Process> {
     Arc::new(Process::new_xnu(process::alloc_pid(), ppid, format, traced))
 }

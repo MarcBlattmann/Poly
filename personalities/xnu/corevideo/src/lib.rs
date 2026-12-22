@@ -12,7 +12,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::{c_char, c_void};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use poly_corevideo::{
     ALL_PIXEL_FORMAT_TYPES, BufferLayout, CGRect, CGSize, CVOptionFlags, CVReturn, CVTime, CVTimeStamp,
     DEFAULT_ROW_ALIGNMENT, DisplayLinkOutputCallback, DisplayLinkState, K_CV_PIXEL_BUFFER_POOL_FLUSH_EXCESS_BUFFERS,
@@ -96,6 +96,14 @@ unsafe extern "C" {
     fn write(fd: i32, buf: *const c_void, n: usize) -> isize;
     fn mach_absolute_time() -> u64;
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+    fn pthread_create(
+        thread: *mut usize,
+        attr: *const c_void,
+        start_routine: extern "C" fn(*mut c_void) -> *mut c_void,
+        arg: *mut c_void,
+    ) -> i32;
+    fn pthread_detach(thread: usize) -> i32;
+    fn usleep(usec: u32) -> i32;
 
     static __CFConstantStringClassReference: Class;
     static kCFTypeDictionaryKeyCallBacks: c_void;
@@ -1352,6 +1360,51 @@ pub extern "C" fn CVGetHostClockMinimumTimeDelta() -> u32 {
 struct DisplayLinkObj {
     header: Header,
     state: DisplayLinkState,
+    active: AtomicBool,
+    in_callback: AtomicBool,
+    generation: AtomicU64,
+    cb_ptr: AtomicUsize,
+    ctx_ptr: AtomicUsize,
+}
+
+struct DisplayLinkThreadArg {
+    dl: Ref,
+    generation: u64,
+}
+
+extern "C" fn display_link_thread(raw: *mut c_void) -> *mut c_void {
+    if raw.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `raw` was boxed by `CVDisplayLinkStart` and transferred to this thread.
+    let arg = unsafe { Box::from_raw(raw as *mut DisplayLinkThreadArg) };
+    let dl_ref = arg.dl;
+    let epoch = arg.generation;
+    // SAFETY: `dl_ref` was retained for the lifetime of this worker thread.
+    let dl = unsafe { &*(dl_ref as *const DisplayLinkObj) };
+    while dl.active.load(Ordering::Acquire) && dl.generation.load(Ordering::Acquire) == epoch {
+        // SAFETY: 60 Hz sleep (~16.6 ms) between vsync callbacks.
+        unsafe { usleep(16_666) };
+        dl.in_callback.store(true, Ordering::SeqCst);
+        if !dl.active.load(Ordering::SeqCst) || dl.generation.load(Ordering::Acquire) != epoch {
+            dl.in_callback.store(false, Ordering::Release);
+            break;
+        }
+        let cb_raw = dl.cb_ptr.load(Ordering::Acquire);
+        if cb_raw != 0 {
+            let ctx = dl.ctx_ptr.load(Ordering::Acquire) as *mut c_void;
+            let now_ns = monotonic_ns();
+            let (now_ts, out_ts) = dl.state.output_timestamps(now_ns);
+            let mut flags_out: CVOptionFlags = 0;
+            // SAFETY: `cb_raw` is a `DisplayLinkOutputCallback` registered via `CVDisplayLinkSetOutputCallback`.
+            let cb: DisplayLinkOutputCallback = unsafe { core::mem::transmute(cb_raw) };
+            let _ = cb(dl_ref, &now_ts, &out_ts, 0, &mut flags_out, ctx);
+        }
+        dl.in_callback.store(false, Ordering::Release);
+    }
+    // SAFETY: releases the retain acquired in `CVDisplayLinkStart`.
+    unsafe { release_as::<DisplayLinkObj>(dl_ref) };
+    core::ptr::null_mut()
 }
 
 fn as_display_link(dl: Ref) -> Option<&'static mut DisplayLinkObj> {
@@ -1380,6 +1433,11 @@ pub extern "C" fn CVDisplayLinkCreateWithCGDisplay(display_id: u32, display_link
     let obj = Box::into_raw(Box::new(DisplayLinkObj {
         header: Header::new(&DISPLAY_LINK_CLASS, TYPE_DISPLAY_LINK),
         state: DisplayLinkState::new(display_id),
+        active: AtomicBool::new(false),
+        in_callback: AtomicBool::new(false),
+        generation: AtomicU64::new(0),
+        cb_ptr: AtomicUsize::new(0),
+        ctx_ptr: AtomicUsize::new(0),
     })) as Ref;
     // SAFETY: validated non-null out pointer.
     unsafe { *display_link_out = obj };
@@ -1405,7 +1463,12 @@ pub extern "C" fn CVDisplayLinkSetOutputCallback(
     let Some(dl) = as_display_link(display_link) else {
         return K_CV_RETURN_INVALID_ARGUMENT;
     };
-    dl.state.set_output_callback(Some(callback), user_info)
+    let rc = dl.state.set_output_callback(Some(callback), user_info);
+    if rc == K_CV_RETURN_SUCCESS {
+        dl.cb_ptr.store(callback as usize, Ordering::Release);
+        dl.ctx_ptr.store(user_info as usize, Ordering::Release);
+    }
+    rc
 }
 
 #[unsafe(no_mangle)]
@@ -1413,7 +1476,28 @@ pub extern "C" fn CVDisplayLinkStart(display_link: Ref) -> CVReturn {
     let Some(dl) = as_display_link(display_link) else {
         return K_CV_RETURN_INVALID_ARGUMENT;
     };
-    dl.state.start_at(monotonic_ns())
+    let rc = dl.state.start_at(monotonic_ns());
+    if rc == K_CV_RETURN_SUCCESS {
+        let epoch = dl.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        dl.active.store(true, Ordering::Release);
+        let retained = retain(display_link);
+        let arg = Box::into_raw(Box::new(DisplayLinkThreadArg { dl: retained, generation: epoch }));
+        let mut tid: usize = 0;
+        // SAFETY: spawn a detached 60 Hz worker thread that owns `arg` and `retained`.
+        let err = unsafe { pthread_create(&mut tid, core::ptr::null(), display_link_thread, arg.cast()) };
+        if err == 0 {
+            // SAFETY: detach newly created display-link thread so resources clean up on exit.
+            unsafe { pthread_detach(tid) };
+        } else {
+            // Clean up on thread creation failure without failing `CVDisplayLinkStart`.
+            // SAFETY: reclaim `arg` and release `retained` since thread did not start.
+            unsafe {
+                drop(Box::from_raw(arg));
+                release_as::<DisplayLinkObj>(retained);
+            }
+        }
+    }
+    rc
 }
 
 #[unsafe(no_mangle)]
@@ -1421,12 +1505,16 @@ pub extern "C" fn CVDisplayLinkStop(display_link: Ref) -> CVReturn {
     let Some(dl) = as_display_link(display_link) else {
         return K_CV_RETURN_INVALID_ARGUMENT;
     };
+    dl.active.store(false, Ordering::SeqCst);
+    while dl.in_callback.load(Ordering::SeqCst) {
+        core::hint::spin_loop();
+    }
     dl.state.stop()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CVDisplayLinkIsRunning(display_link: Ref) -> Boolean {
-    as_display_link(display_link).is_some_and(|dl| dl.state.running) as Boolean
+    as_display_link(display_link).is_some_and(|dl| dl.active.load(Ordering::Acquire)) as Boolean
 }
 
 #[unsafe(no_mangle)]
