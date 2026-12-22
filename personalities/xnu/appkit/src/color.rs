@@ -4,11 +4,16 @@ use crate::{
     DATA_CS_CAL_RGB, Entry, List, NSCOLORSPACE_CLASS, NSFONT_CLASS, NSFONTDESCRIPTOR_CLASS, NSFONTMANAGER_CLASS,
     Shared, alloc_obj, lock, make_color, menu, objc_getClass, objc_msgSend, objc_retain, sel_registerName,
 };
+use alloc::string::String;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use poly_appkit::color::{Color, SystemColor};
-use poly_appkit::font::{LABEL_FONT_SIZE, SMALL_SYSTEM_FONT_SIZE, SYSTEM_FONT_SIZE};
+use poly_appkit::font::{
+    FONT_WEIGHT_BLACK, FONT_WEIGHT_BOLD, FONT_WEIGHT_HEAVY, FONT_WEIGHT_LIGHT, FONT_WEIGHT_MEDIUM, FONT_WEIGHT_REGULAR,
+    FONT_WEIGHT_SEMIBOLD, Font, LABEL_FONT_SIZE, SMALL_SYSTEM_FONT_SIZE, SYSTEM_FONT_SIZE,
+};
 use poly_appkit::geometry::{Rect, Size};
+use poly_appkit::view::ControlSize;
 
 unsafe extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
@@ -398,7 +403,250 @@ extern "C" fn cs_init_with_cg(this: u64, _cmd: u64, _cg: u64) -> u64 {
     this
 }
 
-// NSFont
+// NSFont & NSFontDescriptor
+
+/// Stored descriptor state for `NSFontDescriptor` instances.
+#[derive(Clone, Debug)]
+pub(crate) struct FontDesc {
+    pub font_name: String,
+    pub family_name: String,
+    pub point_size: f64,
+    pub weight: f64,
+    pub symbolic_traits: u32,
+    pub fixed_pitch: bool,
+}
+
+impl Default for FontDesc {
+    fn default() -> Self {
+        Self {
+            font_name: String::from(".AppleSystemUIFont"),
+            family_name: String::from(".AppleSystemUIFont"),
+            point_size: SYSTEM_FONT_SIZE,
+            weight: FONT_WEIGHT_REGULAR,
+            symbolic_traits: 0,
+            fixed_pitch: false,
+        }
+    }
+}
+
+const TRAIT_ITALIC: u32 = 1 << 0;
+const TRAIT_BOLD: u32 = 1 << 1;
+const TRAIT_MONOSPACE: u32 = 1 << 10;
+
+fn font_from_name_and_size(name: &str, size: f64) -> Font {
+    let pt = if size > 0.0 && size.is_finite() { size } else { 12.0 };
+    if name.is_empty() || name.starts_with(".AppleSystemUIFont") || name.starts_with(".SFNS") {
+        let lower = name.to_ascii_lowercase();
+        let mono = lower.contains("mono");
+        let weight = if lower.contains("black") {
+            FONT_WEIGHT_BLACK
+        } else if lower.contains("heavy") {
+            FONT_WEIGHT_HEAVY
+        } else if lower.contains("bold") {
+            FONT_WEIGHT_BOLD
+        } else if lower.contains("demi") || lower.contains("semibold") {
+            FONT_WEIGHT_SEMIBOLD
+        } else if lower.contains("medium") {
+            FONT_WEIGHT_MEDIUM
+        } else if lower.contains("light") || lower.contains("thin") {
+            FONT_WEIGHT_LIGHT
+        } else {
+            FONT_WEIGHT_REGULAR
+        };
+        if mono {
+            return Font::monospaced_system_font(pt, weight);
+        }
+        return Font::system_font_with_weight(pt, weight);
+    }
+    let lower = name.to_ascii_lowercase();
+    let fixed_pitch = lower.contains("mono") || lower.contains("courier") || lower.contains("menlo");
+    let weight = if lower.contains("black") {
+        FONT_WEIGHT_BLACK
+    } else if lower.contains("heavy") {
+        FONT_WEIGHT_HEAVY
+    } else if lower.contains("bold") {
+        FONT_WEIGHT_BOLD
+    } else if lower.contains("semibold") || lower.contains("demi") {
+        FONT_WEIGHT_SEMIBOLD
+    } else if lower.contains("medium") {
+        FONT_WEIGHT_MEDIUM
+    } else if lower.contains("light") || lower.contains("thin") {
+        FONT_WEIGHT_LIGHT
+    } else {
+        FONT_WEIGHT_REGULAR
+    };
+    let italic_angle = if lower.contains("italic") || lower.contains("oblique") { -12.0 } else { 0.0 };
+    let family = name.split('-').next().unwrap_or(name);
+    Font {
+        font_name: String::from(name),
+        family_name: String::from(family),
+        display_name: String::from(name),
+        point_size: pt,
+        weight,
+        fixed_pitch,
+        italic_angle,
+    }
+}
+
+fn desc_from_font(f: &Font) -> FontDesc {
+    let mut traits = 0u32;
+    if f.weight >= FONT_WEIGHT_SEMIBOLD {
+        traits |= TRAIT_BOLD;
+    }
+    if f.italic_angle != 0.0 {
+        traits |= TRAIT_ITALIC;
+    }
+    if f.fixed_pitch {
+        traits |= TRAIT_MONOSPACE;
+    }
+    FontDesc {
+        font_name: f.font_name.clone(),
+        family_name: f.family_name.clone(),
+        point_size: f.point_size,
+        weight: f.weight,
+        symbolic_traits: traits,
+        fixed_pitch: f.fixed_pitch,
+    }
+}
+
+fn font_from_desc(d: &FontDesc, size_override: f64) -> Font {
+    let pt = if size_override > 0.0 && size_override.is_finite() {
+        size_override
+    } else if d.point_size > 0.0 && d.point_size.is_finite() {
+        d.point_size
+    } else {
+        SYSTEM_FONT_SIZE
+    };
+    let mut f = font_from_name_and_size(&d.font_name, pt);
+    if !d.family_name.is_empty() {
+        f.family_name = d.family_name.clone();
+    }
+    if (d.symbolic_traits & TRAIT_BOLD) != 0 && f.weight < FONT_WEIGHT_BOLD {
+        f.weight = FONT_WEIGHT_BOLD;
+        if f.family_name == ".AppleSystemUIFont" {
+            f.font_name = String::from(".AppleSystemUIFontBold");
+        }
+    } else if d.weight != 0.0 {
+        f.weight = d.weight;
+    }
+    if (d.symbolic_traits & TRAIT_ITALIC) != 0 {
+        f.italic_angle = -12.0;
+    }
+    if (d.symbolic_traits & TRAIT_MONOSPACE) != 0 || d.fixed_pitch {
+        f.fixed_pitch = true;
+    }
+    f
+}
+
+fn make_font_obj(font: Font) -> u64 {
+    let obj = alloc_obj(&NSFONT_CLASS.0);
+    if obj != 0 {
+        lock().fonts.insert(obj, font);
+        // SAFETY: autorelease allocated NSFont.
+        unsafe { objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast())) }
+    } else {
+        0
+    }
+}
+
+fn make_desc_obj(desc: FontDesc) -> u64 {
+    let obj = alloc_obj(&NSFONTDESCRIPTOR_CLASS.0);
+    if obj != 0 {
+        lock().font_descriptors.insert(obj, desc);
+        // SAFETY: autorelease allocated NSFontDescriptor.
+        unsafe { objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast())) }
+    } else {
+        0
+    }
+}
+
+fn font_of(this: u64) -> Font {
+    if let Some(f) = lock().fonts.get(&this).cloned() {
+        return f;
+    }
+    Font::system_font(SYSTEM_FONT_SIZE)
+}
+
+fn desc_of(this: u64) -> FontDesc {
+    if let Some(d) = lock().font_descriptors.get(&this).cloned() {
+        return d;
+    }
+    FontDesc::default()
+}
+
+fn apply_attrs_to_desc(desc: &mut FontDesc, attrs: u64) {
+    if attrs == 0 {
+        return;
+    }
+    // SAFETY: query optional NSDictionary entries via `objectForKey:`.
+    unsafe {
+        let sel_get = sel_registerName(c"objectForKey:".as_ptr().cast());
+        let f_get: extern "C" fn(u64, u64, u64) -> u64 = core::mem::transmute(objc_msgSend as *const ());
+
+        let k_name = crate::ax::rust_to_cfstring("NSFontNameAttribute") as u64;
+        let v_name = f_get(attrs, sel_get, k_name);
+        if let Some(s) = crate::ax::cfstring_to_rust(v_name as *const c_void)
+            && !s.is_empty()
+        {
+            desc.font_name = s.clone();
+            desc.family_name = String::from(s.split('-').next().unwrap_or(&s));
+        }
+
+        let k_fam = crate::ax::rust_to_cfstring("NSFontFamilyAttribute") as u64;
+        let v_fam = f_get(attrs, sel_get, k_fam);
+        if let Some(s) = crate::ax::cfstring_to_rust(v_fam as *const c_void)
+            && !s.is_empty()
+        {
+            desc.family_name = s.clone();
+            if v_name == 0 {
+                desc.font_name = s;
+            }
+        }
+
+        let k_sz = crate::ax::rust_to_cfstring("NSFontSizeAttribute") as u64;
+        let v_sz = f_get(attrs, sel_get, k_sz);
+        if v_sz != 0 {
+            let sel_dbl = sel_registerName(c"doubleValue".as_ptr().cast());
+            let f_dbl: extern "C" fn(u64, u64) -> f64 = core::mem::transmute(objc_msgSend as *const ());
+            let sz = f_dbl(v_sz, sel_dbl);
+            if sz > 0.0 && sz.is_finite() {
+                desc.point_size = sz;
+            }
+        }
+
+        let k_traits = crate::ax::rust_to_cfstring("NSFontTraitsAttribute") as u64;
+        let v_traits = f_get(attrs, sel_get, k_traits);
+        if v_traits != 0 {
+            let k_sym = crate::ax::rust_to_cfstring("NSFontSymbolicTrait") as u64;
+            let v_sym = f_get(v_traits, sel_get, k_sym);
+            if v_sym != 0 {
+                let sel_u32 = sel_registerName(c"unsignedIntValue".as_ptr().cast());
+                let f_u32: extern "C" fn(u64, u64) -> u32 = core::mem::transmute(objc_msgSend as *const ());
+                desc.symbolic_traits = f_u32(v_sym, sel_u32);
+                if (desc.symbolic_traits & TRAIT_BOLD) != 0 && desc.weight < FONT_WEIGHT_BOLD {
+                    desc.weight = FONT_WEIGHT_BOLD;
+                }
+                if (desc.symbolic_traits & TRAIT_MONOSPACE) != 0 {
+                    desc.fixed_pitch = true;
+                }
+            }
+            let k_wt = crate::ax::rust_to_cfstring("NSFontWeightTrait") as u64;
+            let v_wt = f_get(v_traits, sel_get, k_wt);
+            if v_wt != 0 {
+                let sel_dbl = sel_registerName(c"doubleValue".as_ptr().cast());
+                let f_dbl: extern "C" fn(u64, u64) -> f64 = core::mem::transmute(objc_msgSend as *const ());
+                let wt = f_dbl(v_wt, sel_dbl);
+                if wt.is_finite() {
+                    desc.weight = wt;
+                    if wt >= FONT_WEIGHT_SEMIBOLD {
+                        desc.symbolic_traits |= TRAIT_BOLD;
+                    }
+                }
+            }
+        }
+    }
+}
+
 extern "C" fn font_sys_size(_cls: u64, _cmd: u64) -> f64 {
     SYSTEM_FONT_SIZE
 }
@@ -408,66 +656,106 @@ extern "C" fn font_small_sys_size(_cls: u64, _cmd: u64) -> f64 {
 extern "C" fn font_label_size(_cls: u64, _cmd: u64) -> f64 {
     LABEL_FONT_SIZE
 }
-fn alloc_font() -> u64 {
-    let obj = alloc_obj(&NSFONT_CLASS.0);
-    // SAFETY: autorelease allocated NSFont.
-    unsafe { objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast())) }
+extern "C" fn font_of_size(_cls: u64, _cmd: u64, sz: f64) -> u64 {
+    make_font_obj(Font::system_font(sz))
 }
-extern "C" fn font_of_size(_cls: u64, _cmd: u64, _sz: f64) -> u64 {
-    alloc_font()
+extern "C" fn font_bold_of_size(_cls: u64, _cmd: u64, sz: f64) -> u64 {
+    make_font_obj(Font::bold_system_font(sz))
 }
-extern "C" fn font_of_size_weight(_cls: u64, _cmd: u64, _sz: f64, _w: f64) -> u64 {
-    alloc_font()
+extern "C" fn font_of_size_weight(_cls: u64, _cmd: u64, sz: f64, w: f64) -> u64 {
+    make_font_obj(Font::system_font_with_weight(sz, w))
 }
-extern "C" fn font_with_name(_cls: u64, _cmd: u64, _name: u64, _sz: f64) -> u64 {
-    alloc_font()
+extern "C" fn font_mono_of_size_weight(_cls: u64, _cmd: u64, sz: f64, w: f64) -> u64 {
+    make_font_obj(Font::monospaced_system_font(sz, w))
 }
-extern "C" fn font_point_size(_this: u64, _cmd: u64) -> f64 {
-    SYSTEM_FONT_SIZE
+extern "C" fn font_mono_digit_of_size_weight(_cls: u64, _cmd: u64, sz: f64, w: f64) -> u64 {
+    make_font_obj(Font::monospaced_digit_system_font(sz, w))
 }
-extern "C" fn font_ascender(_this: u64, _cmd: u64) -> f64 {
-    10.0
+extern "C" fn font_menu_of_size(_cls: u64, _cmd: u64, sz: f64) -> u64 {
+    make_font_obj(Font::menu_font(sz))
 }
-extern "C" fn font_descender(_this: u64, _cmd: u64) -> f64 {
-    -3.0
+extern "C" fn font_tooltip_of_size(_cls: u64, _cmd: u64, sz: f64) -> u64 {
+    make_font_obj(Font::system_font(if sz <= 0.0 { SMALL_SYSTEM_FONT_SIZE } else { sz }))
 }
-extern "C" fn font_leading(_this: u64, _cmd: u64) -> f64 {
-    0.0
+extern "C" fn font_label_of_size(_cls: u64, _cmd: u64, sz: f64) -> u64 {
+    make_font_obj(Font::system_font(if sz <= 0.0 { LABEL_FONT_SIZE } else { sz }))
 }
-extern "C" fn font_xheight(_this: u64, _cmd: u64) -> f64 {
-    7.0
+extern "C" fn font_message_of_size(_cls: u64, _cmd: u64, sz: f64) -> u64 {
+    make_font_obj(Font::message_font(sz))
 }
-extern "C" fn font_capheight(_this: u64, _cmd: u64) -> f64 {
-    9.5
+extern "C" fn font_ctrl_content_of_size(_cls: u64, _cmd: u64, sz: f64) -> u64 {
+    make_font_obj(Font::control_content_font(sz))
 }
-extern "C" fn font_name(_this: u64, _cmd: u64) -> u64 {
-    crate::ax::rust_to_cfstring(".AppleSystemUIFont") as u64
+extern "C" fn font_user_of_size(_cls: u64, _cmd: u64, sz: f64) -> u64 {
+    make_font_obj(Font::user_font(sz))
 }
-extern "C" fn font_descriptor(_this: u64, _cmd: u64) -> u64 {
-    let obj = alloc_obj(&NSFONTDESCRIPTOR_CLASS.0);
-    // SAFETY: autorelease allocated NSFontDescriptor.
-    unsafe { objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast())) }
+extern "C" fn font_user_fixed_of_size(_cls: u64, _cmd: u64, sz: f64) -> u64 {
+    make_font_obj(Font::user_fixed_pitch_font(sz))
 }
-extern "C" fn font_with_desc(_cls: u64, _cmd: u64, _desc: u64, _sz: f64) -> u64 {
-    alloc_font()
+extern "C" fn font_titlebar_of_size(_cls: u64, _cmd: u64, sz: f64) -> u64 {
+    make_font_obj(Font::title_bar_font(sz))
 }
-extern "C" fn font_sys_size_ctrl(_cls: u64, _cmd: u64, _ctrl: u64) -> f64 {
-    SYSTEM_FONT_SIZE
+extern "C" fn font_with_name(_cls: u64, _cmd: u64, name: u64, sz: f64) -> u64 {
+    let name_s = crate::ax::cfstring_to_rust(name as *const c_void).unwrap_or_default();
+    make_font_obj(font_from_name_and_size(&name_s, sz))
 }
-extern "C" fn font_bounding_rect(_this: u64, _cmd: u64) -> Rect {
-    Rect::new(0.0, -3.0, 12.0, 13.0)
+extern "C" fn font_point_size(this: u64, _cmd: u64) -> f64 {
+    font_of(this).point_size
 }
-extern "C" fn font_underline_pos(_this: u64, _cmd: u64) -> f64 {
-    -2.0
+extern "C" fn font_ascender(this: u64, _cmd: u64) -> f64 {
+    font_of(this).ascender()
 }
-extern "C" fn font_underline_thick(_this: u64, _cmd: u64) -> f64 {
-    1.0
+extern "C" fn font_descender(this: u64, _cmd: u64) -> f64 {
+    font_of(this).descender()
 }
-extern "C" fn font_zero_f64(_this: u64, _cmd: u64) -> f64 {
-    0.0
+extern "C" fn font_leading(this: u64, _cmd: u64) -> f64 {
+    font_of(this).leading()
 }
-extern "C" fn font_fixed_no(_this: u64, _cmd: u64) -> i8 {
-    0
+extern "C" fn font_xheight(this: u64, _cmd: u64) -> f64 {
+    font_of(this).x_height()
+}
+extern "C" fn font_capheight(this: u64, _cmd: u64) -> f64 {
+    font_of(this).cap_height()
+}
+extern "C" fn font_name(this: u64, _cmd: u64) -> u64 {
+    crate::ax::rust_to_cfstring(&font_of(this).font_name) as u64
+}
+extern "C" fn font_family_name(this: u64, _cmd: u64) -> u64 {
+    crate::ax::rust_to_cfstring(&font_of(this).family_name) as u64
+}
+extern "C" fn font_display_name(this: u64, _cmd: u64) -> u64 {
+    crate::ax::rust_to_cfstring(&font_of(this).display_name) as u64
+}
+extern "C" fn font_descriptor(this: u64, _cmd: u64) -> u64 {
+    make_desc_obj(desc_from_font(&font_of(this)))
+}
+extern "C" fn font_with_desc(_cls: u64, _cmd: u64, desc: u64, sz: f64) -> u64 {
+    let d = desc_of(desc);
+    make_font_obj(font_from_desc(&d, sz))
+}
+extern "C" fn font_sys_size_ctrl(_cls: u64, _cmd: u64, ctrl: u64) -> f64 {
+    let cs = match ctrl {
+        1 => ControlSize::Small,
+        2 => ControlSize::Mini,
+        3 => ControlSize::Large,
+        _ => ControlSize::Regular,
+    };
+    Font::system_font_size_for_control_size(cs)
+}
+extern "C" fn font_bounding_rect(this: u64, _cmd: u64) -> Rect {
+    font_of(this).bounding_rect_for_font()
+}
+extern "C" fn font_underline_pos(this: u64, _cmd: u64) -> f64 {
+    -2.0 * (font_of(this).point_size / SYSTEM_FONT_SIZE)
+}
+extern "C" fn font_underline_thick(this: u64, _cmd: u64) -> f64 {
+    (font_of(this).point_size / SYSTEM_FONT_SIZE).max(0.5)
+}
+extern "C" fn font_italic_angle(this: u64, _cmd: u64) -> f64 {
+    font_of(this).italic_angle
+}
+extern "C" fn font_is_fixed(this: u64, _cmd: u64) -> i8 {
+    i8::from(font_of(this).fixed_pitch)
 }
 extern "C" fn font_num_glyphs(_this: u64, _cmd: u64) -> u64 {
     256
@@ -475,14 +763,19 @@ extern "C" fn font_num_glyphs(_this: u64, _cmd: u64) -> u64 {
 extern "C" fn font_encoding(_this: u64, _cmd: u64) -> u64 {
     4 // NSUTF8StringEncoding
 }
-extern "C" fn font_advancement(_this: u64, _cmd: u64, _glyph: u32) -> Size {
-    Size::new(8.0, 0.0)
+extern "C" fn font_advancement(this: u64, _cmd: u64, _glyph: u32) -> Size {
+    let pt = font_of(this).point_size;
+    Size::new(pt * (8.0 / SYSTEM_FONT_SIZE), 0.0)
 }
-extern "C" fn fd_with_name(_cls: u64, _cmd: u64, _name: u64, _sz: f64) -> u64 {
-    font_descriptor(0, 0)
+extern "C" fn fd_with_name(_cls: u64, _cmd: u64, name: u64, sz: f64) -> u64 {
+    let name_s = crate::ax::cfstring_to_rust(name as *const c_void).unwrap_or_default();
+    let f = font_from_name_and_size(&name_s, sz);
+    make_desc_obj(desc_from_font(&f))
 }
-extern "C" fn fd_with_attrs(_cls: u64, _cmd: u64, _attrs: u64) -> u64 {
-    font_descriptor(0, 0)
+extern "C" fn fd_with_attrs(_cls: u64, _cmd: u64, attrs: u64) -> u64 {
+    let mut d = FontDesc::default();
+    apply_attrs_to_desc(&mut d, attrs);
+    make_desc_obj(d)
 }
 extern "C" fn fd_attrs(_this: u64, _cmd: u64) -> u64 {
     // SAFETY: returns an empty autoreleased `NSDictionary`.
@@ -491,17 +784,93 @@ extern "C" fn fd_attrs(_this: u64, _cmd: u64) -> u64 {
         if cls != 0 { objc_msgSend(cls, sel_registerName(c"dictionary".as_ptr().cast())) } else { 0 }
     }
 }
-extern "C" fn fd_obj_for_key(_this: u64, _cmd: u64, _key: u64) -> u64 {
-    0
+extern "C" fn fd_obj_for_key(this: u64, _cmd: u64, key: u64) -> u64 {
+    let k = crate::ax::cfstring_to_rust(key as *const c_void).unwrap_or_default();
+    let d = desc_of(this);
+    match k.as_str() {
+        "NSFontNameAttribute" => crate::ax::rust_to_cfstring(&d.font_name) as u64,
+        "NSFontFamilyAttribute" => crate::ax::rust_to_cfstring(&d.family_name) as u64,
+        "NSFontSizeAttribute" => {
+            // SAFETY: construct autoreleased `NSNumber` for `point_size`.
+            unsafe {
+                let cls = objc_getClass(c"NSNumber".as_ptr().cast());
+                if cls == 0 {
+                    return 0;
+                }
+                let sel = sel_registerName(c"numberWithDouble:".as_ptr().cast());
+                let f: extern "C" fn(u64, u64, f64) -> u64 = core::mem::transmute(objc_msgSend as *const ());
+                f(cls, sel, d.point_size)
+            }
+        }
+        _ => 0,
+    }
 }
-extern "C" fn fd_traits(_this: u64, _cmd: u64) -> u32 {
-    0
+extern "C" fn fd_postscript_name(this: u64, _cmd: u64) -> u64 {
+    crate::ax::rust_to_cfstring(&desc_of(this).font_name) as u64
 }
-extern "C" fn fd_derive(this: u64, _cmd: u64, _arg: u64) -> u64 {
-    this
+extern "C" fn fd_point_size(this: u64, _cmd: u64) -> f64 {
+    desc_of(this).point_size
 }
-extern "C" fn fd_derive_size(this: u64, _cmd: u64, _sz: f64) -> u64 {
-    this
+extern "C" fn fd_traits(this: u64, _cmd: u64) -> u32 {
+    desc_of(this).symbolic_traits
+}
+extern "C" fn fd_adding_attrs(this: u64, _cmd: u64, attrs: u64) -> u64 {
+    let mut d = desc_of(this);
+    apply_attrs_to_desc(&mut d, attrs);
+    make_desc_obj(d)
+}
+extern "C" fn fd_with_sym_traits(this: u64, _cmd: u64, traits: u32) -> u64 {
+    let mut d = desc_of(this);
+    d.symbolic_traits = traits;
+    if (traits & TRAIT_BOLD) != 0 {
+        d.weight = d.weight.max(FONT_WEIGHT_BOLD);
+        if d.family_name == ".AppleSystemUIFont" {
+            d.font_name = String::from(".AppleSystemUIFontBold");
+        }
+    } else if d.weight >= FONT_WEIGHT_BOLD {
+        d.weight = FONT_WEIGHT_REGULAR;
+        if d.family_name == ".AppleSystemUIFont" {
+            d.font_name = String::from(".AppleSystemUIFont");
+        }
+    }
+    if (traits & TRAIT_MONOSPACE) != 0 {
+        d.fixed_pitch = true;
+    }
+    make_desc_obj(d)
+}
+extern "C" fn fd_derive_size(this: u64, _cmd: u64, sz: f64) -> u64 {
+    let mut d = desc_of(this);
+    if sz > 0.0 && sz.is_finite() {
+        d.point_size = sz;
+    }
+    make_desc_obj(d)
+}
+extern "C" fn fd_derive_family(this: u64, _cmd: u64, fam: u64) -> u64 {
+    let mut d = desc_of(this);
+    if let Some(s) = crate::ax::cfstring_to_rust(fam as *const c_void)
+        && !s.is_empty()
+    {
+        d.family_name = s.clone();
+        d.font_name = s;
+    }
+    make_desc_obj(d)
+}
+extern "C" fn fd_derive_face(this: u64, _cmd: u64, face: u64) -> u64 {
+    let mut d = desc_of(this);
+    if let Some(s) = crate::ax::cfstring_to_rust(face as *const c_void) {
+        let lower = s.to_ascii_lowercase();
+        if lower.contains("bold") {
+            d.weight = FONT_WEIGHT_BOLD;
+            d.symbolic_traits |= TRAIT_BOLD;
+        } else if lower.contains("regular") {
+            d.weight = FONT_WEIGHT_REGULAR;
+            d.symbolic_traits &= !TRAIT_BOLD;
+        }
+        if lower.contains("italic") || lower.contains("oblique") {
+            d.symbolic_traits |= TRAIT_ITALIC;
+        }
+    }
+    make_desc_obj(d)
 }
 extern "C" fn fm_shared(_cls: u64, _cmd: u64) -> u64 {
     let obj = alloc_obj(&NSFONTMANAGER_CLASS.0);
@@ -514,23 +883,101 @@ extern "C" fn fm_available(_this: u64, _cmd: u64) -> u64 {
 extern "C" fn fm_available_1(_this: u64, _cmd: u64, _arg: u64) -> u64 {
     menu::make_array(&[])
 }
-extern "C" fn fm_convert_weight(_this: u64, _cmd: u64, _up: i8, font: u64) -> u64 {
-    if font != 0 { font } else { alloc_font() }
+extern "C" fn fm_convert_weight(_this: u64, _cmd: u64, up: i8, font: u64) -> u64 {
+    let mut f = font_of(font);
+    f.weight = if up != 0 { (f.weight + 0.2).min(FONT_WEIGHT_BLACK) } else { (f.weight - 0.2).max(FONT_WEIGHT_LIGHT) };
+    if f.family_name == ".AppleSystemUIFont" {
+        f = Font::system_font_with_weight(f.point_size, f.weight);
+    }
+    make_font_obj(f)
 }
-extern "C" fn fm_convert_font(_this: u64, _cmd: u64, font: u64, _arg: u64) -> u64 {
-    if font != 0 { font } else { alloc_font() }
+extern "C" fn fm_convert_to_have_trait(_this: u64, _cmd: u64, font: u64, trait_mask: u64) -> u64 {
+    let mut f = font_of(font);
+    if (trait_mask & 0x2) != 0 {
+        // NSBoldFontMask
+        f.weight = f.weight.max(FONT_WEIGHT_BOLD);
+        if f.family_name == ".AppleSystemUIFont" {
+            f = Font::bold_system_font(f.point_size);
+        }
+    }
+    if (trait_mask & 0x1) != 0 {
+        // NSItalicFontMask
+        f.italic_angle = -12.0;
+    }
+    if (trait_mask & 0x400) != 0 {
+        // NSFixedPitchFontMask
+        f.fixed_pitch = true;
+    }
+    make_font_obj(f)
 }
-extern "C" fn fm_convert_size(_this: u64, _cmd: u64, font: u64, _sz: f64) -> u64 {
-    if font != 0 { font } else { alloc_font() }
+extern "C" fn fm_convert_to_not_have_trait(_this: u64, _cmd: u64, font: u64, trait_mask: u64) -> u64 {
+    let mut f = font_of(font);
+    if (trait_mask & 0x2) != 0 {
+        f.weight = FONT_WEIGHT_REGULAR;
+        if f.family_name == ".AppleSystemUIFont" {
+            f = Font::system_font(f.point_size);
+        }
+    }
+    if (trait_mask & 0x1) != 0 {
+        f.italic_angle = 0.0;
+    }
+    make_font_obj(f)
 }
-extern "C" fn fm_weight(_this: u64, _cmd: u64, _font: u64) -> i64 {
-    5 // regular weight
+extern "C" fn fm_convert_size(_this: u64, _cmd: u64, font: u64, sz: f64) -> u64 {
+    let mut f = font_of(font);
+    if sz > 0.0 && sz.is_finite() {
+        f.point_size = sz;
+    }
+    make_font_obj(f)
 }
-extern "C" fn fm_traits(_this: u64, _cmd: u64, _font: u64) -> u64 {
-    0
+extern "C" fn fm_weight(_this: u64, _cmd: u64, font: u64) -> i64 {
+    let w = font_of(font).weight;
+    if w >= FONT_WEIGHT_BLACK {
+        11
+    } else if w >= FONT_WEIGHT_HEAVY {
+        10
+    } else if w >= FONT_WEIGHT_BOLD {
+        9
+    } else if w >= FONT_WEIGHT_SEMIBOLD {
+        8
+    } else if w >= FONT_WEIGHT_MEDIUM {
+        6
+    } else if w <= FONT_WEIGHT_LIGHT {
+        3
+    } else {
+        5
+    }
 }
-extern "C" fn fm_font_with(_this: u64, _cmd: u64, _fam: u64, _traits: u64, _weight: i64, _sz: f64) -> u64 {
-    alloc_font()
+extern "C" fn fm_traits(_this: u64, _cmd: u64, font: u64) -> u64 {
+    let f = font_of(font);
+    let mut t = 0u64;
+    if f.weight >= FONT_WEIGHT_SEMIBOLD {
+        t |= 0x2; // NSBoldFontMask
+    }
+    if f.italic_angle != 0.0 {
+        t |= 0x1; // NSItalicFontMask
+    }
+    if f.fixed_pitch {
+        t |= 0x400; // NSFixedPitchFontMask
+    }
+    t
+}
+extern "C" fn fm_font_with(_this: u64, _cmd: u64, fam: u64, traits: u64, weight: i64, sz: f64) -> u64 {
+    let fam_s = crate::ax::cfstring_to_rust(fam as *const c_void).unwrap_or_default();
+    let mut f = font_from_name_and_size(&fam_s, sz);
+    if (traits & 0x2) != 0 || weight >= 8 {
+        f.weight = FONT_WEIGHT_BOLD;
+        if f.family_name == ".AppleSystemUIFont" {
+            f = Font::bold_system_font(f.point_size);
+        }
+    }
+    if (traits & 0x1) != 0 {
+        f.italic_angle = -12.0;
+    }
+    if (traits & 0x400) != 0 {
+        f.fixed_pitch = true;
+    }
+    make_font_obj(f)
 }
 
 macro_rules! m {
@@ -686,19 +1133,19 @@ pub static NSFONT_CLS_METHODS: Shared<List<20>> = Shared(List {
         m!("labelFontSize", "d16@0:8", font_label_size),
         m!("systemFontSizeForControlSize:", "d24@0:8Q16", font_sys_size_ctrl),
         m!("systemFontOfSize:", "@24@0:8d16", font_of_size),
-        m!("boldSystemFontOfSize:", "@24@0:8d16", font_of_size),
+        m!("boldSystemFontOfSize:", "@24@0:8d16", font_bold_of_size),
         m!("systemFontOfSize:weight:", "@32@0:8d16d24", font_of_size_weight),
-        m!("monospacedSystemFontOfSize:weight:", "@32@0:8d16d24", font_of_size_weight),
-        m!("monospacedDigitSystemFontOfSize:weight:", "@32@0:8d16d24", font_of_size_weight),
-        m!("menuFontOfSize:", "@24@0:8d16", font_of_size),
-        m!("menuBarFontOfSize:", "@24@0:8d16", font_of_size),
-        m!("toolTipsFontOfSize:", "@24@0:8d16", font_of_size),
-        m!("labelFontOfSize:", "@24@0:8d16", font_of_size),
-        m!("messageFontOfSize:", "@24@0:8d16", font_of_size),
-        m!("controlContentFontOfSize:", "@24@0:8d16", font_of_size),
-        m!("userFontOfSize:", "@24@0:8d16", font_of_size),
-        m!("userFixedPitchFontOfSize:", "@24@0:8d16", font_of_size),
-        m!("titleBarFontOfSize:", "@24@0:8d16", font_of_size),
+        m!("monospacedSystemFontOfSize:weight:", "@32@0:8d16d24", font_mono_of_size_weight),
+        m!("monospacedDigitSystemFontOfSize:weight:", "@32@0:8d16d24", font_mono_digit_of_size_weight),
+        m!("menuFontOfSize:", "@24@0:8d16", font_menu_of_size),
+        m!("menuBarFontOfSize:", "@24@0:8d16", font_menu_of_size),
+        m!("toolTipsFontOfSize:", "@24@0:8d16", font_tooltip_of_size),
+        m!("labelFontOfSize:", "@24@0:8d16", font_label_of_size),
+        m!("messageFontOfSize:", "@24@0:8d16", font_message_of_size),
+        m!("controlContentFontOfSize:", "@24@0:8d16", font_ctrl_content_of_size),
+        m!("userFontOfSize:", "@24@0:8d16", font_user_of_size),
+        m!("userFixedPitchFontOfSize:", "@24@0:8d16", font_user_fixed_of_size),
+        m!("titleBarFontOfSize:", "@24@0:8d16", font_titlebar_of_size),
         m!("fontWithName:size:", "@32@0:8@16d24", font_with_name),
         m!("fontWithDescriptor:size:", "@32@0:8@16d24", font_with_desc),
     ],
@@ -709,8 +1156,8 @@ pub static NSFONT_INST_METHODS: Shared<List<19>> = Shared(List {
     count: 19,
     entries: [
         m!("fontName", "@16@0:8", font_name),
-        m!("familyName", "@16@0:8", font_name),
-        m!("displayName", "@16@0:8", font_name),
+        m!("familyName", "@16@0:8", font_family_name),
+        m!("displayName", "@16@0:8", font_display_name),
         m!("fontDescriptor", "@16@0:8", font_descriptor),
         m!("pointSize", "d16@0:8", font_point_size),
         m!("ascender", "d16@0:8", font_ascender),
@@ -721,8 +1168,8 @@ pub static NSFONT_INST_METHODS: Shared<List<19>> = Shared(List {
         m!("boundingRectForFont", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", font_bounding_rect),
         m!("underlinePosition", "d16@0:8", font_underline_pos),
         m!("underlineThickness", "d16@0:8", font_underline_thick),
-        m!("italicAngle", "d16@0:8", font_zero_f64),
-        m!("isFixedPitch", "c16@0:8", font_fixed_no),
+        m!("italicAngle", "d16@0:8", font_italic_angle),
+        m!("isFixedPitch", "c16@0:8", font_is_fixed),
         m!("numberOfGlyphs", "Q16@0:8", font_num_glyphs),
         m!("mostCompatibleStringEncoding", "Q16@0:8", font_encoding),
         m!("advancementForGlyph:", "{CGSize=dd}20@0:8I16", font_advancement),
@@ -745,14 +1192,14 @@ pub static NSFONTDESC_INST_METHODS: Shared<List<11>> = Shared(List {
     entries: [
         m!("fontAttributes", "@16@0:8", fd_attrs),
         m!("objectForKey:", "@24@0:8@16", fd_obj_for_key),
-        m!("postscriptName", "@16@0:8", font_name),
-        m!("pointSize", "d16@0:8", font_point_size),
+        m!("postscriptName", "@16@0:8", fd_postscript_name),
+        m!("pointSize", "d16@0:8", fd_point_size),
         m!("symbolicTraits", "I16@0:8", fd_traits),
-        m!("fontDescriptorByAddingAttributes:", "@24@0:8@16", fd_derive),
-        m!("fontDescriptorWithSymbolicTraits:", "@20@0:8I16", fd_derive),
+        m!("fontDescriptorByAddingAttributes:", "@24@0:8@16", fd_adding_attrs),
+        m!("fontDescriptorWithSymbolicTraits:", "@20@0:8I16", fd_with_sym_traits),
         m!("fontDescriptorWithSize:", "@24@0:8d16", fd_derive_size),
-        m!("fontDescriptorWithFamily:", "@24@0:8@16", fd_derive),
-        m!("fontDescriptorWithFace:", "@24@0:8@16", fd_derive),
+        m!("fontDescriptorWithFamily:", "@24@0:8@16", fd_derive_family),
+        m!("fontDescriptorWithFace:", "@24@0:8@16", fd_derive_face),
         m!("copyWithZone:", "@24@0:8^{_NSZone=}16", i_copy),
     ],
 });
@@ -768,8 +1215,8 @@ pub static NSFONTMGR_INST_METHODS: Shared<List<11>> = Shared(List {
         m!("availableFontFamilies", "@16@0:8", fm_available),
         m!("availableMembersOfFontFamily:", "@24@0:8@16", fm_available_1),
         m!("availableFontNamesWithTraits:", "@24@0:8Q16", fm_available_1),
-        m!("convertFont:toHaveTrait:", "@32@0:8@16Q24", fm_convert_font),
-        m!("convertFont:toNotHaveTrait:", "@32@0:8@16Q24", fm_convert_font),
+        m!("convertFont:toHaveTrait:", "@32@0:8@16Q24", fm_convert_to_have_trait),
+        m!("convertFont:toNotHaveTrait:", "@32@0:8@16Q24", fm_convert_to_not_have_trait),
         m!("convertFont:toSize:", "@32@0:8@16d24", fm_convert_size),
         m!("convertWeight:ofFont:", "@28@0:8c16@20", fm_convert_weight),
         m!("weightOfFont:", "q24@0:8@16", fm_weight),

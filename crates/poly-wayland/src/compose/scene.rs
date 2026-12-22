@@ -2,6 +2,7 @@
 //! the parts of the output that must be drawn again.
 
 use super::frame::{BORDER, FrameLayout, PhysFrame, TITLE_HEIGHT, Theme};
+use super::glass::{GlassCache, GlassRegion};
 use super::text::{BitmapFont, TextRenderer};
 use super::{Framebuffer, Rect, Scale};
 use alloc::boxed::Box;
@@ -285,6 +286,8 @@ pub struct Backdrop {
     pixels: Vec<u32>,
     /// What changed since [`Scene::take_backdrop_damage`], physical.
     damage: Vec<Rect>,
+    /// Bumped whenever the captured pixels or backdrop geometry change.
+    generation: u64,
 }
 
 impl Backdrop {
@@ -292,6 +295,11 @@ impl Backdrop {
     /// (frame included), cut to the output.
     pub fn rect(&self) -> Rect {
         self.rect
+    }
+
+    /// Monotonic generation counter incremented when captured pixels change.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Rows of [`Backdrop::rect`]'s width, `xrgb8888`.
@@ -315,10 +323,18 @@ impl Backdrop {
             return;
         }
         let w = self.rect.width as usize;
+        let mut changed = false;
         for y in r.y..r.bottom() {
             let src = &fb.row_mut(y as u32)[r.x as usize..r.right() as usize];
             let at = (y - self.rect.y) as usize * w + (r.x - self.rect.x) as usize;
-            self.pixels[at..at + r.width as usize].copy_from_slice(src);
+            let dst = &mut self.pixels[at..at + r.width as usize];
+            if dst != src {
+                dst.copy_from_slice(src);
+                changed = true;
+            }
+        }
+        if changed {
+            self.generation = self.generation.wrapping_add(1).max(1);
         }
         add_damage(&mut self.damage, r);
     }
@@ -331,6 +347,7 @@ impl Backdrop {
             self.rect = rect;
             self.pixels = vec![0xff00_0000; rect.width.max(0) as usize * rect.height.max(0) as usize];
             self.damage.clear();
+            self.generation = self.generation.wrapping_add(1).max(1);
         }
     }
 }
@@ -396,6 +413,8 @@ pub struct Window {
     /// unframed client-drawn window (e.g. macOS `FULL_SIZE_CONTENT_VIEW`). `0`
     /// disables the shadow.
     own_frame_shadow_radius: u32,
+    /// Per-window behind-window Liquid Glass backdrop regions (logical px).
+    glass_regions: Vec<GlassRegion>,
 }
 
 impl Window {
@@ -412,6 +431,11 @@ impl Window {
     /// Logical corner radius for an unframed window's compositor shadow (`0` = none).
     pub fn own_frame_shadow_radius(&self) -> u32 {
         self.own_frame_shadow_radius
+    }
+
+    /// Behind-window Liquid Glass regions active on this window.
+    pub fn glass_regions(&self) -> &[GlassRegion] {
+        &self.glass_regions
     }
 
     pub fn id(&self) -> WindowId {
@@ -582,8 +606,12 @@ pub struct Scene {
     cursor_theme: Option<alloc::sync::Arc<super::CursorTheme>>,
     /// The windows whose backdrop is kept ([`Scene::set_backdrop`]).
     backdrops: BTreeMap<WindowId, Backdrop>,
+    /// Windows that explicitly requested [`Scene::set_backdrop`] (independent of glass regions).
+    explicit_backdrops: Vec<WindowId>,
     /// The windows' blurred shadows, kept from one frame to the next.
     shadows: super::paint::ShadowCache,
+    /// Cached rendered Liquid Glass backdrop regions.
+    glass: GlassCache,
     /// Cached logical shadow padding `(left, top, right, bottom)` for `self.theme`,
     /// avoiding repeated `gauss_boxes()` / `sqrt()` calls in `drawn_extent()`.
     shadow_pad: (i32, i32, i32, i32),
@@ -618,7 +646,9 @@ impl Scene {
             cursor_look: CursorLook::Arrow,
             cursor_theme: None,
             backdrops: BTreeMap::new(),
+            explicit_backdrops: Vec::new(),
             shadows: super::paint::ShadowCache::new(),
+            glass: GlassCache::new(),
             shadow_pad: theme_shadow_pad(&Theme::NEUTRAL),
         };
         s.damage_all();
@@ -868,6 +898,7 @@ impl Scene {
             hidden: false,
             maximized: false,
             own_frame_shadow_radius: 0,
+            glass_regions: Vec::new(),
         });
         id
     }
@@ -878,6 +909,30 @@ impl Scene {
         if self.window(id).is_some_and(|w| w.own_frame_shadow_radius != radius) {
             self.update(id, |w| w.own_frame_shadow_radius = radius);
         }
+    }
+
+    /// Set behind-window Liquid Glass regions for window `id`. Automatically
+    /// enables live backdrop capture while at least one glass region is active.
+    pub fn set_glass_regions(&mut self, id: WindowId, regions: Vec<GlassRegion>) {
+        let Some(i) = self.index(id) else { return };
+        if self.windows[i].glass_regions == regions {
+            return;
+        }
+        let has_glass = !regions.is_empty();
+        self.damage_window(i);
+        self.windows[i].glass_regions = regions;
+        self.glass.clear_window(id);
+        if has_glass {
+            self.backdrops.entry(id).or_default();
+        } else if !self.explicit_backdrops.contains(&id) {
+            self.backdrops.remove(&id);
+        }
+        self.damage_window(i);
+    }
+
+    /// Number of Liquid Glass blur/shading renders performed (cache misses).
+    pub fn glass_cache_renders(&self) -> u64 {
+        self.glass.rendered
     }
 
     /// Minimize a window (`true`: not drawn, not hit) or show it again.
@@ -920,6 +975,8 @@ impl Scene {
                 w.parent = None;
             }
             self.backdrops.remove(&id);
+            self.explicit_backdrops.retain(|&w| w != id);
+            self.glass.clear_window(id);
         }
     }
 
@@ -1163,10 +1220,19 @@ impl Scene {
     /// stop): see [`Backdrop`]. Starting fills it in with the next frame.
     pub fn set_backdrop(&mut self, id: WindowId, keep: bool) {
         if !keep {
-            self.backdrops.remove(&id);
+            self.explicit_backdrops.retain(|&w| w != id);
+            if self.window(id).is_none_or(|w| w.glass_regions.is_empty()) {
+                self.backdrops.remove(&id);
+            }
             return;
         }
-        if self.index(id).is_none() || self.backdrops.contains_key(&id) {
+        if self.index(id).is_none() {
+            return;
+        }
+        if !self.explicit_backdrops.contains(&id) {
+            self.explicit_backdrops.push(id);
+        }
+        if self.backdrops.contains_key(&id) {
             return;
         }
         self.backdrops.insert(id, Backdrop::default());
@@ -1307,16 +1373,18 @@ impl Scene {
         let damage: Vec<Rect> = all.iter().map(|d| d.intersect(&screen)).filter(|d| !d.is_empty()).collect();
         let mut backdrops = core::mem::take(&mut self.backdrops);
         let mut shadows = core::mem::take(&mut self.shadows);
+        let mut glass = core::mem::take(&mut self.glass);
         let s = self.scale;
         for (id, b) in backdrops.iter_mut() {
             let extent = self.window(*id).map_or(Rect::default(), |w| s.rect(w.extent()).intersect(&screen));
             b.follow(extent);
         }
         for r in &damage {
-            super::render::draw(self, fb, *r, below, above, &mut backdrops, &mut shadows);
+            super::render::draw(self, fb, *r, below, above, &mut backdrops, &mut shadows, &mut glass);
         }
         self.backdrops = backdrops;
         self.shadows = shadows;
+        self.glass = glass;
         damage
     }
 }

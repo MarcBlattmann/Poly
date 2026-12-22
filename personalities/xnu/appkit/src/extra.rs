@@ -388,14 +388,16 @@ stub_extra!(
     &raw const OBJC_CLASS_NSOBJECT,
     &raw const OBJC_METACLASS_NSOBJECT
 );
-stub_extra!(
+define_extra_class!(
     "NSGlassEffectView",
     NSGLASSEFFECTVIEW_CLASS,
     NSGLASSEFFECTVIEW_META,
     NSGLASSEFFECTVIEW_RO,
     NSGLASSEFFECTVIEW_META_RO,
     &raw const NSVIEW_CLASS.0,
-    &raw const NSVIEW_META.0
+    &raw const NSVIEW_META.0,
+    &raw const crate::glass::NSGLASSEFFECTVIEW_INST_METHODS.0 as *const u8,
+    ptr::null()
 );
 stub_extra!(
     "NSGroupTouchBarItem",

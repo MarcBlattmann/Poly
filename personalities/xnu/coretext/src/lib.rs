@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_void};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use poly_cg::{AffineTransform, PathElement, Point, Rect, Size};
 use poly_ct::{NAME_COPYRIGHT, NAME_FULL, NAME_POSTSCRIPT, NAME_STYLE, NAME_UNIQUE, NAME_VERSION, ShapedRun};
 
@@ -94,6 +94,7 @@ unsafe extern "C" {
     fn read(fd: i32, buf: *mut c_void, n: usize) -> isize;
     fn close(fd: i32) -> i32;
     fn write(fd: i32, buf: *const c_void, n: usize) -> isize;
+    fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
 
     static __CFConstantStringClassReference: Class;
     static kCFTypeArrayCallBacks: c_void;
@@ -528,8 +529,17 @@ fn registry() -> RegGuard {
         for (fam, ps, disk) in [
             (".AppleSystemUIFont", ".SFNS-Regular", &sans),
             (".AppleSystemUIFont", ".SFNS-Bold", &sans_bold),
+            (".AppleSystemUIFont", ".AppleSystemUIFontBold", &sans_bold),
+            (".AppleSystemUIFont", ".AppleSystemUIFontDemi", &sans_bold),
+            (".AppleSystemUIFont", ".AppleSystemUIFontMedium", &sans_bold),
+            (".AppleSystemUIFont", ".AppleSystemUIFontHeavy", &sans_bold),
+            (".AppleSystemUIFont", ".AppleSystemUIFontBlack", &sans_bold),
+            (".AppleSystemUIFont", ".AppleSystemUIFaceHeadline", &sans_bold),
+            (".AppleSystemUIFontMonospaced", ".AppleSystemUIFontMonospaced-Regular", &mono),
             ("Helvetica", "Helvetica", &sans),
+            ("Helvetica", "Helvetica-Bold", &sans_bold),
             ("Helvetica Neue", "HelveticaNeue", &sans),
+            ("Helvetica Neue", "HelveticaNeue-Bold", &sans_bold),
             ("Arial", "ArialMT", &sans),
             ("DejaVu Sans", "DejaVuSans", &sans),
             ("Times", "Times-Roman", &serif),
@@ -553,10 +563,31 @@ fn registry() -> RegGuard {
 
 fn find_font_by_name(name: &str) -> Option<FontBytes> {
     let reg = registry();
-    reg.iter()
-        .find(|e| e.postscript == name || e.family == name || e.full == name)
-        .or_else(|| reg.first())
-        .map(|e| e.bytes.clone())
+    if let Some(e) = reg.iter().find(|e| e.postscript == name || e.family == name || e.full == name) {
+        return Some(e.bytes.clone());
+    }
+    let lower = name.to_ascii_lowercase();
+    if (lower.contains("mono") || lower.contains("courier") || lower.contains("menlo"))
+        && let Some(e) = reg.iter().find(|e| e.postscript == "Menlo-Regular")
+    {
+        return Some(e.bytes.clone());
+    }
+    if (lower.contains("times") || lower.contains("serif"))
+        && let Some(e) = reg.iter().find(|e| e.postscript == "Times-Roman")
+    {
+        return Some(e.bytes.clone());
+    }
+    if (lower.contains("bold")
+        || lower.contains("demi")
+        || lower.contains("semibold")
+        || lower.contains("heavy")
+        || lower.contains("black")
+        || lower.contains("headline"))
+        && let Some(e) = reg.iter().find(|e| e.postscript == ".SFNS-Bold")
+    {
+        return Some(e.bytes.clone());
+    }
+    reg.first().map(|e| e.bytes.clone())
 }
 
 #[repr(C)]
@@ -575,9 +606,77 @@ struct FontObj {
     matrix: AffineTransform,
 }
 
+const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
+static OBJC_MSGSEND_FN: AtomicUsize = AtomicUsize::new(0);
+static SEL_REG_FN: AtomicUsize = AtomicUsize::new(0);
+static SEL_POINT_SIZE: AtomicUsize = AtomicUsize::new(0);
+static SEL_FONT_NAME: AtomicUsize = AtomicUsize::new(0);
+static SEL_POSTSCRIPT_NAME: AtomicUsize = AtomicUsize::new(0);
+
+fn resolve_sym(slot: &AtomicUsize, name: &[u8]) -> usize {
+    let cur = slot.load(Ordering::Acquire);
+    if cur != 0 {
+        return cur;
+    }
+    // SAFETY: `name` is NUL-terminated; `RTLD_DEFAULT` searches loaded Mach-O images.
+    let ptr = unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) as usize };
+    if ptr != 0 {
+        slot.store(ptr, Ordering::Release);
+    }
+    ptr
+}
+
+fn objc_sel(slot: &AtomicUsize, name: &[u8]) -> u64 {
+    let cur = slot.load(Ordering::Acquire);
+    if cur != 0 {
+        return cur as u64;
+    }
+    let reg = resolve_sym(&SEL_REG_FN, b"sel_registerName\0");
+    if reg == 0 {
+        return 0;
+    }
+    // SAFETY: `sel_registerName` takes a NUL-terminated C string and returns a selector.
+    let sel = unsafe {
+        let f: extern "C" fn(*const u8) -> u64 = core::mem::transmute(reg);
+        f(name.as_ptr())
+    };
+    if sel != 0 {
+        slot.store(sel as usize, Ordering::Release);
+    }
+    sel
+}
+
+fn query_objc_point_size(obj: Ref) -> Option<f64> {
+    let send = resolve_sym(&OBJC_MSGSEND_FN, b"objc_msgSend\0");
+    let sel = objc_sel(&SEL_POINT_SIZE, b"pointSize\0");
+    if send == 0 || sel == 0 {
+        return None;
+    }
+    // SAFETY: `obj` is a toll-free bridged `NSFont` or `NSFontDescriptor` responding to `-pointSize`.
+    let sz = unsafe {
+        let f: extern "C" fn(u64, u64) -> f64 = core::mem::transmute(send);
+        f(obj as u64, sel)
+    };
+    if sz > 0.0 && sz.is_finite() { Some(sz) } else { None }
+}
+
+fn query_objc_string(obj: Ref, sel_slot: &AtomicUsize, sel_name: &[u8]) -> Option<String> {
+    let send = resolve_sym(&OBJC_MSGSEND_FN, b"objc_msgSend\0");
+    let sel = objc_sel(sel_slot, sel_name);
+    if send == 0 || sel == 0 {
+        return None;
+    }
+    // SAFETY: `obj` responds to the string getter selector returning a `CFStringRef`/`NSString*`.
+    let s = unsafe {
+        let f: extern "C" fn(u64, u64) -> Ref = core::mem::transmute(send);
+        f(obj as u64, sel)
+    };
+    cf_str_to_rust(s)
+}
+
 static FALLBACK_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-static FALLBACK_FONT: Global<Option<FontObj>> = Global::new(None);
-static FALLBACK_DESC: Global<Option<DescriptorObj>> = Global::new(None);
+static BRIDGED_FONTS: Global<Vec<(usize, u64, usize)>> = Global::new(Vec::new());
+static BRIDGED_DESCS: Global<Vec<(usize, u64, usize)>> = Global::new(Vec::new());
 
 fn lock_fallback() {
     while FALLBACK_LOCK
@@ -607,22 +706,36 @@ fn as_font(font: Ref) -> Option<&'static FontObj> {
         // SAFETY: verified `FONT_CLASS` isa -> valid `FontObj`.
         return Some(unsafe { &*(font as *const FontObj) });
     }
-    // Toll-free bridged AppKit `NSFont`: provide a valid fallback `FontObj` backed by real TTF bytes.
+    // Toll-free bridged AppKit `NSFont`: query real `pointSize` & `fontName` and cache a
+    // matching `FontObj` per `(font_face, point_size)` so every requested size & weight works.
+    let size = query_objc_point_size(font).unwrap_or(13.0);
+    let name = query_objc_string(font, &SEL_FONT_NAME, b"fontName\0").unwrap_or_default();
+    let bytes = find_font_by_name(&name)
+        .or_else(|| registry().first().map(|e| e.bytes.clone()))
+        .unwrap_or_else(|| Arc::new(Vec::new()));
+    let key_ptr = bytes.as_ptr() as usize;
+    let key_sz = size.to_bits();
+
     lock_fallback();
-    // SAFETY: lazily initialized immortal fallback `FontObj` guarded by `FALLBACK_LOCK`.
-    let slot = unsafe { FALLBACK_FONT.get() };
-    if slot.is_none() {
-        let bytes = registry().first().map(|e| e.bytes.clone()).unwrap_or_else(|| Arc::new(Vec::new()));
-        *slot = Some(FontObj {
-            header: Header::new(&FONT_CLASS, TYPE_FONT),
-            bytes,
-            size: 13.0,
-            matrix: AffineTransform::IDENTITY,
-        });
-    }
-    let r = slot.as_ref();
+    // SAFETY: guarded by `FALLBACK_LOCK`; cached `FontObj` pointers are immortal allocations.
+    let ptr = unsafe {
+        let cache = BRIDGED_FONTS.get();
+        if let Some(&(_, _, p)) = cache.iter().find(|&&(kp, ks, _)| kp == key_ptr && ks == key_sz) {
+            p as *const FontObj
+        } else {
+            let p = Box::into_raw(Box::new(FontObj {
+                header: Header::new(&FONT_CLASS, TYPE_FONT),
+                bytes,
+                size,
+                matrix: AffineTransform::IDENTITY,
+            })) as *const FontObj;
+            cache.push((key_ptr, key_sz, p as usize));
+            p
+        }
+    };
     unlock_fallback();
-    r
+    // SAFETY: `ptr` is an immortal leaked `FontObj`.
+    Some(unsafe { &*ptr })
 }
 
 fn as_desc(desc: Ref) -> Option<&'static DescriptorObj> {
@@ -635,22 +748,33 @@ fn as_desc(desc: Ref) -> Option<&'static DescriptorObj> {
         // SAFETY: verified `DESC_CLASS` isa -> valid `DescriptorObj`.
         return Some(unsafe { &*(desc as *const DescriptorObj) });
     }
-    // Toll-free bridged AppKit `NSFontDescriptor`: provide a valid fallback `DescriptorObj`.
+    // Toll-free bridged AppKit `NSFontDescriptor`: query real `pointSize` & `postscriptName`.
+    let size = query_objc_point_size(desc).unwrap_or(13.0);
+    let name = query_objc_string(desc, &SEL_POSTSCRIPT_NAME, b"postscriptName\0").unwrap_or_default();
+    let bytes = find_font_by_name(&name).or_else(|| registry().first().map(|e| e.bytes.clone()));
+    let key_ptr = bytes.as_ref().map_or(0, |b| b.as_ptr() as usize);
+    let key_sz = size.to_bits();
+
     lock_fallback();
-    // SAFETY: lazily initialized immortal fallback `DescriptorObj` guarded by `FALLBACK_LOCK`.
-    let slot = unsafe { FALLBACK_DESC.get() };
-    if slot.is_none() {
-        let bytes = registry().first().map(|e| e.bytes.clone());
-        *slot = Some(DescriptorObj {
-            header: Header::new(&DESC_CLASS, TYPE_DESCRIPTOR),
-            bytes,
-            attrs: core::ptr::null(),
-            size: 13.0,
-        });
-    }
-    let r = slot.as_ref();
+    // SAFETY: guarded by `FALLBACK_LOCK`; cached `DescriptorObj` pointers are immortal allocations.
+    let ptr = unsafe {
+        let cache = BRIDGED_DESCS.get();
+        if let Some(&(_, _, p)) = cache.iter().find(|&&(kp, ks, _)| kp == key_ptr && ks == key_sz) {
+            p as *const DescriptorObj
+        } else {
+            let p = Box::into_raw(Box::new(DescriptorObj {
+                header: Header::new(&DESC_CLASS, TYPE_DESCRIPTOR),
+                bytes,
+                attrs: core::ptr::null(),
+                size,
+            })) as *const DescriptorObj;
+            cache.push((key_ptr, key_sz, p as usize));
+            p
+        }
+    };
     unlock_fallback();
-    r
+    // SAFETY: `ptr` is an immortal leaked `DescriptorObj`.
+    Some(unsafe { &*ptr })
 }
 
 #[repr(C)]
@@ -956,12 +1080,46 @@ pub extern "C" fn CTFontCreateWithName(name: Ref, size: f64, matrix: *const Affi
     make_font(bytes, size, m)
 }
 
+/// Default point size and PostScript face name for `CTFontUIFontType`
+/// (`<CoreText/CTFont.h>`).
+fn ui_font_defaults(ui_type: u32) -> (f64, &'static str) {
+    match ui_type {
+        0 => (12.0, "Helvetica"),           // kCTFontUIFontUser
+        1 => (11.0, "Menlo-Regular"),       // kCTFontUIFontUserFixedPitch
+        2 => (13.0, ".SFNS-Regular"),       // kCTFontUIFontSystem
+        3 => (13.0, ".SFNS-Bold"),          // kCTFontUIFontEmphasizedSystem
+        4 => (11.0, ".SFNS-Regular"),       // kCTFontUIFontSmallSystem
+        5 => (11.0, ".SFNS-Bold"),          // kCTFontUIFontSmallEmphasizedSystem
+        6 => (9.0, ".SFNS-Regular"),        // kCTFontUIFontMiniSystem
+        7 => (9.0, ".SFNS-Bold"),           // kCTFontUIFontMiniEmphasizedSystem
+        8 => (12.0, ".SFNS-Regular"),       // kCTFontUIFontViews
+        9 => (13.0, ".SFNS-Regular"),       // kCTFontUIFontApplication
+        10 => (10.0, ".SFNS-Regular"),      // kCTFontUIFontLabel
+        11..=14 => (13.0, ".SFNS-Regular"), // MenuTitle/Item/Mark/CmdKey
+        15 => (13.0, ".SFNS-Bold"),         // kCTFontUIFontWindowTitle
+        16 => (13.0, ".SFNS-Regular"),      // kCTFontUIFontPushButton
+        17 => (11.0, ".SFNS-Regular"),      // kCTFontUIFontUtilityWindowTitle
+        18 => (13.0, ".SFNS-Bold"),         // kCTFontUIFontAlertHeader
+        19 => (9.0, ".SFNS-Regular"),       // kCTFontUIFontSystemDetail
+        20 => (9.0, ".SFNS-Bold"),          // kCTFontUIFontEmphasizedSystemDetail
+        21 => (11.0, ".SFNS-Regular"),      // kCTFontUIFontToolbar
+        22 => (10.0, ".SFNS-Regular"),      // kCTFontUIFontSmallToolbar
+        23 => (13.0, ".SFNS-Regular"),      // kCTFontUIFontMessage
+        24 => (11.0, ".SFNS-Regular"),      // kCTFontUIFontPalette
+        25 => (11.0, ".SFNS-Regular"),      // kCTFontUIFontToolTip
+        26 => (12.0, ".SFNS-Regular"),      // kCTFontUIFontControlContent
+        _ => (13.0, ".SFNS-Regular"),
+    }
+}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn CTFontCreateUIFontForLanguage(_ui_type: u32, size: f64, _language: Ref) -> Ref {
-    let Some(bytes) = registry().first().map(|e| e.bytes.clone()) else {
+pub extern "C" fn CTFontCreateUIFontForLanguage(ui_type: u32, size: f64, _language: Ref) -> Ref {
+    let (default_pt, ps_name) = ui_font_defaults(ui_type);
+    let pt = if size > 0.0 && size.is_finite() { size } else { default_pt };
+    let Some(bytes) = find_font_by_name(ps_name).or_else(|| registry().first().map(|e| e.bytes.clone())) else {
         return core::ptr::null();
     };
-    make_font(bytes, size, None)
+    make_font(bytes, pt, None)
 }
 
 #[unsafe(no_mangle)]
@@ -969,15 +1127,46 @@ pub extern "C" fn CTFontCreateCopyWithAttributes(
     font: Ref,
     size: f64,
     matrix: *const AffineTransform,
-    _attrs: Ref,
+    attrs: Ref,
 ) -> Ref {
     let Some(f) = as_font(font) else {
         return core::ptr::null();
     };
-    let pt = if size > 0.0 { size } else { f.size };
+    let desc_opt = if attrs.is_null() { None } else { as_desc(attrs) };
+    let pt = if size > 0.0 && size.is_finite() {
+        size
+    } else if let Some(d) = desc_opt
+        && d.size > 0.0
+        && d.size.is_finite()
+    {
+        d.size
+    } else {
+        f.size
+    };
+    let bytes = if let Some(d) = desc_opt {
+        if let Some(b) = &d.bytes {
+            b.clone()
+        } else if !d.attrs.is_null() {
+            let name_k = rust_to_cf_str("NSFontNameAttribute");
+            let fam_k = rust_to_cf_str("NSFontFamilyAttribute");
+            // SAFETY: queries optional font/family name key from descriptor dict.
+            let n = unsafe {
+                let v = CFDictionaryGetValue(d.attrs, name_k);
+                let v = if v.is_null() { CFDictionaryGetValue(d.attrs, fam_k) } else { v };
+                CFRelease(name_k);
+                CFRelease(fam_k);
+                v
+            };
+            cf_str_to_rust(n).and_then(|s| find_font_by_name(&s)).unwrap_or_else(|| f.bytes.clone())
+        } else {
+            f.bytes.clone()
+        }
+    } else {
+        f.bytes.clone()
+    };
     // SAFETY: optional matrix pointer.
     let m = if matrix.is_null() { Some(f.matrix) } else { Some(unsafe { *matrix }) };
-    make_font(f.bytes.clone(), pt, m)
+    make_font(bytes, pt, m)
 }
 
 #[unsafe(no_mangle)]
@@ -985,10 +1174,26 @@ pub extern "C" fn CTFontCreateCopyWithSymbolicTraits(
     font: Ref,
     size: f64,
     matrix: *const AffineTransform,
-    _sym_trait_value: u32,
-    _sym_trait_mask: u32,
+    sym_trait_value: u32,
+    sym_trait_mask: u32,
 ) -> Ref {
-    CTFontCreateCopyWithAttributes(font, size, matrix, core::ptr::null())
+    let Some(f) = as_font(font) else {
+        return core::ptr::null();
+    };
+    let pt = if size > 0.0 && size.is_finite() { size } else { f.size };
+    let bytes = if (sym_trait_mask & poly_ct::TRAIT_MONOSPACE) != 0 && (sym_trait_value & poly_ct::TRAIT_MONOSPACE) != 0
+    {
+        find_font_by_name("Menlo-Regular").unwrap_or_else(|| f.bytes.clone())
+    } else if (sym_trait_mask & poly_ct::TRAIT_BOLD) != 0 {
+        let want_bold = (sym_trait_value & poly_ct::TRAIT_BOLD) != 0;
+        let ps = if want_bold { ".SFNS-Bold" } else { ".SFNS-Regular" };
+        find_font_by_name(ps).unwrap_or_else(|| f.bytes.clone())
+    } else {
+        f.bytes.clone()
+    };
+    // SAFETY: optional matrix pointer.
+    let m = if matrix.is_null() { Some(f.matrix) } else { Some(unsafe { *matrix }) };
+    make_font(bytes, pt, m)
 }
 
 #[unsafe(no_mangle)]
@@ -1318,25 +1523,60 @@ pub extern "C" fn CTRunGetTypeID() -> CFTypeID {
     TYPE_RUN
 }
 
+static CF_ATTR_STR_TID_FN: AtomicUsize = AtomicUsize::new(0);
+static CF_ATTR_STR_GET_STR_FN: AtomicUsize = AtomicUsize::new(0);
+static CF_ATTR_STR_GET_ATTR_FN: AtomicUsize = AtomicUsize::new(0);
+
 #[unsafe(no_mangle)]
 pub extern "C" fn CTLineCreateWithAttributedString(string: Ref) -> Ref {
-    let units = cf_str_to_utf16(string);
-    let Some(bytes) = registry().first().map(|e| e.bytes.clone()) else {
-        return Box::into_raw(Box::new(LineObj {
-            header: Header::new(&LINE_CLASS, TYPE_LINE),
-            runs: Vec::new(),
-            runs_array: unsafe {
-                CFArrayCreate(core::ptr::null(), core::ptr::null(), 0, &raw const kCFTypeArrayCallBacks)
-            },
-            width: 0.0,
-            trailing_whitespace: 0.0,
-            ascent: 0.0,
-            descent: 0.0,
-            leading: 0.0,
-        })) as Ref;
+    let mut text_ref = string;
+    let mut attr_font: Option<&'static FontObj> = None;
+    if !string.is_null() {
+        let tid_fn = resolve_sym(&CF_ATTR_STR_TID_FN, b"CFAttributedStringGetTypeID\0");
+        let str_fn = resolve_sym(&CF_ATTR_STR_GET_STR_FN, b"CFAttributedStringGetString\0");
+        let get_fn = resolve_sym(&CF_ATTR_STR_GET_ATTR_FN, b"CFAttributedStringGetAttribute\0");
+        if tid_fn != 0 && str_fn != 0 {
+            // SAFETY: checks `CFGetTypeID` before calling `CFAttributedString` accessors.
+            unsafe {
+                let get_tid: extern "C" fn() -> CFTypeID = core::mem::transmute(tid_fn);
+                if CFGetTypeID(string) == get_tid() {
+                    let get_str: extern "C" fn(Ref) -> Ref = core::mem::transmute(str_fn);
+                    text_ref = get_str(string);
+                    if get_fn != 0 && !text_ref.is_null() && CFStringGetLength(text_ref) > 0 {
+                        let get_attr: extern "C" fn(Ref, CFIndex, Ref, *mut CFRange) -> Ref =
+                            core::mem::transmute(get_fn);
+                        let f_ref = get_attr(string, 0, kCTFontAttributeName.0 as Ref, core::ptr::null_mut());
+                        if !f_ref.is_null() {
+                            attr_font = as_font(f_ref);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let units = cf_str_to_utf16(text_ref);
+    let (bytes, pt) = match attr_font {
+        Some(f) => (f.bytes.clone(), f.size),
+        None => {
+            let Some(b) = registry().first().map(|e| e.bytes.clone()) else {
+                return Box::into_raw(Box::new(LineObj {
+                    header: Header::new(&LINE_CLASS, TYPE_LINE),
+                    runs: Vec::new(),
+                    runs_array: unsafe {
+                        CFArrayCreate(core::ptr::null(), core::ptr::null(), 0, &raw const kCFTypeArrayCallBacks)
+                    },
+                    width: 0.0,
+                    trailing_whitespace: 0.0,
+                    ascent: 0.0,
+                    descent: 0.0,
+                    leading: 0.0,
+                })) as Ref;
+            };
+            (b, 12.0)
+        }
     };
-    let font = make_font(bytes.clone(), 12.0, None);
-    let shaped = poly_ct::shape_run(&bytes, 12.0, &units, 0);
+    let font = make_font(bytes.clone(), pt, None);
+    let shaped = poly_ct::shape_run(&bytes, pt, &units, 0);
     let (width, tw, ascent, descent, leading) =
         (shaped.width, shaped.trailing_whitespace, shaped.ascent, shaped.descent, shaped.leading);
     let run = Box::into_raw(Box::new(RunObj {

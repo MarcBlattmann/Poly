@@ -3,6 +3,7 @@
 
 use super::busy;
 use super::frame::{CORNER_RADIUS, Glyph, PhysFrame, glyph_covers};
+use super::glass::{self, GlassCache};
 use super::paint::{self, Radii, ShadowCache};
 use super::scene::{Backdrop, Content, CursorLook, Placed, Scene, Window, WindowId};
 use super::{CURSOR_SIZE, Framebuffer, Layer, Rect, SCALE_UNIT, Scale, over_opaque, with_alpha};
@@ -15,6 +16,7 @@ const OPAQUE: u32 = 0xff00_0000;
 /// the background (or the `below` layer), the windows, the `above` layer,
 /// the cursor. Just before a window whose backdrop is kept is drawn, what
 /// the framebuffer holds under it is its backdrop.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     scene: &Scene,
     fb: &mut dyn Framebuffer,
@@ -23,6 +25,7 @@ pub(super) fn draw(
     above: Option<&dyn Layer>,
     backdrops: &mut BTreeMap<WindowId, Backdrop>,
     shadows: &mut ShadowCache,
+    glass_cache: &mut GlassCache,
 ) {
     let s = scene.output().2;
     // The topmost window that hides all of `clip`: nothing below it is drawn there (ADR 0232).
@@ -46,6 +49,11 @@ pub(super) fn draw(
             draw_frame(scene, fb, clip, w, f, s);
         } else if w.own_frame_shadow_radius() > 0 {
             draw_own_frame_shadow(scene, shadows, fb, clip, w, &placed, s);
+        }
+        if !w.glass_regions().is_empty()
+            && let Some(b) = backdrops.get(&w.id())
+        {
+            glass::draw_window_glass(glass_cache, fb, clip, w, &placed, b, s);
         }
         draw_content(fb, clip, w, &placed, s);
     }
@@ -96,7 +104,7 @@ pub(super) fn pixel_for_pixel(c: &Content, dest: Rect, s: Scale) -> bool {
 /// and `clip` inside the part of it that is drawn.
 fn hides(w: &Window, clip: Rect, s: Scale) -> bool {
     let c = w.content();
-    if !w.is_visible() || !c.opaque {
+    if !w.is_visible() || !c.opaque || !w.glass_regions().is_empty() {
         return false;
     }
     let placed = w.placed(s);

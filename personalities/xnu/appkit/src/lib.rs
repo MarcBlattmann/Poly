@@ -13,6 +13,7 @@ extern crate alloc;
 mod ax;
 mod color;
 mod extra;
+mod glass;
 mod menu;
 mod ui;
 mod ws_transport;
@@ -45,7 +46,9 @@ use poly_appkit::window::{
     BackingStoreType, Window, WindowId, WindowOrderingMode, WindowStyleMask, content_rect_for_frame_rect,
     frame_rect_for_content_rect,
 };
-use poly_appkit::window_server::{BackingStore, BridgeNotification, PixelFormat, WindowServerBridge};
+use poly_appkit::window_server::{
+    BackingStore, BridgeNotification, PixelFormat, WindowServerBridge, WsGlassRegion, WsGlassStyle,
+};
 use ws_transport::UnixWsTransport;
 
 unsafe extern "C" {
@@ -383,6 +386,8 @@ struct AppKitState {
     views: ViewTree,
     obj_to_view: BTreeMap<u64, ViewId>,
     colors: BTreeMap<u64, Color>,
+    fonts: BTreeMap<u64, poly_appkit::font::Font>,
+    font_descriptors: BTreeMap<u64, color::FontDesc>,
     ax_log: AccessibilityLog,
     kill_ring: KillRing,
     pasteboards: BTreeMap<u64, Pasteboard>,
@@ -469,6 +474,8 @@ pub(crate) fn lock() -> Guard {
                 views: ViewTree::new(),
                 obj_to_view: BTreeMap::new(),
                 colors: BTreeMap::new(),
+                fonts: BTreeMap::new(),
+                font_descriptors: BTreeMap::new(),
                 ax_log: AccessibilityLog::new(),
                 kill_ring: KillRing::default(),
                 pasteboards: BTreeMap::new(),
@@ -599,7 +606,18 @@ fn rgba_to_argb_premul(r: f64, g: f64, b: f64, a: f64, force_opaque: bool) -> u3
     ((pa & 0xff) << 24) | ((pr & 0xff) << 16) | ((pg & 0xff) << 8) | (pb & 0xff)
 }
 
-fn render_view_tree(view_obj: u64, cg_ctx: *const c_void, fallback_size: Size, depth: usize) {
+#[allow(clippy::too_many_arguments)]
+fn render_view_tree(
+    view_obj: u64,
+    cg_ctx: *const c_void,
+    backing: &mut BackingStore,
+    parent_bl_origin: Point,
+    content_size: Size,
+    scale: f64,
+    active: bool,
+    dark: bool,
+    depth: usize,
+) {
     if view_obj == 0 || depth >= 32 {
         return;
     }
@@ -611,11 +629,29 @@ fn render_view_tree(view_obj: u64, cg_ctx: *const c_void, fallback_size: Size, d
     let layer = ui::view_layer_opt(view_obj);
     let subs = ui::view_subviews_vec(view_obj);
     if depth == 0 && (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) {
-        bounds = Rect::new(0.0, 0.0, fallback_size.width, fallback_size.height);
+        bounds = Rect::new(0.0, 0.0, content_size.width, content_size.height);
     }
+    let abs_bl = if depth == 0 {
+        Point::ZERO
+    } else {
+        Point::new(parent_bl_origin.x + frame.origin.x, parent_bl_origin.y + frame.origin.y)
+    };
     let save_fn = cached_cg_sym(&CG_SAVE_FN, b"CGContextSaveGState\0");
     let rest_fn = cached_cg_sym(&CG_RESTORE_FN, b"CGContextRestoreGState\0");
     let trans_fn = cached_cg_sym(&CG_TRANS_CTM_FN, b"CGContextTranslateCTM\0");
+
+    // If this view is a behind-window glass/vibrancy view, punch a transparent
+    // rounded-rect hole in `backing` before drawing its subviews so the
+    // compositor's live Liquid Glass shines cleanly underneath its foreground.
+    if glass::is_behind_window_glass_view(view_obj) {
+        let mut regs = glass::collect_window_glass_regions(view_obj, content_size, active, dark);
+        if let Some(mut r) = regs.drain(..).next() {
+            let h = frame.size.height.max(0.0);
+            r.x = abs_bl.x as i32;
+            r.y = (content_size.height - (abs_bl.y + h)).max(0.0) as i32;
+            glass::punch_glass_hole(backing, &r, scale);
+        }
+    }
 
     // SAFETY: invoke CoreGraphics CTM save/translate and ObjC `drawRect:` / `renderInContext:`.
     unsafe {
@@ -640,7 +676,7 @@ fn render_view_tree(view_obj: u64, cg_ctx: *const c_void, fallback_size: Size, d
     }
 
     for sub in subs {
-        render_view_tree(sub, cg_ctx, fallback_size, depth + 1);
+        render_view_tree(sub, cg_ctx, backing, abs_bl, content_size, scale, active, dark, depth + 1);
     }
 
     if rest_fn != 0 {
@@ -661,7 +697,7 @@ impl Drop for RenderGuard {
     }
 }
 
-fn sqrt_f64(x: f64) -> f64 {
+pub(crate) fn sqrt_f64(x: f64) -> f64 {
     if x <= 0.0 || !x.is_finite() {
         return 0.0;
     }
@@ -720,9 +756,101 @@ fn draw_traffic_light(
     }
 }
 
+/// Sample a top-down pixel `(x, y)` from `backing` as `(r, g, b, a)`.
+fn sample_rgba(backing: &BackingStore, x: usize, y: usize) -> Option<(u8, u8, u8, u8)> {
+    if x >= backing.width as usize || y >= backing.height as usize {
+        return None;
+    }
+    let off = y * backing.stride as usize + x * 4;
+    if off + 4 > backing.pixels.len() {
+        return None;
+    }
+    Some((backing.pixels[off + 2], backing.pixels[off + 1], backing.pixels[off], backing.pixels[off + 3]))
+}
+
+/// Detect an opaque uniform tab-strip/titlebar frame fill in a full-size-content
+/// macOS window (such as Chrome's `#D3E3FD` / `#DEE1E6` tab-strip background) and
+/// soften only matching frame-fill pixels to translucent glaze so the compositor's
+/// live behind-window Liquid Glass shines cleanly through while keeping active
+/// tabs, text, favicons, and controls 100% opaque and crisp.
+fn apply_titlebar_glass_translucency(backing: &mut BackingStore, titlebar_h: usize, scale: f64) {
+    let w = backing.width as usize;
+    let h = backing.height as usize;
+    let tb_h = titlebar_h.min(h);
+    if w < 160 || tb_h < 16 {
+        return;
+    }
+    let s = scale.clamp(1.0, 4.0);
+    let sy_top = ((6.0 * s) as usize).min(tb_h - 1);
+    let sy_mid = ((16.0 * s) as usize).min(tb_h - 1);
+    let probes = [
+        sample_rgba(backing, ((12.0 * s) as usize).min(w - 1), sy_top),
+        sample_rgba(backing, (w / 2).min(w - 1), sy_top),
+        sample_rgba(backing, (w * 3 / 4).min(w - 1), sy_top),
+        sample_rgba(backing, w.saturating_sub((24.0 * s) as usize).max(1), sy_mid),
+    ];
+
+    let close = |a: (u8, u8, u8, u8), b: (u8, u8, u8, u8)| -> bool {
+        a.3 >= 250 && b.3 >= 250 && a.0.abs_diff(b.0) <= 6 && a.1.abs_diff(b.1) <= 6 && a.2.abs_diff(b.2) <= 6
+    };
+    let mut frame_rgb: Option<(u8, u8, u8)> = None;
+    'outer: for i in 0..probes.len() {
+        if let Some(a) = probes[i] {
+            for p_b in probes.iter().skip(i + 1) {
+                if let Some(b) = *p_b
+                    && close(a, b)
+                {
+                    frame_rgb = Some((
+                        ((u16::from(a.0) + u16::from(b.0)) / 2) as u8,
+                        ((u16::from(a.1) + u16::from(b.1)) / 2) as u8,
+                        ((u16::from(a.2) + u16::from(b.2)) / 2) as u8,
+                    ));
+                    break 'outer;
+                }
+            }
+        }
+    }
+    let Some((fr, fg, fb)) = frame_rgb else {
+        return;
+    };
+
+    let stride = backing.stride as usize;
+    // Target subtle premultiplied glaze alpha for matching titlebar background pixels.
+    const GLAZE_ALPHA: f64 = 0.16;
+    for py in 0..tb_h {
+        let row = py * stride;
+        for px in 0..w {
+            let off = row + px * 4;
+            let a = backing.pixels[off + 3];
+            if a < 245 {
+                continue;
+            }
+            let b = backing.pixels[off];
+            let g = backing.pixels[off + 1];
+            let r = backing.pixels[off + 2];
+            let diff = r.abs_diff(fr).max(g.abs_diff(fg)).max(b.abs_diff(fb));
+            if diff >= 22 {
+                continue;
+            }
+            let new_a = if diff <= 10 {
+                GLAZE_ALPHA
+            } else {
+                let t = f64::from(diff - 10) / 12.0;
+                GLAZE_ALPHA + (1.0 - GLAZE_ALPHA) * t
+            };
+            let pr = (f64::from(r) * new_a + 0.5).clamp(0.0, 255.0) as u8;
+            let pg = (f64::from(g) * new_a + 0.5).clamp(0.0, 255.0) as u8;
+            let pb = (f64::from(b) * new_a + 0.5).clamp(0.0, 255.0) as u8;
+            let pa = (255.0 * new_a + 0.5).clamp(0.0, 255.0) as u8;
+            backing.pixels[off..off + 4].copy_from_slice(&[pb, pg, pr, pa]);
+        }
+    }
+}
+
 /// Draw native macOS `NSThemeFrame` window controls (close/minimize/zoom traffic
-/// lights) and apply 10pt anti-aliased rounded corners + hairline border for
-/// titled `NSWindowStyleMaskFullSizeContentView` windows.
+/// lights), live Liquid Glass titlebar translucency, and 14pt Tahoe rounded
+/// corners + hairline border for titled `NSWindowStyleMaskFullSizeContentView`
+/// windows.
 fn draw_macos_fullsize_window_chrome(
     backing: &mut BackingStore,
     style_mask: WindowStyleMask,
@@ -735,8 +863,11 @@ fn draw_macos_fullsize_window_chrome(
         return;
     }
 
-    // 1. Traffic lights centered in macOS's 40pt unified titlebar/tab strip.
     let s = scale.clamp(1.0, 4.0);
+    let tb_h = ((42.0 * s) as usize).min(h);
+    apply_titlebar_glass_translucency(backing, tb_h, s);
+
+    // 1. Traffic lights centered in macOS's 40pt unified titlebar/tab strip.
     let r = 6.0 * s;
     let cy = 20.0 * s;
     let inactive = ((209.0, 209.0, 214.0), (185.0, 185.0, 190.0));
@@ -750,8 +881,8 @@ fn draw_macos_fullsize_window_chrome(
         draw_traffic_light(backing, cx, cy, r, fill, stroke);
     }
 
-    // 2. 10pt rounded corners + subtle 1px hairline border around the perimeter.
-    let corner_r = (10.0 * s).min(0.5 * (w.min(h) as f64));
+    // 2. 14pt Tahoe concentric rounded corners + crisp hairline border.
+    let corner_r = (14.0 * s).min(0.5 * (w.min(h) as f64));
     let hw = w as f64 * 0.5;
     let hh = h as f64 * 0.5;
     let stride = backing.stride as usize;
@@ -759,6 +890,7 @@ fn draw_macos_fullsize_window_chrome(
 
     for py in 0..h {
         let near_v = py < corner_px || py + corner_px >= h;
+        let in_titlebar = py < tb_h;
         let row = py * stride;
         let y_c = py as f64 + 0.5;
         let qy = (y_c - hh).abs() - (hh - corner_r);
@@ -776,12 +908,11 @@ fn draw_macos_fullsize_window_chrome(
             }
             let mut p =
                 [backing.pixels[off], backing.pixels[off + 1], backing.pixels[off + 2], backing.pixels[off + 3]];
-            // Outer 1px hairline rim (`-1.0 <= dist < 0.5`) and subtle inner top highlight.
-            if dist >= -1.1 {
-                let border_a = if active { 0.18 } else { 0.12 };
+            // Leave the glass titlebar's luminous specular rim to the compositor; apply a crisp
+            // hairline border around the opaque lower window body.
+            if !in_titlebar && dist >= -1.1 {
+                let border_a = if active { 0.14 } else { 0.10 };
                 p = blend_premul_pixel(p, 0.0, 0.0, 0.0, border_a);
-            } else if py <= (corner_px.min(3)) && dist >= -2.1 {
-                p = blend_premul_pixel(p, 255.0, 255.0, 255.0, 0.35);
             }
             if dist > -0.5 {
                 let cov = (0.5 - dist).clamp(0.0, 1.0);
@@ -816,7 +947,9 @@ fn render_and_flush_window(win_obj: u64) {
     }
     let _guard = RenderGuard;
 
-    let (id, cw, ch, scale, opaque, style_mask, active, mut backing) = {
+    let content_view = ui::window_content_view_opt(win_obj);
+
+    let (id, cw, ch, scale, opaque, style_mask, active) = {
         let mut st = lock();
         let st = &mut *st;
         ensure_ws_connected(st);
@@ -827,28 +960,49 @@ fn render_and_flush_window(win_obj: u64) {
         let Some(w) = st.windows.get(&id) else { return };
         let cr = w.content_rect_for_frame_rect(w.frame);
         let scale = w.backing_scale_factor().max(1.0);
-        let pw = ((cr.size.width * scale) as u32).clamp(1, 2560);
-        let ph = ((cr.size.height * scale) as u32).clamp(1, 2048);
-        let fmt = if w.opaque && !is_macos_fullsize_titled(w.style_mask) {
+        (id, cr.size.width.max(1.0), cr.size.height.max(1.0), scale, w.opaque, w.style_mask, w.key || w.main)
+    };
+
+    let mut glass_regions = glass::collect_window_glass_regions(content_view, Size::new(cw, ch), active, false);
+    if is_macos_fullsize_titled(style_mask) {
+        let has_titlebar_glass =
+            glass_regions.iter().any(|r| r.y <= 4 && r.height >= 28 && r.width >= ((cw as u32) / 2));
+        if !has_titlebar_glass {
+            glass_regions.insert(
+                0,
+                WsGlassRegion::preset(0, 0, (cw + 0.5) as u32, 42.min(ch as u32), WsGlassStyle::Titlebar, 14, false),
+            );
+        }
+    }
+    let has_glass = !glass_regions.is_empty();
+
+    let mut backing = {
+        let mut st = lock();
+        let pw = ((cw * scale) as u32).clamp(1, 2560);
+        let ph = ((ch * scale) as u32).clamp(1, 2048);
+        let fmt = if opaque && !has_glass && !is_macos_fullsize_titled(style_mask) {
             PixelFormat::Bgrx8888
         } else {
             PixelFormat::Bgra8888
         };
         let existing = st.backings.remove(&id);
-        let backing = match existing {
+        match existing {
             Some(b) if b.width == pw && b.height == ph && b.format == fmt => b,
             _ => match BackingStore::new(pw, ph, fmt) {
                 Some(b) => b,
                 None => return,
             },
-        };
-        (id, cr.size.width.max(1.0), cr.size.height.max(1.0), scale, w.opaque, w.style_mask, w.key || w.main, backing)
+        }
     };
 
-    // Paint opaque/window background color before running `drawRect:` and `CALayer` compositing.
+    // Paint window background color (preserving alpha for transparent / glass windows) before
+    // running `drawRect:` and `CALayer` compositing.
+    let force_opaque = opaque && !has_glass && !is_macos_fullsize_titled(style_mask);
     let bg_argb = if let Some(c_obj) = ui::window_bg_color_obj(win_obj) {
         let (r, g, b, a) = color::color_rgba_of(c_obj);
-        rgba_to_argb_premul(r, g, b, a, opaque)
+        rgba_to_argb_premul(r, g, b, a, force_opaque)
+    } else if !opaque {
+        0x0000_0000
     } else {
         0xFFF6_F6F6 // Aqua light window background
     };
@@ -884,10 +1038,19 @@ fn render_and_flush_window(win_obj: u64) {
         };
 
         if !cg_ctx.is_null() {
-            let content_view = ui::window_content_view_opt(win_obj);
             let (gfx_obj, prev_gfx) = ui::push_cg_context(cg_ctx.cast_const(), false);
             if content_view != 0 {
-                render_view_tree(content_view, cg_ctx.cast_const(), Size::new(cw, ch), 0);
+                render_view_tree(
+                    content_view,
+                    cg_ctx.cast_const(),
+                    &mut backing,
+                    Point::ZERO,
+                    Size::new(cw, ch),
+                    scale,
+                    active,
+                    false,
+                    0,
+                );
             }
             ui::pop_cg_context(gfx_obj, prev_gfx);
             if ctx_rel_fn != 0 {
@@ -914,6 +1077,7 @@ fn render_and_flush_window(win_obj: u64) {
     let mut st = lock();
     let st = &mut *st;
     st.backings.insert(id, backing);
+    st.bridge.set_glass_regions(id, &glass_regions, &mut st.transport);
     if let (Some(w), Some(buf)) = (st.windows.get(&id), st.backings.get(&id)) {
         st.bridge.flush_window(w, buf, None, &mut st.transport);
     }
@@ -3032,14 +3196,16 @@ define_class!(
     &raw const ui::NSSCROLLER_INST_METHODS.0 as *const u8,
     &raw const ui::NSSCROLLER_CLS_METHODS.0 as *const u8
 );
-stub_class!(
+define_class!(
     "NSVisualEffectView",
     NSVISUALEFFECTVIEW_CLASS,
     NSVISUALEFFECTVIEW_META,
     NSVISUALEFFECTVIEW_RO,
     NSVISUALEFFECTVIEW_META_RO,
     &raw const NSVIEW_CLASS.0,
-    &raw const NSVIEW_META.0
+    &raw const NSVIEW_META.0,
+    &raw const glass::NSVISUALEFFECTVIEW_INST_METHODS.0 as *const u8,
+    core::ptr::null()
 );
 stub_class!(
     "NSCell",
