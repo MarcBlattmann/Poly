@@ -474,6 +474,50 @@ fn image_files(test_apps: bool, installer: bool) -> Result<initramfs::Tree> {
 /// `/mnt/poly/shell.conf`).
 pub const STATE_FILE: &str = "poly-desktop-state.img";
 
+/// Size of the persistent desktop state disk (`64 MiB`): large enough to hold
+/// desktop settings plus Poly's NT `C:` (`System32` + `SysWOW64` + stub DLLs +
+/// registry hives) in initramfs-only desktop boots without hitting `ENOSPC`.
+pub const STATE_DISK_BYTES: usize = 64 << 20;
+
+/// Build a fresh desktop state disk image ([`STATE_DISK_BYTES`]).
+pub fn state_disk_image() -> Result<Vec<u8>> {
+    crate::ext2disk::state_image(STATE_DISK_BYTES, None)
+}
+
+/// Ensure `state` exists and is at least [`STATE_DISK_BYTES`]. An undersized
+/// legacy state disk (e.g. an old 8 MiB `poly-desktop-state.img`) is migrated
+/// in place while preserving `/poly/shell.conf`.
+pub fn ensure_state_disk(state: &Path, fresh: bool) -> Result {
+    if fresh || !state.exists() {
+        let disk = state_disk_image()?;
+        std::fs::write(state, disk).map_err(|e| format!("{}: {e}", state.display()))?;
+        crate::progress::note(&format!("a new settings disk {} ({} MiB)", state.display(), STATE_DISK_BYTES >> 20));
+        return Ok(());
+    }
+    let current_len = std::fs::metadata(state).map_err(|e| format!("{}: {e}", state.display()))?.len();
+    if current_len < STATE_DISK_BYTES as u64 {
+        let old = std::fs::read(state).map_err(|e| format!("{}: {e}", state.display()))?;
+        let saved_conf = crate::ext2disk::read_shell_conf(&old);
+        let disk = crate::ext2disk::state_image(STATE_DISK_BYTES, saved_conf.as_deref())?;
+        let tmp = state.with_extension("img.tmp");
+        std::fs::write(&tmp, disk).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, state).map_err(|e| format!("{}: {e}", state.display()))?;
+        crate::progress::note(&format!(
+            "enlarged settings disk {} from {} MiB to {} MiB{}",
+            state.display(),
+            current_len >> 20,
+            STATE_DISK_BYTES >> 20,
+            if saved_conf.is_some() { " (settings preserved)" } else { "" },
+        ));
+    } else {
+        crate::progress::note(&format!(
+            "the settings disk {} is kept from before (--fresh-state starts again)",
+            state.display()
+        ));
+    }
+    Ok(())
+}
+
 /// `cargo xtask desktop [--release] [--chromium] [--fresh-state] [--fresh-disk] [--size=WxH]
 /// [--scale=N] [--memory=SIZE] [--cpus=N] [--qmp-port=PORT] [kernel args...]`: boot into the desktop in a QEMU window
 /// (no window without a desktop: then a VNC display on port 5900). The
@@ -624,19 +668,7 @@ pub fn prepare(args: &[String]) -> Result<Prepared> {
     }
     let (kernel, image, disk) = thread::scope(|s| {
         let kernel = s.spawn(|| super::build_kernel(release));
-        let disk = s.spawn(|| -> Result {
-            if fresh || !state.exists() {
-                let disk = crate::ext2disk::image()?;
-                std::fs::write(&state, disk).map_err(|e| format!("{}: {e}", state.display()))?;
-                crate::progress::note(&format!("a new settings disk {}", state.display()));
-            } else {
-                crate::progress::note(&format!(
-                    "the settings disk {} is kept from before (--fresh-state starts again)",
-                    state.display()
-                ));
-            }
-            Ok(())
-        });
+        let disk = s.spawn(|| ensure_state_disk(&state, fresh));
         let image = if chrome_win {
             crate::chrometry::parts(fresh_disk).map(|p| (p.initrd, Some(p.disk)))
         } else if chromium {
@@ -1623,7 +1655,7 @@ pub fn shell_boot_test(kernel: &Path, syms: &Arc<Symbols>) -> Result {
     }
     let image = image(true)?;
     let state = root().join("target").join("poly-shell-state.img");
-    std::fs::write(&state, crate::ext2disk::image()?).map_err(|e| format!("{}: {e}", state.display()))?;
+    std::fs::write(&state, state_disk_image()?).map_err(|e| format!("{}: {e}", state.display()))?;
     let sound = crate::sound::qemu_has_virtio_sound();
     eprintln!(
         "==> boot test: the desktop shell (window management, notifications on the session bus, settings{})",
@@ -2860,5 +2892,58 @@ mod tests {
             crate::native::phase12_staged_paths(),
             ["bin/poly-greeter", "bin/poly-os-installer", "bin/poly-foreign-bridged"]
         );
+    }
+
+    #[test]
+    fn state_disk_migrates_legacy_8mib_image_and_stages_nt_without_enospc() {
+        use poly_block::RamDisk;
+        use poly_ext2::{DeviceIo, Ext2, MountOptions};
+        use poly_vfs::{Clock, DeviceId, FileSystem, FileType, NewNode, Timespec};
+
+        struct ZeroClock;
+        impl Clock for ZeroClock {
+            fn now(&self) -> Timespec {
+                Timespec::new(1_700_000_000, 0)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("poly-xtask-state-disk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(STATE_FILE);
+
+        // Simulate a legacy 8 MiB poly-desktop-state.img with saved user settings.
+        let conf = b"theme=dark\nkeymap=de-ch\nscale=1.5\n";
+        let legacy = crate::ext2disk::state_image(8 << 20, Some(conf)).unwrap();
+        assert_eq!(legacy.len(), 8 << 20);
+        std::fs::write(&path, &legacy).unwrap();
+
+        // ensure_state_disk grows it to STATE_DISK_BYTES (64 MiB) and preserves shell.conf.
+        ensure_state_disk(&path, false).unwrap();
+        let mut migrated = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(migrated.len(), STATE_DISK_BYTES);
+        assert_eq!(crate::ext2disk::read_shell_conf(&migrated).as_deref(), Some(&conf[..]));
+
+        // Staging 25 MiB of simulated System32 + SysWOW64 DLLs into /poly/nt/c must never hit ENOSPC.
+        let disk = RamDisk::new(&mut migrated, 512).unwrap();
+        let io = DeviceIo::new(disk);
+        let fs = Ext2::mount(&io, Arc::new(ZeroClock), MountOptions::default()).unwrap();
+        let poly = fs.lookup(fs.root(), b"poly").unwrap();
+        let nt = fs.mkdir(poly, b"nt", 0o755, 0, 0).unwrap();
+        let c = fs.mkdir(nt, b"c", 0o755, 0, 0).unwrap();
+        let win = fs.mkdir(c, b"Windows", 0o755, 0, 0).unwrap();
+        let sys32 = fs.mkdir(win, b"System32", 0o755, 0, 0).unwrap();
+        let wow64 = fs.mkdir(win, b"SysWOW64", 0o755, 0, 0).unwrap();
+        let reg = NewNode { kind: FileType::Regular, perm: 0o644, uid: 0, gid: 0, rdev: DeviceId::new(0, 0) };
+        let payload = vec![0x5Au8; 1 << 20];
+        for i in 0..15 {
+            let f = fs.create(sys32, format!("sys{i}.dll").as_bytes(), &reg).unwrap();
+            fs.write(f, 0, &payload).unwrap();
+        }
+        for i in 0..10 {
+            let f = fs.create(wow64, format!("wow{i}.dll").as_bytes(), &reg).unwrap();
+            fs.write(f, 0, &payload).unwrap();
+        }
+        fs.unmount().unwrap();
     }
 }

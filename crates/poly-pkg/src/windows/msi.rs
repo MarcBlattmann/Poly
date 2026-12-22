@@ -21,7 +21,7 @@ use alloc::vec::Vec;
 #[path = "msi_install.rs"]
 mod install;
 
-pub use install::{InstallOutcome, TargetFs, install_package, uninstall_package};
+pub use install::{InstallOutcome, TargetFs, extract_wrapper_exe, install_package, uninstall_package};
 
 /// Desktop entry key identifying an app installed from an `.msi` package.
 pub const MSI_ID_KEY: &str = "X-Poly-Msi-Id";
@@ -37,6 +37,41 @@ const MAX_FORMAT_DEPTH: usize = 8;
 /// Column type flags in `_Columns.Type` (Microsoft Learn, "Column Definition Format").
 const COL_TYPE_STRING: u16 = 0x0800;
 const COL_TYPE_NON_BINARY: u16 = 0x0400;
+
+/// CustomAction type flags (Microsoft Learn, "Summary List of All Custom Action Types").
+/// Low 6 bits select the base action type; `0x0100` marks a rollback action.
+const CUSTOM_ACTION_BASE_MASK: i32 = 0x003F;
+const CUSTOM_ACTION_TYPE_BINARY_EXE: i32 = 2;
+/// Custom Action Type 51 (Microsoft Learn): set property `Source` to formatted `Target`.
+const CUSTOM_ACTION_TYPE_SET_PROPERTY: i32 = 51;
+const CUSTOM_ACTION_ROLLBACK: i32 = 0x0100;
+
+/// An embedded bootstrapper executable stored inside a wrapper `.msi`'s `Binary` table
+/// (e.g. CustomAction Type 2 enterprise installers such as Google Chrome's standalone MSI).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MsiWrapperExe {
+    /// Row key in the `Binary` table (CFB stream `Binary.<stream>`).
+    pub stream: String,
+    /// Safe file name used when extracting the bootstrapper (ends with `.exe`).
+    pub file_name: String,
+    /// Formatted command-line arguments from `CustomAction.Target`, if any.
+    pub arguments: String,
+    /// Embedded executable stream size in bytes.
+    pub size: u64,
+}
+
+/// What installable payload an `.msi` database contains.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum MsiPayload {
+    /// Standard MSI with rows in the `File` table.
+    #[default]
+    Files,
+    /// CustomAction wrapper MSI with 0 `File` rows and an embedded PE/EXE bootstrapper
+    /// in the `Binary` table.
+    WrapperExe(MsiWrapperExe),
+    /// MSI with 0 `File` rows and no runnable embedded executable (e.g. custom-DLL-only or empty).
+    Empty { custom_action_count: usize },
+}
 
 /// Summary of an `.msi` package shown in Poly's installer before installation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -63,14 +98,28 @@ pub struct MsiInfo {
     pub bits: Option<u8>,
     /// Product icon as PNG bytes, if present in the `Icon` table.
     pub icon: Option<Vec<u8>>,
+    /// Classification of the package payload (standard files vs Binary/CustomAction wrapper vs empty).
+    pub payload: MsiPayload,
 }
 
 impl MsiInfo {
     /// The window's "Kind" fact.
     pub fn kind(&self) -> String {
+        let base = match self.payload {
+            MsiPayload::WrapperExe(_) => "Windows Installer wrapper",
+            MsiPayload::Files | MsiPayload::Empty { .. } => "Windows Installer package",
+        };
         match self.bits {
-            Some(bits) => alloc::format!("Windows Installer package ({bits}-bit)"),
-            None => "Windows Installer package".to_string(),
+            Some(bits) => alloc::format!("{base} ({bits}-bit)"),
+            None => base.to_string(),
+        }
+    }
+
+    /// The embedded bootstrapper if this package is a CustomAction wrapper MSI.
+    pub fn wrapper_exe(&self) -> Option<&MsiWrapperExe> {
+        match &self.payload {
+            MsiPayload::WrapperExe(w) => Some(w),
+            _ => None,
         }
     }
 }
@@ -232,6 +281,29 @@ pub struct FeatureRow {
 pub struct FeatureComponentRow {
     pub feature: String,
     pub component: String,
+}
+
+/// A row in the `Binary` table (stream stored as `Binary.<name>` in the CFB).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BinaryRow {
+    pub name: String,
+}
+
+/// A row in the `CustomAction` table (Microsoft Learn, "CustomAction Table").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomActionRow {
+    pub action: String,
+    pub action_type: i32,
+    pub source: Option<String>,
+    pub target: Option<String>,
+}
+
+/// A row in the `InstallExecuteSequence` table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SequenceRow {
+    pub action: String,
+    pub condition: String,
+    pub sequence: i32,
 }
 
 /// A decoded MSI string pool (`_StringPool` + `_StringData`).
@@ -487,6 +559,9 @@ pub struct MsiDatabase {
     pub features: Vec<FeatureRow>,
     pub feature_components: Vec<FeatureComponentRow>,
     pub icons: Vec<String>,
+    pub binaries: Vec<BinaryRow>,
+    pub custom_actions: Vec<CustomActionRow>,
+    pub execute_sequence: Vec<SequenceRow>,
 }
 
 impl MsiDatabase {
@@ -780,6 +855,57 @@ impl MsiDatabase {
             }
         }
 
+        // Binary
+        let mut binaries = Vec::new();
+        {
+            let (defs, rows) = load("Binary")?;
+            let n_i = col_index(&defs, "Name");
+            for row in rows {
+                if let Some(name) = cell_str(&row, n_i) {
+                    binaries.push(BinaryRow { name });
+                }
+            }
+        }
+
+        // CustomAction
+        let mut custom_actions = Vec::new();
+        {
+            let (defs, rows) = load("CustomAction")?;
+            let (a_i, t_i, s_i, tgt_i) = (
+                col_index(&defs, "Action"),
+                col_index(&defs, "Type"),
+                col_index(&defs, "Source"),
+                col_index(&defs, "Target"),
+            );
+            for row in rows {
+                let Some(action) = cell_str(&row, a_i) else { continue };
+                let Some(action_type) = cell_int(&row, t_i) else { continue };
+                custom_actions.push(CustomActionRow {
+                    action,
+                    action_type,
+                    source: cell_str(&row, s_i),
+                    target: cell_str(&row, tgt_i),
+                });
+            }
+        }
+
+        // InstallExecuteSequence
+        let mut execute_sequence = Vec::new();
+        {
+            let (defs, rows) = load("InstallExecuteSequence")?;
+            let (a_i, c_i, s_i) =
+                (col_index(&defs, "Action"), col_index(&defs, "Condition"), col_index(&defs, "Sequence"));
+            for row in rows {
+                let Some(action) = cell_str(&row, a_i) else { continue };
+                let sequence = cell_int(&row, s_i).unwrap_or(0);
+                execute_sequence.push(SequenceRow {
+                    action,
+                    condition: cell_str(&row, c_i).unwrap_or_default(),
+                    sequence,
+                });
+            }
+        }
+
         Ok(MsiDatabase {
             cfb,
             summary,
@@ -795,6 +921,9 @@ impl MsiDatabase {
             features,
             feature_components,
             icons,
+            binaries,
+            custom_actions,
+            execute_sequence,
         })
     }
 
@@ -844,6 +973,136 @@ impl MsiDatabase {
         None
     }
 
+    /// Read a `Binary` table stream (`Binary.<name>` in the CFB), bounded by [`MAX_CAB_BYTES`].
+    pub fn read_binary_stream(&self, name: &str, read: ReadAt<'_>) -> Result<Vec<u8>, Error> {
+        let stream_name = alloc::format!("Binary.{name}");
+        let entry = self.cfb.find_stream(&stream_name).ok_or(Error::Corrupt)?;
+        self.cfb.read_stream(entry, read, MAX_CAB_BYTES)
+    }
+
+    /// Check whether `Binary.<name>` exists in the CFB and starts with a valid PE/MZ executable
+    /// header, returning its total stream size in bytes without reading the full stream.
+    fn binary_pe_size(&self, name: &str, read: ReadAt<'_>) -> Option<u64> {
+        let stream_name = alloc::format!("Binary.{name}");
+        let entry = self.cfb.find_stream(&stream_name)?;
+        if entry.size < 64 {
+            return None;
+        }
+        let head = self.cfb.read_stream_prefix(entry, read, 4096).ok()?;
+        is_pe_prefix(&head).then_some(entry.size)
+    }
+
+    /// Classify what installable payload this `.msi` carries: standard `File` rows, a
+    /// CustomAction / `Binary`-table PE bootstrapper wrapper, or an empty/unextractable MSI.
+    pub fn detect_payload(&self, read: ReadAt<'_>) -> MsiPayload {
+        if !self.files.is_empty() {
+            return MsiPayload::Files;
+        }
+        let dirs = self.resolve_directories().unwrap_or_default();
+        let empty_files = BTreeMap::new();
+        let effective_props = self.evaluate_set_property_actions(&dirs);
+
+        // 1. Prefer CustomAction Type 2 (executable stored in the Binary table) that is not a
+        //    rollback or uninstall-only action, ordered by InstallExecuteSequence.
+        let mut best_action: Option<(i32, u64, MsiWrapperExe)> = None;
+        for ca in &self.custom_actions {
+            let base_type = ca.action_type & CUSTOM_ACTION_BASE_MASK;
+            if base_type != CUSTOM_ACTION_TYPE_BINARY_EXE || (ca.action_type & CUSTOM_ACTION_ROLLBACK) != 0 {
+                continue;
+            }
+            if is_uninstall_action_name(&ca.action) {
+                continue;
+            }
+            let seq_row = self.execute_sequence.iter().find(|s| s.action == ca.action);
+            if let Some(sr) = seq_row
+                && is_uninstall_only_condition(&sr.condition)
+            {
+                continue;
+            }
+            let Some(source) = ca.source.as_deref() else { continue };
+            let Some(size) = self.binary_pe_size(source, read) else { continue };
+            let seq = seq_row.map(|s| s.sequence).filter(|&s| s > 0).unwrap_or(i32::MAX);
+            let arguments = ca
+                .target
+                .as_deref()
+                .map(|t| format_text_with_props(&effective_props, t, &dirs, &empty_files).trim().to_string())
+                .unwrap_or_default();
+            let candidate =
+                MsiWrapperExe { stream: source.to_string(), file_name: safe_exe_name(source), arguments, size };
+            let better = match &best_action {
+                None => true,
+                Some((best_seq, best_size, _)) => {
+                    (seq, core::cmp::Reverse(size)) < (*best_seq, core::cmp::Reverse(*best_size))
+                }
+            };
+            if better {
+                best_action = Some((seq, size, candidate));
+            }
+        }
+        if let Some((_, _, wrapper)) = best_action {
+            return MsiPayload::WrapperExe(wrapper);
+        }
+
+        // 2. Fallback: scan Binary table entries (or raw `Binary.*` CFB streams) for the largest
+        //    embedded PE executable.
+        let mut best_bin: Option<MsiWrapperExe> = None;
+        let mut names: BTreeSet<String> = self.binaries.iter().map(|b| b.name.clone()).collect();
+        for s in self.cfb.streams() {
+            if !s.is_table
+                && let Some(rest) = s.decoded_name.strip_prefix("Binary.")
+            {
+                names.insert(rest.to_string());
+            }
+        }
+        for name in names {
+            if let Some(size) = self.binary_pe_size(&name, read)
+                && best_bin.as_ref().is_none_or(|b| size > b.size)
+            {
+                best_bin = Some(MsiWrapperExe {
+                    file_name: safe_exe_name(&name),
+                    stream: name,
+                    arguments: String::new(),
+                    size,
+                });
+            }
+        }
+        if let Some(wrapper) = best_bin {
+            return MsiPayload::WrapperExe(wrapper);
+        }
+
+        MsiPayload::Empty { custom_action_count: self.custom_actions.len() }
+    }
+
+    /// Evaluate Custom Action Type 51 (set property) rows in `InstallExecuteSequence` order for a
+    /// fresh install, returning the effective `Property` map used to format wrapper arguments.
+    fn evaluate_set_property_actions(&self, dirs: &BTreeMap<String, ResolvedDir>) -> BTreeMap<String, String> {
+        let mut props = self.properties.clone();
+        let empty_files = BTreeMap::new();
+        let mut seq_rows: Vec<&SequenceRow> = self.execute_sequence.iter().filter(|s| s.sequence > 0).collect();
+        seq_rows.sort_by_key(|s| s.sequence);
+        for sr in seq_rows {
+            if !fresh_install_condition_holds(&sr.condition, &props) {
+                continue;
+            }
+            let Some(ca) = self.custom_actions.iter().find(|c| c.action == sr.action) else { continue };
+            if (ca.action_type & CUSTOM_ACTION_BASE_MASK) != CUSTOM_ACTION_TYPE_SET_PROPERTY {
+                continue;
+            }
+            if is_uninstall_action_name(&ca.action) {
+                continue;
+            }
+            let Some(prop_name) = ca.source.as_deref() else { continue };
+            let value =
+                ca.target.as_deref().map(|t| format_text_with_props(&props, t, dirs, &empty_files)).unwrap_or_default();
+            if value.is_empty() {
+                props.remove(prop_name);
+            } else {
+                props.insert(prop_name.to_string(), value);
+            }
+        }
+        props
+    }
+
     /// Build [`MsiInfo`] for display in Poly's installer window.
     pub fn info(&self, file_name: &str, size: u64, read: ReadAt<'_>) -> MsiInfo {
         let stem = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
@@ -871,7 +1130,11 @@ impl MsiDatabase {
             .to_string();
         let product_code = self.property("ProductCode").unwrap_or("").to_string();
         let upgrade_code = self.property("UpgradeCode").unwrap_or("").to_string();
-        let installed_size = self.files.iter().fold(0u64, |acc, f| acc.saturating_add(f.file_size));
+        let payload = self.detect_payload(read);
+        let installed_size = match &payload {
+            MsiPayload::WrapperExe(w) => w.size,
+            _ => self.files.iter().fold(0u64, |acc, f| acc.saturating_add(f.file_size)),
+        };
         MsiInfo {
             name,
             version,
@@ -884,6 +1147,7 @@ impl MsiDatabase {
             file_count: self.files.len(),
             bits: self.bits(),
             icon: self.product_icon_png(read),
+            payload,
         }
     }
 
@@ -1162,66 +1426,7 @@ impl MsiDatabase {
         dirs: &BTreeMap<String, ResolvedDir>,
         file_paths: &BTreeMap<String, (String, String)>,
     ) -> String {
-        const MAX_FORMAT_BYTES: usize = 64 * 1024;
-        let mut budget = MAX_FORMAT_BYTES;
-        self.format_depth(text, dirs, file_paths, 0, &mut budget)
-    }
-
-    fn format_depth(
-        &self,
-        text: &str,
-        dirs: &BTreeMap<String, ResolvedDir>,
-        file_paths: &BTreeMap<String, (String, String)>,
-        depth: usize,
-        budget: &mut usize,
-    ) -> String {
-        if *budget == 0 {
-            return String::new();
-        }
-        if depth >= MAX_FORMAT_DEPTH || !text.contains('[') {
-            let take = text.floor_char_boundary(text.len().min(*budget));
-            *budget = budget.saturating_sub(take);
-            return text[..take].to_string();
-        }
-        let mut out = String::with_capacity(text.len().min(*budget));
-        let push_capped = |out: &mut String, s: &str, budget: &mut usize| {
-            let take = s.floor_char_boundary(s.len().min(*budget));
-            out.push_str(&s[..take]);
-            *budget = budget.saturating_sub(take);
-        };
-        let mut rest = text;
-        while *budget > 0
-            && let Some(open) = rest.find('[')
-        {
-            push_capped(&mut out, &rest[..open], budget);
-            if *budget == 0 {
-                return out;
-            }
-            let after = &rest[open + 1..];
-            let Some(close) = after.find(']') else {
-                push_capped(&mut out, &rest[open..], budget);
-                return out;
-            };
-            let token = &after[..close];
-            rest = &after[close + 1..];
-            if let Some(file_key) = token.strip_prefix('#').or_else(|| token.strip_prefix('!')) {
-                if let Some((_, dos)) = file_paths.get(file_key) {
-                    push_capped(&mut out, dos, budget);
-                }
-            } else if let Some(dir) = dirs.get(token) {
-                push_capped(&mut out, &dir.dos_path, budget);
-                if !dir.dos_path.ends_with('\\') && *budget > 0 {
-                    push_capped(&mut out, "\\", budget);
-                }
-            } else if let Some(val) = self.property(token) {
-                let expanded = self.format_depth(val, dirs, file_paths, depth + 1, budget);
-                out.push_str(&expanded);
-            }
-        }
-        if *budget > 0 {
-            push_capped(&mut out, rest, budget);
-        }
-        out
+        format_text_with_props(&self.properties, text, dirs, file_paths)
     }
 
     /// Extract every planned file from embedded CAB streams, external sibling
@@ -1891,4 +2096,260 @@ impl MsiManifest {
         }
         (!m.name.is_empty()).then_some(m)
     }
+}
+
+/// Evaluate MSI formatted strings against an explicit property table.
+fn format_text_with_props(
+    props: &BTreeMap<String, String>,
+    text: &str,
+    dirs: &BTreeMap<String, ResolvedDir>,
+    file_paths: &BTreeMap<String, (String, String)>,
+) -> String {
+    const MAX_FORMAT_BYTES: usize = 64 * 1024;
+    let mut budget = MAX_FORMAT_BYTES;
+    format_depth_with_props(props, text, dirs, file_paths, 0, &mut budget)
+}
+
+fn format_depth_with_props(
+    props: &BTreeMap<String, String>,
+    text: &str,
+    dirs: &BTreeMap<String, ResolvedDir>,
+    file_paths: &BTreeMap<String, (String, String)>,
+    depth: usize,
+    budget: &mut usize,
+) -> String {
+    if *budget == 0 {
+        return String::new();
+    }
+    if depth >= MAX_FORMAT_DEPTH || !text.contains('[') {
+        let take = text.floor_char_boundary(text.len().min(*budget));
+        *budget = budget.saturating_sub(take);
+        return text[..take].to_string();
+    }
+    let mut out = String::with_capacity(text.len().min(*budget));
+    let push_capped = |out: &mut String, s: &str, budget: &mut usize| {
+        let take = s.floor_char_boundary(s.len().min(*budget));
+        out.push_str(&s[..take]);
+        *budget = budget.saturating_sub(take);
+    };
+    let mut rest = text;
+    while *budget > 0
+        && let Some(open) = rest.find('[')
+    {
+        push_capped(&mut out, &rest[..open], budget);
+        if *budget == 0 {
+            return out;
+        }
+        let after = &rest[open + 1..];
+        let Some(close) = after.find(']') else {
+            push_capped(&mut out, &rest[open..], budget);
+            return out;
+        };
+        let token = &after[..close];
+        rest = &after[close + 1..];
+        if let Some(file_key) = token.strip_prefix('#').or_else(|| token.strip_prefix('!')) {
+            if let Some((_, dos)) = file_paths.get(file_key) {
+                push_capped(&mut out, dos, budget);
+            }
+        } else if let Some(dir) = dirs.get(token) {
+            push_capped(&mut out, &dir.dos_path, budget);
+            if !dir.dos_path.ends_with('\\') && *budget > 0 {
+                push_capped(&mut out, "\\", budget);
+            }
+        } else if let Some(val) = props.get(token).map(String::as_str).filter(|v| !v.is_empty()) {
+            let expanded = format_depth_with_props(props, val, dirs, file_paths, depth + 1, budget);
+            out.push_str(&expanded);
+        }
+    }
+    if *budget > 0 {
+        push_capped(&mut out, rest, budget);
+    }
+    out
+}
+
+/// Evaluate simple `InstallExecuteSequence.Condition` expressions for a fresh install
+/// (no `Installed`, no `REMOVE`, property existence checks combined with `AND`/`OR`/`NOT`).
+fn fresh_install_condition_holds(cond: &str, props: &BTreeMap<String, String>) -> bool {
+    let trimmed = cond.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if is_uninstall_only_condition(trimmed) {
+        return false;
+    }
+    // Split on top-level ` OR ` (any branch true -> true).
+    for or_part in split_keyword(trimmed, "OR") {
+        let mut all_ok = true;
+        for and_part in split_keyword(or_part, "AND") {
+            if !eval_fresh_atom(and_part, props) {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_keyword<'a>(s: &'a str, kw: &str) -> Vec<&'a str> {
+    let bytes = s.as_bytes();
+    let klen = kw.len();
+    let mut depth = 0usize;
+    let mut in_quote = false;
+    let mut start = 0usize;
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => in_quote = !in_quote,
+            b'(' if !in_quote => depth += 1,
+            b')' if !in_quote => depth = depth.saturating_sub(1),
+            _ if !in_quote && depth == 0 && i + klen <= bytes.len() => {
+                let before_ok = i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')';
+                let after_ok =
+                    i + klen == bytes.len() || bytes[i + klen].is_ascii_whitespace() || bytes[i + klen] == b'(';
+                if before_ok && after_ok && s[i..i + klen].eq_ignore_ascii_case(kw) {
+                    out.push(s[start..i].trim());
+                    start = i + klen;
+                    i += klen;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(s[start..].trim());
+    out
+}
+
+fn eval_fresh_atom(atom: &str, props: &BTreeMap<String, String>) -> bool {
+    let mut s = atom.trim();
+    while let Some(inner) = strip_outer_parens(s) {
+        s = inner;
+    }
+    if s.is_empty() {
+        return true;
+    }
+    if split_keyword(s, "OR").len() > 1 || split_keyword(s, "AND").len() > 1 {
+        return fresh_install_condition_holds(s, props);
+    }
+    if s.len() > 4
+        && s[..3].eq_ignore_ascii_case("NOT")
+        && (s.as_bytes()[3].is_ascii_whitespace() || s.as_bytes()[3] == b'(')
+    {
+        return !eval_fresh_atom(&s[3..], props);
+    }
+    // Simple equality / inequality `PROP="val"` or `PROP~="val"` or `PROP<>"val"`.
+    if let Some((lhs, rhs)) = s.split_once("<>") {
+        let val = prop_val_fresh(lhs.trim(), props);
+        let target = rhs.trim().trim_matches('"');
+        return val != target;
+    }
+    if let Some((lhs, rhs)) = s.split_once("~=") {
+        let val = prop_val_fresh(lhs.trim(), props);
+        let target = rhs.trim().trim_matches('"');
+        return val.eq_ignore_ascii_case(target);
+    }
+    if let Some((lhs, rhs)) = s.split_once('=') {
+        let val = prop_val_fresh(lhs.trim(), props);
+        let target = rhs.trim().trim_matches('"');
+        return val == target;
+    }
+    // Bare identifier: true if non-empty on a fresh install.
+    !prop_val_fresh(s, props).is_empty()
+}
+
+/// Strip one layer of balanced outer parentheses `( ... )` only when the opening `(` at byte 0
+/// matches the closing `)` at the very end.
+fn strip_outer_parens(s: &str) -> Option<&str> {
+    if !s.starts_with('(') || !s.ends_with(')') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_quote = false;
+    for (i, b) in s.bytes().enumerate() {
+        match b {
+            b'"' => in_quote = !in_quote,
+            b'(' if !in_quote => depth += 1,
+            b')' if !in_quote => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && i + 1 < s.len() {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    (depth == 0).then(|| s[1..s.len() - 1].trim())
+}
+
+/// Evaluate a property or component/feature state token during a fresh install (Microsoft Learn,
+/// "Conditional Statement Syntax": `?comp`/`!feat` = current state `2` (`INSTALLSTATE_ABSENT`);
+/// `$comp`/`&feat` = action state `3` (`INSTALLSTATE_LOCAL`)).
+fn prop_val_fresh<'a>(name: &str, props: &'a BTreeMap<String, String>) -> &'a str {
+    if name.starts_with('?') || name.starts_with('!') {
+        return "2";
+    }
+    if name.starts_with('$') || name.starts_with('&') {
+        return "3";
+    }
+    if name.eq_ignore_ascii_case("Installed") || name.eq_ignore_ascii_case("REMOVE") {
+        return "";
+    }
+    props.get(name).map(String::as_str).unwrap_or("")
+}
+
+/// Whether `head` begins with a valid DOS MZ header pointing to a PE (`PE\0\0`) signature.
+fn is_pe_prefix(head: &[u8]) -> bool {
+    if head.len() < 64 || &head[0..2] != b"MZ" {
+        return false;
+    }
+    let pe_off = u32::from_le_bytes([head[0x3C], head[0x3D], head[0x3E], head[0x3F]]) as usize;
+    if pe_off < 64 {
+        return false;
+    }
+    if let Some(sig) = head.get(pe_off..pe_off + 4) {
+        return sig == b"PE\0\0";
+    }
+    // PE header beyond our 4 KiB prefix: accept if offset is plausible (< 1 MiB) and MZ is present.
+    pe_off < (1 << 20)
+}
+
+/// Whether a CustomAction name clearly denotes uninstall or rollback rather than installation.
+fn is_uninstall_action_name(action: &str) -> bool {
+    let lower = action.to_ascii_lowercase();
+    lower.contains("uninstall") || lower.contains("rollback") || lower.contains("remove")
+}
+
+/// Whether an `InstallExecuteSequence.Condition` expression targets uninstall only (e.g. `REMOVE`
+/// or `REMOVE~="ALL"` without `NOT REMOVE` and without `Installed`).
+fn is_uninstall_only_condition(cond: &str) -> bool {
+    let upper = cond.to_ascii_uppercase();
+    if upper.trim().is_empty() {
+        return false;
+    }
+    let mentions_remove = upper.contains("REMOVE");
+    let negates_remove = upper.contains("NOT REMOVE") || upper.contains("NOT (REMOVE");
+    mentions_remove && !negates_remove
+}
+
+/// Turn a `Binary` stream key into a safe `.exe` file name.
+fn safe_exe_name(stream: &str) -> String {
+    let mut out = String::new();
+    for ch in stream.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('.');
+    let mut name = if trimmed.is_empty() { "setup".to_string() } else { trimmed.to_string() };
+    if name.len() < 4 || !name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
+        name.push_str(".exe");
+    }
+    name
 }

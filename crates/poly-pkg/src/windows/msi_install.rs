@@ -6,7 +6,7 @@
 //! `/nt/c/...` or delete shared Windows system directories.
 
 use super::{
-    InstallPlan, MsiDatabase, MsiInfo, MsiManifest, UninstallEntry, desktop_file, is_removable_dir,
+    InstallPlan, MsiDatabase, MsiInfo, MsiManifest, MsiWrapperExe, UninstallEntry, desktop_file, is_removable_dir,
     is_safe_install_path, manifest_path,
 };
 use crate::Error;
@@ -68,6 +68,9 @@ pub fn install_package(
     data_home: &str,
     read_msi: ReadAt<'_>,
 ) -> Result<InstallOutcome, String> {
+    if plan.files.is_empty() {
+        return Err("this Windows Installer package contains no standard installable files".to_string());
+    }
     let mut created_dirs: BTreeSet<String> = BTreeSet::new();
     let mut installed_files: Vec<String> = Vec::new();
     let mut total_written: u64 = 0;
@@ -220,4 +223,42 @@ pub fn uninstall_package(fs: &mut dyn TargetFs, slug: &str, data_home: &str) -> 
         }
     }
     fs.remove_file(&mpath).map_err(|e| alloc::format!("{mpath}: {e}"))
+}
+
+/// Extract the embedded PE/EXE bootstrapper from a CustomAction wrapper `.msi` into
+/// `C:\Users\poly\AppData\Local\Temp\poly-msi-<slug>\<file_name>`, mark it executable, and return
+/// the command-line `argv` (`[vfs_path, ...arguments]`) ready to launch on Poly's NT personality.
+pub fn extract_wrapper_exe(
+    fs: &mut dyn TargetFs,
+    db: &MsiDatabase,
+    wrapper: &MsiWrapperExe,
+    info: &MsiInfo,
+    read_msi: ReadAt<'_>,
+) -> Result<Vec<String>, String> {
+    let bytes = db.read_binary_stream(&wrapper.stream, read_msi).map_err(|e| e.describe().to_string())?;
+    let slug = appimage::slug(&info.name);
+    let dir = alloc::format!("{}/Users/{}/AppData/Local/Temp/poly-msi-{slug}", winapps::C_ROOT, winapps::USER);
+    let dest = alloc::format!("{dir}/{}", wrapper.file_name);
+    if !is_safe_install_path(&dest) {
+        return Err(alloc::format!("{dest}: unsafe extraction path"));
+    }
+    fs.create_dir_all(&dir).map_err(|e| alloc::format!("{dir}: {e}"))?;
+    fs.write_file(&dest, &bytes).map_err(|e| alloc::format!("{dest}: {e}"))?;
+    fs.make_executable(&dest)?;
+    fs.report(&alloc::format!(
+        "extracted embedded installer {} ({} bytes) from Binary.{}",
+        dest,
+        bytes.len(),
+        wrapper.stream
+    ));
+    let mut argv = alloc::vec![dest];
+    if !wrapper.arguments.is_empty() {
+        let expanded = winapps::expand(&wrapper.arguments);
+        for arg in winapps::split_command_line(&expanded) {
+            if !arg.is_empty() {
+                argv.push(arg);
+            }
+        }
+    }
+    Ok(argv)
 }

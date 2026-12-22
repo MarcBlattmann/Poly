@@ -226,6 +226,14 @@ impl Out {
         self.buf[at..at + 8].copy_from_slice(&v.to_le_bytes());
     }
 
+    pub fn put_ptr(&mut self, at: usize, v: u64, ptr_size: usize) {
+        if ptr_size == 4 {
+            self.put_u32(at, v as u32);
+        } else {
+            self.put_u64(at, v);
+        }
+    }
+
     pub fn put_bytes(&mut self, at: usize, v: &[u8]) {
         self.buf[at..at + v.len()].copy_from_slice(v);
     }

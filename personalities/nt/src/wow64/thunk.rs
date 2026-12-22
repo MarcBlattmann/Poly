@@ -216,6 +216,14 @@ fn thread_basic(w: &[u8], n: &mut [u8], _: &Facts) {
     }
 }
 
+/// `SECTION_BASIC_INFORMATION` (`wdm.h`): `BaseAddress` (pointer-sized),
+/// `AllocationAttributes` (`ULONG`), `MaximumSize` (`LARGE_INTEGER`, 8-byte aligned on x64).
+fn section_basic(w: &[u8], n: &mut [u8], _: &Facts) {
+    put32(n, 0, u32_at(w, 0));
+    put32(n, 4, u32_at(w, 8));
+    n[8..16].copy_from_slice(&w[16..24]);
+}
+
 /// `ProcessWow64Information` (Learn: `NtQueryInformationProcess`): a `ULONG_PTR`.
 fn ulong_ptr(w: &[u8], n: &mut [u8], _: &Facts) {
     put32(n, 0, u32_at(w, 0));
@@ -256,6 +264,14 @@ const INFO: &[InfoSpec] = &[
         length: 3,
         returned: 4,
         classes: &[InfoClass { class: 0, wide: 48, narrow: 28, convert: thread_basic }],
+    },
+    InfoSpec {
+        service: Service::QuerySection,
+        class: 1,
+        buffer: 2,
+        length: 3,
+        returned: 4,
+        classes: &[InfoClass { class: 0, wide: 24, narrow: 16, convert: section_basic }],
     },
 ];
 

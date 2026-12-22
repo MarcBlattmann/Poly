@@ -510,4 +510,20 @@ impl Cfb {
             self.read_fat_chain(entry.start_sector, entry.size, read, max_size)
         }
     }
+
+    /// Read at most the first `prefix_len` bytes of a direct stream entry without loading the
+    /// entire stream into memory (used to inspect large `Binary` table payloads quickly).
+    pub fn read_stream_prefix(&self, entry: &DirEntry, read: ReadAt<'_>, prefix_len: usize) -> Result<Vec<u8>, Error> {
+        let want = usize::try_from(entry.size.min(prefix_len as u64)).unwrap_or(prefix_len);
+        if want == 0 {
+            return Ok(Vec::new());
+        }
+        if entry.size < u64::from(self.mini_stream_cutoff) {
+            let mut full = self.read_stream(entry, read, self.mini_stream_cutoff as usize)?;
+            full.truncate(want);
+            Ok(full)
+        } else {
+            self.read_fat_chain(entry.start_sector, want as u64, read, want)
+        }
+    }
 }

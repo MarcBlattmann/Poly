@@ -418,3 +418,71 @@ pub fn rewrite_prefix_ci(path: &str, vfs_prefix: &str, replacement: &str) -> Opt
 pub fn dos_paths(user: &User) -> Vec<String> {
     FOLDERS.iter().map(|f| f.dos_path(user)).collect()
 }
+
+/// Minimum total volume size (bytes) required to stage Windows `C:` (`System32` + `SysWOW64` +
+/// stub DLLs + registry hives + headroom). Legacy 8 MiB settings disks cannot hold Poly's NT
+/// system DLLs and would fail with `ENOSPC`.
+pub const MIN_NT_DISK_BYTES: u64 = 32 << 20;
+
+/// Minimum free space (bytes) required when initializing a fresh `poly/nt` tree on a disk.
+pub const MIN_NT_FREE_BYTES: u64 = 24 << 20;
+
+/// Minimum free space (bytes) required on a disk that already contains `poly/nt`.
+pub const MIN_NT_EXISTING_FREE_BYTES: u64 = 4 << 20;
+
+/// A writable disk mount considered for storing NT registry hives and `C:`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreMount {
+    /// Current VFS mount point path (e.g. `"/"`, `"/mnt"`, `"/winc"`, `"/settings"`).
+    pub path: String,
+    /// Whether `<mount>/poly` exists.
+    pub has_poly: bool,
+    /// Whether `<mount>/poly/nt` already exists.
+    pub has_nt: bool,
+    /// Total volume capacity in bytes.
+    pub total_bytes: u64,
+    /// Free space on the volume in bytes.
+    pub free_bytes: u64,
+}
+
+impl StoreMount {
+    /// Whether this mount has enough room to safely hold Windows `C:` and registry hives without
+    /// running out of space while staging `System32` + `SysWOW64` DLLs.
+    pub fn fits_nt(&self) -> bool {
+        if !self.has_poly || self.total_bytes < MIN_NT_DISK_BYTES {
+            return false;
+        }
+        if self.has_nt { self.free_bytes >= MIN_NT_EXISTING_FREE_BYTES } else { self.free_bytes >= MIN_NT_FREE_BYTES }
+    }
+}
+
+/// Relative path below a disk's root where NT registry hives live.
+pub const NT_REGISTRY_DIR: &str = "poly/nt/registry";
+
+/// Choose the best writable disk mount for NT registry hives (`<mount>/poly/nt/registry`) and `C:`
+/// (`<mount>/poly/nt/c`).
+///
+/// Prefers mounts that:
+/// 1. Have a `<mount>/poly` directory and enough capacity/free space ([`StoreMount::fits_nt`]) so
+///    staging `System32` + `SysWOW64` never overflows tiny settings disks (`ENOSPC`).
+/// 2. Already have `<mount>/poly/nt` (e.g. a dedicated Windows disk or spacious root disk), then
+///    the mount with the most free space (tie-breaking by total capacity).
+///
+/// Returns the registry directory path (`"<mount>/poly/nt/registry"`, or `"/poly/nt/registry"` when
+/// the chosen mount is `"/"`), or `None` to fall back to in-memory `/nt/c`.
+pub fn select_nt_store_mount(mounts: &[StoreMount]) -> Option<String> {
+    let best = mounts
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.fits_nt())
+        .max_by(|(i_a, a), (i_b, b)| {
+            a.has_nt
+                .cmp(&b.has_nt)
+                .then_with(|| a.free_bytes.cmp(&b.free_bytes))
+                .then_with(|| a.total_bytes.cmp(&b.total_bytes))
+                .then_with(|| i_b.cmp(i_a))
+        })
+        .map(|(_, m)| m)?;
+    let base = best.path.trim_end_matches('/');
+    Some(alloc::format!("{base}/{NT_REGISTRY_DIR}"))
+}

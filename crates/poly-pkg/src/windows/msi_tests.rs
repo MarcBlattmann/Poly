@@ -1582,3 +1582,287 @@ fn msi_target_fs_end_to_end_install_and_uninstall() {
     assert!(fs.dirs.contains("/nt/c/Program Files"));
     assert_eq!(fs.files["/nt/c/Program Files/keep.txt"], b"keep");
 }
+
+/// Build a synthetic valid minimal PE/MZ executable payload (`size` >= 128).
+fn synthetic_pe(size: usize) -> Vec<u8> {
+    let mut buf = alloc::vec![0u8; size.max(128)];
+    buf[0] = b'M';
+    buf[1] = b'Z';
+    buf[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+    buf[0x40..0x44].copy_from_slice(b"PE\0\0");
+    buf
+}
+
+#[test]
+fn wrapper_custom_action_msi_detects_and_extracts_embedded_exe() {
+    let setup_exe = synthetic_pe(8192);
+    let helper_dll = synthetic_pe(256);
+
+    let mut b = MsiBuilder::new(false);
+    b.add_table(
+        "Property",
+        &[("Property", S_KEY), ("Value", L_REQ)],
+        alloc::vec![
+            alloc::vec![Val::Str("ProductName"), Val::Str("Google Chrome")],
+            alloc::vec![Val::Str("ProductVersion"), Val::Str("159.0.8154.113")],
+            alloc::vec![Val::Str("Manufacturer"), Val::Str("Google LLC")],
+            alloc::vec![Val::Str("INSTALLERARGS"), Val::Str("/silent /install")],
+        ],
+    );
+    b.add_table(
+        "Binary",
+        &[("Name", S_KEY), ("Data", BIN_COL)],
+        alloc::vec![
+            alloc::vec![Val::Str("GoogleUpdateSetup.exe"), Val::Bin],
+            alloc::vec![Val::Str("helper.dll"), Val::Bin],
+        ],
+    );
+    b.add_table(
+        "CustomAction",
+        &[("Action", S_KEY), ("Type", I2_REQ), ("Source", S_OPT), ("Target", S_OPT)],
+        alloc::vec![
+            // Rollback action (0x0102) must be ignored.
+            alloc::vec![
+                Val::Str("RollbackInstall"),
+                Val::Int(0x0102),
+                Val::Str("GoogleUpdateSetup.exe"),
+                Val::Str("/rollback"),
+            ],
+            // Uninstall-only action must be ignored.
+            alloc::vec![
+                Val::Str("DoUninstall"),
+                Val::Int(2),
+                Val::Str("GoogleUpdateSetup.exe"),
+                Val::Str("/uninstall"),
+            ],
+            // DLL CustomAction (type 1) is not a standalone EXE bootstrapper.
+            alloc::vec![Val::Str("CheckPrereq"), Val::Int(1), Val::Str("helper.dll"), Val::Str("Check")],
+            // Deferred Type 2 EXE action (0x0402 -> base type 2, no-impersonate 0x0C02).
+            alloc::vec![
+                Val::Str("BuildArgs"),
+                Val::Int(0x33),
+                Val::Str("InstallCommand"),
+                Val::Str("[INSTALLERARGS] /installsource enterprisemsi"),
+            ],
+            alloc::vec![Val::Str("SkipTagOverride"), Val::Int(0x33), Val::Str("InstallCommand"), Val::Str("WRONG"),],
+            alloc::vec![
+                Val::Str("DoInstall"),
+                Val::Int(0x0C02),
+                Val::Str("GoogleUpdateSetup.exe"),
+                Val::Str("[InstallCommand]"),
+            ],
+        ],
+    );
+    b.add_table(
+        "InstallExecuteSequence",
+        &[("Action", S_KEY), ("Condition", S_OPT), ("Sequence", I2_OPT)],
+        alloc::vec![
+            alloc::vec![Val::Str("DoUninstall"), Val::Str("REMOVE~=\"ALL\""), Val::Int(100)],
+            alloc::vec![
+                Val::Str("BuildArgs"),
+                Val::Str("((?Comp=2) AND ($Comp=3)) OR ((?Comp=3) AND REINSTALL)"),
+                Val::Int(150),
+            ],
+            alloc::vec![
+                Val::Str("SkipTagOverride"),
+                Val::Str("((?Comp=2) AND ($Comp=3)) AND (TAGSTRING <> \"\")"),
+                Val::Int(160),
+            ],
+            alloc::vec![Val::Str("DoInstall"), Val::Str("NOT Installed AND NOT REMOVE"), Val::Int(200)],
+        ],
+    );
+    b.add_raw_stream("\x05SummaryInformation", summary_stream(&[(7, "x64;1033")]));
+    b.add_msi_stream("Binary.GoogleUpdateSetup.exe", setup_exe.clone());
+    b.add_msi_stream("Binary.helper.dll", helper_dll);
+    let msi_bytes = b.build(3);
+
+    let db = MsiDatabase::open(&mut reader(&msi_bytes)).unwrap();
+    assert!(db.files.is_empty());
+    let info = db.info("googlechromestandaloneenterprise64.msi", msi_bytes.len() as u64, &mut reader(&msi_bytes));
+    assert_eq!(info.name, "Google Chrome");
+    assert_eq!(info.kind(), "Windows Installer wrapper (64-bit)");
+    assert_eq!(info.installed_size, setup_exe.len() as u64);
+
+    let wrapper = info.wrapper_exe().expect("wrapper exe detected");
+    assert_eq!(wrapper.stream, "GoogleUpdateSetup.exe");
+    assert_eq!(wrapper.file_name, "GoogleUpdateSetup.exe");
+    assert_eq!(wrapper.arguments, "/silent /install /installsource enterprisemsi");
+    assert_eq!(wrapper.size, setup_exe.len() as u64);
+
+    // Standard install_package refuses a 0-file wrapper MSI instead of silently claiming Done.
+    struct MemFs {
+        files: BTreeMap<String, Vec<u8>>,
+        execs: alloc::collections::BTreeSet<String>,
+        logs: Vec<String>,
+    }
+    impl msi::TargetFs for MemFs {
+        fn read_external(&mut self, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+        fn read_text(&mut self, _: &str) -> Result<String, String> {
+            Err("no".into())
+        }
+        fn exists(&mut self, p: &str) -> bool {
+            self.files.contains_key(p)
+        }
+        fn create_dir_all(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn write_file(&mut self, p: &str, bytes: &[u8]) -> Result<(), String> {
+            self.files.insert(p.into(), bytes.to_vec());
+            Ok(())
+        }
+        fn make_executable(&mut self, p: &str) -> Result<(), String> {
+            self.execs.insert(p.into());
+            Ok(())
+        }
+        fn remove_file(&mut self, p: &str) -> Result<(), String> {
+            self.files.remove(p);
+            Ok(())
+        }
+        fn remove_dir(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn report(&mut self, msg: &str) {
+            self.logs.push(msg.into());
+        }
+    }
+    let mut fs = MemFs { files: BTreeMap::new(), execs: alloc::collections::BTreeSet::new(), logs: Vec::new() };
+    let plan = db.plan_install().unwrap();
+    assert!(
+        msi::install_package(&mut fs, &db, &plan, &info, "/home/poly/.local/share", &mut reader(&msi_bytes)).is_err()
+    );
+
+    // extract_wrapper_exe writes the embedded PE into Temp, marks it executable, and returns argv.
+    let argv = msi::extract_wrapper_exe(&mut fs, &db, wrapper, &info, &mut reader(&msi_bytes)).unwrap();
+    let expected_exe = "/nt/c/Users/poly/AppData/Local/Temp/poly-msi-google-chrome/GoogleUpdateSetup.exe";
+    assert_eq!(argv, [expected_exe, "/silent", "/install", "/installsource", "enterprisemsi"]);
+    assert_eq!(fs.files[expected_exe], setup_exe);
+    assert!(fs.execs.contains(expected_exe));
+    assert!(fs.logs.iter().any(|l| l.contains("extracted embedded installer")));
+}
+
+#[test]
+fn empty_custom_action_msi_without_pe_is_classified_as_empty() {
+    let mut b = MsiBuilder::new(false);
+    b.add_table(
+        "Property",
+        &[("Property", S_KEY), ("Value", L_REQ)],
+        alloc::vec![
+            alloc::vec![Val::Str("ProductName"), Val::Str("Script Only")],
+            alloc::vec![Val::Str("ProductVersion"), Val::Str("1.0")],
+        ],
+    );
+    b.add_table(
+        "Binary",
+        &[("Name", S_KEY), ("Data", BIN_COL)],
+        alloc::vec![alloc::vec![Val::Str("script.vbs"), Val::Bin]],
+    );
+    b.add_table(
+        "CustomAction",
+        &[("Action", S_KEY), ("Type", I2_REQ), ("Source", S_OPT), ("Target", S_OPT)],
+        alloc::vec![alloc::vec![Val::Str("RunScript"), Val::Int(6), Val::Str("script.vbs"), Val::Null]],
+    );
+    b.add_msi_stream("Binary.script.vbs", b"MsgBox \"Hello\"".to_vec());
+    let msi_bytes = b.build(3);
+
+    let db = MsiDatabase::open(&mut reader(&msi_bytes)).unwrap();
+    let info = db.info("scriptonly.msi", msi_bytes.len() as u64, &mut reader(&msi_bytes));
+    assert_eq!(info.payload, msi::MsiPayload::Empty { custom_action_count: 1 });
+    assert!(info.wrapper_exe().is_none());
+}
+
+#[test]
+#[ignore = "needs POLY_TEST_MSI=<path of a real .msi>"]
+fn inspect_real_msi_file() {
+    extern crate std;
+    let path = std::env::var("POLY_TEST_MSI").expect("POLY_TEST_MSI");
+    let data = std::fs::read(&path).expect("read msi");
+    let db = MsiDatabase::open(&mut reader(&data)).expect("open msi");
+    let info = db.info(&path, data.len() as u64, &mut reader(&data));
+    std::eprintln!(
+        "MSI {path}: name={:?} ver={:?} mfr={:?} kind={:?} files={} bins={} cas={} payload={:?}",
+        info.name,
+        info.version,
+        info.manufacturer,
+        info.kind(),
+        info.file_count,
+        db.binaries.len(),
+        db.custom_actions.len(),
+        info.payload
+    );
+    for ca in &db.custom_actions {
+        std::eprintln!(
+            "  CA: action={:?} type={:#x} source={:?} target={:?}",
+            ca.action,
+            ca.action_type,
+            ca.source,
+            ca.target
+        );
+    }
+    for sr in &db.execute_sequence {
+        if db.custom_actions.iter().any(|c| c.action == sr.action) {
+            std::eprintln!("  SEQ: seq={} action={:?} cond={:?}", sr.sequence, sr.action, sr.condition);
+        }
+    }
+    for bin in &db.binaries {
+        let sz = db.cfb.find_stream(&alloc::format!("Binary.{}", bin.name)).map(|e| e.size);
+        std::eprintln!("  BIN: name={:?} size={:?}", bin.name, sz);
+    }
+    if let Ok(out_dir) = std::env::var("POLY_TEST_MSI_OUT") {
+        struct StdFs(std::path::PathBuf);
+        impl msi::TargetFs for StdFs {
+            fn read_external(&mut self, _: &str) -> Option<Vec<u8>> {
+                None
+            }
+            fn read_text(&mut self, p: &str) -> Result<String, String> {
+                std::fs::read_to_string(self.0.join(p.trim_start_matches('/'))).map_err(|e| alloc::format!("{e}"))
+            }
+            fn exists(&mut self, p: &str) -> bool {
+                self.0.join(p.trim_start_matches('/')).exists()
+            }
+            fn create_dir_all(&mut self, p: &str) -> Result<(), String> {
+                std::fs::create_dir_all(self.0.join(p.trim_start_matches('/'))).map_err(|e| alloc::format!("{e}"))
+            }
+            fn write_file(&mut self, p: &str, bytes: &[u8]) -> Result<(), String> {
+                let dst = self.0.join(p.trim_start_matches('/'));
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| alloc::format!("{e}"))?;
+                }
+                std::fs::write(dst, bytes).map_err(|e| alloc::format!("{e}"))
+            }
+            fn make_executable(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn remove_file(&mut self, p: &str) -> Result<(), String> {
+                let _ = std::fs::remove_file(self.0.join(p.trim_start_matches('/')));
+                Ok(())
+            }
+            fn remove_dir(&mut self, p: &str) -> Result<(), String> {
+                let _ = std::fs::remove_dir(self.0.join(p.trim_start_matches('/')));
+                Ok(())
+            }
+            fn report(&mut self, msg: &str) {
+                std::eprintln!("  [fs] {msg}");
+            }
+        }
+        let mut fs = StdFs(std::path::PathBuf::from(&out_dir));
+        match &info.payload {
+            msi::MsiPayload::Files => {
+                let plan = db.plan_install().expect("plan_install");
+                let res =
+                    msi::install_package(&mut fs, &db, &plan, &info, "/home/poly/.local/share", &mut reader(&data))
+                        .expect("install_package");
+                std::eprintln!("  INSTALLED: slug={:?} entries={:?}", res.slug, res.entries);
+            }
+            msi::MsiPayload::WrapperExe(wrapper) => {
+                let argv = msi::extract_wrapper_exe(&mut fs, &db, wrapper, &info, &mut reader(&data)).expect("extract");
+                std::eprintln!("  EXTRACTED WRAPPER: argv={argv:?}");
+            }
+            msi::MsiPayload::Empty { custom_action_count } => {
+                std::eprintln!("  EMPTY: custom_actions={custom_action_count}");
+            }
+        }
+    }
+    assert!(!info.name.is_empty());
+}

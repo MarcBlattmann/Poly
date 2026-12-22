@@ -307,8 +307,10 @@ struct Fixups {
     delta: u64,
     /// Sorted by `page_rva`.
     blocks: Arc<[Block]>,
-    /// Where the header keeps `ImageBase`, and the base stored there.
+    /// Where the header keeps `ImageBase` (offset 28 for PE32, 24 for PE32+), its byte width
+    /// (4 or 8), and the relocated base stored there.
     base_field: u64,
+    base_width: usize,
     new_base: u64,
 }
 
@@ -344,8 +346,8 @@ impl Lazy {
     fn fill_page(&self, page: u64, out: &mut [u8; PAGE_SIZE as usize]) {
         self.read_raw(page, out);
         let Some(f) = &self.fixups else { return };
-        // The header's `ImageBase` says where the image is now.
-        for (i, byte) in f.new_base.to_le_bytes().iter().enumerate() {
+        // The header's `ImageBase` says where the image is now (4 bytes for PE32, 8 for PE32+).
+        for (i, byte) in f.new_base.to_le_bytes()[..f.base_width].iter().enumerate() {
             let at = f.base_field + i as u64;
             if (page..page + PAGE_SIZE).contains(&at) {
                 out[(at - page) as usize] = *byte;
@@ -416,9 +418,14 @@ impl Lazy {
         if info.relocs_stripped() && delta != 0 {
             return Err(STATUS_INVALID_IMAGE_FORMAT);
         }
-        // `ImageBase` of the PE32+ optional header, after the signature,
-        // the file header (20 bytes) and 24 bytes of fields.
-        let base_field = u64::from(info.nt_offset) + 4 + 20 + 24;
+        // `ImageBase` of the PE32 (offset 28, 4 bytes) or PE32+ (offset 24, 8 bytes) optional
+        // header, after the PE signature (4 bytes) and COFF file header (20 bytes).
+        let opt_off = match info.bits() {
+            Bits::Pe32 => 28u64,
+            Bits::Pe32Plus => 24u64,
+        };
+        let base_field = u64::from(info.nt_offset) + 4 + 20 + opt_off;
+        let base_width = info.bits().pointer_size();
         let key = self.identity;
         let blocks = match key.and_then(|k| tables.get(&k)) {
             Some(blocks) => blocks,
@@ -435,7 +442,7 @@ impl Lazy {
             identity: self.identity,
             parts: self.parts.clone(),
             size: self.size,
-            fixups: Some(Arc::new(Fixups { delta, blocks, base_field, new_base: base })),
+            fixups: Some(Arc::new(Fixups { delta, blocks, base_field, base_width, new_base: base })),
             reloc_dir: self.reloc_dir,
         })
     }
@@ -732,5 +739,51 @@ mod tests {
             moved.read_at(0x1000 + p * 0x1000, &mut val);
             assert_eq!(u64::from_le_bytes(val), 0x2_0000_0000u64.wrapping_sub(0x1_4000_0000));
         }
+    }
+
+    #[test]
+    fn lazy_pe32_relocation_writes_4_byte_image_base_at_offset_28() {
+        // Minimal valid PE32 (i386) image with BaseOfData = 0x2000, ImageBase = 0x1000_0000.
+        let mut raw = alloc::vec![0u8; 0x3000];
+        raw[0..2].copy_from_slice(b"MZ");
+        raw[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        let nt = 0x80usize;
+        raw[nt..nt + 4].copy_from_slice(b"PE\0\0");
+        // COFF FileHeader (20 bytes): Machine=I386, NumberOfSections=1, SizeOfOptionalHeader=0xE0, Characteristics=0x2102.
+        raw[nt + 4..nt + 6].copy_from_slice(&poly_pe::machine::I386.to_le_bytes());
+        raw[nt + 6..nt + 8].copy_from_slice(&1u16.to_le_bytes());
+        raw[nt + 20..nt + 22].copy_from_slice(&0xE0u16.to_le_bytes());
+        raw[nt + 22..nt + 24].copy_from_slice(&0x2102u16.to_le_bytes());
+        // PE32 OptionalHeader (magic 0x10B): BaseOfCode=0x1000, BaseOfData=0x2000, ImageBase=0x1000_0000.
+        let opt = nt + 24;
+        raw[opt..opt + 2].copy_from_slice(&0x010Bu16.to_le_bytes());
+        raw[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // AddressOfEntryPoint
+        raw[opt + 20..opt + 24].copy_from_slice(&0x1000u32.to_le_bytes()); // BaseOfCode
+        raw[opt + 24..opt + 28].copy_from_slice(&0x2000u32.to_le_bytes()); // BaseOfData
+        raw[opt + 28..opt + 32].copy_from_slice(&0x1000_0000u32.to_le_bytes()); // ImageBase
+        raw[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+        raw[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
+        raw[opt + 56..opt + 60].copy_from_slice(&0x2000u32.to_le_bytes()); // SizeOfImage
+        raw[opt + 60..opt + 64].copy_from_slice(&0x400u32.to_le_bytes()); // SizeOfHeaders
+        raw[opt + 92..opt + 96].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        // Single section `.text` at RVA 0x1000, raw offset 0x400, size 0x1000.
+        let sec = opt + 0xE0;
+        raw[sec..sec + 5].copy_from_slice(b".text");
+        raw[sec + 8..sec + 12].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualSize
+        raw[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        raw[sec + 16..sec + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // SizeOfRawData
+        raw[sec + 20..sec + 24].copy_from_slice(&0x400u32.to_le_bytes()); // PointerToRawData
+        raw[sec + 36..sec + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+
+        let img = ImageSection::lazy(Arc::new(FileBytes(raw.into()))).unwrap();
+        let mut tables = RelocTables::default();
+        let moved = img.relocated_from(0x1002_0000, &mut tables).unwrap();
+        let mut hdr = alloc::vec![0u8; 0x1000];
+        moved.read_at(0, &mut hdr);
+        // BaseOfData at opt+24 must remain untouched, and ImageBase at opt+28 must be 0x1002_0000.
+        assert_eq!(u32::from_le_bytes(hdr[opt + 24..opt + 28].try_into().unwrap()), 0x2000);
+        assert_eq!(u32::from_le_bytes(hdr[opt + 28..opt + 32].try_into().unwrap()), 0x1002_0000);
+        let parsed = Pe::parse_mapped(&hdr).unwrap();
+        assert_eq!(parsed.info().image_base(), 0x1002_0000);
     }
 }

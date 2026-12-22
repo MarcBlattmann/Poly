@@ -26,7 +26,9 @@ const STATUS_CANCELLED: usize = 0xC000_0120;
 const STATUS_PENDING: usize = 0x103;
 /// `OVERLAPPED` (`minwinbase.h`): `hEvent` is at 24.
 const OVERLAPPED_INTERNAL: usize = 0;
-const OVERLAPPED_EVENT: usize = 24;
+/// `OVERLAPPED.hEvent`: 16 on 32-bit x86 (2 * 4 + 8), 24 on 64-bit x86_64 (2 * 8 + 8).
+const OVERLAPPED_EVENT: usize = 2 * core::mem::size_of::<usize>() + 8;
+const PTR_SIZE: usize = core::mem::size_of::<usize>();
 
 // ----- GetAdaptersAddresses and the older calls -----------------------------------------
 
@@ -52,7 +54,7 @@ pub unsafe extern "system" fn GetAdaptersAddresses(
     }
     // SAFETY: checked non-null.
     let capacity = if addresses.is_null() { 0 } else { unsafe { size.read() } };
-    match ip::adapters::call(&rt::interfaces(), family, flags, addresses as u64, capacity) {
+    match ip::adapters::call_for(&rt::interfaces(), family, flags, addresses as u64, capacity, PTR_SIZE) {
         Ok(bytes) => {
             // SAFETY: `capacity` covered `bytes`.
             unsafe { copy_out(&bytes, addresses) };
@@ -76,7 +78,7 @@ pub unsafe extern "system" fn GetAdaptersInfo(info: *mut u8, size: *mut u32) -> 
     }
     // SAFETY: checked non-null.
     let capacity = if info.is_null() { 0 } else { unsafe { size.read() } };
-    match oldapi::adapter_info_call(&rt::interfaces(), info as u64, capacity) {
+    match oldapi::adapter_info_call_for(&rt::interfaces(), info as u64, capacity, PTR_SIZE) {
         Ok(bytes) => {
             // SAFETY: `capacity` covered `bytes`.
             unsafe { copy_out(&bytes, info) };
@@ -101,7 +103,7 @@ pub unsafe extern "system" fn GetNetworkParams(info: *mut u8, size: *mut u32) ->
     }
     // SAFETY: checked non-null.
     let capacity = if info.is_null() { 0 } else { unsafe { size.read() } };
-    match oldapi::network_params_call(&rt::host_name(), &rt::interfaces(), info as u64, capacity) {
+    match oldapi::network_params_call_for(&rt::host_name(), &rt::interfaces(), info as u64, capacity, PTR_SIZE) {
         Ok(bytes) => {
             // SAFETY: `capacity` covered `bytes`.
             unsafe { copy_out(&bytes, info) };

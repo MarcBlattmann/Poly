@@ -48,10 +48,12 @@ struct Fake {
     collected: Vec<(String, String, Option<String>)>,
     left: Vec<(String, String)>,
     forgot: Vec<Vec<(String, String)>>,
-    /// MSI packages installed (path, name) and uninstalled (slug).
+    /// MSI packages installed (path, name), wrapper extractions, and uninstalled (slug).
     msi_installed: Vec<(String, String)>,
+    msi_wrapper_extracted: Vec<(String, String)>,
     msi_deleted: Vec<String>,
     refuse_msi_install: bool,
+    refuse_msi_wrapper: bool,
     refuse_msi_delete: bool,
     /// macOS packages installed (path, name) and uninstalled (package_id, desktop_ids).
     mac_installed: Vec<(String, String)>,
@@ -154,6 +156,23 @@ impl Host for FakeHost {
                 msi.name.clone(),
                 Some("/h/widget.png".into()),
             )])
+        }
+    }
+
+    fn extract_msi_wrapper(
+        &mut self,
+        path: &str,
+        msi: &poly_pkg::windows::msi::MsiInfo,
+    ) -> Result<Vec<String>, String> {
+        let mut f = self.0.borrow_mut();
+        f.msi_wrapper_extracted.push((path.into(), msi.name.clone()));
+        if f.refuse_msi_wrapper {
+            Err("no space left".into())
+        } else {
+            Ok(alloc::vec![
+                "/nt/c/Users/poly/AppData/Local/Temp/poly-msi-google-chrome/GoogleUpdateSetup.exe".into(),
+                "/install".into(),
+            ])
         }
     }
 
@@ -743,6 +762,7 @@ fn msi_app() -> (InstallerApp, Rc<RefCell<Fake>>) {
         file_count: 3,
         bits: Some(64),
         icon: None,
+        payload: poly_pkg::windows::msi::MsiPayload::Files,
     };
     let model = Installer::for_msi("/home/poly/Downloads/widget.msi", Ok(info));
     let fake = Rc::new(RefCell::new(Fake::default()));
@@ -780,6 +800,75 @@ fn an_msi_package_installs_on_click_and_notifies_the_desktop() {
     app.tick(&mut Cx::default());
     assert_eq!(app.model.phase, Phase::Failed("The app could not be installed: corrupt cabinet.".into()));
     assert_eq!(fake.borrow().changed, 0);
+}
+
+#[test]
+fn a_wrapper_msi_extracts_and_runs_embedded_exe_and_empty_msi_is_refused() {
+    let info = poly_pkg::windows::msi::MsiInfo {
+        name: "Google Chrome".into(),
+        version: "159.0.8154.113".into(),
+        manufacturer: "Google LLC".into(),
+        size: 120_000_000,
+        installed_size: 118_000_000,
+        bits: Some(64),
+        payload: poly_pkg::windows::msi::MsiPayload::WrapperExe(poly_pkg::windows::msi::MsiWrapperExe {
+            stream: "GoogleUpdateSetup.exe".into(),
+            file_name: "GoogleUpdateSetup.exe".into(),
+            arguments: "/install".into(),
+            size: 118_000_000,
+        }),
+        ..poly_pkg::windows::msi::MsiInfo::default()
+    };
+    let model = Installer::for_msi("/home/poly/Downloads/googlechromestandaloneenterprise64.msi", Ok(info.clone()));
+    let fake = Rc::new(RefCell::new(Fake::default()));
+    fake.borrow_mut().collected = alloc::vec![(
+        "poly-windows-google-chrome.desktop".into(),
+        "Google Chrome".into(),
+        Some("/h/chrome.png".into()),
+    )];
+    let mut app = InstallerApp::new(model, Box::new(FakeHost(Rc::clone(&fake))));
+    assert_eq!(app.model.phase, Phase::Ready);
+    click(&mut app, Action::Install);
+    assert_eq!(app.model.phase, Phase::Working(Step::Program));
+    let mut cx = Cx::default();
+    app.tick(&mut cx);
+    assert_eq!(
+        fake.borrow().msi_wrapper_extracted,
+        [("/home/poly/Downloads/googlechromestandaloneenterprise64.msi".into(), "Google Chrome".into())]
+    );
+    assert_eq!(
+        fake.borrow().windows,
+        [alloc::vec![
+            "/nt/c/Users/poly/AppData/Local/Temp/poly-msi-google-chrome/GoogleUpdateSetup.exe".to_string(),
+            "/install".to_string(),
+        ]]
+    );
+    fake.borrow_mut().script = alloc::vec![ended(true, &[])];
+    app.tick(&mut cx);
+    assert_eq!(app.model.phase, Phase::Done);
+    assert_eq!(fake.borrow().changed, 1);
+    assert_eq!(app.model.buttons(), [("Close", Action::Close), ("Open", Action::Open)]);
+
+    // Wrapper extraction failure reports cleanly.
+    let model_fail = Installer::for_msi("/home/poly/Downloads/chrome.msi", Ok(info));
+    let fake_fail = Rc::new(RefCell::new(Fake::default()));
+    fake_fail.borrow_mut().refuse_msi_wrapper = true;
+    let mut app_fail = InstallerApp::new(model_fail, Box::new(FakeHost(Rc::clone(&fake_fail))));
+    click(&mut app_fail, Action::Install);
+    app_fail.tick(&mut Cx::default());
+    assert_eq!(
+        app_fail.model.phase,
+        Phase::Failed("The embedded installer could not be extracted: no space left.".into())
+    );
+
+    // Empty MSI without runnable payload is refused immediately.
+    let empty_info = poly_pkg::windows::msi::MsiInfo {
+        name: "Empty Wrapper".into(),
+        payload: poly_pkg::windows::msi::MsiPayload::Empty { custom_action_count: 1 },
+        ..poly_pkg::windows::msi::MsiInfo::default()
+    };
+    let empty_model = Installer::for_msi("/home/poly/Downloads/empty.msi", Ok(empty_info));
+    assert!(matches!(&empty_model.phase, Phase::Refused(why) if why.contains("custom installer action")));
 }
 
 #[test]

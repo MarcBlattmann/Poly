@@ -573,14 +573,14 @@ pub extern "system" fn CertEnumCertificatesInStore(h: usize, prev: usize) -> usi
     next_in_store(h, prev, &|_| true)
 }
 
+/// Pointer size in bytes (4 on 32-bit Wow64, 8 on 64-bit x86_64).
+const PTR: usize = core::mem::size_of::<usize>();
+
 /// Read `pvFindPara` for a find type.
 unsafe fn find_para(find_type: u32, para: *const u8) -> Option<FindPara> {
     let blob = |p: *const u8| -> Vec<u8> {
-        // SAFETY: a CRYPT_DATA_BLOB: cbData, then pbData at 8.
-        unsafe {
-            let n = p.cast::<u32>().read_unaligned() as usize;
-            rt::bytes(p.add(8).cast::<*const u8>().read_unaligned(), n).to_vec()
-        }
+        // SAFETY: a CRYPT_DATA_BLOB: cbData at 0, pbData at PTR.
+        unsafe { data_blob(p).to_vec() }
     };
     if para.is_null() && find_type != store::CERT_FIND_ANY {
         return None;
@@ -601,10 +601,10 @@ unsafe fn find_para(find_type: u32, para: *const u8) -> Option<FindPara> {
         store::CERT_FIND_SUBJECT_STR_A => FindPara::Str { issuer: false, text: ansi()? },
         store::CERT_FIND_ISSUER_STR_A => FindPara::Str { issuer: true, text: ansi()? },
         store::CERT_FIND_PUBLIC_KEY => {
-            // CERT_PUBLIC_KEY_INFO: Algorithm.pszObjId at 0, PublicKey (bit blob) at 24.
+            // CERT_PUBLIC_KEY_INFO: Algorithm.pszObjId at 0, PublicKey (bit blob) at 3 * PTR.
             // SAFETY: the caller's structure.
             let oid = unsafe { rt::ansi_str(para.cast::<*const u8>().read_unaligned()) }?;
-            FindPara::PublicKey { oid, key: blob(para.wrapping_add(24)) }
+            FindPara::PublicKey { oid, key: blob(para.wrapping_add(3 * PTR)) }
         }
         store::CERT_FIND_EXISTING => {
             // SAFETY: a context pointer; only read.
@@ -617,16 +617,16 @@ unsafe fn find_para(find_type: u32, para: *const u8) -> Option<FindPara> {
             FindPara::IssuerOf(c.cert.encoded.clone())
         }
         store::CERT_FIND_SUBJECT_CERT => {
-            // CERT_INFO: SerialNumber at 8, Issuer at 48.
-            FindPara::SubjectCert { issuer: blob(para.wrapping_add(48)), serial_le: blob(para.wrapping_add(8)) }
+            // CERT_INFO: SerialNumber at PTR, Issuer at 6 * PTR.
+            FindPara::SubjectCert { issuer: blob(para.wrapping_add(6 * PTR)), serial_le: blob(para.wrapping_add(PTR)) }
         }
         store::CERT_FIND_KEY_IDENTIFIER => FindPara::KeyId(blob(para)),
         store::CERT_FIND_ENHKEY_USAGE => {
-            // CERT_ENHKEY_USAGE: cUsageIdentifier, rgpszUsageIdentifier at 8.
+            // CERT_ENHKEY_USAGE: cUsageIdentifier at 0, rgpszUsageIdentifier at PTR.
             // SAFETY: the caller's structure and strings.
             let usages = unsafe {
                 let n = para.cast::<u32>().read_unaligned() as usize;
-                let arr = para.add(8).cast::<*const *const u8>().read_unaligned();
+                let arr = para.add(PTR).cast::<*const *const u8>().read_unaligned();
                 (0..n).filter_map(|i| rt::ansi_str(arr.add(i).read_unaligned())).collect()
             };
             FindPara::Usage(usages)
@@ -905,9 +905,7 @@ pub unsafe extern "system" fn CertSetCertificateContextProperty(
         return TRUE;
     }
     // SAFETY: a CRYPT_DATA_BLOB of UTF-16 text.
-    let bytes = unsafe {
-        rt::bytes(data.add(8).cast::<*const u8>().read_unaligned(), data.cast::<u32>().read_unaligned() as usize)
-    };
+    let bytes = unsafe { data_blob(data) };
     let units: Vec<u16> =
         bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).take_while(|&u| u != 0).collect();
     c.friendly = Some(units);
@@ -1007,9 +1005,7 @@ pub unsafe extern "system" fn CertNameToStrW(
         return unsafe { out_wstr("", out, cch) };
     }
     // SAFETY: a CRYPT_DATA_BLOB.
-    let enc = unsafe {
-        rt::bytes(name.add(8).cast::<*const u8>().read_unaligned(), name.cast::<u32>().read_unaligned() as usize)
-    };
+    let enc = unsafe { data_blob(name) };
     let s = poly_x509::name::Name::parse(enc).map(|n| certstr::name_to_str(&n, str_type)).unwrap_or_default();
     // SAFETY: the caller's buffer.
     unsafe { out_wstr(&s, out, cch) }
@@ -1024,17 +1020,15 @@ pub unsafe extern "system" fn CertGetPublicKeyLength(_encoding: u32, info: *cons
     }
     let blob = |p: *const u8| -> Vec<u8> {
         // SAFETY: a blob in the caller's structure.
-        unsafe {
-            rt::bytes(p.add(8).cast::<*const u8>().read_unaligned(), p.cast::<u32>().read_unaligned() as usize).to_vec()
-        }
+        unsafe { data_blob(p).to_vec() }
     };
     // SAFETY: the caller's structure.
     let Some(oid) = (unsafe { rt::ansi_str(info.cast::<*const u8>().read_unaligned()) }) else { return 0 };
     let k = poly_x509::cert::PublicKeyInfo {
         encoded: Vec::new(),
-        algorithm: poly_x509::cert::AlgorithmId { oid, params: blob(info.wrapping_add(8)) },
+        algorithm: poly_x509::cert::AlgorithmId { oid, params: blob(info.wrapping_add(PTR)) },
         unused_bits: 0,
-        key: blob(info.wrapping_add(24)),
+        key: blob(info.wrapping_add(3 * PTR)),
     };
     k.public_key().map_or(0, |p| p.bits() as u32)
 }
@@ -1045,9 +1039,10 @@ pub unsafe extern "system" fn CertGetPublicKeyLength(_encoding: u32, info: *cons
 pub unsafe extern "system" fn CertVerifyTimeValidity(time: *const u64, info: *const u8) -> i32 {
     // SAFETY: the caller's FILETIME, or now.
     let t = if time.is_null() { rt::now() } else { unsafe { time.read_unaligned() } };
-    // SAFETY: CERT_INFO's NotBefore at 64, NotAfter at 72.
-    let (nb, na) =
-        unsafe { (info.add(64).cast::<u64>().read_unaligned(), info.add(72).cast::<u64>().read_unaligned()) };
+    // SAFETY: CERT_INFO's NotBefore at 8 * PTR, NotAfter at 8 * PTR + 8.
+    let (nb, na) = unsafe {
+        (info.add(8 * PTR).cast::<u64>().read_unaligned(), info.add(8 * PTR + 8).cast::<u64>().read_unaligned())
+    };
     if t < nb {
         -1
     } else if t > na {
@@ -1147,8 +1142,8 @@ pub unsafe extern "system" fn CryptDecodeObjectEx(
     let alloc_fn = if para.is_null() {
         None
     } else {
-        // SAFETY: CRYPT_DECODE_PARA's pfnAlloc (NULL or a function).
-        unsafe { para.add(8).cast::<Option<unsafe extern "system" fn(usize) -> *mut u8>>().read_unaligned() }
+        // SAFETY: CRYPT_DECODE_PARA's pfnAlloc at PTR (NULL or a function).
+        unsafe { para.add(PTR).cast::<Option<unsafe extern "system" fn(usize) -> *mut u8>>().read_unaligned() }
     };
     // SAFETY: the caller's arguments.
     unsafe { decode_common(encoding, struct_type, data, len, flags, alloc_fn, out, out_len) }
@@ -1380,10 +1375,10 @@ pub unsafe extern "system" fn CertGetCertificateChain(
     let usages: Vec<String> = if para.is_null() {
         Vec::new()
     } else {
-        // SAFETY: CERT_CHAIN_PARA: RequestedUsage.Usage at 8 (count) and 16 (array).
+        // SAFETY: CERT_CHAIN_PARA: RequestedUsage.Usage at 8 (count) and 8 + PTR (array).
         unsafe {
             let n = para.add(8).cast::<u32>().read_unaligned() as usize;
-            let arr = para.add(16).cast::<*const *const u8>().read_unaligned();
+            let arr = para.add(8 + PTR).cast::<*const *const u8>().read_unaligned();
             if arr.is_null() {
                 Vec::new()
             } else {
@@ -1543,11 +1538,13 @@ pub unsafe extern "system" fn CertVerifyCertificateChainPolicy(
         unsafe { (para.add(4).cast::<u32>().read_unaligned(), para.add(8).cast::<*const u8>().read_unaligned()) }
     };
     let ssl = if policy == store::CERT_CHAIN_POLICY_SSL && !extra.is_null() {
-        // SAFETY: HTTPSPolicyCallbackData: fdwChecks at 8, pwszServerName at 16.
+        // SAFETY: HTTPSPolicyCallbackData: fdwChecks at 8, pwszServerName at 12 (x86) / 16 (x86_64).
         unsafe {
             Some(store::SslPara {
                 checks: extra.add(8).cast::<u32>().read_unaligned(),
-                server_name: rt::wide_str(extra.add(16).cast::<*const u16>().read_unaligned()),
+                server_name: rt::wide_str(
+                    extra.add(12usize.next_multiple_of(PTR)).cast::<*const u16>().read_unaligned(),
+                ),
             })
         }
     } else {
@@ -1586,13 +1583,13 @@ fn master_key(machine: bool) -> Option<Vec<u8>> {
     Some(k)
 }
 
-/// A `DATA_BLOB` (`cbData` at 0, `pbData` at 8).
+/// A `DATA_BLOB` (`cbData` at 0, `pbData` at `PTR`: 4 on x86, 8 on x86_64).
 unsafe fn data_blob<'a>(p: *const u8) -> &'a [u8] {
     if p.is_null() {
         return &[];
     }
     // SAFETY: the caller's DATA_BLOB.
-    unsafe { rt::bytes(p.add(8).cast::<*const u8>().read_unaligned(), p.cast::<u32>().read_unaligned() as usize) }
+    unsafe { rt::bytes(p.add(PTR).cast::<*const u8>().read_unaligned(), p.cast::<u32>().read_unaligned() as usize) }
 }
 
 /// Fill an output `DATA_BLOB` with a `LocalAlloc`ed copy.
@@ -1604,7 +1601,7 @@ unsafe fn set_blob(p: *mut u8, data: &[u8]) -> bool {
     // SAFETY: the caller's DATA_BLOB.
     unsafe {
         p.cast::<u32>().write_unaligned(data.len() as u32);
-        p.add(8).cast::<*mut u8>().write_unaligned(m);
+        p.add(PTR).cast::<*mut u8>().write_unaligned(m);
     }
     true
 }
@@ -1626,7 +1623,7 @@ pub unsafe extern "system" fn CryptProtectData(
     }
     // SAFETY: the caller's blob: a length without data is a bad argument.
     if unsafe {
-        input.cast::<u32>().read_unaligned() != 0 && input.add(8).cast::<*const u8>().read_unaligned().is_null()
+        input.cast::<u32>().read_unaligned() != 0 && input.add(PTR).cast::<*const u8>().read_unaligned().is_null()
     } {
         return fail(ERROR_INVALID_PARAMETER);
     }

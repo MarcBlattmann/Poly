@@ -508,6 +508,21 @@ pub const HWND_BOTTOM: u64 = 1;
 pub const HWND_TOPMOST: u64 = (-1i64) as u64;
 pub const HWND_NOTOPMOST: u64 = (-2i64) as u64;
 
+/// Normalize negative `HWND` sentinels widened from 32-bit Wow64 callers.
+///
+/// 32-bit `user32.dll` widens 32-bit `HWND` (`usize`) to `u64` by zero-extension,
+/// turning `(HWND)-1`, `(HWND)-2`, and `(HWND)-3` into `0xFFFF_FFFF`, `0xFFFF_FFFE`,
+/// and `0xFFFF_FFFD` instead of their sign-extended 64-bit forms.
+#[inline]
+pub const fn normalize_hwnd_sentinel(h: u64) -> u64 {
+    match h {
+        0xFFFF_FFFF => HWND_TOPMOST,
+        0xFFFF_FFFE => HWND_NOTOPMOST,
+        0xFFFF_FFFD => HWND_MESSAGE,
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

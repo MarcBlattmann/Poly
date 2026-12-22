@@ -1041,6 +1041,20 @@ impl view::Host for Native {
         Ok(res?.entries)
     }
 
+    fn extract_msi_wrapper(&mut self, path: &str, info: &msi::MsiInfo) -> Result<Vec<String>, String> {
+        let wrapper =
+            info.wrapper_exe().ok_or_else(|| "this Windows Installer package has no embedded installer".to_string())?;
+        let mut read = reader_of(path).ok_or_else(|| alloc::format!("{path}: cannot open"))?;
+        let db = msi::MsiDatabase::open(&mut read).map_err(|e| e.describe().to_string())?;
+        let msi_dir = path.rsplit_once('/').map_or("/", |(d, _)| d);
+        let mut fs = RtTargetFs { msi_dir, logs: Vec::new() };
+        let res = msi::extract_wrapper_exe(&mut fs, &db, wrapper, info, &mut read);
+        for msg in fs.logs {
+            self.report(&msg);
+        }
+        res
+    }
+
     fn delete_msi(&mut self, slug: &str) -> Result<(), String> {
         let mut fs = RtTargetFs { msi_dir: "/", logs: Vec::new() };
         msi::uninstall_package(&mut fs, slug, &data_home())
