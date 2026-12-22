@@ -56,6 +56,7 @@ unsafe extern "C" {
     fn write(fd: i32, buf: *const c_void, n: usize) -> isize;
     fn abort() -> !;
     fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
+    fn _NSGetExecutablePath(buf: *mut u8, size: *mut u32) -> i32;
     fn usleep(usec: u32) -> i32;
     fn class_createInstance(cls: u64, extra_bytes: usize) -> u64;
     fn objc_getClass(name: *const u8) -> u64;
@@ -422,6 +423,20 @@ impl Drop for Guard {
     }
 }
 
+fn is_bundled_gui_app() -> bool {
+    let mut buf = [0u8; 512];
+    let mut len = buf.len() as u32;
+    // SAFETY: `_NSGetExecutablePath` writes a NUL-terminated path into `buf` up to `len`.
+    if unsafe { _NSGetExecutablePath(buf.as_mut_ptr(), &raw mut len) } != 0 {
+        return false;
+    }
+    let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let Ok(path) = core::str::from_utf8(&buf[..nul]) else {
+        return false;
+    };
+    path.contains(".app/Contents/MacOS/")
+}
+
 pub(crate) fn lock() -> Guard {
     while LOCKED.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         core::hint::spin_loop();
@@ -430,8 +445,14 @@ pub(crate) fn lock() -> Guard {
     unsafe {
         let s = &mut *STATE.0.get();
         if s.is_none() {
+            let mut app = Application::new();
+            if is_bundled_gui_app() {
+                // Bundled `.app` GUI apps default to Regular activation policy on macOS
+                // (unbundled CLI tools remain Prohibited until they opt in).
+                app.activation_policy = poly_appkit::application::ActivationPolicy::Regular;
+            }
             *s = Some(AppKitState {
-                app: Application::new(),
+                app,
                 appearances: AppearanceStore::new(),
                 appearance_objs: BTreeMap::new(),
                 main_screen: Screen::main_default(),
@@ -478,16 +499,22 @@ pub(crate) fn alloc_obj(cls: &ClassObj) -> u64 {
     }
 }
 
+fn is_macos_fullsize_titled(mask: WindowStyleMask) -> bool {
+    mask.contains(WindowStyleMask::TITLED) && mask.contains(WindowStyleMask::FULL_SIZE_CONTENT_VIEW)
+}
+
 fn alloc_backing_for(w: &Window) -> Option<BackingStore> {
     let cr = w.content_rect_for_frame_rect(w.frame);
     let scale = w.backing_scale_factor().max(1.0);
     let pw = ((cr.size.width * scale) as u32).clamp(1, 2560);
     let ph = ((cr.size.height * scale) as u32).clamp(1, 2048);
-    let fmt = if w.opaque { PixelFormat::Bgrx8888 } else { PixelFormat::Bgra8888 };
+    let fmt =
+        if w.opaque && !is_macos_fullsize_titled(w.style_mask) { PixelFormat::Bgrx8888 } else { PixelFormat::Bgra8888 };
     BackingStore::new(pw, ph, fmt)
 }
 
-fn apply_bridge_notes(st: &mut AppKitState, notes: Vec<BridgeNotification>) {
+fn apply_bridge_notes(st: &mut AppKitState, notes: Vec<BridgeNotification>) -> Vec<(u64, bool)> {
+    let mut focus_changes = Vec::new();
     for note in notes {
         match note {
             BridgeNotification::Connected { width, height, scale } => {
@@ -507,7 +534,23 @@ fn apply_bridge_notes(st: &mut AppKitState, notes: Vec<BridgeNotification>) {
                     st.backings.insert(window, buf);
                 }
             }
+            BridgeNotification::FocusChanged { window, focused } => {
+                if let Some((&obj, _)) = st.obj_to_window.iter().find(|&(_, &wid)| wid == window) {
+                    focus_changes.push((obj, focused));
+                }
+            }
             _ => {}
+        }
+    }
+    focus_changes
+}
+
+fn dispatch_focus_notifications(changes: Vec<(u64, bool)>) {
+    for (win_obj, focused) in changes {
+        if focused {
+            notify_window(win_obj, &raw const DATA_N_WIN_BECOME_KEY, b"windowDidBecomeKey:\0");
+        } else {
+            notify_window(win_obj, &raw const DATA_N_WIN_RESIGN_KEY, b"windowDidResignKey:\0");
         }
     }
 }
@@ -618,6 +661,152 @@ impl Drop for RenderGuard {
     }
 }
 
+fn sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0 || !x.is_finite() {
+        return 0.0;
+    }
+    let mut g = if x >= 1.0 { x * 0.5 } else { 1.0 };
+    for _ in 0..8 {
+        g = 0.5 * (g + x / g);
+    }
+    g
+}
+
+fn blend_premul_pixel(dst: [u8; 4], sr: f64, sg: f64, sb: f64, sa: f64) -> [u8; 4] {
+    let sa = sa.clamp(0.0, 1.0);
+    let inv = 1.0 - sa;
+    let b = (sb * sa + f64::from(dst[0]) * inv + 0.5).clamp(0.0, 255.0) as u8;
+    let g = (sg * sa + f64::from(dst[1]) * inv + 0.5).clamp(0.0, 255.0) as u8;
+    let r = (sr * sa + f64::from(dst[2]) * inv + 0.5).clamp(0.0, 255.0) as u8;
+    let a = (255.0 * sa + f64::from(dst[3]) * inv + 0.5).clamp(0.0, 255.0) as u8;
+    [b, g, r, a]
+}
+
+fn draw_traffic_light(
+    backing: &mut BackingStore,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    fill: (f64, f64, f64),
+    stroke: (f64, f64, f64),
+) {
+    let w = backing.width as usize;
+    let h = backing.height as usize;
+    let stride = backing.stride as usize;
+    let x0 = ((cx - radius - 1.5).max(0.0) as usize).min(w);
+    let y0 = ((cy - radius - 1.5).max(0.0) as usize).min(h);
+    let x1 = ((cx + radius + 2.0).max(0.0) as usize).min(w);
+    let y1 = ((cy + radius + 2.0).max(0.0) as usize).min(h);
+    let inner_r = (radius - 0.85).max(0.5);
+    for py in y0..y1 {
+        let dy = (py as f64 + 0.5) - cy;
+        let row = py * stride;
+        for px in x0..x1 {
+            let dx = (px as f64 + 0.5) - cx;
+            let dist = sqrt_f64(dx * dx + dy * dy);
+            let outer_cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+            if outer_cov <= 0.0 {
+                continue;
+            }
+            let inner_t = (inner_r + 0.5 - dist).clamp(0.0, 1.0);
+            let r = stroke.0 + (fill.0 - stroke.0) * inner_t;
+            let g = stroke.1 + (fill.1 - stroke.1) * inner_t;
+            let b = stroke.2 + (fill.2 - stroke.2) * inner_t;
+            let off = row + px * 4;
+            let dst = [backing.pixels[off], backing.pixels[off + 1], backing.pixels[off + 2], backing.pixels[off + 3]];
+            let out = blend_premul_pixel(dst, r, g, b, outer_cov);
+            backing.pixels[off..off + 4].copy_from_slice(&out);
+        }
+    }
+}
+
+/// Draw native macOS `NSThemeFrame` window controls (close/minimize/zoom traffic
+/// lights) and apply 10pt anti-aliased rounded corners + hairline border for
+/// titled `NSWindowStyleMaskFullSizeContentView` windows.
+fn draw_macos_fullsize_window_chrome(
+    backing: &mut BackingStore,
+    style_mask: WindowStyleMask,
+    scale: f64,
+    active: bool,
+) {
+    let w = backing.width as usize;
+    let h = backing.height as usize;
+    if w < 80 || h < 40 {
+        return;
+    }
+
+    // 1. Traffic lights centered in macOS's 40pt unified titlebar/tab strip.
+    let s = scale.clamp(1.0, 4.0);
+    let r = 6.0 * s;
+    let cy = 20.0 * s;
+    let inactive = ((209.0, 209.0, 214.0), (185.0, 185.0, 190.0));
+    let buttons = [
+        (20.0 * s, style_mask.contains(WindowStyleMask::CLOSABLE), ((255.0, 95.0, 87.0), (224.0, 68.0, 62.0))),
+        (40.0 * s, style_mask.contains(WindowStyleMask::MINIATURIZABLE), ((254.0, 188.0, 46.0), (216.0, 158.0, 36.0))),
+        (60.0 * s, style_mask.contains(WindowStyleMask::RESIZABLE), ((40.0, 200.0, 64.0), (26.0, 171.0, 41.0))),
+    ];
+    for (cx, enabled, colors) in buttons {
+        let (fill, stroke) = if active && enabled { colors } else { inactive };
+        draw_traffic_light(backing, cx, cy, r, fill, stroke);
+    }
+
+    // 2. 10pt rounded corners + subtle 1px hairline border around the perimeter.
+    let corner_r = (10.0 * s).min(0.5 * (w.min(h) as f64));
+    let hw = w as f64 * 0.5;
+    let hh = h as f64 * 0.5;
+    let stride = backing.stride as usize;
+    let corner_px = (corner_r as usize + 3).min(w / 2).min(h / 2);
+
+    for py in 0..h {
+        let near_v = py < corner_px || py + corner_px >= h;
+        let row = py * stride;
+        let y_c = py as f64 + 0.5;
+        let qy = (y_c - hh).abs() - (hh - corner_r);
+        let oy = qy.max(0.0);
+
+        let mut apply_px = |px: usize| {
+            let x_c = px as f64 + 0.5;
+            let qx = (x_c - hw).abs() - (hw - corner_r);
+            let ox = qx.max(0.0);
+            let dist = sqrt_f64(ox * ox + oy * oy) + qx.max(qy).min(0.0) - corner_r;
+            let off = row + px * 4;
+            if dist >= 0.5 {
+                backing.pixels[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
+                return;
+            }
+            let mut p =
+                [backing.pixels[off], backing.pixels[off + 1], backing.pixels[off + 2], backing.pixels[off + 3]];
+            // Outer 1px hairline rim (`-1.0 <= dist < 0.5`) and subtle inner top highlight.
+            if dist >= -1.1 {
+                let border_a = if active { 0.18 } else { 0.12 };
+                p = blend_premul_pixel(p, 0.0, 0.0, 0.0, border_a);
+            } else if py <= (corner_px.min(3)) && dist >= -2.1 {
+                p = blend_premul_pixel(p, 255.0, 255.0, 255.0, 0.35);
+            }
+            if dist > -0.5 {
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                for ch in &mut p {
+                    *ch = (f64::from(*ch) * cov + 0.5).clamp(0.0, 255.0) as u8;
+                }
+            }
+            backing.pixels[off..off + 4].copy_from_slice(&p);
+        };
+
+        if near_v {
+            for px in 0..w {
+                apply_px(px);
+            }
+        } else {
+            for px in 0..2.min(w) {
+                apply_px(px);
+            }
+            for px in w.saturating_sub(2)..w {
+                apply_px(px);
+            }
+        }
+    }
+}
+
 fn render_and_flush_window(win_obj: u64) {
     if win_obj == 0 {
         return;
@@ -627,7 +816,7 @@ fn render_and_flush_window(win_obj: u64) {
     }
     let _guard = RenderGuard;
 
-    let (id, cw, ch, scale, opaque, mut backing) = {
+    let (id, cw, ch, scale, opaque, style_mask, active, mut backing) = {
         let mut st = lock();
         let st = &mut *st;
         ensure_ws_connected(st);
@@ -640,7 +829,11 @@ fn render_and_flush_window(win_obj: u64) {
         let scale = w.backing_scale_factor().max(1.0);
         let pw = ((cr.size.width * scale) as u32).clamp(1, 2560);
         let ph = ((cr.size.height * scale) as u32).clamp(1, 2048);
-        let fmt = if w.opaque { PixelFormat::Bgrx8888 } else { PixelFormat::Bgra8888 };
+        let fmt = if w.opaque && !is_macos_fullsize_titled(w.style_mask) {
+            PixelFormat::Bgrx8888
+        } else {
+            PixelFormat::Bgra8888
+        };
         let existing = st.backings.remove(&id);
         let backing = match existing {
             Some(b) if b.width == pw && b.height == ph && b.format == fmt => b,
@@ -649,7 +842,7 @@ fn render_and_flush_window(win_obj: u64) {
                 None => return,
             },
         };
-        (id, cr.size.width.max(1.0), cr.size.height.max(1.0), scale, w.opaque, backing)
+        (id, cr.size.width.max(1.0), cr.size.height.max(1.0), scale, w.opaque, w.style_mask, w.key || w.main, backing)
     };
 
     // Paint opaque/window background color before running `drawRect:` and `CALayer` compositing.
@@ -714,6 +907,10 @@ fn render_and_flush_window(win_obj: u64) {
         }
     }
 
+    if is_macos_fullsize_titled(style_mask) {
+        draw_macos_fullsize_window_chrome(&mut backing, style_mask, scale, active);
+    }
+
     let mut st = lock();
     let st = &mut *st;
     st.backings.insert(id, backing);
@@ -735,27 +932,31 @@ fn flush_ca_transactions() {
 
 fn pump_bridge_and_flush() {
     flush_ca_transactions();
-    let visible_wins: Vec<u64> = {
+    let (focus_changes, visible_wins): (Vec<(u64, bool)>, Vec<u64>) = {
         let mut st = lock();
         let st = &mut *st;
         ensure_ws_connected(st);
         let notes = st.bridge.poll_events(&mut st.app, &mut st.windows, &mut st.transport);
-        apply_bridge_notes(st, notes);
+        let focus_changes = apply_bridge_notes(st, notes);
         if !st.transport.is_connected() {
             return;
         }
         // SAFETY: plain CoreFoundation monotonic wall clock query.
         let now = unsafe { CFAbsoluteTimeGetCurrent() };
-        if now - st.last_pump_flush < 0.25 {
-            return;
-        }
-        st.last_pump_flush = now;
-        st.obj_to_window
-            .iter()
-            .filter_map(|(&obj, &id)| st.windows.get(&id).and_then(|w| w.visible.then_some(obj)))
-            .collect()
+        let should_flush = !focus_changes.is_empty() || now - st.last_pump_flush >= 0.25;
+        let wins = if should_flush {
+            st.last_pump_flush = now;
+            st.obj_to_window
+                .iter()
+                .filter_map(|(&obj, &id)| st.windows.get(&id).and_then(|w| w.visible.then_some(obj)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (focus_changes, wins)
     };
 
+    dispatch_focus_notifications(focus_changes);
     for win_obj in visible_wins {
         render_and_flush_window(win_obj);
     }
@@ -1055,14 +1256,26 @@ extern "C" fn app_finish_launching(this: u64, _cmd: u64) {
     if APP_FINISHED_LAUNCHING.swap(true, Ordering::AcqRel) {
         return;
     }
-    {
+    let became_active = {
         let mut st = lock();
         st.app.finish_launching();
+        let became =
+            if st.app.activation_policy == poly_appkit::application::ActivationPolicy::Regular && !st.app.is_active {
+                st.app.is_active = true;
+                true
+            } else {
+                false
+            };
         let st = &mut *st;
         ensure_ws_connected(st);
-    }
+        became
+    };
     notify_app_launch(this, &raw const DATA_N_APP_DID_LAUNCH, b"applicationWillFinishLaunching:\0");
     notify_app_launch(this, &raw const DATA_N_APP_DID_LAUNCH, b"applicationDidFinishLaunching:\0");
+    if became_active {
+        notify_app_launch(this, &raw const DATA_N_APP_WILL_BECOME, b"applicationWillBecomeActive:\0");
+        notify_app_launch(this, &raw const DATA_N_APP_DID_BECOME, b"applicationDidBecomeActive:\0");
+    }
 }
 extern "C" fn app_activate_ignoring(this: u64, _cmd: u64, _flag: i8) {
     let became = {
@@ -1402,9 +1615,7 @@ extern "C" fn win_make_main_window(this: u64, _cmd: u64) {
             false
         }
     };
-    if became_main {
-        notify_window(this, &raw const DATA_N_WIN_BECOME_MAIN, b"windowDidBecomeMain:\0");
-    }
+    let _ = became_main;
 }
 extern "C" fn win_make_key_and_order_front(this: u64, _cmd: u64, sender: u64) {
     // SAFETY: dispatch through `[self orderFront:]`, `[self makeKeyWindow]`, and

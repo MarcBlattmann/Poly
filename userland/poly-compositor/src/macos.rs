@@ -175,7 +175,7 @@ impl MacOsSurfaces {
                     },
                 ));
             }
-            ToCompositor::CreateSurface { surface, style_mask: _, scale, framed } => {
+            ToCompositor::CreateSurface { surface, style_mask, scale, framed } => {
                 let key = (client, *surface);
                 if let Some(old) = self.surfaces.remove(&key) {
                     self.window_to_surface.remove(&old.window);
@@ -187,6 +187,13 @@ impl MacOsSurfaces {
                 }
                 let tag = OWNER_TAG | (u64::from(client) << 32) | u64::from(*surface);
                 let window = scene.add_window(tag, *framed);
+                // Titled macOS full-size-content-view windows draw their own
+                // integrated titlebar/tab strip with 10pt rounded corners and
+                // rely on the window server for their drop shadow.
+                const MACOS_TITLED_FULLSIZE: u64 = 1 | (1 << 15);
+                if !*framed && (*style_mask & MACOS_TITLED_FULLSIZE) == MACOS_TITLED_FULLSIZE {
+                    scene.set_own_frame_shadow(window, 10);
+                }
                 scene.set_hidden(window, true);
                 self.surfaces.insert(
                     key,

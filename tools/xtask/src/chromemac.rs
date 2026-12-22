@@ -1776,7 +1776,7 @@ const CHROME_MAC_DESKTOP: &str = "\
 Type=Application
 Name=Google Chrome (macOS)
 Comment=Unmodified macOS Chrome for Testing on Poly OS
-Exec=/bin/chrome-mac --single-process --no-sandbox --disable-gpu --no-first-run --user-data-dir=/tmp/chrome file:///var/poly-chrome.html
+Exec=/bin/chrome-mac --single-process --no-sandbox --test-type --disable-gpu --no-first-run --disable-features=WebUIReloadButton,WebUIToolbar,InitialWebUI --user-data-dir=/tmp/chrome file:///var/poly-chrome.html
 Categories=Network;WebBrowser;
 ";
 
@@ -1785,6 +1785,7 @@ const POLY_CHROME_TEST_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8">
 <title>Poly OS — macOS Chrome 157</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231e88e5'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%23ff6347' stroke='%23ffffff' stroke-width='2.5'/%3E%3C/svg%3E">
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; font-family: Helvetica, Arial, sans-serif; background: #ff6347; color: #ffffff; }
@@ -1895,6 +1896,7 @@ fn desktop_command(args: &[String]) -> Result {
     let mut seconds: u64 = 35;
     let mut fresh_disk = false;
     let mut release = false;
+    let mut kernel_path: Option<PathBuf> = None;
     let mut extra_args: Vec<String> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -1906,6 +1908,9 @@ fn desktop_command(args: &[String]) -> Result {
             }
             "--fresh-disk" => fresh_disk = true,
             "--release" => release = true,
+            "--kernel" => {
+                kernel_path = Some(PathBuf::from(it.next().ok_or("--kernel needs a path")?));
+            }
             "--args" => {
                 let raw = it.next().ok_or("--args needs a value")?;
                 extra_args.extend(raw.split_ascii_whitespace().map(str::to_string));
@@ -1915,7 +1920,10 @@ fn desktop_command(args: &[String]) -> Result {
     }
 
     let image = desktop_disk(fresh_disk)?;
-    let kernel = crate::build_kernel(release)?;
+    let kernel = match kernel_path {
+        Some(p) => p,
+        None => crate::build_kernel(release)?,
+    };
     let work = crate::root().join("target/chrome-mac-desktop");
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let run_image = work.join("poly-chrome-mac-desktop-disk.img");
@@ -1946,8 +1954,10 @@ fn desktop_command(args: &[String]) -> Result {
                 vec![
                     "--single-process".into(),
                     "--no-sandbox".into(),
+                    "--test-type".into(),
                     "--disable-gpu".into(),
                     "--no-first-run".into(),
+                    "--disable-features=WebUIReloadButton,WebUIToolbar,InitialWebUI".into(),
                     "--user-data-dir=/tmp/chrome".into(),
                     "file:///var/poly-chrome.html".into(),
                 ]
