@@ -8,8 +8,54 @@
 //! number of the last request the server handled at bytes 2..4.
 
 use crate::Xid;
-use crate::wire::{Writer, u8_at, u16_at, u32_at};
+use crate::wire::{u8_at, u16_at, u32_at};
 use alloc::vec::Vec;
+
+/// Fixed-size stack writer for 32-byte X11 events and errors (zero heap allocations).
+struct FixedWriter<'a> {
+    buf: &'a mut [u8; 32],
+    pos: usize,
+}
+
+impl<'a> FixedWriter<'a> {
+    #[inline]
+    fn new(buf: &'a mut [u8; 32]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    #[inline]
+    fn u8(&mut self, v: u8) -> &mut Self {
+        self.buf[self.pos] = v;
+        self.pos += 1;
+        self
+    }
+
+    #[inline]
+    fn u16(&mut self, v: u16) -> &mut Self {
+        self.buf[self.pos..self.pos + 2].copy_from_slice(&v.to_le_bytes());
+        self.pos += 2;
+        self
+    }
+
+    #[inline]
+    fn i16(&mut self, v: i16) -> &mut Self {
+        self.u16(v as u16)
+    }
+
+    #[inline]
+    fn u32(&mut self, v: u32) -> &mut Self {
+        self.buf[self.pos..self.pos + 4].copy_from_slice(&v.to_le_bytes());
+        self.pos += 4;
+        self
+    }
+
+    #[inline]
+    fn bytes(&mut self, b: &[u8]) -> &mut Self {
+        self.buf[self.pos..self.pos + b.len()].copy_from_slice(b);
+        self.pos += b.len();
+        self
+    }
+}
 
 /// Event codes.
 pub mod code {
@@ -260,8 +306,8 @@ impl Event {
     /// The event's 32 bytes with sequence number `sequence` (what a
     /// server sends, or what `SendEvent` carries with any sequence).
     pub fn encode(&self, sequence: u16) -> [u8; 32] {
-        let mut v = Vec::with_capacity(32);
-        let mut w = Writer(&mut v);
+        let mut out = [0u8; 32];
+        let mut w = FixedWriter::new(&mut out);
         let b = u8::from;
         match self {
             Event::KeyPress { detail, window } => {
@@ -341,9 +387,6 @@ impl Event {
                 w.u8(*code).u8(0).u16(sequence);
             }
         }
-        v.resize(32, 0);
-        let mut out = [0; 32];
-        out.copy_from_slice(&v);
         out
     }
 }
@@ -414,20 +457,16 @@ pub fn next_message(b: &[u8]) -> Option<(Message, usize)> {
             (b.len() >= total).then_some((Message::Generic { sequence }, total))
         }
         _ => {
-            let mut e = [0; 32];
-            e.copy_from_slice(&b[..32]);
-            Some((Message::Event { event: Event::decode(&e), sequence, send_event: b[0] & 0x80 != 0 }, 32))
+            let e: &[u8; 32] = b[..32].try_into().unwrap();
+            Some((Message::Event { event: Event::decode(e), sequence, send_event: b[0] & 0x80 != 0 }, 32))
         }
     }
 }
 
 /// An error as a server sends it (for tests).
 pub fn encode_error(e: &XError) -> [u8; 32] {
-    let mut v = Vec::with_capacity(32);
-    Writer(&mut v).u8(0).u8(e.code).u16(e.sequence).u32(e.value).u16(e.minor_opcode).u8(e.major_opcode);
-    v.resize(32, 0);
-    let mut out = [0; 32];
-    out.copy_from_slice(&v);
+    let mut out = [0u8; 32];
+    FixedWriter::new(&mut out).u8(0).u8(e.code).u16(e.sequence).u32(e.value).u16(e.minor_opcode).u8(e.major_opcode);
     out
 }
 

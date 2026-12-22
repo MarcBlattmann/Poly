@@ -195,18 +195,23 @@ pub(crate) fn rasterize_contours(
     }
 }
 
+/// Maximum total component visits per glyph (stops exponential composite DAGs).
+const MAX_COMPONENTS: usize = 1024;
+
 /// A glyph's outline in font units.
 pub(crate) fn outline(font: &Font<'_>, glyph: GlyphId) -> Option<Path> {
     let mut pts = Points::default();
-    decode(font, glyph, 0, &mut pts)?;
+    let mut budget = MAX_COMPONENTS;
+    decode(font, glyph, 0, &mut budget, &mut pts)?;
     Some(to_path(&pts))
 }
 
 /// Append the points of `glyph` to `out`.
-fn decode(font: &Font<'_>, glyph: GlyphId, depth: u32, out: &mut Points) -> Option<()> {
-    if depth > MAX_DEPTH {
+fn decode(font: &Font<'_>, glyph: GlyphId, depth: u32, budget: &mut usize, out: &mut Points) -> Option<()> {
+    if depth > MAX_DEPTH || *budget == 0 {
         return None;
     }
+    *budget -= 1;
     let data = glyph_data(font, glyph)?;
     if data.is_empty() {
         return Some(());
@@ -214,7 +219,7 @@ fn decode(font: &Font<'_>, glyph: GlyphId, depth: u32, out: &mut Points) -> Opti
     let mut r = Reader::new(data);
     let contours = r.i16()?;
     r.skip(8)?; // the glyph's box
-    if contours >= 0 { simple(r, contours as usize, out) } else { composite(font, r, depth, out) }
+    if contours >= 0 { simple(r, contours as usize, out) } else { composite(font, r, depth, budget, out) }
 }
 
 fn simple(mut r: Reader<'_>, contours: usize, out: &mut Points) -> Option<()> {
@@ -278,7 +283,7 @@ fn coordinate(r: &mut Reader<'_>, flag: u8, short: u8, same_or_positive: u8) -> 
     })
 }
 
-fn composite(font: &Font<'_>, mut r: Reader<'_>, depth: u32, out: &mut Points) -> Option<()> {
+fn composite(font: &Font<'_>, mut r: Reader<'_>, depth: u32, budget: &mut usize, out: &mut Points) -> Option<()> {
     loop {
         let flags = r.u16()?;
         let glyph = GlyphId(r.u16()?);
@@ -308,7 +313,7 @@ fn composite(font: &Font<'_>, mut r: Reader<'_>, depth: u32, out: &mut Points) -
             d = r.f2dot14()?;
         }
         let mut part = Points::default();
-        decode(font, glyph, depth + 1, &mut part)?;
+        decode(font, glyph, depth + 1, budget, &mut part)?;
         if out.pts.len() + part.pts.len() > MAX_POINTS {
             return None;
         }

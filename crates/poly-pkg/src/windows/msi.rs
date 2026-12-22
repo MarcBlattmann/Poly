@@ -319,6 +319,8 @@ fn read_table_rows(raw: &[u8], cols: &[ColumnDef], pool: &StringPool) -> Result<
     if row_width == 0 || !raw.len().is_multiple_of(row_width) {
         return Err(Error::Corrupt);
     }
+    const MAX_TABLE_STRING_BYTES: usize = 32 << 20;
+    let mut string_bytes = 0usize;
     let num_rows = raw.len() / row_width;
     let mut rows: Vec<Vec<Cell>> = (0..num_rows).map(|_| Vec::with_capacity(cols.len())).collect();
     let mut col_offset = 0usize;
@@ -334,7 +336,16 @@ fn read_table_rows(raw: &[u8], cols: &[ColumnDef], pool: &StringPool) -> Result<
                 } else {
                     u32::from(u16::from_le_bytes([slice[at], slice[at + 1]]))
                 };
-                if id == 0 { Cell::Null } else { Cell::Str(pool.get(id)?.to_string()) }
+                if id == 0 {
+                    Cell::Null
+                } else {
+                    let s = pool.get(id)?;
+                    string_bytes = string_bytes.saturating_add(s.len());
+                    if string_bytes > MAX_TABLE_STRING_BYTES {
+                        return Err(Error::TooLarge);
+                    }
+                    Cell::Str(s.to_string())
+                }
             } else if col.is_binary() {
                 let v = u16::from_le_bytes([slice[at], slice[at + 1]]);
                 if v == 0 { Cell::Null } else { Cell::Binary }
@@ -395,7 +406,8 @@ pub fn parse_summary_info(bytes: &[u8]) -> Option<SummaryInfo> {
         let pid = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
         let rel = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]) as usize;
         if pid == 1
-            && let Some(val) = sec.get(rel..rel + 6)
+            && let Some(end) = rel.checked_add(6)
+            && let Some(val) = sec.get(rel..end)
         {
             let vt = u32::from_le_bytes([val[0], val[1], val[2], val[3]]);
             if vt == 2 {
@@ -1150,7 +1162,9 @@ impl MsiDatabase {
         dirs: &BTreeMap<String, ResolvedDir>,
         file_paths: &BTreeMap<String, (String, String)>,
     ) -> String {
-        self.format_depth(text, dirs, file_paths, 0)
+        const MAX_FORMAT_BYTES: usize = 64 * 1024;
+        let mut budget = MAX_FORMAT_BYTES;
+        self.format_depth(text, dirs, file_paths, 0, &mut budget)
     }
 
     fn format_depth(
@@ -1159,36 +1173,54 @@ impl MsiDatabase {
         dirs: &BTreeMap<String, ResolvedDir>,
         file_paths: &BTreeMap<String, (String, String)>,
         depth: usize,
+        budget: &mut usize,
     ) -> String {
-        if depth >= MAX_FORMAT_DEPTH || !text.contains('[') {
-            return text.to_string();
+        if *budget == 0 {
+            return String::new();
         }
-        let mut out = String::with_capacity(text.len());
+        if depth >= MAX_FORMAT_DEPTH || !text.contains('[') {
+            let take = text.floor_char_boundary(text.len().min(*budget));
+            *budget = budget.saturating_sub(take);
+            return text[..take].to_string();
+        }
+        let mut out = String::with_capacity(text.len().min(*budget));
+        let push_capped = |out: &mut String, s: &str, budget: &mut usize| {
+            let take = s.floor_char_boundary(s.len().min(*budget));
+            out.push_str(&s[..take]);
+            *budget = budget.saturating_sub(take);
+        };
         let mut rest = text;
-        while let Some(open) = rest.find('[') {
-            out.push_str(&rest[..open]);
+        while *budget > 0
+            && let Some(open) = rest.find('[')
+        {
+            push_capped(&mut out, &rest[..open], budget);
+            if *budget == 0 {
+                return out;
+            }
             let after = &rest[open + 1..];
             let Some(close) = after.find(']') else {
-                out.push_str(&rest[open..]);
+                push_capped(&mut out, &rest[open..], budget);
                 return out;
             };
             let token = &after[..close];
             rest = &after[close + 1..];
             if let Some(file_key) = token.strip_prefix('#').or_else(|| token.strip_prefix('!')) {
                 if let Some((_, dos)) = file_paths.get(file_key) {
-                    out.push_str(dos);
+                    push_capped(&mut out, dos, budget);
                 }
             } else if let Some(dir) = dirs.get(token) {
-                out.push_str(&dir.dos_path);
-                if !dir.dos_path.ends_with('\\') {
-                    out.push('\\');
+                push_capped(&mut out, &dir.dos_path, budget);
+                if !dir.dos_path.ends_with('\\') && *budget > 0 {
+                    push_capped(&mut out, "\\", budget);
                 }
             } else if let Some(val) = self.property(token) {
-                let expanded = self.format_depth(val, dirs, file_paths, depth + 1);
+                let expanded = self.format_depth(val, dirs, file_paths, depth + 1, budget);
                 out.push_str(&expanded);
             }
         }
-        out.push_str(rest);
+        if *budget > 0 {
+            push_capped(&mut out, rest, budget);
+        }
         out
     }
 

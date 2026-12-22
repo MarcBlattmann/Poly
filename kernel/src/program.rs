@@ -90,7 +90,8 @@ pub enum Prepared {
     /// image, started like a Linux ELF.
     Native { process: Arc<Process>, image: exec::Image },
     /// A Mach-O program linked by Poly's dyld (`crate::xnu`, ADR 0237).
-    Xnu { process: Arc<Process>, loaded: crate::xnu::Loaded },
+    /// Boxed to keep `Prepared` small on the 16 KiB kernel stack.
+    Xnu { process: Arc<Process>, loaded: Box<crate::xnu::Loaded> },
 }
 
 impl Prepared {
@@ -116,7 +117,7 @@ impl Prepared {
                 Ok(process)
             }
             Prepared::Xnu { process, loaded } => {
-                crate::xnu::start(&process, loaded).map_err(|e| ExecPathError::Exec(ExecError::Spawn(e)))?;
+                crate::xnu::start(&process, *loaded).map_err(|e| ExecPathError::Exec(ExecError::Spawn(e)))?;
                 Ok(process)
             }
             Prepared::Nt { process, image, launch } => {
@@ -233,96 +234,141 @@ fn prepare_full(
     let format = poly_binfmt::detect(&header[..len])
         .map_err(|_| ExecPathError::Unsupported("not an executable Poly knows (no ELF, PE or Mach-O header)".into()))?;
     match format.personality() {
-        Some(Personality::Linux) => {}
-        Some(Personality::Nt) => {
-            // Only its headers are read here and by the loader: the image
-            // is mapped from the file's pages (ADR 0155), never copied
-            // whole into the kernel heap (it holds at most 4 MiB at a time).
-            let image = poly_personality_nt::image::ImageSection::from_reader(Arc::new(
-                poly_personality_nt::image::VfsFile(Arc::clone(&file)),
-            ))
+        Some(Personality::Linux) => prepare_linux(file, format, path, argv, envp, traced, creds, parent, ppid),
+        Some(Personality::Nt) => prepare_nt(file, format, path, argv, traced, ppid),
+        Some(Personality::Native) => prepare_native(file, format, path, argv, envp, traced, parent, ppid),
+        Some(Personality::Xnu) => prepare_xnu(format, path, argv, envp, traced, parent, ppid),
+        None => Err(ExecPathError::Unsupported("a #! script without an interpreter".into())),
+    }
+}
+
+#[inline(never)]
+fn prepare_nt(
+    file: Arc<fs::OpenFile>,
+    format: poly_binfmt::Format,
+    path: &[u8],
+    argv: &[&[u8]],
+    traced: bool,
+    ppid: u32,
+) -> Result<Prepared, ExecPathError> {
+    // Only its headers are read here and by the loader: the image
+    // is mapped from the file's pages (ADR 0155), never copied
+    // whole into the kernel heap (it holds at most 4 MiB at a time).
+    let image =
+        poly_personality_nt::image::ImageSection::from_reader(Arc::new(poly_personality_nt::image::VfsFile(file)))
             .map_err(|e| ExecPathError::Unsupported(format!("PE executable could not be loaded: {e:?}")))?;
-            // Its creator is its parent in /proc (ADR 0230: Poly's installer
-            // waits for a Windows installer and what it started by that). Its
-            // id is a Windows one: a multiple of 4 from 0x400 up (GetThreadId.yaml
-            // `created_thread`), never a small number a program uses as "no such
-            // process" (OpenProcess.yaml's tests open pid 3 and expect a failure).
-            let mut nt = Process::new_nt(process::alloc_nt_id(), format, traced);
-            nt.ppid = ppid;
-            let process = Arc::new(nt);
-            // Its DOS path and arguments go into its process parameters.
-            let launch = crate::nt::Launch::of(path, argv);
-            return Ok(Prepared::Nt { process, image: Box::new(image), launch });
-        }
-        Some(Personality::Native) => {
-            // A native program is a static ELF executable with Poly's ABI
-            // note; its initial stack is the ELF one (argc, argv, envp,
-            // auxv), which `poly-rt` reads (ADR 0125).
-            let abi = if let poly_binfmt::Format::Native { abi, .. } = format { abi } else { 0 };
-            if !(1..=poly_personality_native::abi::ABI_VERSION).contains(&abi) {
-                let have = poly_personality_native::abi::ABI_VERSION;
-                return Err(ExecPathError::Unsupported(format!(
-                    "a native program for ABI version {abi} (this kernel runs 1 to {have})"
-                )));
-            }
-            let params = ExecParams::new(argv, envp, path);
-            let image = exec::load(Arc::new(FileSource::of(&file)), &params).map_err(ExecPathError::Exec)?;
-            let process = Arc::new(Process::new_native(process::alloc_pid(), ppid, format, traced));
-            if let Some(p) = parent {
-                process.files.adopt_context(&p.files);
-            }
-            fs::proc::record_exec(&process, &file, &image.memory, &image.info.stack, argv, envp);
-            return Ok(Prepared::Native { process, image });
-        }
-        Some(Personality::Xnu) => {
-            // Poly's own dyld links and maps it (ADR 0237): an x86-64
-            // program runs natively, an arm64 one in the translator's
-            // runtime (ADR 0257); a universal file runs its x86-64 slice if
-            // it has one.
-            let arm64 = match format {
-                poly_binfmt::Format::MachO { arch: poly_binfmt::Arch::X86_64, .. } => false,
-                poly_binfmt::Format::MachO { arch: poly_binfmt::Arch::Aarch64, .. } => true,
-                poly_binfmt::Format::MachO { arch, .. } => {
-                    return Err(ExecPathError::Unsupported(format!(
-                        "a {arch:?} Mach-O program (x86-64 and arm64 ones run)"
-                    )));
-                }
-                _ => crate::xnu::arm64::is_arm64_only(path).map_err(ExecPathError::Unsupported)?,
-            };
-            let loaded = if arm64 {
-                let runtime = open_exec(crate::xnu::arm64::RUNTIME.as_bytes(), parent).map_err(|e| {
-                    ExecPathError::Unsupported(format!(
-                        "an arm64 Mach-O program needs the translator's runtime {}: {}",
-                        crate::xnu::arm64::RUNTIME,
-                        e.name()
-                    ))
-                })?;
-                let rt_argv = [crate::xnu::arm64::RUNTIME.as_bytes(), path];
-                let params = ExecParams::new(&rt_argv, &[], crate::xnu::arm64::RUNTIME.as_bytes());
-                let image = exec::load(Arc::new(FileSource::of(&runtime)), &params).map_err(ExecPathError::Exec)?;
-                crate::xnu::arm64::prepare(image.memory, image.entry, path, argv, envp)
-                    .map_err(ExecPathError::Unsupported)?
-            } else {
-                crate::xnu::prepare(path, argv, envp).map_err(ExecPathError::Unsupported)?
-            };
-            let process = crate::xnu::new_process(ppid, format, traced);
-            if let Some(p) = parent {
-                process.files.adopt_context(&p.files);
-            }
-            return Ok(Prepared::Xnu { process, loaded });
-        }
-        None => return Err(ExecPathError::Unsupported("a #! script without an interpreter".into())),
+    // Its creator is its parent in /proc (ADR 0230: Poly's installer
+    // waits for a Windows installer and what it started by that). Its
+    // id is a Windows one: a multiple of 4 from 0x400 up (GetThreadId.yaml
+    // `created_thread`), never a small number a program uses as "no such
+    // process" (OpenProcess.yaml's tests open pid 3 and expect a failure).
+    let mut nt = Process::new_nt(process::alloc_nt_id(), format, traced);
+    nt.ppid = ppid;
+    let process = Arc::new(nt);
+    // Its DOS path and arguments go into its process parameters.
+    let launch = crate::nt::Launch::of(path, argv);
+    Ok(Prepared::Nt { process, image: Box::new(image), launch })
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn prepare_native(
+    file: Arc<fs::OpenFile>,
+    format: poly_binfmt::Format,
+    path: &[u8],
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    traced: bool,
+    parent: Option<&Process>,
+    ppid: u32,
+) -> Result<Prepared, ExecPathError> {
+    // A native program is a static ELF executable with Poly's ABI
+    // note; its initial stack is the ELF one (argc, argv, envp,
+    // auxv), which `poly-rt` reads (ADR 0125).
+    let abi = if let poly_binfmt::Format::Native { abi, .. } = format { abi } else { 0 };
+    if !(1..=poly_personality_native::abi::ABI_VERSION).contains(&abi) {
+        let have = poly_personality_native::abi::ABI_VERSION;
+        return Err(ExecPathError::Unsupported(format!(
+            "a native program for ABI version {abi} (this kernel runs 1 to {have})"
+        )));
     }
-    let source = FileSource::of(&file);
-    let open_interp = |interp: &[u8]| -> Result<Arc<dyn PageSource>, ExecError> {
-        let file = open_exec(interp, parent).map_err(|e| ExecError::InterpreterOpen(e.code() as u16))?;
-        Ok(Arc::new(FileSource::of(&file)))
+    let params = ExecParams::new(argv, envp, path);
+    let image = exec::load(Arc::new(FileSource::of(&file)), &params).map_err(ExecPathError::Exec)?;
+    let process = Arc::new(Process::new_native(process::alloc_pid(), ppid, format, traced));
+    if let Some(p) = parent {
+        process.files.adopt_context(&p.files);
+    }
+    fs::proc::record_exec(&process, &file, &image.memory, &image.info.stack, argv, envp);
+    Ok(Prepared::Native { process, image })
+}
+
+#[inline(never)]
+fn prepare_xnu_arm64(
+    path: &[u8],
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    parent: Option<&Process>,
+) -> Result<Box<crate::xnu::Loaded>, ExecPathError> {
+    let runtime = open_exec(crate::xnu::arm64::RUNTIME.as_bytes(), parent).map_err(|e| {
+        ExecPathError::Unsupported(format!(
+            "an arm64 Mach-O program needs the translator's runtime {}: {}",
+            crate::xnu::arm64::RUNTIME,
+            e.name()
+        ))
+    })?;
+    let rt_argv = [crate::xnu::arm64::RUNTIME.as_bytes(), path];
+    let params = ExecParams::new(&rt_argv, &[], crate::xnu::arm64::RUNTIME.as_bytes());
+    let image = exec::load(Arc::new(FileSource::of(&runtime)), &params).map_err(ExecPathError::Exec)?;
+    let loaded =
+        crate::xnu::arm64::prepare(image.memory, image.entry, path, argv, envp).map_err(ExecPathError::Unsupported)?;
+    Ok(Box::new(loaded))
+}
+
+#[inline(never)]
+fn prepare_xnu_x86_64(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Result<Box<crate::xnu::Loaded>, ExecPathError> {
+    Ok(Box::new(crate::xnu::prepare(path, argv, envp).map_err(ExecPathError::Unsupported)?))
+}
+
+#[inline(never)]
+fn prepare_xnu(
+    format: poly_binfmt::Format,
+    path: &[u8],
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    traced: bool,
+    parent: Option<&Process>,
+    ppid: u32,
+) -> Result<Prepared, ExecPathError> {
+    // Poly's own dyld links and maps it (ADR 0237): an x86-64
+    // program runs natively, an arm64 one in the translator's
+    // runtime (ADR 0257); a universal file runs its x86-64 slice if
+    // it has one.
+    let arm64 = match format {
+        poly_binfmt::Format::MachO { arch: poly_binfmt::Arch::X86_64, .. } => false,
+        poly_binfmt::Format::MachO { arch: poly_binfmt::Arch::Aarch64, .. } => true,
+        poly_binfmt::Format::MachO { arch, .. } => {
+            return Err(ExecPathError::Unsupported(format!("a {arch:?} Mach-O program (x86-64 and arm64 ones run)")));
+        }
+        _ => crate::xnu::arm64::is_arm64_only(path).map_err(ExecPathError::Unsupported)?,
     };
-    let mut params = ExecParams::new(argv, envp, path);
-    if let Some(c) = creds {
-        params.creds = crate::linux::cred::aux_creds(c);
+    let loaded =
+        if arm64 { prepare_xnu_arm64(path, argv, envp, parent)? } else { prepare_xnu_x86_64(path, argv, envp)? };
+    let process = crate::xnu::new_process(ppid, format, traced);
+    if let Some(p) = parent {
+        process.files.adopt_context(&p.files);
     }
-    let image = exec::load_dynamic(Arc::new(source), &params, &open_interp).map_err(ExecPathError::Exec)?;
+    Ok(Prepared::Xnu { process, loaded })
+}
+
+#[inline(never)]
+fn new_linux_process_arc(
+    ppid: u32,
+    format: poly_binfmt::Format,
+    traced: bool,
+    path: &[u8],
+    creds: Option<&poly_personality_linux::cred::Creds>,
+    parent: Option<&Process>,
+) -> Arc<Process> {
     let process = Arc::new(Process::new_linux(process::alloc_pid(), ppid, format, traced));
     if let Some(p) = parent {
         process.files.adopt_context(&p.files);
@@ -340,6 +386,33 @@ fn prepare_full(
             }
         });
     }
+    process
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn prepare_linux(
+    file: Arc<fs::OpenFile>,
+    format: poly_binfmt::Format,
+    path: &[u8],
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    traced: bool,
+    creds: Option<&poly_personality_linux::cred::Creds>,
+    parent: Option<&Process>,
+    ppid: u32,
+) -> Result<Prepared, ExecPathError> {
+    let source = FileSource::of(&file);
+    let open_interp = |interp: &[u8]| -> Result<Arc<dyn PageSource>, ExecError> {
+        let file = open_exec(interp, parent).map_err(|e| ExecError::InterpreterOpen(e.code() as u16))?;
+        Ok(Arc::new(FileSource::of(&file)))
+    };
+    let mut params = ExecParams::new(argv, envp, path);
+    if let Some(c) = creds {
+        params.creds = crate::linux::cred::aux_creds(c);
+    }
+    let image = exec::load_dynamic(Arc::new(source), &params, &open_interp).map_err(ExecPathError::Exec)?;
+    let process = new_linux_process_arc(ppid, format, traced, path, creds, parent);
     fs::proc::record_exec(&process, &file, &image.memory, &image.info.stack, argv, envp);
     Ok(Prepared::Linux { process, image })
 }

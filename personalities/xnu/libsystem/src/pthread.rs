@@ -338,7 +338,7 @@ unsafe extern "C" fn pthread_threadid_np(thread: *const Thread, id: *mut u64) ->
 unsafe extern "C" fn pthread_get_stackaddr_np(thread: *const Thread) -> *mut c_void {
     let t = if thread.is_null() { current_thread() as *const Thread } else { thread };
     // SAFETY: caller provides a valid or null `pthread_t`.
-    let addr = unsafe { if t == main_thread() as *const Thread { ensure_main_stack() } else { (*t).stack_addr } };
+    let addr = unsafe { if core::ptr::eq(t, main_thread()) { ensure_main_stack() } else { (*t).stack_addr } };
     addr as *mut c_void
 }
 
@@ -695,7 +695,7 @@ unsafe extern "C" fn pthread_join(thread: *mut Thread, value_ptr: *mut *mut c_vo
     if thread.is_null() {
         return ESRCH;
     }
-    if thread == main_thread() || thread == current_thread() {
+    if core::ptr::eq(thread, main_thread()) || core::ptr::eq(thread, current_thread()) {
         return EDEADLK;
     }
     // SAFETY: caller provides a valid joinable `pthread_t`.
@@ -725,7 +725,7 @@ unsafe extern "C" fn pthread_detach(thread: *mut Thread) -> i32 {
     if thread.is_null() {
         return ESRCH;
     }
-    if thread == main_thread() {
+    if core::ptr::eq(thread, main_thread()) {
         return EINVAL;
     }
     // SAFETY: caller provides a valid `pthread_t`.

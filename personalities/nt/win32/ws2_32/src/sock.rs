@@ -389,8 +389,8 @@ pub unsafe extern "system" fn ioctlsocket(s: Socket, cmd: i32, arg: *mut u32) ->
     ret(r)
 }
 
-/// `WSAIoctl`: the `ioctlsocket` codes; `SIO_KEEPALIVE_VALS` (TCP: `SO_KEEPALIVE` on for non-zero
-/// `onoff`, the idle time and interval in milliseconds, kept in seconds), `SIO_UDP_CONNRESET` and
+/// `WSAIoctl`: the `ioctlsocket` codes; `SIO_KEEPALIVE_VALS` (TCP: `SO_KEEPALIVE` on for `onoff` 1,
+/// the idle time and interval in milliseconds, kept in seconds), `SIO_UDP_CONNRESET` and
 /// `SIO_UDP_NETRESET` (datagram sockets: accepted), `SIO_GET_INTERFACE_LIST`, `SIO_BASE_HANDLE`, and
 /// `SIO_GET_EXTENSION_FUNCTION_POINTER` ([`crate::ext`]). Overlapped control codes are not there.
 #[unsafe(no_mangle)]
@@ -459,7 +459,7 @@ pub unsafe extern "system" fn WSAIoctl(
                     core::ptr::read_unaligned(input.add(8).cast::<u32>()),
                 )
             };
-            let on = onoff != 0;
+            let on = onoff == 1;
             // SAFETY: values on the stack.
             let mut r = unsafe { setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, [u8::from(on)].as_ptr(), 1) };
             if r == 0 && on {

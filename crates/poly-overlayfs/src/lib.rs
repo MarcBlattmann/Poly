@@ -33,6 +33,7 @@
 #![no_std]
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -48,6 +49,7 @@ use poly_vfs::{
 pub const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c_7630;
 const ROOT: Ino = 1;
 const COPY_CHUNK: usize = 128 * 1024;
+type ReaddirRow = (Ino, FileType, usize, usize, u64);
 
 /// One layer: a directory of a file system.
 #[derive(Clone)]
@@ -129,24 +131,64 @@ struct Real {
     ino: Ino,
 }
 
+/// Inline storage for the underlying layer object(s) an overlay inode maps to.
+/// Regular files, symlinks, and single-layer directories never heap-allocate.
+#[derive(Clone, Debug)]
+enum RealSet {
+    Unresolved,
+    Single(Real),
+    Merged(Vec<Real>),
+}
+
+impl RealSet {
+    #[inline]
+    fn from_vec(mut v: Vec<Real>) -> RealSet {
+        if v.len() == 1 { RealSet::Single(v.pop().unwrap()) } else { RealSet::Merged(v) }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> Option<&[Real]> {
+        match self {
+            RealSet::Unresolved => None,
+            RealSet::Single(r) => Some(core::slice::from_ref(r)),
+            RealSet::Merged(v) => Some(v.as_slice()),
+        }
+    }
+
+    #[inline]
+    fn first(&self) -> Option<Real> {
+        match self {
+            RealSet::Unresolved => None,
+            RealSet::Single(r) => Some(*r),
+            RealSet::Merged(v) => v.first().copied(),
+        }
+    }
+
+    #[inline]
+    fn is_resolved(&self) -> bool {
+        !matches!(self, RealSet::Unresolved)
+    }
+}
+
 #[derive(Debug)]
 struct Node {
     parent: Ino,
-    name: Vec<u8>,
+    name: Box<[u8]>,
     kind: FileType,
     /// The objects it shows, highest first (a merged directory has several,
-    /// anything else one); `None` until looked up.
-    real: Option<Vec<Real>>,
+    /// anything else one); `Unresolved` until looked up.
+    real: RealSet,
+    /// Directories: interned child name → overlay inode (borrowed `&[u8]` lookups).
+    children: BTreeMap<Box<[u8]>, Ino>,
     /// Directories: a stable position for each name listed so far.
-    cookies: BTreeMap<Vec<u8>, u64>,
+    cookies: BTreeMap<Box<[u8]>, u64>,
     next_cookie: u64,
 }
 
 #[derive(Debug)]
 struct State {
-    nodes: BTreeMap<Ino, Node>,
-    by_name: BTreeMap<(Ino, Vec<u8>), Ino>,
-    next: Ino,
+    /// Dense inode table: `ino` 1 is `nodes[0]`, `ino` k is `nodes[k - 1]`.
+    nodes: Vec<Node>,
 }
 
 /// A mounted overlay.
@@ -223,18 +265,15 @@ impl<L: RawLock + Default + 'static> Overlay<L> {
                 break;
             }
         }
-        let mut nodes = BTreeMap::new();
-        nodes.insert(
-            ROOT,
-            Node {
-                parent: ROOT,
-                name: Vec::new(),
-                kind: FileType::Directory,
-                real: Some(root_real),
-                cookies: BTreeMap::new(),
-                next_cookie: 2,
-            },
-        );
+        let nodes = vec![Node {
+            parent: ROOT,
+            name: Box::new([]),
+            kind: FileType::Directory,
+            real: RealSet::from_vec(root_real),
+            children: BTreeMap::new(),
+            cookies: BTreeMap::new(),
+            next_cookie: 2,
+        }];
         Ok(Overlay {
             layers,
             has_upper,
@@ -242,7 +281,7 @@ impl<L: RawLock + Default + 'static> Overlay<L> {
             redirect_attr,
             internal,
             redirect: config.redirect,
-            state: Lock::new(State { nodes, by_name: BTreeMap::new(), next: ROOT + 1 }),
+            state: Lock::new(State { nodes }),
         })
     }
 
@@ -254,35 +293,67 @@ impl<L: RawLock + Default + 'static> Overlay<L> {
 }
 
 impl<L: RawLock + Default + 'static> Ops<'_, L> {
+    #[inline]
     fn layer(&self, i: usize) -> &Layer {
         &self.o.layers[i]
     }
 
+    #[inline]
     fn up(&self) -> Result<&Layer> {
         if self.o.has_upper { Ok(&self.o.layers[0]) } else { Err(Errno::EROFS) }
     }
 
+    #[inline]
     fn is_upper(&self, r: &Real) -> bool {
         self.o.has_upper && r.layer == 0
     }
 
+    #[inline]
     fn node(&self, ino: Ino) -> Result<&Node> {
-        self.s.nodes.get(&ino).ok_or(Errno::ENOENT)
+        usize::try_from(ino).ok().and_then(|i| i.checked_sub(1)).and_then(|i| self.s.nodes.get(i)).ok_or(Errno::ENOENT)
+    }
+
+    #[inline]
+    fn node_mut(&mut self, ino: Ino) -> Result<&mut Node> {
+        usize::try_from(ino)
+            .ok()
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| self.s.nodes.get_mut(i))
+            .ok_or(Errno::ENOENT)
+    }
+
+    /// Ensures `ino` has resolved its underlying layer object(s) and returns
+    /// its topmost `Real` without cloning a `Vec`.
+    #[inline]
+    fn top_real(&mut self, ino: Ino) -> Result<Real> {
+        if let Some(top) = self.node(ino)?.real.first() {
+            return Ok(top);
+        }
+        self.resolve_real(ino)?;
+        self.node(ino)?.real.first().ok_or(Errno::ENOENT)
+    }
+
+    /// Resolves `ino`'s `real` set in place if it was only listed so far.
+    fn resolve_real(&mut self, ino: Ino) -> Result<()> {
+        if self.node(ino)?.real.is_resolved() {
+            return Ok(());
+        }
+        let (parent, name) = {
+            let n = self.node(ino)?;
+            (n.parent, n.name.to_vec())
+        };
+        let p = self.real(parent)?;
+        let (real, _) = self.find_child(&p, &name)?.ok_or(Errno::ENOENT)?;
+        if let Ok(n) = self.node_mut(ino) {
+            n.real = RealSet::from_vec(real);
+        }
+        Ok(())
     }
 
     /// What the node shows (looked up now if it was only listed).
     fn real(&mut self, ino: Ino) -> Result<Vec<Real>> {
-        let n = self.node(ino)?;
-        if let Some(r) = &n.real {
-            return Ok(r.clone());
-        }
-        let (parent, name) = (n.parent, n.name.clone());
-        let p = self.real(parent)?;
-        let (real, _) = self.find_child(&p, &name)?.ok_or(Errno::ENOENT)?;
-        if let Some(n) = self.s.nodes.get_mut(&ino) {
-            n.real = Some(real.clone());
-        }
-        Ok(real)
+        self.resolve_real(ino)?;
+        Ok(self.node(ino)?.real.as_slice().unwrap_or(&[]).to_vec())
     }
 
     fn is_opaque(&self, r: &Real) -> bool {
@@ -294,7 +365,7 @@ impl<L: RawLock + Default + 'static> Ops<'_, L> {
     fn find_child(&self, parent: &[Real], name: &[u8]) -> Result<Option<(Vec<Real>, FileType)>> {
         let mut out: Vec<Real> = Vec::new();
         let mut kind: Option<FileType> = None;
-        for p in parent {
+        for (idx, p) in parent.iter().enumerate() {
             let l = self.layer(p.layer);
             let child = match l.fs.lookup(p.ino, name) {
                 Ok(c) => c,
@@ -322,7 +393,11 @@ impl<L: RawLock + Default + 'static> Ops<'_, L> {
                 }
             }
             if a.kind == FileType::Directory {
-                if let Some(v) = self.redirect_of(&r) {
+                let has_more_parent = idx + 1 < parent.len();
+                let has_lower_layers = r.layer + 1 < self.o.layers.len();
+                if (has_lower_layers || self.o.redirect == Redirect::NoFollow)
+                    && let Some(v) = self.redirect_of(&r)
+                {
                     // The directory's content is the lower directory the
                     // redirect names, not what the same name has below.
                     if self.o.redirect == Redirect::NoFollow {
@@ -332,7 +407,7 @@ impl<L: RawLock + Default + 'static> Ops<'_, L> {
                     out.extend(targets);
                     break;
                 }
-                if self.is_opaque(&r) {
+                if has_more_parent && self.is_opaque(&r) {
                     break;
                 }
             }
@@ -444,30 +519,42 @@ impl<L: RawLock + Default + 'static> Ops<'_, L> {
         Ok(false)
     }
 
-    fn intern(&mut self, parent: Ino, name: &[u8], kind: FileType, real: Option<Vec<Real>>) -> Ino {
-        if let Some(&i) = self.s.by_name.get(&(parent, name.to_vec())) {
-            if let (Some(r), Some(n)) = (real, self.s.nodes.get_mut(&i)) {
-                n.real = Some(r);
+    fn intern(&mut self, parent: Ino, name: &[u8], kind: FileType, real: RealSet) -> Ino {
+        if let Ok(p) = self.node(parent)
+            && let Some(&i) = p.children.get(name)
+        {
+            if real.is_resolved()
+                && let Ok(n) = self.node_mut(i)
+            {
+                n.real = real;
             }
             return i;
         }
-        let ino = self.s.next;
-        self.s.next += 1;
-        self.s
-            .nodes
-            .insert(ino, Node { parent, name: name.to_vec(), kind, real, cookies: BTreeMap::new(), next_cookie: 2 });
-        self.s.by_name.insert((parent, name.to_vec()), ino);
+        let ino = (self.s.nodes.len() as Ino) + 1;
+        let boxed: Box<[u8]> = name.into();
+        self.s.nodes.push(Node {
+            parent,
+            name: boxed.clone(),
+            kind,
+            real,
+            children: BTreeMap::new(),
+            cookies: BTreeMap::new(),
+            next_cookie: 2,
+        });
+        if let Ok(p) = self.node_mut(parent) {
+            p.children.insert(boxed, ino);
+        }
         ino
     }
 
     /// The node for `name` in `dir`, if the name exists in the merged tree.
     fn lookup_child(&mut self, dir: Ino, name: &[u8]) -> Result<Option<Ino>> {
-        if let Some(&i) = self.s.by_name.get(&(dir, name.to_vec())) {
+        if let Some(&i) = self.node(dir)?.children.get(name) {
             return Ok(Some(i));
         }
         let p = self.real(dir)?;
         match self.find_child(&p, name)? {
-            Some((real, kind)) => Ok(Some(self.intern(dir, name, kind, Some(real)))),
+            Some((real, kind)) => Ok(Some(self.intern(dir, name, kind, RealSet::from_vec(real)))),
             None => Ok(None),
         }
     }
@@ -490,7 +577,7 @@ impl<L: RawLock + Default + 'static> Ops<'_, L> {
         }
         let (parent, name) = {
             let n = self.node(ino)?;
-            (n.parent, n.name.clone())
+            (n.parent, n.name.to_vec())
         };
         let mut base = self.origin_path(parent)?.unwrap_or_default();
         if self.is_upper(&real[0])
@@ -558,7 +645,11 @@ impl<L: RawLock + Default + 'static> Ops<'_, L> {
     // ----- copy-up -----
 
     fn copy_data(&self, src: &Layer, sino: Ino, dst: &Layer, dino: Ino, size: u64) -> Result<()> {
-        let mut buf = vec![0u8; COPY_CHUNK];
+        if size == 0 {
+            return dst.fs.truncate(dino, 0);
+        }
+        let chunk = (size as usize).min(COPY_CHUNK);
+        let mut buf = vec![0u8; chunk];
         let mut at = 0u64;
         while at < size {
             let n = src.fs.read(sino, at, &mut buf)?;
@@ -602,7 +693,7 @@ impl<L: RawLock + Default + 'static> Ops<'_, L> {
         }
         let (parent, name) = {
             let n = self.node(ino)?;
-            (n.parent, n.name.clone())
+            (n.parent, n.name.to_vec())
         };
         let parent_up = self.ensure_upper(parent)?;
         // The parent may have gained the name meanwhile (a rename).
@@ -653,12 +744,16 @@ impl<L: RawLock + Default + 'static> Ops<'_, L> {
             // keeps that by redirecting to the lower entry itself.
             up.fs.setxattr(new, self.o.redirect_attr, &name, SetMode::default()).map_err(|_| Errno::EIO)?;
         }
-        let mut r = vec![Real { layer: 0, ino: new }];
-        if a.kind == FileType::Directory {
+        let new_real = if a.kind == FileType::Directory {
+            let mut r = Vec::with_capacity(real.len() + 1);
+            r.push(Real { layer: 0, ino: new });
             r.extend_from_slice(&real);
-        }
-        if let Some(n) = self.s.nodes.get_mut(&ino) {
-            n.real = Some(r);
+            RealSet::Merged(r)
+        } else {
+            RealSet::Single(Real { layer: 0, ino: new })
+        };
+        if let Ok(n) = self.node_mut(ino) {
+            n.real = new_real;
         }
         Ok(new)
     }
@@ -680,61 +775,117 @@ impl<L: RawLock + Default + 'static> Ops<'_, L> {
     }
 
     fn forget(&mut self, parent: Ino, name: &[u8]) {
-        self.s.by_name.remove(&(parent, name.to_vec()));
+        if let Ok(p) = self.node_mut(parent) {
+            p.children.remove(name);
+        }
     }
 
     // ----- merged listing -----
 
-    /// Every name of merged directory `dir` with its kind, in the order the
-    /// layers give them.
-    fn merged_names(&mut self, dir: Ino) -> Result<Vec<(Vec<u8>, FileType)>> {
+    /// Collects merged directory entries into a single contiguous name buffer
+    /// `name_buf` with `(start, end, kind)` spans — zero per-name heap allocs.
+    fn merged_names_flat(&mut self, dir: Ino, name_buf: &mut Vec<u8>) -> Result<Vec<(usize, usize, FileType)>> {
         let parts = self.real(dir)?;
-        let mut seen: BTreeMap<Vec<u8>, ()> = BTreeMap::new();
-        let mut out: Vec<(Vec<u8>, FileType)> = Vec::new();
+        let multi = parts.len() > 1;
+        // Open-addressed hash set over spans `(start, end)` in `name_buf` for O(1) dedup.
+        let mut ht_slots: Vec<Option<(u64, usize, usize)>> = Vec::new();
+        let mut ht_len = 0usize;
+        let mut out: Vec<(usize, usize, FileType)> = Vec::new();
+        let mut layer_entries: Vec<(usize, usize, FileType, Ino)> = Vec::new();
+
+        #[inline]
+        fn hash_bytes(b: &[u8]) -> u64 {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for &x in b {
+                h ^= u64::from(x);
+                h = h.wrapping_mul(0x1000_0000_01b3);
+            }
+            h ^ (h >> 32)
+        }
+
         for p in &parts {
             let l = self.layer(p.layer).clone();
-            let mut entries: Vec<(Vec<u8>, FileType, Ino)> = Vec::new();
+            layer_entries.clear();
             let mut pos = 0;
             loop {
-                let mut batch: Vec<(Vec<u8>, FileType, Ino, u64)> = Vec::new();
+                let before = layer_entries.len();
+                let mut last_next = pos;
+                let mut count = 0usize;
                 l.fs.readdir(p.ino, pos, &mut |e| {
-                    batch.push((e.name.to_vec(), e.kind, e.ino, e.next));
-                    batch.len() < 256
+                    last_next = e.next;
+                    count += 1;
+                    if e.name != b"." && e.name != b".." {
+                        let s = name_buf.len();
+                        name_buf.extend_from_slice(e.name);
+                        layer_entries.push((s, name_buf.len(), e.kind, e.ino));
+                    }
+                    count < 256
                 })?;
-                if batch.is_empty() {
+                if count == 0 {
                     break;
                 }
-                pos = batch.last().map_or(pos, |b| b.3);
-                let full = batch.len() >= 256;
-                entries.extend(batch.into_iter().map(|(n, k, i, _)| (n, k, i)));
-                if !full {
+                pos = last_next;
+                if count < 256 {
                     break;
                 }
+                let _ = before;
             }
-            for (name, kind, ino) in entries {
-                if name == b"." || name == b".." || seen.contains_key(&name) {
-                    continue;
+            for &(s, e, kind, ino) in &layer_entries {
+                if multi {
+                    let name = &name_buf[s..e];
+                    let h = hash_bytes(name);
+                    if ht_slots.is_empty() || (ht_len + 1) * 2 >= ht_slots.len() {
+                        let new_cap = (ht_slots.len() * 2).max(64);
+                        let mut new_slots = vec![None; new_cap];
+                        let mask = new_cap - 1;
+                        for entry in ht_slots.into_iter().flatten() {
+                            let mut idx = (entry.0 as usize) & mask;
+                            while new_slots[idx].is_some() {
+                                idx = (idx + 1) & mask;
+                            }
+                            new_slots[idx] = Some(entry);
+                        }
+                        ht_slots = new_slots;
+                    }
+                    let mask = ht_slots.len() - 1;
+                    let mut idx = (h as usize) & mask;
+                    let mut dup = false;
+                    loop {
+                        match ht_slots[idx] {
+                            Some((eh, es, ee)) => {
+                                if eh == h && &name_buf[es..ee] == name {
+                                    dup = true;
+                                    break;
+                                }
+                                idx = (idx + 1) & mask;
+                            }
+                            None => {
+                                ht_slots[idx] = Some((h, s, e));
+                                ht_len += 1;
+                                break;
+                            }
+                        }
+                    }
+                    if dup {
+                        continue;
+                    }
                 }
-                seen.insert(name.clone(), ());
                 if kind == FileType::CharDevice && is_whiteout(&l.fs.getattr(ino)?) {
                     continue;
                 }
-                out.push((name, kind));
+                out.push((s, e, kind));
             }
         }
         Ok(out)
     }
 
-    fn make_whiteout(&self, up: &Layer, dir: Ino, name: &[u8]) -> Result<()> {
-        up.fs.create(dir, name, &whiteout_node()).map(|_| ())
+    fn dir_is_empty(&mut self, dir: Ino) -> Result<bool> {
+        let mut name_buf = Vec::new();
+        Ok(self.merged_names_flat(dir, &mut name_buf)?.is_empty())
     }
 
-    fn attr_of(&mut self, ino: Ino) -> Result<Attr> {
-        let real = self.real(ino)?;
-        let top = real[0];
-        let mut a = self.layer(top.layer).fs.getattr(top.ino)?;
-        a.ino = ino;
-        Ok(a)
+    fn make_whiteout(&self, up: &Layer, dir: Ino, name: &[u8]) -> Result<()> {
+        up.fs.create(dir, name, &whiteout_node()).map(|_| ())
     }
 
     fn lookup(&mut self, dir: Ino, name: &[u8]) -> Result<Ino> {
@@ -745,12 +896,12 @@ impl<L: RawLock + Default + 'static> Ops<'_, L> {
         let ino = self.lookup_child(dir, name)?.ok_or(Errno::ENOENT)?;
         // A name that was only listed so far is looked up now: an entry
         // that cannot be used (a redirect that is refused or bad) fails here.
-        self.real(ino)?;
+        self.resolve_real(ino)?;
         Ok(ino)
     }
 
     fn add_child(&mut self, dir: Ino, name: &[u8], kind: FileType, upper: Ino) -> Ino {
-        self.intern(dir, name, kind, Some(vec![Real { layer: 0, ino: upper }]))
+        self.intern(dir, name, kind, RealSet::Single(Real { layer: 0, ino: upper }))
     }
 
     fn create(&mut self, dir: Ino, name: &[u8], node: &NewNode) -> Result<Ino> {
@@ -824,7 +975,7 @@ impl<L: RawLock + Default + 'static> Ops<'_, L> {
         if !is_dir && kind == FileType::Directory {
             return Err(Errno::EISDIR);
         }
-        if is_dir && !self.merged_names(child)?.is_empty() {
+        if is_dir && !self.dir_is_empty(child)? {
             return Err(Errno::ENOTEMPTY);
         }
         let up_dir = self.ensure_upper(dir)?;
@@ -899,7 +1050,7 @@ impl<L: RawLock + Default + 'static> Ops<'_, L> {
                 if dk != FileType::Directory {
                     return Err(Errno::ENOTDIR);
                 }
-                if !self.merged_names(d)?.is_empty() {
+                if !self.dir_is_empty(d)? {
                     return Err(Errno::ENOTEMPTY);
                 }
             } else if dk == FileType::Directory {
@@ -968,63 +1119,81 @@ impl<L: RawLock + Default + 'static> Ops<'_, L> {
             self.make_whiteout(&up, up_od, on)?;
         }
         // The nodes follow their objects.
-        self.s.by_name.remove(&(od, on.to_vec()));
-        self.s.by_name.remove(&(nd, nn.to_vec()));
-        if let Some(n) = self.s.nodes.get_mut(&src) {
+        self.forget(od, on);
+        self.forget(nd, nn);
+        let nn_box: Box<[u8]> = nn.into();
+        if let Ok(n) = self.node_mut(src) {
             n.parent = nd;
-            n.name = nn.to_vec();
+            n.name = nn_box.clone();
         }
-        self.s.by_name.insert((nd, nn.to_vec()), src);
+        if let Ok(p) = self.node_mut(nd) {
+            p.children.insert(nn_box, src);
+        }
         if flags.exchange
             && let Some(d) = dst
         {
-            if let Some(n) = self.s.nodes.get_mut(&d) {
+            let on_box: Box<[u8]> = on.into();
+            if let Ok(n) = self.node_mut(d) {
                 n.parent = od;
-                n.name = on.to_vec();
+                n.name = on_box.clone();
             }
-            self.s.by_name.insert((od, on.to_vec()), d);
+            if let Ok(p) = self.node_mut(od) {
+                p.children.insert(on_box, d);
+            }
         }
         Ok(())
     }
 
-    fn readdir(&mut self, dir: Ino, pos: u64, emit: &mut dyn FnMut(&DirEntry<'_>) -> bool) -> Result<()> {
+    fn collect_readdir(&mut self, dir: Ino, pos: u64, name_buf: &mut Vec<u8>) -> Result<Vec<ReaddirRow>> {
         self.check_dir(dir)?;
         let parent = self.node(dir)?.parent;
-        if pos == 0 && !emit(&DirEntry { ino: dir, kind: FileType::Directory, name: b".", next: 1 }) {
-            return Ok(());
+        let mut out: Vec<ReaddirRow> = Vec::new();
+        if pos == 0 {
+            let s = name_buf.len();
+            name_buf.push(b'.');
+            out.push((dir, FileType::Directory, s, name_buf.len(), 1));
         }
-        if pos <= 1 && !emit(&DirEntry { ino: parent, kind: FileType::Directory, name: b"..", next: 2 }) {
-            return Ok(());
+        if pos <= 1 {
+            let s = name_buf.len();
+            name_buf.extend_from_slice(b"..");
+            out.push((parent, FileType::Directory, s, name_buf.len(), 2));
         }
-        let names = self.merged_names(dir)?;
+        let names = self.merged_names_flat(dir, name_buf)?;
         // Give new names the next position; the listing is in position order.
-        let mut listing: Vec<(u64, Vec<u8>, FileType)> = Vec::new();
+        let mut listing: Vec<(u64, usize, usize, FileType)> = Vec::with_capacity(names.len());
+        let mut sorted = true;
+        let mut prev_c = 0u64;
         {
-            let n = self.s.nodes.get_mut(&dir).ok_or(Errno::ENOENT)?;
-            for (name, kind) in names {
-                let c = match n.cookies.get(&name) {
+            let n = self.node_mut(dir)?;
+            for (s, e, kind) in names {
+                let name = &name_buf[s..e];
+                let c = match n.cookies.get(name) {
                     Some(&c) => c,
                     None => {
                         let c = n.next_cookie;
                         n.next_cookie += 1;
-                        n.cookies.insert(name.clone(), c);
+                        n.cookies.insert(name.into(), c);
                         c
                     }
                 };
-                listing.push((c, name, kind));
+                if c >= pos {
+                    if c < prev_c {
+                        sorted = false;
+                    }
+                    prev_c = c;
+                    listing.push((c, s, e, kind));
+                }
             }
+        }
+        if !sorted {
             listing.sort_by_key(|e| e.0);
         }
-        for (cookie, name, kind) in listing {
-            if cookie < pos {
-                continue;
-            }
-            let ino = self.intern(dir, &name, kind, None);
-            if !emit(&DirEntry { ino, kind, name: &name, next: cookie + 1 }) {
-                return Ok(());
-            }
+        out.reserve(listing.len());
+        for (cookie, s, e, kind) in listing {
+            let ino = self.intern(dir, &name_buf[s..e], kind, RealSet::Unresolved);
+            out.push((ino, kind, s, e, cookie + 1));
         }
-        Ok(())
+        Ok(out)
     }
 }
 
@@ -1042,7 +1211,10 @@ impl<L: RawLock + Default + 'static> FileSystem for Overlay<L> {
     }
 
     fn getattr(&self, ino: Ino) -> Result<Attr> {
-        self.with(|o| o.attr_of(ino))
+        let top = self.with(|o| o.top_real(ino))?;
+        let mut a = self.layers[top.layer].fs.getattr(top.ino)?;
+        a.ino = ino;
+        Ok(a)
     }
 
     fn setattr(&self, ino: Ino, set: &SetAttr) -> Result<Attr> {
@@ -1084,17 +1256,13 @@ impl<L: RawLock + Default + 'static> FileSystem for Overlay<L> {
     }
 
     fn readlink(&self, ino: Ino) -> Result<Vec<u8>> {
-        self.with(|o| {
-            let real = o.real(ino)?;
-            o.layer(real[0].layer).fs.readlink(real[0].ino)
-        })
+        let top = self.with(|o| o.top_real(ino))?;
+        self.layers[top.layer].fs.readlink(top.ino)
     }
 
     fn read(&self, ino: Ino, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        self.with(|o| {
-            let real = o.real(ino)?;
-            o.layer(real[0].layer).fs.read(real[0].ino, offset, buf)
-        })
+        let top = self.with(|o| o.top_real(ino))?;
+        self.layers[top.layer].fs.read(top.ino, offset, buf)
     }
 
     fn write(&self, ino: Ino, offset: u64, buf: &[u8]) -> Result<usize> {
@@ -1145,23 +1313,17 @@ impl<L: RawLock + Default + 'static> FileSystem for Overlay<L> {
                 let u = o.ensure_upper(ino)?;
                 return Ok(Some((up.fs, u)));
             }
-            let real = o.real(ino)?;
-            let top = real.first().ok_or(Errno::ENOENT)?;
+            let top = o.top_real(ino)?;
             Ok(Some((o.layer(top.layer).fs.clone(), top.ino)))
         })
     }
 
     fn readdir(&self, dir: Ino, pos: u64, emit: &mut dyn FnMut(&DirEntry<'_>) -> bool) -> Result<()> {
-        // Collect under the lock, hand out without it.
-        let mut entries: Vec<(Ino, FileType, Vec<u8>, u64)> = Vec::new();
-        self.with(|o| {
-            o.readdir(dir, pos, &mut |e| {
-                entries.push((e.ino, e.kind, e.name.to_vec(), e.next));
-                true
-            })
-        })?;
-        for (ino, kind, name, next) in entries {
-            if !emit(&DirEntry { ino, kind, name: &name, next }) {
+        // Collect under the lock into a single flat name buffer, hand out without it.
+        let mut name_buf = Vec::new();
+        let entries = self.with(|o| o.collect_readdir(dir, pos, &mut name_buf))?;
+        for (ino, kind, s, e, next) in entries {
+            if !emit(&DirEntry { ino, kind, name: &name_buf[s..e], next }) {
                 break;
             }
         }
@@ -1179,10 +1341,8 @@ impl<L: RawLock + Default + 'static> FileSystem for Overlay<L> {
         if name.starts_with(self.internal) {
             return Err(Errno::ENODATA);
         }
-        self.with(|o| {
-            let real = o.real(ino)?;
-            o.layer(real[0].layer).fs.getxattr(real[0].ino, name)
-        })
+        let top = self.with(|o| o.top_real(ino))?;
+        self.layers[top.layer].fs.getxattr(top.ino, name)
     }
 
     fn setxattr(&self, ino: Ino, name: &[u8], value: &[u8], how: SetMode) -> Result<()> {

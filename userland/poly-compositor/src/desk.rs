@@ -5,6 +5,7 @@
 //! (network, volume, local time) and the settings file.
 
 use crate::desktop;
+use crate::desktop_job::{self, DesktopJob, JobKind};
 use crate::mixer::Mixer;
 use crate::prelude::*;
 use crate::session::SessionBus;
@@ -23,6 +24,22 @@ use poly_wayland::compose::{MemoryFramebuffer, Placement, Rect, Scale, Theme, Wi
 use poly_wayland::seat::{BTN_LEFT, InputEvent, InputSource};
 use poly_wayland::server::{InternalEvent, OutputConfig, Server};
 use poly_wayland::wire::Fixed;
+
+/// A prepared desktop quick-switch waiting for the compositor main loop to
+/// either hand off via `poly-greeter` or perform a direct DRM/input switch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingSwitch {
+    pub target_id: String,
+    pub target_name: String,
+    pub exec: Vec<String>,
+    pub kind: poly_session::SessionKind,
+    pub desktop_names: String,
+    pub handoff_path: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub user: String,
+    pub home: String,
+}
 
 /// The settings window, drawn by the shell.
 #[derive(Debug)]
@@ -70,7 +87,13 @@ pub struct Desktop {
     snap: Option<Zone>,
     settings_path: Option<String>,
     settings_win: Option<SettingsWin>,
-    info: SystemInfo,
+    pub info: SystemInfo,
+    /// In-flight async `apt-get` desktop install/remove job.
+    desktop_job: Option<DesktopJob>,
+    /// True when the settings window needs a redraw on the next `sync`.
+    settings_dirty: bool,
+    /// Queued session switch ready for the compositor main loop.
+    pending_switch: Option<PendingSwitch>,
     mixer: Option<Mixer>,
     pub bus: Option<SessionBus>,
     next_status_ms: u64,
@@ -258,6 +281,9 @@ impl Desktop {
             settings_path: Some(settings_path),
             settings_win: None,
             info: SystemInfo::default(),
+            desktop_job: None,
+            settings_dirty: false,
+            pending_switch: None,
             mixer,
             bus,
             next_status_ms: 0,
@@ -291,16 +317,55 @@ impl Desktop {
         }
     }
 
-    fn probe_desktops() -> poly_shell::settings_ui::DesktopSettingsState {
+    fn read_session_entries() -> Vec<(String, String)> {
         let mut owned: Vec<(String, String)> = Vec::new();
-        for name in ["gnome.desktop", "gnome-wayland.desktop", "plasma.desktop", "plasmawayland.desktop"] {
+        let wayland_files = [
+            "gnome.desktop",
+            "gnome-wayland.desktop",
+            "plasma.desktop",
+            "plasmawayland.desktop",
+            "weston.desktop",
+            "sway.desktop",
+        ];
+        for name in wayland_files {
             let path = format!("{}/{name}", poly_session::WAYLAND_SESSIONS_DIR);
             if let Ok(text) = fs::read_to_string(&path) {
                 owned.push((String::from(name), text));
             }
         }
+        let x11_files = ["xfce.desktop", "xfce4.desktop"];
+        for name in x11_files {
+            let path = format!("{}/{name}", poly_session::XSESSIONS_DIR);
+            if let Ok(text) = fs::read_to_string(&path) {
+                owned.push((format!("xsessions/{name}"), text));
+            }
+        }
+        owned
+    }
+
+    fn probe_desktops() -> poly_shell::settings_ui::DesktopSettingsState {
+        let owned = Self::read_session_entries();
         let refs: Vec<(&str, &str)> = owned.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
         poly_shell::settings_ui::DesktopSettingsState::with_probed_sessions(poly_session::POLY_SESSION_ID, &refs)
+    }
+
+    fn refresh_desktops(&mut self) {
+        let owned = Self::read_session_entries();
+        let refs: Vec<(&str, &str)> = owned.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
+        self.info.desktop.refresh_from_probed(&refs);
+    }
+
+    /// Take a queued desktop session switch for the main loop to execute.
+    pub fn take_pending_switch(&mut self) -> Option<PendingSwitch> {
+        self.pending_switch.take()
+    }
+
+    /// Record the outcome of a direct session switch and redraw Settings.
+    pub fn finish_switch_return(&mut self, msg: String, is_error: bool, server: &mut Server) {
+        self.info.desktop.set_active(poly_session::POLY_SESSION_ID);
+        self.info.desktop.pending_switch = None;
+        self.info.desktop.set_status(msg, is_error);
+        self.draw_settings(server);
     }
 
     /// An input event: window management keys, the launcher's hotkeys and
@@ -672,7 +737,7 @@ impl Desktop {
             None => {
                 use poly_shell::theme::settings as t;
                 let (lw, lh) = server.scene().logical_size();
-                let size = (t::WIDTH.min(lw - 40), t::HEIGHT.min(lh - 80));
+                let size = (t::WIDTH.min(lw.saturating_sub(40)).max(1), t::HEIGHT.min(lh.saturating_sub(80)).max(1));
                 let id = server.add_internal_window("Settings", "poly.settings", size.0, size.1);
                 self.settings_win = Some(SettingsWin { id, size });
                 println!("poly-compositor: settings window opened");
@@ -686,6 +751,9 @@ impl Desktop {
         let s = server.output().scale;
         let (lw, lh) = w.size;
         let (bw, bh) = s.buffer_size(lw, lh);
+        if bw <= 0 || bh <= 0 {
+            return;
+        }
         let mut fb = MemoryFramebuffer::new(bw as u32, bh as u32);
         self.shell.draw_settings(&mut fb, lw, lh, s, &self.info, realtime_secs());
         server.set_internal_pixels(w.id, fb.width_px(), fb.height_px(), fb.pixels(), None);
@@ -752,19 +820,17 @@ impl Desktop {
                 return;
             }
             Change::InstallDesktop(target) => {
-                if let Ok(plan) = self.info.desktop.plan_package_action(target, true) {
-                    self.info.desktop.status_message =
-                        Some(format!("Install queued for {} ({} MB download)", target, plan.download_mb));
-                    println!("poly-compositor: desktop install plan: {}", plan.apt_args.join(" "));
-                }
+                self.start_desktop_job(target, JobKind::Install);
                 self.draw_settings(server);
                 return;
             }
             Change::RemoveDesktop(target) => {
-                if let Ok(plan) = self.info.desktop.plan_package_action(target, false) {
-                    self.info.desktop.status_message = Some(format!("Removal queued for {target}"));
-                    println!("poly-compositor: desktop remove plan: {}", plan.apt_args.join(" "));
-                }
+                self.start_desktop_job(target, JobKind::Remove);
+                self.draw_settings(server);
+                return;
+            }
+            Change::CancelDesktopJob(target) => {
+                self.cancel_desktop_job(target);
                 self.draw_settings(server);
                 return;
             }
@@ -775,7 +841,10 @@ impl Desktop {
             return;
         }
         match &change {
-            Change::SwitchDesktop(_) | Change::InstallDesktop(_) | Change::RemoveDesktop(_) => {}
+            Change::SwitchDesktop(_)
+            | Change::InstallDesktop(_)
+            | Change::RemoveDesktop(_)
+            | Change::CancelDesktopJob(_) => {}
             // The window manager reads these from the settings when it acts.
             Change::Tiling(_) | Change::SnapKeys(_) | Change::SnapDrag(_) => {}
             Change::Theme(t) => {
@@ -851,6 +920,197 @@ impl Desktop {
         self.draw_settings(server);
     }
 
+    fn start_desktop_job(&mut self, target: &str, kind: JobKind) {
+        if self.desktop_job.is_some() {
+            self.info.desktop.set_status(String::from("Another desktop operation is already running"), true);
+            return;
+        }
+        let Some(row) = self.info.desktop.row(target) else {
+            self.info.desktop.set_status(format!("Unknown desktop {target}"), true);
+            return;
+        };
+        let fallback_state = row.state;
+        let desktop_name = row.name.clone();
+        let plan = match self.info.desktop.plan_package_action(target, kind == JobKind::Install) {
+            Ok(p) => p,
+            Err(err) => {
+                self.info.desktop.fail_job(target, &format!("Cannot start operation: {err:?}"), fallback_state);
+                return;
+            }
+        };
+        // Check for apt-get on disk before spawning so minimal initramfs images
+        // report an actionable message instead of an opaque spawn error.
+        if fs::metadata(desktop_job::APT_GET).is_err() {
+            self.info.desktop.fail_job(
+                target,
+                "apt-get not available on this image (boot with Debian root disk: xtask desktop --chromium)",
+                fallback_state,
+            );
+            return;
+        }
+        let (read_fd, write_fd) = match os::pipe() {
+            Ok(p) => p,
+            Err(e) => {
+                self.info.desktop.fail_job(target, &format!("Cannot create output pipe: {e}"), fallback_state);
+                return;
+            }
+        };
+        let _ = os::set_nonblocking(read_fd, true);
+        let argv = desktop_job::build_apt_command(&plan, kind);
+        let env = desktop_job::apt_env();
+        println!("poly-compositor: desktop {:?} command: {}", kind, argv.join(" "));
+        let pid = match os::spawn_piped(&argv, &env, write_fd, write_fd) {
+            Ok(pid) => {
+                os::close(write_fd);
+                pid
+            }
+            Err(e) => {
+                os::close(write_fd);
+                os::close(read_fd);
+                self.info.desktop.fail_job(target, &format!("Failed to start apt-get: {e}"), fallback_state);
+                return;
+            }
+        };
+        let stage = match kind {
+            JobKind::Install => {
+                if plan.offline_ready {
+                    "Installing from offline cache…"
+                } else {
+                    "Starting package update…"
+                }
+            }
+            JobKind::Remove => "Removing packages…",
+        };
+        match kind {
+            JobKind::Install => self.info.desktop.begin_install(target, stage),
+            JobKind::Remove => self.info.desktop.begin_remove(target, stage),
+        }
+        self.desktop_job = Some(DesktopJob {
+            desktop_id: target.to_string(),
+            desktop_name,
+            kind,
+            fallback_state,
+            pid,
+            pipe_fd: read_fd,
+            buf: Vec::new(),
+            percent: 0,
+            stage: stage.to_string(),
+            tracker: desktop_job::AptProgressTracker::new(kind),
+            last_error: None,
+            cancelled: false,
+            pipe_eof: false,
+        });
+    }
+
+    fn cancel_desktop_job(&mut self, target: &str) {
+        let Some(job) = &mut self.desktop_job else { return };
+        if job.desktop_id != target {
+            return;
+        }
+        job.cancelled = true;
+        job.stage = String::from("Cancelling…");
+        os::terminate(job.pid);
+        self.info.desktop.update_job_progress(target, None, "Cancelling…");
+    }
+
+    fn drain_desktop_job_pipe(&mut self) {
+        let Some(job) = &mut self.desktop_job else { return };
+        if job.pipe_fd < 0 || job.pipe_eof {
+            return;
+        }
+        let mut chunk = [0u8; 4096];
+        let mut updated = false;
+        loop {
+            match os::read_nonblock(job.pipe_fd, &mut chunk) {
+                Ok(Some(0)) => {
+                    job.pipe_eof = true;
+                    break;
+                }
+                Ok(Some(n)) => {
+                    job.buf.extend_from_slice(&chunk[..n]);
+                    if n < chunk.len() {
+                        break;
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        for line in desktop_job::take_lines(&mut job.buf) {
+            println!("poly-compositor: apt: {line}");
+            if let Some(progress) = job.tracker.feed(&line) {
+                if let Some(err) = progress.error {
+                    job.last_error = Some(err);
+                }
+                if let Some(pct) = progress.percent {
+                    job.percent = pct;
+                    updated = true;
+                }
+                if let Some(stage) = progress.stage {
+                    job.stage = stage;
+                    updated = true;
+                }
+            }
+        }
+        if updated && !job.cancelled {
+            let (id, pct, stage) = (job.desktop_id.clone(), job.percent, job.stage.clone());
+            self.info.desktop.update_job_progress(&id, Some(pct), &stage);
+            self.settings_dirty = true;
+        }
+    }
+
+    fn reap_desktop_job(&mut self) {
+        let Some(pid) = self.desktop_job.as_ref().map(|j| j.pid) else { return };
+        let Some(status) = os::try_wait(pid) else { return };
+        // Drain final buffered output before finalizing.
+        self.drain_desktop_job_pipe();
+        let Some(mut job) = self.desktop_job.take() else { return };
+        // Parse any trailing unterminated line (e.g. final error message without '\n').
+        if !job.buf.is_empty() {
+            let tail = String::from_utf8_lossy(&job.buf).trim().to_string();
+            if !tail.is_empty() {
+                println!("poly-compositor: apt: {tail}");
+                if let Some(progress) = job.tracker.feed(&tail)
+                    && let Some(err) = progress.error
+                {
+                    job.last_error = Some(err);
+                }
+            }
+        }
+        if job.cancelled {
+            self.refresh_desktops();
+            self.info.desktop.set_status(format!("Cancelled {} operation", job.desktop_name), false);
+            self.settings_dirty = true;
+            return;
+        }
+        if status == 0 {
+            // Flush newly installed/removed packages and session files to disk immediately.
+            poly_rt::sys::sync();
+            self.refresh_desktops();
+            match job.kind {
+                JobKind::Install => {
+                    let usable = self.info.desktop.row(&job.desktop_id).is_some_and(|r| r.is_usable());
+                    if usable {
+                        self.info
+                            .desktop
+                            .set_status(format!("{} installed — click Switch now to launch", job.desktop_name), false);
+                    } else {
+                        self.info.desktop.set_status(
+                            format!("{} packages installed, but no valid session entry was found", job.desktop_name),
+                            true,
+                        );
+                    }
+                }
+                JobKind::Remove => {
+                    self.info.desktop.set_status(format!("{} removed", job.desktop_name), false);
+                }
+            }
+        } else {
+            let msg = desktop_job::classify_apt_error(status, job.last_error.as_deref(), job.kind);
+            self.info.desktop.fail_job(&job.desktop_id, &msg, job.fallback_state);
+        }
+        self.settings_dirty = true;
+    }
+
     fn handle_switch_desktop(&mut self, target: &str, server: &mut Server) {
         let uid = os::getuid();
         let gid = uid;
@@ -865,7 +1125,7 @@ impl Desktop {
         let req = match self.info.desktop.request_switch_now(uid, gid, &user, &home, target, now_ns, &token) {
             Ok(r) => r,
             Err(err) => {
-                self.info.desktop.status_message = Some(format!("Cannot switch to {target}: {err:?}"));
+                self.info.desktop.set_status(format!("Cannot switch to {target}: {err:?}"), true);
                 return;
             }
         };
@@ -876,18 +1136,44 @@ impl Desktop {
                 eprintln!("poly-compositor: prefs sync {}: {e}", file.path);
             }
         }
-        let mut reg = self.info.desktop.to_registry();
+        // Build registry from real .desktop files on disk (falling back to UI rows for tests).
+        let owned = Self::read_session_entries();
+        let reg = if owned.is_empty() {
+            self.info.desktop.to_registry()
+        } else {
+            let refs: Vec<(&str, &str)> = owned.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
+            poly_session::catalog::registry_from_catalog(&refs)
+        };
+        let Some(desc) = reg.get(target).filter(|s| s.available) else {
+            self.info.desktop.pending_switch = None;
+            self.info.desktop.set_status(format!("Cannot switch to {target}: session entry not found"), true);
+            return;
+        };
+        let mut handoff_path = req.handoff_path();
         let mut coord = poly_session::SwitchCoordinator::new();
         let open_ids: Vec<String> = server.managed_windows().iter().map(|w| w.app_id.clone()).collect();
         if let Ok(steps) = coord.begin(req, &reg, open_ids, false) {
             for step in steps {
                 if let poly_session::SwitchStep::WriteHandoffToken { path, contents, .. } = step {
                     let _ = save_file(&path, &contents);
+                    handoff_path = path;
                 }
             }
         }
-        let _ = &mut reg;
-        println!("poly-compositor: quick-switch to {target} prepared");
+        poly_rt::sys::sync();
+        self.pending_switch = Some(PendingSwitch {
+            target_id: desc.id.clone(),
+            target_name: desc.name.clone(),
+            exec: desc.exec.clone(),
+            kind: desc.kind,
+            desktop_names: desc.current_desktop_env(),
+            handoff_path,
+            uid,
+            gid,
+            user,
+            home,
+        });
+        println!("poly-compositor: quick-switch to {target} queued ({})", desc.exec.join(" "));
     }
 
     fn save_settings(&self) {
@@ -906,7 +1192,8 @@ impl Desktop {
     // -----------------------------------------------------------------
     // Notifications on the bus.
 
-    /// The descriptors to poll: the bus's and the mixer's.
+    /// The descriptors to poll: the bus's, the mixer's, and any active
+    /// desktop install/remove output pipe.
     pub fn poll_fds(&self) -> Vec<os::PollFd> {
         let mut v: Vec<os::PollFd> = Vec::new();
         if let Some(b) = &self.bus {
@@ -914,6 +1201,12 @@ impl Desktop {
         }
         if let Some(m) = &self.mixer {
             v.push(os::PollFd::readable(m.fd()));
+        }
+        if let Some(job) = &self.desktop_job
+            && job.pipe_fd >= 0
+            && !job.pipe_eof
+        {
+            v.push(os::PollFd::readable(job.pipe_fd));
         }
         v
     }
@@ -933,18 +1226,26 @@ impl Desktop {
                 }
             }
         }
-        if let Some(m) = &self.mixer
-            && fds.get(i).is_some_and(|p| p.fd == m.fd() && p.revents != 0)
-            && m.drain_events()
-        {
-            self.read_mixer();
-            if self.settings_win.is_some()
-                && let Some((v, muted)) = self.shell.volume()
-            {
-                // Another program changed it: the settings follow.
-                self.shell.apply(&Change::Volume(v));
-                self.shell.apply(&Change::Muted(muted));
+        if let Some(m) = &self.mixer {
+            let ready = fds.get(i).is_some_and(|p| p.fd == m.fd() && p.revents != 0);
+            i += 1;
+            if ready && m.drain_events() {
+                self.read_mixer();
+                if self.settings_win.is_some()
+                    && let Some((v, muted)) = self.shell.volume()
+                {
+                    // Another program changed it: the settings follow.
+                    self.shell.apply(&Change::Volume(v));
+                    self.shell.apply(&Change::Muted(muted));
+                }
             }
+        }
+        if let Some(job) = &self.desktop_job
+            && job.pipe_fd >= 0
+            && !job.pipe_eof
+            && fds.get(i).is_some_and(|p| p.fd == job.pipe_fd && p.revents != 0)
+        {
+            self.drain_desktop_job_pipe();
         }
         self.serve_notifications();
     }
@@ -998,6 +1299,10 @@ impl Desktop {
 
     pub fn sync(&mut self, server: &mut Server) {
         self.internal_events(server);
+        self.reap_desktop_job();
+        if core::mem::take(&mut self.settings_dirty) {
+            self.draw_settings(server);
+        }
         let mut app_exited = false;
         self.children.retain(|(pid, name)| match os::try_wait(*pid) {
             Some(status) => {

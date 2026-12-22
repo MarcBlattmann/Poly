@@ -1644,10 +1644,14 @@ fn read_segment_page<F: File>(
     Ok(valid)
 }
 
-/// [`MachO::parse_prefix`] into a box, the view built in this frame only.
+/// [`MachO::parse_prefix_into`] directly into a heap-allocated box so `MachO`
+/// never occupies a 16 KiB kernel stack frame.
 #[inline(never)]
 fn parse_prefix_boxed(prefix: &[u8], file_len: u64) -> poly_macho::Result<Box<MachO<'_>>> {
-    MachO::parse_prefix(prefix, file_len).map(Box::new)
+    let mut slot = Box::<MachO<'_>>::new_uninit();
+    MachO::parse_prefix_into(prefix, file_len, &mut slot)?;
+    // SAFETY: `parse_prefix_into` initialized every field of `MachO` before returning `Ok`.
+    Ok(unsafe { slot.assume_init() })
 }
 
 fn read_exact_into<F: File>(file: &F, offset: u64, buf: &mut [u8]) -> bool {

@@ -156,8 +156,9 @@ const EXT1_EDX: &[(u32, &str)] = &[(11, "syscall"), (20, "nx"), (26, "pdpe1gb"),
 /// CPUID.80000001H:ECX (AMD names).
 const EXT1_ECX: &[(u32, &str)] = &[(0, "lahf_lm"), (5, "abm"), (8, "3dnowprefetch")];
 
-/// The names of the features `f` has, in register order.
-pub fn flag_names(f: &CpuFeatures) -> Vec<&'static str> {
+/// Calls `emit` with the name of every feature `f` has, in register order,
+/// without allocating a `Vec`.
+pub fn for_each_flag(f: &CpuFeatures, mut emit: impl FnMut(&'static str)) {
     let regs: [(u32, &[(u32, &str)]); 7] = [
         (f.leaf1_edx, LEAF1_EDX),
         (f.ext1_edx, EXT1_EDX),
@@ -167,13 +168,21 @@ pub fn flag_names(f: &CpuFeatures) -> Vec<&'static str> {
         (f.leaf7_ecx, LEAF7_ECX),
         (f.leaf7_edx, LEAF7_EDX),
     ];
-    let mut names = Vec::new();
     for (value, table) in regs {
+        if value == 0 {
+            continue;
+        }
         for &(bit, name) in table {
             if value & (1 << bit) != 0 {
-                names.push(name);
+                emit(name);
             }
         }
     }
+}
+
+/// The names of the features `f` has, in register order.
+pub fn flag_names(f: &CpuFeatures) -> Vec<&'static str> {
+    let mut names = Vec::new();
+    for_each_flag(f, |name| names.push(name));
     names
 }

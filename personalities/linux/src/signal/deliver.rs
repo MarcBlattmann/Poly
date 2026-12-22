@@ -298,12 +298,38 @@ fn traced_step(k: &mut dyn LinuxKernel, tid: i32, taken: &mut Vec<u32>, timers: 
 pub fn exit_to_user(k: &mut dyn LinuxKernel) -> ExitToUser {
     k.clear_signal_notification();
     let tid = k.tid();
-    let mut pending_restart = with_own(k, |p| p.thread_mut(tid).restart.take());
     let mut taken = Vec::new();
     let mut timers = Vec::new();
     let traced = crate::sys::ptrace::is_traced(k);
+    let (mut pending_restart, mut first_step) = if traced {
+        (with_own(k, |p| p.thread_mut(tid).restart.take()), None)
+    } else {
+        // Common untraced path: combine restart take, next_step, and saved_mask restore
+        // into a single `with_own` lock acquisition.
+        with_own(k, |p| {
+            let restart = p.thread_mut(tid).restart.take();
+            let step = next_step(p, tid, &mut taken, &mut timers);
+            if matches!(step, Step::None) {
+                let t = p.thread_mut(tid);
+                if let Some(mask) = t.saved_mask.take() {
+                    t.mask = mask;
+                }
+            }
+            (restart, Some(step))
+        })
+    };
+    if !traced
+        && matches!(first_step, Some(Step::None))
+        && pending_restart.is_none()
+        && taken.is_empty()
+        && timers.is_empty()
+    {
+        return ExitToUser::Return;
+    }
     loop {
-        let mut step = if traced {
+        let mut step = if let Some(s) = first_step.take() {
+            s
+        } else if traced {
             traced_step(k, tid, &mut taken, &mut timers)
         } else {
             with_own(k, |p| next_step(p, tid, &mut taken, &mut timers))

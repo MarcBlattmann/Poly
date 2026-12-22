@@ -370,8 +370,14 @@ impl Server {
     /// Commit: apply the pending state, or cache it for a synchronized
     /// subsurface.
     pub(super) fn commit(&mut self, c: ClientId, id: ObjectId) -> Res {
-        self.xdg_check_commit(c, id)?;
-        let sync = self.effectively_sync(c, id);
+        let (has_xdg, has_sub) = match self.surface_ref(c, id) {
+            Some(s) => (s.xdg.is_some(), s.sub.is_some()),
+            None => return Ok(()),
+        };
+        if has_xdg {
+            self.xdg_check_commit(c, id)?;
+        }
+        let sync = has_sub && self.effectively_sync(c, id);
         let Some(s) = self.surface(c, id) else { return Ok(()) };
         let p = core::mem::take(&mut s.pending);
         if sync {
@@ -405,7 +411,8 @@ impl Server {
     }
 
     /// Apply a content update.
-    pub(super) fn apply(&mut self, c: ClientId, id: ObjectId, p: Pending) -> Res {
+    pub(super) fn apply(&mut self, c: ClientId, id: ObjectId, mut p: Pending) -> Res {
+        let is_xwayland = self.xwayland_client() == Some(c);
         let client = self.client(c);
         let buffer_size = |b: ObjectId| match client.data(b) {
             Some(Data::Buffer(b)) => Some((b.width, b.height)),
@@ -452,7 +459,8 @@ impl Server {
         // Feedback for content that is replaced before it was shown.
         let discarded: Vec<ObjectId> = match attached {
             Attached::Nothing => Vec::new(),
-            _ => s.feedbacks.clone(),
+            _ if !s.feedbacks.is_empty() => s.feedbacks.clone(),
+            _ => Vec::new(),
         };
         for f in discarded {
             client.send(f, crate::protocol::wp_presentation_feedback::Event::Discarded);
@@ -478,32 +486,56 @@ impl Server {
         if attached != Attached::Nothing {
             s.feedbacks.clear();
         }
-        s.frame_callbacks.extend(p.frame_callbacks);
-        s.feedbacks.extend(p.feedbacks);
+        if !p.frame_callbacks.is_empty() {
+            s.frame_callbacks.append(&mut p.frame_callbacks);
+        }
+        if !p.feedbacks.is_empty() {
+            s.feedbacks.append(&mut p.feedbacks);
+        }
         if let Some(stack) = p.stack {
             s.restack |= stack != s.stack;
             s.stack = stack;
         }
-        let children = s.stack.clone();
+        let has_children = s.stack.len() > 1;
+        let children = if has_children { s.stack.clone() } else { Vec::new() };
+        let need_sync = has_children || s.restack;
+        let has_xdg = s.xdg.is_some();
         let view = s.view();
         let role = s.role;
-        for (child, pos) in p.child_positions {
-            if let Some(Sub { position, .. }) = self.surface(c, child).and_then(|cs| cs.sub.as_mut()) {
-                *position = pos;
-            }
-        }
-        // The role maps or unmaps the window...
-        self.xdg_commit(c, id, attached)?;
-        self.xwayland_commit(c, id, attached)?;
-        // ...and what the buffer shows is copied into it.
-        let window = self.surface(c, id).and_then(|s| s.window);
-        if let Some(win) = window {
-            self.scene.set_view(win, view);
-        } else if let Some(s) = self.surface(c, id) {
+        let mut window = s.window;
+        if !has_xdg && !is_xwayland && window.is_none() {
             s.stash.view = view;
             if attached == Attached::Null {
                 s.stash = Content::default();
             }
+        }
+        if !p.child_positions.is_empty() {
+            for (child, pos) in p.child_positions.drain(..) {
+                if let Some(Sub { position, .. }) = self.surface(c, child).and_then(|cs| cs.sub.as_mut()) {
+                    *position = pos;
+                }
+            }
+        }
+        // The role maps or unmaps the window...
+        if has_xdg {
+            self.xdg_commit(c, id, attached)?;
+        }
+        if is_xwayland {
+            self.xwayland_commit(c, id, attached)?;
+        }
+        // ...and what the buffer shows is copied into it.
+        if has_xdg || is_xwayland {
+            window = self.surface(c, id).and_then(|s| s.window);
+            if let Some(win) = window {
+                self.scene.set_view(win, view);
+            } else if let Some(s) = self.surface(c, id) {
+                s.stash.view = view;
+                if attached == Attached::Null {
+                    s.stash = Content::default();
+                }
+            }
+        } else if let Some(win) = window {
+            self.scene.set_view(win, view);
         }
         if let Attached::Buffer(b) = attached {
             // Surface damage in buffer pixels: through the new viewport,
@@ -519,11 +551,26 @@ impl Server {
             self.copy_buffer(c, b, id, window, scale, &damage);
             self.client(c).send(b, wl_buffer::Event::Release);
         }
+        // Return cleared pending buffers to `s.pending` to reuse heap capacity across commits.
+        if (!p.damage.is_empty() || !p.buffer_damage.is_empty())
+            && let Some(s) = self.surface(c, id)
+        {
+            if s.pending.damage.capacity() == 0 && p.damage.capacity() > 0 {
+                p.damage.clear();
+                s.pending.damage = p.damage;
+            }
+            if s.pending.buffer_damage.capacity() == 0 && p.buffer_damage.capacity() > 0 {
+                p.buffer_damage.clear();
+                s.pending.buffer_damage = p.buffer_damage;
+            }
+        }
         // Cached state of synchronized subsurfaces goes with the parent's.
-        for child in children.iter().copied().filter(|ch| *ch != id) {
-            let cached = self.surface(c, child).filter(|cs| cs.sub.is_some()).and_then(|cs| cs.cached.take());
-            if let Some(cached) = cached {
-                self.apply(c, child, cached)?;
+        if has_children {
+            for child in children.iter().copied().filter(|ch| *ch != id) {
+                let cached = self.surface(c, child).filter(|cs| cs.sub.is_some()).and_then(|cs| cs.cached.take());
+                if let Some(cached) = cached {
+                    self.apply(c, child, cached)?;
+                }
             }
         }
         // Subsurfaces follow: this one's place, its children's.
@@ -532,7 +579,9 @@ impl Server {
         {
             self.sync_subsurfaces(c, parent);
         }
-        self.sync_subsurfaces(c, id);
+        if need_sync {
+            self.sync_subsurfaces(c, id);
+        }
         match role {
             Role::Cursor => self.cursor_committed(c, id),
             Role::DndIcon => self.dnd_icon_committed(c, id),
@@ -629,7 +678,8 @@ impl Server {
     /// client's `wl_output`s, and the preferred scale.
     pub(super) fn surface_entered(&mut self, c: ClientId, id: ObjectId) {
         let client = self.client(c);
-        for o in client.ids_where(|d| matches!(d, Data::Output)) {
+        let outputs: Vec<ObjectId> = client.output_ids().to_vec();
+        for o in outputs {
             client.send(id, wl_surface::Event::Enter { output: o });
         }
     }

@@ -86,6 +86,7 @@ extern crate std;
 pub mod clipboard;
 mod desk;
 mod desktop;
+mod desktop_job;
 mod evdev;
 mod fbdev;
 pub mod io;
@@ -258,6 +259,14 @@ struct Connection {
     stream: UnixStream,
     out: Vec<u8>,
     out_fds: Vec<Fd>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        for fd in self.out_fds.drain(..) {
+            os::close(fd.0);
+        }
+    }
 }
 
 /// Send what is queued; false if the connection is broken.
@@ -491,16 +500,17 @@ fn damaged_area(rects: &[Rect]) -> u64 {
             match merged {
                 Some((lo, hi)) if left <= hi => merged = Some((lo, hi.max(right))),
                 Some((lo, hi)) => {
-                    row_width += (hi - lo).max(0) as u64;
+                    row_width = row_width.saturating_add((i64::from(hi) - i64::from(lo)).max(0) as u64);
                     merged = Some((left, right));
                 }
                 None => merged = Some((left, right)),
             }
         }
         if let Some((lo, hi)) = merged {
-            row_width += (hi - lo).max(0) as u64;
+            row_width = row_width.saturating_add((i64::from(hi) - i64::from(lo)).max(0) as u64);
         }
-        area = area.saturating_add(row_width.saturating_mul((bottom - top) as u64));
+        let span_y = (i64::from(bottom) - i64::from(top)).max(0) as u64;
+        area = area.saturating_add(row_width.saturating_mul(span_y));
     }
     area
 }
@@ -679,8 +689,11 @@ fn run(args: &[String]) -> Result<u8, String> {
     let _ = fs::remove_file(&path);
     let listener = UnixListener::bind(&path).map_err(|e| format!("{path}: {e}"))?;
     let dump_path = o.dump.clone().unwrap_or_else(|| fs::join(&dir, "poly-compositor.ppm"));
-    // Requests for a picture (what SIGUSR1 was on Linux).
-    let control = os::Control::open(&control_path(&dir)).map_err(|e| format!("the control pipe: {e}"))?;
+    // Requests for a picture (what SIGUSR1 was on Linux). Temporarily closed
+    // while a foreign desktop owns the display so `poly-installer` opens its
+    // own Wayland window directly inside that desktop instead of handing off to
+    // the paused `poly-compositor` FIFO.
+    let mut control = Some(os::Control::open(&control_path(&dir)).map_err(|e| format!("the control pipe: {e}"))?);
 
     // The screen: KMS if the card has an output, else fbdev for the
     // desktop (ADR 0116).
@@ -807,8 +820,11 @@ fn run(args: &[String]) -> Result<u8, String> {
         // A child ended (launched apps, Xwayland, the client to run), a
         // request for a picture.
         fds.extend(os::child_poll_fds());
-        let control_at = fds.len();
-        fds.push(os::PollFd::readable(control.fd()));
+        let control_at = control.as_ref().map(|c| {
+            let at = fds.len();
+            fds.push(os::PollFd::readable(c.fd()));
+            at
+        });
         // The card's events: flips and display changes.
         let card_fd = screen.kms().and_then(|k| k.fd());
         let card_at = fds.len();
@@ -856,8 +872,10 @@ fn run(args: &[String]) -> Result<u8, String> {
         let mut to_install: Vec<String> = Vec::new();
         let mut to_uninstall: Vec<String> = Vec::new();
         let mut rescan = false;
-        if fds[control_at].revents != 0 {
-            for line in control.take_lines() {
+        if let (Some(at), Some(ctl)) = (control_at, control.as_ref())
+            && fds[at].revents != 0
+        {
+            for line in ctl.take_lines() {
                 if line.trim() == "dump" {
                     dump = true;
                 } else if let Some(c) = launch::Control::parse(&line) {
@@ -1018,6 +1036,41 @@ fn run(args: &[String]) -> Result<u8, String> {
                 }
             }
             d.sync(&mut server);
+            if let Some(switch) = d.take_pending_switch() {
+                let supervised = poly_rt::env::var("POLY_GREETER_SUPERVISED").is_some_and(|v| v == "1");
+                if supervised {
+                    println!(
+                        "poly-compositor: supervised handoff to {} ({}); exiting for poly-greeter",
+                        switch.target_id, switch.handoff_path
+                    );
+                    d.input.ungrab_all();
+                    if let Some(k) = screen.kms() {
+                        if k.is_pending() {
+                            let _ = k.dispatch();
+                        }
+                        let _ = k.drop_drm_master();
+                    }
+                    let _ = fs::remove_file(&path);
+                    return Ok(0);
+                }
+                // Close and unlink the control FIFO while the foreign desktop owns
+                // the display so `poly-installer` opens its own Wayland window inside
+                // the active desktop instead of writing to our paused FIFO.
+                control.take();
+                let _ = fs::remove_file("/run/user/1000/poly-compositor.ctl");
+                execute_direct_switch(
+                    &switch,
+                    &mut screen,
+                    d,
+                    &mut server,
+                    &dir,
+                    bus_address.as_deref(),
+                    xw.as_ref().map(|x| x.display_env()),
+                );
+                control = os::Control::open(&control_path(&dir))
+                    .inspect_err(|e| eprintln!("poly-compositor: reopen control pipe: {e}"))
+                    .ok();
+            }
         }
 
         // Xwayland: a client waiting for it, its window manager, what the
@@ -1053,7 +1106,8 @@ fn run(args: &[String]) -> Result<u8, String> {
         // Advance async clipboard pipe transfers, then bridge any new Wayland,
         // Windows, or macOS clipboard/drag updates (before flushing Wayland client sockets).
         clip_bridge.polled(&fds[clip_fds], winlink.as_mut());
-        clip_bridge.sync_from_wayland(&mut server, winlink.as_mut());
+        let has_macos_clients = maclink.as_ref().is_some_and(macos::MacOsLink::has_clients);
+        clip_bridge.sync_from_wayland(&mut server, winlink.as_mut(), has_macos_clients);
         if let Some(l) = &mut winlink {
             clip_bridge.sync_from_win32(&mut server, l);
         }
@@ -1205,7 +1259,8 @@ fn run(args: &[String]) -> Result<u8, String> {
             conns.remove(&id);
         }
         // If a disconnecting client owned the Wayland selection, clear Windows' and macOS' clipboard too.
-        clip_bridge.sync_from_wayland(&mut server, winlink.as_mut());
+        let has_macos_clients = maclink.as_ref().is_some_and(macos::MacOsLink::has_clients);
+        clip_bridge.sync_from_wayland(&mut server, winlink.as_mut(), has_macos_clients);
         if let Some(m) = &mut maclink {
             sync_macos_bridge(&mut server, m, winlink.as_mut(), &mut clip_bridge);
         }
@@ -1266,8 +1321,224 @@ fn sync_macos_bridge(
     clip_bridge: &mut clipboard::ClipboardBridge,
 ) {
     clip_bridge.sync_from_macos(server, maclink, winlink);
+    if maclink.take_drag_cancelled() {
+        clip_bridge.cancel_drag();
+    }
     for offer in maclink.take_drag_starts() {
         clip_bridge.begin_drag_with_offer(offer);
+    }
+}
+
+/// Execute a direct Poly -> target desktop -> Poly handoff when not supervised
+/// by `poly-greeter`.
+fn execute_direct_switch(
+    switch: &desk::PendingSwitch,
+    screen: &mut Screen,
+    d: &mut desk::Desktop,
+    server: &mut Server,
+    runtime_dir: &str,
+    _bus_address: Option<&str>,
+    x_display: Option<String>,
+) {
+    struct LiveHooks<'a> {
+        screen: &'a mut Screen,
+        input: &'a mut evdev::Evdev,
+    }
+    impl session::HandoffHooks for LiveHooks<'_> {
+        fn ungrab_input(&mut self) -> io::Result<()> {
+            self.input.ungrab_all();
+            Ok(())
+        }
+        fn regrab_input(&mut self) -> io::Result<()> {
+            self.input.regrab_all();
+            Ok(())
+        }
+        fn drop_drm_master(&mut self) -> io::Result<()> {
+            if let Some(k) = self.screen.kms() {
+                // Drain a pending page flip briefly before dropping master.
+                for _ in 0..8 {
+                    if !k.is_pending() {
+                        break;
+                    }
+                    let _ = k.dispatch();
+                }
+                k.drop_drm_master()?;
+            }
+            Ok(())
+        }
+        fn acquire_drm_master(&mut self) -> io::Result<()> {
+            if let Some(k) = self.screen.kms() {
+                k.acquire_drm_master()?;
+            }
+            Ok(())
+        }
+        fn restore_display(&mut self) -> io::Result<()> {
+            if let Some(k) = self.screen.kms() {
+                k.restore_mode()?;
+            }
+            Ok(())
+        }
+    }
+
+    struct LiveRunner {
+        env: Vec<String>,
+        system_bus: Option<session::SystemBus>,
+    }
+    impl session::DirectSwitchRunner for LiveRunner {
+        fn start_bridge(&mut self) -> Option<os::Pid> {
+            let candidates = ["/bin/poly-foreign-bridged", "/usr/local/bin/poly-foreign-bridged"];
+            let bin = candidates.iter().find(|p| fs::metadata(p).is_ok())?;
+            let argv = vec![(*bin).to_string()];
+            match os::spawn(&argv, &self.env) {
+                Ok(pid) => {
+                    println!("poly-compositor: started {bin} (pid {pid}) for foreign session");
+                    Some(pid)
+                }
+                Err(e) => {
+                    eprintln!("poly-compositor: failed to start {bin}: {e}");
+                    None
+                }
+            }
+        }
+        fn stop_bridge(&mut self, pid: os::Pid) {
+            os::terminate(pid);
+            let _ = os::try_wait(pid);
+        }
+        fn spawn_session(&mut self, target_id: &str, argv: &[String]) -> io::Result<os::Pid> {
+            if argv.is_empty() {
+                return Err(io::Error::other("empty session Exec command"));
+            }
+            // Start a real session D-Bus daemon for the foreign desktop when
+            // `dbus-run-session` is installed and the Exec line doesn't already
+            // wrap itself (e.g. `plasma-dbus-run-session-if-needed`).
+            let launch_argv: Vec<String> =
+                if !argv[0].contains("dbus-run-session") && fs::metadata("/usr/bin/dbus-run-session").is_ok() {
+                    let mut wrapped = Vec::with_capacity(argv.len() + 2);
+                    wrapped.push(String::from("/usr/bin/dbus-run-session"));
+                    wrapped.push(String::from("--"));
+                    wrapped.extend(argv.iter().cloned());
+                    wrapped
+                } else {
+                    argv.to_vec()
+                };
+            let pid = os::spawn(&launch_argv, &self.env)?;
+            println!("poly-compositor: switched to {target_id} (pid {pid})");
+            Ok(pid)
+        }
+        fn wait_session(&mut self, pid: os::Pid) -> io::Result<i32> {
+            if self.system_bus.is_none() {
+                return os::wait(pid);
+            }
+            loop {
+                if let Some(code) = os::try_wait(pid) {
+                    return Ok(code);
+                }
+                if let Some(sb) = self.system_bus.as_mut() {
+                    sb.service_once(20);
+                }
+            }
+        }
+    }
+
+    let seeded = session::seed_udev_database(&d.input.devices);
+    if seeded > 0 {
+        println!("poly-compositor: seeded {seeded} udev db record(s) in {}", session::UDEV_DATA_DIR);
+    }
+
+    let (system_bus, session_id) =
+        match session::SystemBus::open_for_session(os::getuid(), &switch.user, &switch.target_id, switch.kind) {
+            Ok((sb, sid)) => {
+                println!(
+                    "poly-compositor: system bus (org.freedesktop.login1) listening on {} for session {sid}",
+                    sb.address()
+                );
+                (Some(sb), sid)
+            }
+            Err(e) => {
+                eprintln!("poly-compositor: system bus login1 unavailable: {e}");
+                (None, String::from("1"))
+            }
+        };
+
+    // Deliberately omit `DBUS_SESSION_BUS_ADDRESS`: while `poly-compositor` is
+    // blocked inside `wait_session`, its in-process `poly-dbus` socket is not
+    // polled, so pointing the target desktop back at it would deadlock startup.
+    let mut target_env = vec![
+        format!("XDG_RUNTIME_DIR={runtime_dir}"),
+        format!("HOME={}", switch.home),
+        format!("USER={}", switch.user),
+        format!("LOGNAME={}", switch.user),
+        format!("XDG_SESSION_ID={session_id}"),
+        format!("XDG_SESSION_TYPE={}", switch.kind.xdg_session_type()),
+        format!("XDG_SESSION_DESKTOP={}", switch.target_id),
+        format!("XDG_CURRENT_DESKTOP={}", switch.desktop_names),
+        String::from("XDG_SEAT=seat0"),
+        String::from("XDG_VTNR=1"),
+        String::from("LANG=C.UTF-8"),
+        String::from("LC_ALL=C.UTF-8"),
+        String::from("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+        String::from("TERM=xterm-256color"),
+        // Software-rendering hints for foreign compositors on Poly's DRM virtio-gpu.
+        // Omit `KWIN_COMPOSE=Q`: KWin 6's deprecated QPainter backend leaves software-cursor
+        // trails across swapchain buffers; `LIBGL_ALWAYS_SOFTWARE=1` uses Mesa's `llvmpipe`
+        // (`kms_swrast`) OpenGL/GBM backend (with automatic fallback if EGL is absent).
+        String::from("LIBGL_ALWAYS_SOFTWARE=1"),
+        String::from("QT_QUICK_BACKEND=software"),
+        String::from("KWIN_DRM_NO_AMS=1"),
+        String::from("KWIN_FORCE_SW_CURSOR=1"),
+        String::from("KWIN_USE_BUFFER_AGE=0"),
+        String::from("KWIN_DRM_NO_DIRECT_SCANOUT=1"),
+        String::from("KWIN_DRM_USE_MODIFIERS=0"),
+        String::from("WLR_RENDERER=pixman"),
+        String::from("WLR_NO_HARDWARE_CURSORS=1"),
+        String::from("GSK_RENDERER=cairo"),
+        String::from("MUTTER_DEBUG_FORCE_KMS_MODE=simple"),
+    ];
+    if let Some(sb) = &system_bus {
+        target_env.push(format!("DBUS_SYSTEM_BUS_ADDRESS={}", sb.address()));
+    }
+    if let Some(disp) = x_display
+        && switch.kind == poly_session::SessionKind::X11
+    {
+        target_env.push(disp);
+    }
+
+    let mut hooks = LiveHooks { screen, input: &mut d.input };
+    let mut runner = LiveRunner { env: target_env, system_bus };
+    let outcome = session::run_direct_switch(&switch.target_id, &switch.exec, &mut hooks, &mut runner);
+    let _ = fs::remove_file(&switch.handoff_path);
+    server.scene_mut().damage_all();
+
+    match outcome {
+        session::DirectSwitchOutcome::Returned { exit_code, .. } => {
+            if exit_code == 0 {
+                d.finish_switch_return(format!("Returned to Poly Desktop from {}", switch.target_name), false, server);
+            } else {
+                d.finish_switch_return(
+                    format!("{} exited with status {exit_code} — returned to Poly Desktop", switch.target_name),
+                    true,
+                    server,
+                );
+            }
+        }
+        session::DirectSwitchOutcome::HandoffFailed { reason } => {
+            d.finish_switch_return(format!("Cannot switch to {}: {reason}", switch.target_name), true, server);
+        }
+        session::DirectSwitchOutcome::SpawnFailed { reason, reclaim_error } => {
+            let msg = match reclaim_error {
+                Some(re) => format!("Failed to launch {}: {reason} (display restore: {re})", switch.target_name),
+                None => format!("Failed to launch {}: {reason}", switch.target_name),
+            };
+            d.finish_switch_return(msg, true, server);
+        }
+        session::DirectSwitchOutcome::ReclaimFailed { exit_code, reason } => {
+            eprintln!("poly-compositor: DRM/input reclaim after {} (exit {exit_code}): {reason}", switch.target_id);
+            d.finish_switch_return(
+                format!("Returned from {}, display restore warning: {reason}", switch.target_name),
+                true,
+                server,
+            );
+        }
     }
 }
 
@@ -1589,5 +1860,29 @@ mod tests {
         clip_bridge.clear_from_macos(&mut server, None);
         assert!(clip_bridge.offered_wayland_mimes().is_empty());
         assert!(clip_bridge.offered_macos_utis().is_empty());
+    }
+
+    #[test]
+    fn damaged_area_extreme_rects_and_drag_cancel_churn() {
+        use poly_bridge::clipboard::ClipboardFormat;
+        use poly_bridge::dnd::NS_DRAG_OPERATION_COPY;
+        use poly_bridge::home::{HomeConfig, World};
+
+        // Must never overflow i32 when intersecting extreme coordinates.
+        let huge = [
+            poly_wayland::compose::Rect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX),
+            poly_wayland::compose::Rect::new(i32::MAX - 5, i32::MAX - 5, 100, 100),
+            poly_wayland::compose::Rect::new(-10, -10, 0, 0),
+        ];
+        let _ = damaged_area(&huge);
+
+        // 200 begin_drag -> cancel_drag cycles must leave zero dangling drag state.
+        let mut bridge = clipboard::ClipboardBridge::with_home(HomeConfig::new("poly"));
+        for _ in 0..200 {
+            bridge.begin_drag(World::MacOs, NS_DRAG_OPERATION_COPY, ClipboardFormat::MacUtf8Text, b"drag").unwrap();
+            assert!(bridge.active_drag().is_some());
+            bridge.cancel_drag();
+            assert!(bridge.active_drag().is_none());
+        }
     }
 }

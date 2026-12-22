@@ -502,7 +502,16 @@ impl LoginManager {
                 let Some(id) = arg_str(0) else {
                     return (err(call, dbus_errors::INVALID_ARGS, "GetSession takes (s)"), vec![], vec![]);
                 };
-                match self.sessions.get(id) {
+                let found = if id == "auto" || id.is_empty() {
+                    self.seats
+                        .get("seat0")
+                        .and_then(|s| s.active_session.as_deref())
+                        .and_then(|sid| self.sessions.get(sid))
+                        .or_else(|| self.sessions.values().next())
+                } else {
+                    self.sessions.get(id)
+                };
+                match found {
                     Some(s) => (Message::method_return(call, vec![Value::Path(s.object_path())]), vec![], vec![]),
                     None => (err(call, errors::NO_SUCH_SESSION, "no such session"), vec![], vec![]),
                 }
@@ -511,7 +520,14 @@ impl LoginManager {
                 let Some(pid) = call.body.first().and_then(Value::as_u32) else {
                     return (err(call, dbus_errors::INVALID_ARGS, "GetSessionByPID takes (u)"), vec![], vec![]);
                 };
-                match self.sessions.values().find(|s| s.pids.contains(&pid) || s.leader_pid == pid) {
+                let found =
+                    self.sessions.values().find(|s| s.pids.contains(&pid) || s.leader_pid == pid).or_else(|| {
+                        self.seats
+                            .get("seat0")
+                            .and_then(|s| s.active_session.as_deref())
+                            .and_then(|sid| self.sessions.get(sid))
+                    });
+                match found {
                     Some(s) => (Message::method_return(call, vec![Value::Path(s.object_path())]), vec![], vec![]),
                     None => (err(call, errors::NO_SESSION_FOR_PID, "no session for PID"), vec![], vec![]),
                 }
@@ -520,7 +536,8 @@ impl LoginManager {
                 let Some(id) = arg_str(0) else {
                     return (err(call, dbus_errors::INVALID_ARGS, "GetSeat takes (s)"), vec![], vec![]);
                 };
-                match self.seats.get(id) {
+                let key = if id == "auto" || id.is_empty() { "seat0" } else { id };
+                match self.seats.get(key) {
                     Some(s) => (Message::method_return(call, vec![Value::Path(s.object_path())]), vec![], vec![]),
                     None => (err(call, errors::NO_SUCH_SEAT, "no such seat"), vec![], vec![]),
                 }

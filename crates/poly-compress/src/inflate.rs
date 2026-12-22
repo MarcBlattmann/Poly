@@ -182,8 +182,11 @@ impl<'a> BitReader<'a> {
 /// Two-level Huffman lookup table:
 /// - Direct entry (bit 31 == 0): `symbol (bits 0..15) | (bit_len << 16)` (0 means invalid).
 /// - Subtable pointer (bit 31 == 1): `(1 << 31) | (sub_bits << 24) | sub_offset`.
+///
+/// The primary table lives on the heap (`Vec<u32>`) so inflating inside the
+/// kernel never puts multiple 2 KiB tables on a 16 KiB kernel thread stack.
 struct HuffmanTable {
-    primary: [u32; PRIMARY_SIZE],
+    primary: Vec<u32>,
     secondary: Vec<u32>,
 }
 
@@ -204,7 +207,7 @@ impl HuffmanTable {
             }
         }
         if max_len == 0 {
-            return Ok(Self { primary: [0; PRIMARY_SIZE], secondary: Vec::new() });
+            return Ok(Self { primary: vec![0u32; PRIMARY_SIZE], secondary: Vec::new() });
         }
         // Reject over-subscribed code length sets (RFC 1951 section 3.2.2).
         let mut left: i32 = 1;
@@ -222,9 +225,9 @@ impl HuffmanTable {
         }
 
         // First pass: fill primary entries (len <= PRIMARY_BITS) and record max length per overflow root prefix.
-        let mut primary = [0u32; PRIMARY_SIZE];
-        let mut sub_max = [0u8; PRIMARY_SIZE];
-        let mut codes = [0u32; 320];
+        let mut primary = vec![0u32; PRIMARY_SIZE];
+        let mut sub_max = vec![0u8; PRIMARY_SIZE];
+        let mut codes = vec![0u32; lengths.len()];
         let mut has_secondary = false;
         for (sym, &l) in lengths.iter().enumerate() {
             if l == 0 {
@@ -263,8 +266,7 @@ impl HuffmanTable {
             }
             secondary = vec![0u32; total_sub];
             let mut sub_off = 0usize;
-            for p in 0..PRIMARY_SIZE {
-                let m = sub_max[p];
+            for (p, &m) in sub_max.iter().enumerate() {
                 if m > PRIMARY_BITS as u8 {
                     let sub_bits = u32::from(m - PRIMARY_BITS as u8);
                     primary[p] = (1u32 << 31) | (sub_bits << 24) | (sub_off as u32);
@@ -304,7 +306,7 @@ impl HuffmanTable {
 }
 
 #[inline(always)]
-fn decode_tables(primary: &[u32; PRIMARY_SIZE], secondary: &[u32], br: &mut BitReader<'_>) -> Result<u16, Error> {
+fn decode_tables(primary: &[u32], secondary: &[u32], br: &mut BitReader<'_>) -> Result<u16, Error> {
     let entry = primary[(br.buf & PRIMARY_MASK) as usize];
     if (entry as i32) >= 0 {
         let nbits = entry >> 16;
@@ -372,9 +374,9 @@ fn read_dynamic_tables(br: &mut BitReader<'_>) -> Result<(HuffmanTable, HuffmanT
 
 fn inflate_block(
     br: &mut BitReader<'_>,
-    lit_primary: &[u32; PRIMARY_SIZE],
+    lit_primary: &[u32],
     lit_secondary: &[u32],
-    dist_primary: &[u32; PRIMARY_SIZE],
+    dist_primary: &[u32],
     dist_secondary: &[u32],
     out: &mut Vec<u8>,
     max_out: usize,

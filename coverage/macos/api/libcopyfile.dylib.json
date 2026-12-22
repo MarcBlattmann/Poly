@@ -1,5 +1,5 @@
 [
-{"symbol":"copyfile","src":["macos-sdk"]},
+{"symbol":"copyfile","status":"stub","src":["macos-sdk"]},
 {"symbol":"copyfile_state_alloc","src":["macos-sdk"]},
 {"symbol":"copyfile_state_free","src":["macos-sdk"]},
 {"symbol":"copyfile_state_get","src":["macos-sdk"]},

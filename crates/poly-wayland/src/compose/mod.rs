@@ -214,30 +214,71 @@ impl Framebuffer for MemoryFramebuffer {
     }
 }
 
+/// Exact `(x + 127) / 255` for `0 <= x <= 65025` (no integer division).
+#[inline(always)]
+pub(crate) const fn div255_round(x: u32) -> u32 {
+    let t = x + 128;
+    (t + (t >> 8)) >> 8
+}
+
+/// Exact `(x + 127) / 255` simultaneously on two 16-bit lanes packed in `0x00ff_00ff` positions.
+#[inline(always)]
+pub(crate) const fn div255_round_pair(x: u32) -> u32 {
+    let t = x + 0x0080_0080;
+    ((t + ((t >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff
+}
+
 /// `src` (premultiplied) over `dst`: `src + dst * (1 - alpha)`, per channel,
 /// rounded to the nearest value. The result is opaque if `dst` was.
+#[inline]
 pub fn over(src: u32, dst: u32) -> u32 {
     let a = src >> 24;
     if a == 0xff {
         return src;
     }
-    if a == 0 && src == 0 {
+    if src == 0 {
         return dst;
     }
     let inv = 255 - a;
-    let channel = |shift: u32| {
-        let s = (src >> shift) & 0xff;
-        let d = (dst >> shift) & 0xff;
-        (s + (d * inv + 127) / 255).min(255) << shift
-    };
-    channel(24) | channel(16) | channel(8) | channel(0)
+    let d_rb = div255_round_pair((dst & 0x00ff_00ff) * inv);
+    let s_rb = (src & 0x00ff_00ff) + d_rb;
+    let rb = (s_rb | (((s_rb >> 8) & 0x0001_0001) * 0xff)) & 0x00ff_00ff;
+
+    let d_ag = div255_round_pair(((dst >> 8) & 0x00ff_00ff) * inv);
+    let s_ag = ((src >> 8) & 0x00ff_00ff) + d_ag;
+    let ag = (s_ag | (((s_ag >> 8) & 0x0001_0001) * 0xff)) & 0x00ff_00ff;
+
+    rb | (ag << 8)
+}
+
+/// `over(src, dst) | 0xff00_0000`, skipping the alpha channel arithmetic.
+#[inline(always)]
+pub(crate) fn over_opaque(src: u32, dst: u32) -> u32 {
+    let a = src >> 24;
+    if a == 0xff {
+        return src;
+    }
+    if src == 0 {
+        return dst | 0xff00_0000;
+    }
+    let inv = 255 - a;
+    let d_rb = div255_round_pair((dst & 0x00ff_00ff) * inv);
+    let s_rb = (src & 0x00ff_00ff) + d_rb;
+    let rb = (s_rb | (((s_rb >> 8) & 0x0001_0001) * 0xff)) & 0x00ff_00ff;
+
+    let d_g = div255_round(((dst >> 8) & 0xff) * inv);
+    let g = (((src >> 8) & 0xff) + d_g).min(255) << 8;
+
+    0xff00_0000 | rb | g
 }
 
 /// The opaque colour `rgb` with coverage `alpha`, premultiplied.
+#[inline]
 pub fn with_alpha(rgb: u32, alpha: u8) -> u32 {
     let a = u32::from(alpha);
-    let channel = |shift: u32| ((((rgb >> shift) & 0xff) * a + 127) / 255) << shift;
-    a << 24 | channel(16) | channel(8) | channel(0)
+    let rb = div255_round_pair((rgb & 0x00ff_00ff) * a);
+    let g = div255_round(((rgb >> 8) & 0xff) * a) << 8;
+    (a << 24) | rb | g
 }
 
 #[cfg(test)]

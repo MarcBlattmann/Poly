@@ -335,10 +335,36 @@ pub fn drain_main_queue() {
     }
 }
 
-/// Drains any prior runnable items on `queue_id` before executing a
-/// `dispatch_sync` block inline.
+/// Pops one runnable source event targeting `queue_id`.
+fn pop_ready_source_event_for_queue(queue_id: u64) -> Option<(u64, WorkItem)> {
+    let mut state = STATE.lock();
+    state.ensure_init();
+    if state.is_queue_suspended(queue_id) {
+        return None;
+    }
+    for &ptr in &state.sources {
+        // SAFETY: `state.sources` only contains live `SourceObj` pointers.
+        let src = unsafe { &mut *(ptr as *mut SourceObj) };
+        if src.meta.is_suspended() || src.source.target_queue != queue_id {
+            continue;
+        }
+        if let Some((handler, _data)) = src.source.take_event() {
+            return Some((src.header.id, handler));
+        }
+    }
+    None
+}
+
+/// Drains any prior runnable items and ready source events on `queue_id`
+/// before executing a `dispatch_sync` block inline.
 pub fn drain_queue_for_sync(queue_id: u64) {
+    let _ = poll_timers_and_sources();
     loop {
+        let mut did_work = false;
+        while let Some((src_id, handler)) = pop_ready_source_event_for_queue(queue_id) {
+            did_work = true;
+            run_source_event(src_id, queue_id, handler);
+        }
         let next = {
             let mut state = STATE.lock();
             state.ensure_init();
@@ -348,10 +374,14 @@ pub fn drain_queue_for_sync(queue_id: u64) {
                 state.queue_mut(queue_id).and_then(|q| q.pop_next_runnable())
             }
         };
-        let Some(item) = next else {
+        if let Some(item) = next {
+            did_work = true;
+            run_on_queue(queue_id, item);
+            let _ = poll_timers_and_sources();
+        }
+        if !did_work {
             break;
-        };
-        run_on_queue(queue_id, item);
+        }
     }
 }
 

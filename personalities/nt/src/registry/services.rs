@@ -238,7 +238,7 @@ pub fn set_value_key<K: NtKernel>(k: &mut K, regs: &SyscallRegs) -> Result<NtSta
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     let name = value_name(k, name)?;
-    let mut bytes = alloc::vec![0u8; size];
+    let mut bytes = crate::io::services::capture_buffer(size)?;
     if size > 0 {
         abi::read(k, data, &mut bytes)?;
     }

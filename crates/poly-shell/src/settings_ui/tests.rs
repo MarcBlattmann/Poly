@@ -391,6 +391,92 @@ fn desktop_page_lists_sessions_installs_removes_and_switches() {
 }
 
 #[test]
+fn desktop_page_shows_live_install_remove_progress_errors_and_grouping() {
+    use poly_session::catalog::DesktopState;
+    let text = Text::new(None);
+    let st = Settings::default();
+    let mut i = info();
+    i.desktop = DesktopSettingsState::with_probed_sessions(
+        "poly",
+        &[
+            ("gnome.desktop", "[Desktop Entry]\nName=GNOME\nExec=/usr/bin/gnome-session\nDesktopNames=GNOME\n"),
+            ("plasma.desktop", "[Desktop Entry]\nName=Broken\nExec=\"unterminated\n"),
+        ],
+    );
+    // Search matches lightweight desktops too.
+    assert_eq!(search("weston").first().map(|r| r.0), Some(Page::Desktop));
+    assert_eq!(search("sway").first().map(|r| r.0), Some(Page::Desktop));
+    assert_eq!(search("xfce").first().map(|r| r.0), Some(Page::Desktop));
+
+    let mut win = SettingsWindow { page: Page::Desktop, ..SettingsWindow::default() };
+
+    // Section headers group installed vs available desktops.
+    let c = cx(&st, &i, &text);
+    let (items, targets) = win.layout(W, H, &c);
+    assert!(items.iter().any(|it| matches!(it, Item::Text { text, .. } if text == "Active & installed desktops")));
+    assert!(items.iter().any(|it| matches!(it, Item::Text { text, .. } if text == "Available to install")));
+    // Broken Plasma row offers Reinstall and Remove.
+    assert!(items.iter().any(|it| matches!(it, Item::Button { label, .. } if label == "Reinstall")));
+    assert!(targets.iter().any(|(_, t)| *t == Target::InstallDesktop(2)));
+    assert!(targets.iter().any(|(_, t)| *t == Target::RemoveDesktop(2)));
+    assert!(targets.iter().all(|(r, _)| r.right() <= W && r.bottom() <= H));
+
+    // Begin installing Weston (index 3) and advance progress to 45%.
+    i.desktop.begin_install("weston", "Downloading…");
+    i.desktop.update_job_progress("weston", Some(45), "Downloading…");
+    assert_eq!(i.desktop.row("weston").unwrap().state, DesktopState::Installing { percent: Some(45) });
+    assert_eq!(i.desktop.row("weston").unwrap().subtitle(), "Downloading… (45%)");
+    let c = cx(&st, &i, &text);
+    let (items, targets) = win.layout(W, H, &c);
+    assert!(items.iter().any(|it| matches!(it, Item::Bar { value: 45, .. })));
+    assert!(items.iter().any(|it| matches!(it, Item::Text { text, .. } if text == "45%")));
+    // Active row disables Install and offers Cancel; other uninstalled rows cannot trigger duplicate installs.
+    assert!(!targets.iter().any(|(_, t)| matches!(t, Target::InstallDesktop(3) | Target::InstallDesktop(4))));
+    let (cx_x, cx_y) = at(&win, &c, Target::CancelDesktopJob(3));
+    assert_eq!(win.button(cx_x, cx_y, true, W, H, &c).1, Some(Change::CancelDesktopJob("weston".into())));
+    // Window still draws cleanly with progress bar.
+    let mut fb = MemoryFramebuffer::new(W as u32, H as u32);
+    win.draw(&mut fb, W, H, Scale::from_int(1), &c);
+
+    // Begin removing GNOME (index 1).
+    i.desktop.refresh_from_probed(&[(
+        "gnome.desktop",
+        "[Desktop Entry]\nName=GNOME\nExec=/usr/bin/gnome-session\nDesktopNames=GNOME\n",
+    )]);
+    i.desktop.begin_remove("gnome", "Removing packages…");
+    let c = cx(&st, &i, &text);
+    let (items, targets) = win.layout(W, H, &c);
+    assert!(items.iter().any(|it| matches!(it, Item::Text { text, .. } if text == "Removing")));
+    assert!(!targets.iter().any(|(_, t)| matches!(t, Target::RemoveDesktop(1))));
+    assert!(targets.iter().any(|(_, t)| matches!(t, Target::CancelDesktopJob(1))));
+
+    // Error state renders danger ink and actionable message (after GNOME removal ends).
+    i.desktop.refresh_from_probed(&[(
+        "gnome.desktop",
+        "[Desktop Entry]\nName=GNOME\nExec=/usr/bin/gnome-session\nDesktopNames=GNOME\n",
+    )]);
+    i.desktop.fail_job("weston", "Network offline — check connection and retry", DesktopState::NotInstalled);
+    let c = cx(&st, &i, &text);
+    let (items, targets) = win.layout(W, H, &c);
+    assert!(items.iter().any(|it| matches!(
+        it,
+        Item::Text { text, rgb, .. } if text.contains("Network offline") && *rgb == pal().danger
+    )));
+    assert!(targets.iter().any(|(_, t)| *t == Target::InstallDesktop(3)));
+    assert!(targets.iter().all(|(r, _)| r.right() <= W && r.bottom() <= H));
+
+    // Refreshing after install flips Weston to Installed with Switch now & Remove.
+    i.desktop.refresh_from_probed(&[(
+        "weston.desktop",
+        "[Desktop Entry]\nName=Weston\nExec=/usr/bin/weston\nDesktopNames=Weston\n",
+    )]);
+    let c = cx(&st, &i, &text);
+    let (_, targets) = win.layout(W, H, &c);
+    assert!(targets.iter().any(|(_, t)| *t == Target::SwitchDesktop(3)));
+    assert!(targets.iter().any(|(_, t)| *t == Target::RemoveDesktop(3)));
+}
+
+#[test]
 fn default_apps_page_manages_browsers_and_shares_package_sets() {
     let text = Text::new(None);
     let st = Settings::default();

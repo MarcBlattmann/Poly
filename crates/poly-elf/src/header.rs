@@ -153,18 +153,19 @@ pub struct ProgramHeader {
 }
 
 impl ProgramHeader {
-    /// Reads the program header at `off`; `None` if it does not fit.
-    fn read(data: &[u8], off: usize) -> Option<ProgramHeader> {
-        Some(ProgramHeader {
-            p_type: u32_at(data, off)?,
-            flags: u32_at(data, off.checked_add(4)?)?,
-            offset: u64_at(data, off.checked_add(8)?)?,
-            vaddr: u64_at(data, off.checked_add(16)?)?,
-            paddr: u64_at(data, off.checked_add(24)?)?,
-            filesz: u64_at(data, off.checked_add(32)?)?,
-            memsz: u64_at(data, off.checked_add(40)?)?,
-            align: u64_at(data, off.checked_add(48)?)?,
-        })
+    /// Reads a program header from an exact 56-byte slice (zero bounds checks).
+    #[inline]
+    fn from_bytes(b: &[u8; PHDR_SIZE]) -> ProgramHeader {
+        ProgramHeader {
+            p_type: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            flags: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            offset: u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+            vaddr: u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+            paddr: u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]),
+            filesz: u64::from_le_bytes([b[32], b[33], b[34], b[35], b[36], b[37], b[38], b[39]]),
+            memsz: u64::from_le_bytes([b[40], b[41], b[42], b[43], b[44], b[45], b[46], b[47]]),
+            align: u64::from_le_bytes([b[48], b[49], b[50], b[51], b[52], b[53], b[54], b[55]]),
+        }
     }
 
     /// End of the segment in memory (`p_vaddr + p_memsz`); validated not to wrap.
@@ -209,6 +210,12 @@ pub struct Elf<'a> {
     phoff: usize,
     phnum: u16,
     load_count: usize,
+    /// Cached summary across all `PT_LOAD` segments so `LoadPlan` and
+    /// `Footprint` avoid re-decoding the program header table.
+    max_load_align: u64,
+    first_load_vaddr: u64,
+    last_load_mem_end: u64,
+    phdr_vaddr_cached: Option<u64>,
     interp: Option<&'a [u8]>,
     phdr: Option<ProgramHeader>,
     dynamic: Option<ProgramHeader>,
@@ -235,47 +242,43 @@ impl<'a> Elf<'a> {
         if data.get(..4) != Some(b"\x7fELF") {
             return Err(Error::NotElf);
         }
-        if data.len() < EHDR_SIZE {
-            return Err(Error::Truncated);
-        }
+        let ehdr: &[u8; EHDR_SIZE] = data.get(..EHDR_SIZE).and_then(|s| s.try_into().ok()).ok_or(Error::Truncated)?;
         // e_ident (gABI "ELF Identification").
-        if data[4] != ELFCLASS64 {
+        if ehdr[4] != ELFCLASS64 {
             return Err(Error::UnsupportedClass);
         }
-        if data[5] != ELFDATA2LSB {
+        if ehdr[5] != ELFDATA2LSB {
             return Err(Error::UnsupportedEncoding);
         }
-        if data[6] != EV_CURRENT {
+        if ehdr[6] != EV_CURRENT {
             return Err(Error::UnsupportedVersion);
         }
-        let os_abi = data[7];
+        let os_abi = ehdr[7];
         if os_abi != ELFOSABI_SYSV && os_abi != ELFOSABI_GNU {
             return Err(Error::UnsupportedOsAbi);
         }
-        // The fixed-size fields; the header is known to be 64 bytes long.
-        let field16 = |off| u16_at(data, off).ok_or(Error::Truncated);
-        let field32 = |off| u32_at(data, off).ok_or(Error::Truncated);
-        let field64 = |off| u64_at(data, off).ok_or(Error::Truncated);
-        let elf_type = match field16(16)? {
+        let elf_type = match u16::from_le_bytes([ehdr[16], ehdr[17]]) {
             ET_EXEC => ElfType::Exec,
             ET_DYN => ElfType::Dyn,
             _ => return Err(Error::UnsupportedType),
         };
-        if field16(18)? != EM_X86_64 {
+        if u16::from_le_bytes([ehdr[18], ehdr[19]]) != EM_X86_64 {
             return Err(Error::UnsupportedMachine);
         }
-        if field32(20)? != u32::from(EV_CURRENT) {
+        if u32::from_le_bytes([ehdr[20], ehdr[21], ehdr[22], ehdr[23]]) != u32::from(EV_CURRENT) {
             return Err(Error::UnsupportedVersion);
         }
-        let entry = field64(24)?;
-        let phoff = field64(32)?;
-        if usize::from(field16(52)?) < EHDR_SIZE {
+        let entry =
+            u64::from_le_bytes([ehdr[24], ehdr[25], ehdr[26], ehdr[27], ehdr[28], ehdr[29], ehdr[30], ehdr[31]]);
+        let phoff =
+            u64::from_le_bytes([ehdr[32], ehdr[33], ehdr[34], ehdr[35], ehdr[36], ehdr[37], ehdr[38], ehdr[39]]);
+        if usize::from(u16::from_le_bytes([ehdr[52], ehdr[53]])) < EHDR_SIZE {
             return Err(Error::BadHeaderSize);
         }
-        if usize::from(field16(54)?) != PHDR_SIZE {
+        if usize::from(u16::from_le_bytes([ehdr[54], ehdr[55]])) != PHDR_SIZE {
             return Err(Error::BadPhentsize);
         }
-        let phnum = field16(56)?;
+        let phnum = u16::from_le_bytes([ehdr[56], ehdr[57]]);
         if phnum == PN_XNUM {
             return Err(Error::TooManyProgramHeaders);
         }
@@ -295,6 +298,10 @@ impl<'a> Elf<'a> {
             phoff,
             phnum,
             load_count: 0,
+            max_load_align: PAGE_SIZE,
+            first_load_vaddr: 0,
+            last_load_mem_end: 0,
+            phdr_vaddr_cached: None,
             interp: None,
             phdr: None,
             dynamic: None,
@@ -302,6 +309,12 @@ impl<'a> Elf<'a> {
             gnu_stack: None,
         };
         let mut prev_load: Option<ProgramHeader> = None;
+        let mut entry_ok = false;
+        let mut phdr_in_mem = false;
+        let mut table_vaddr: Option<u64> = None;
+        let table_start_u64 = phoff as u64;
+        let table_len_u64 = table_len as u64;
+        let table_end_u64 = table_start_u64.checked_add(table_len_u64);
         for ph in elf.program_headers() {
             match ph.p_type {
                 PT_LOAD => {
@@ -310,7 +323,30 @@ impl<'a> Elf<'a> {
                     if elf.load_count > MAX_LOAD_SEGMENTS {
                         return Err(Error::TooManyLoadSegments);
                     }
+                    if ph.align > elf.max_load_align {
+                        elf.max_load_align = ph.align;
+                    }
+                    if !entry_ok && ph.contains(entry, 1) {
+                        entry_ok = true;
+                    }
+                    if !phdr_in_mem
+                        && let Some(p) = elf.phdr
+                        && ph.contains(p.vaddr, table_len_u64)
+                    {
+                        phdr_in_mem = true;
+                    }
+                    if table_vaddr.is_none()
+                        && let Some(end) = table_end_u64
+                        && table_start_u64 >= ph.offset
+                        && end <= ph.offset.saturating_add(ph.filesz)
+                    {
+                        table_vaddr = Some(ph.vaddr + (table_start_u64 - ph.offset));
+                    }
                     if ph.memsz != 0 {
+                        if prev_load.is_none() {
+                            elf.first_load_vaddr = ph.vaddr;
+                        }
+                        elf.last_load_mem_end = ph.mem_end();
                         prev_load = Some(ph);
                     }
                 }
@@ -334,15 +370,16 @@ impl<'a> Elf<'a> {
         if prev_load.is_none() {
             return Err(Error::NoLoadableSegments);
         }
-
-        // Checks that need every PT_LOAD segment.
-        if !elf.in_memory(entry, 1) {
+        if !entry_ok {
             return Err(Error::BadEntry);
         }
-        if let Some(phdr) = elf.phdr
-            && (phdr.memsz < table_len as u64 || !elf.in_memory(phdr.vaddr, table_len as u64))
-        {
-            return Err(Error::BadPhdr);
+        if let Some(phdr) = elf.phdr {
+            if phdr.memsz < table_len_u64 || (!phdr_in_mem && !elf.in_memory(phdr.vaddr, table_len_u64)) {
+                return Err(Error::BadPhdr);
+            }
+            elf.phdr_vaddr_cached = Some(phdr.vaddr);
+        } else {
+            elf.phdr_vaddr_cached = table_vaddr;
         }
         if let Some(tls) = elf.tls
             && tls.filesz != 0
@@ -391,8 +428,27 @@ impl<'a> Elf<'a> {
     }
 
     /// All program headers, in file order.
+    #[inline]
     pub fn program_headers(&self) -> ProgramHeaders<'a> {
-        ProgramHeaders { table: self.program_header_table(), next: 0 }
+        ProgramHeaders { chunks: self.program_header_table().chunks_exact(PHDR_SIZE) }
+    }
+
+    /// Cached maximum alignment across all `PT_LOAD` segments (at least `PAGE_SIZE`).
+    #[inline]
+    pub(crate) const fn max_load_align(&self) -> u64 {
+        self.max_load_align
+    }
+
+    /// Cached link-time `p_vaddr` of the first non-empty `PT_LOAD` segment.
+    #[inline]
+    pub(crate) const fn first_load_vaddr(&self) -> u64 {
+        self.first_load_vaddr
+    }
+
+    /// Cached link-time `mem_end` of the last non-empty `PT_LOAD` segment.
+    #[inline]
+    pub(crate) const fn last_load_mem_end(&self) -> u64 {
+        self.last_load_mem_end
     }
 
     /// The `PT_LOAD` program headers, in file (and address) order.
@@ -438,16 +494,9 @@ impl<'a> Elf<'a> {
     /// segment whose file contents include the table (static executables
     /// usually have no `PT_PHDR`, but their first segment starts at file
     /// offset 0 and so maps the table). `None` if no segment maps it.
+    #[inline]
     pub fn phdr_vaddr(&self) -> Option<u64> {
-        if let Some(phdr) = self.phdr {
-            return Some(phdr.vaddr);
-        }
-        let start = self.phoff as u64;
-        let len = (usize::from(self.phnum) * PHDR_SIZE) as u64;
-        let end = start.checked_add(len)?;
-        self.load_segments()
-            .find(|ph| start >= ph.offset && end <= ph.offset.saturating_add(ph.filesz))
-            .map(|ph| ph.vaddr + (start - ph.offset))
+        self.phdr_vaddr_cached
     }
 
     /// Whether `[addr, addr + len)` lies inside one segment's memory image.
@@ -467,17 +516,17 @@ impl<'a> Elf<'a> {
 /// Iterator over a validated program header table.
 #[derive(Clone, Debug)]
 pub struct ProgramHeaders<'a> {
-    table: &'a [u8],
-    next: usize,
+    chunks: core::slice::ChunksExact<'a, u8>,
 }
 
 impl Iterator for ProgramHeaders<'_> {
     type Item = ProgramHeader;
 
+    #[inline]
     fn next(&mut self) -> Option<ProgramHeader> {
-        let ph = ProgramHeader::read(self.table, self.next.checked_mul(PHDR_SIZE)?)?;
-        self.next += 1;
-        Some(ph)
+        let chunk = self.chunks.next()?;
+        let arr: &[u8; PHDR_SIZE] = chunk.try_into().ok()?;
+        Some(ProgramHeader::from_bytes(arr))
     }
 }
 
@@ -503,9 +552,10 @@ fn check_load(file_len: u64, ph: &ProgramHeader, prev: Option<&ProgramHeader>) -
     if !valid_align(ph.align) {
         return Err(Error::BadAlignment);
     }
-    // gABI: "p_vaddr should equal p_offset, modulo p_align". Mapping by
-    // pages needs the same congruence modulo the page size.
-    if ph.vaddr % PAGE_SIZE != ph.offset % PAGE_SIZE || (ph.align > 1 && ph.vaddr % ph.align != ph.offset % ph.align) {
+    // gABI: "p_vaddr should equal p_offset, modulo p_align". Both PAGE_SIZE
+    // and valid p_align (> 1) are powers of two, so a single bitmask checks both.
+    let mask = ph.align.max(PAGE_SIZE) - 1;
+    if ((ph.vaddr ^ ph.offset) & mask) != 0 {
         return Err(Error::MisalignedSegment);
     }
     let file_end = ph.offset.checked_add(ph.filesz).ok_or(Error::AddressOverflow)?;
@@ -546,14 +596,6 @@ fn interp_path<'a>(data: &'a [u8], ph: &ProgramHeader) -> Result<&'a [u8], Error
         return Err(Error::BadInterp);
     }
     Ok(path)
-}
-
-fn u16_at(b: &[u8], off: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(b.get(off..off.checked_add(2)?)?.try_into().ok()?))
-}
-
-fn u32_at(b: &[u8], off: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(off..off.checked_add(4)?)?.try_into().ok()?))
 }
 
 pub(crate) fn u64_at(b: &[u8], off: usize) -> Option<u64> {

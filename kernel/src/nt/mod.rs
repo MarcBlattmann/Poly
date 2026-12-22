@@ -901,7 +901,8 @@ fn run_noting_completions<R>(s: &mut NtState, f: impl FnOnce(&mut NtState) -> R)
 #[cold]
 #[inline(never)]
 fn make_state(slot: &mut Option<NtState>) {
-    build_state(slot);
+    let reg = registry::load_boot_registry();
+    build_state(slot, reg);
     let Some(state) = slot.as_mut() else { return };
     // The i686 ntdll every 32-bit process maps (ADR 0186).
     state.sys.ntdll32 = NTDLL32;
@@ -948,9 +949,9 @@ fn make_state(slot: &mut Option<NtState>) {
 /// The NT state with nothing set up yet, into `slot` (see [`make_state`]).
 #[cold]
 #[inline(never)]
-fn build_state(slot: &mut Option<NtState>) {
+fn build_state(slot: &mut Option<NtState>, reg: poly_registry::Registry) {
     *slot = Some(NtState {
-        sys: registry::boot_system(),
+        sys: NtSystem::with_registry(reg),
         processes: proctable::ProcTable::default(),
         sections: Sections::default(),
         ctl: BTreeMap::new(),

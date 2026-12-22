@@ -22,7 +22,7 @@
 //! Coordinates are physical pixels; colours opaque `0xRRGGBB`, drawn with a
 //! coverage over what is there (framebuffers hold opaque `xrgb8888`).
 
-use super::{Framebuffer, Rect};
+use super::{Framebuffer, Rect, div255_round, div255_round_pair};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -57,6 +57,7 @@ pub fn ceil(x: f32) -> f32 {
 
 /// `src` (opaque `0xRRGGBB`) over the opaque `dst` with coverage `a`
 /// (0-255), in sRGB as browsers blend.
+#[inline]
 pub fn mix(dst: u32, src: u32, a: u32) -> u32 {
     if a >= 255 {
         return src | 0xff00_0000;
@@ -64,11 +65,22 @@ pub fn mix(dst: u32, src: u32, a: u32) -> u32 {
     if a == 0 {
         return dst | 0xff00_0000;
     }
-    let ch = |s: u32| {
-        let (sv, dv) = ((src >> s) & 0xff, (dst >> s) & 0xff);
-        ((sv * a + dv * (255 - a) + 127) / 255) << s
-    };
-    0xff00_0000 | ch(16) | ch(8) | ch(0)
+    let inv = 255 - a;
+    let rb = div255_round_pair((src & 0x00ff_00ff) * a + (dst & 0x00ff_00ff) * inv);
+    let g = div255_round(((src >> 8) & 0xff) * a + ((dst >> 8) & 0xff) * inv) << 8;
+    0xff00_0000 | rb | g
+}
+
+/// Specialised `mix(dst, 0, a)` for black shadows (avoids touching `src`).
+#[inline(always)]
+fn mix_black(dst: u32, a: u32) -> u32 {
+    if a >= 255 {
+        return 0xff00_0000;
+    }
+    let inv = 255 - a;
+    let rb = div255_round_pair((dst & 0x00ff_00ff) * inv);
+    let g = div255_round(((dst >> 8) & 0xff) * inv) << 8;
+    0xff00_0000 | rb | g
 }
 
 /// A coverage (0.0 to 1.0) times an alpha (0-255) as a blend weight.
@@ -159,12 +171,31 @@ pub fn rounded_distance(b: &Box2, radii: Radii, px: f32, py: f32) -> f32 {
     let qx = fabs(px - cx) - (hw - r);
     let qy = fabs(py - cy) - (hh - r);
     let (ox, oy) = (qx.max(0.0), qy.max(0.0));
-    sqrt(ox * ox + oy * oy) + qx.max(qy).min(0.0) - r
+    let out = if ox == 0.0 && oy == 0.0 { 0.0 } else { sqrt(ox * ox + oy * oy) };
+    out + qx.max(qy).min(0.0) - r
 }
 
 /// How much of the pixel at (`x`, `y`) the rounded rectangle covers.
 pub fn rounded_coverage(b: &Box2, radii: Radii, x: i32, y: i32) -> f32 {
     (0.5 - rounded_distance(b, radii, x as f32 + 0.5, y as f32 + 0.5)).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn fill_span(row: &mut [u32], rgb: u32, alpha: u8) {
+    if alpha == 255 {
+        row.fill(rgb | 0xff00_0000);
+    } else {
+        let a = u32::from(alpha);
+        let inv = 255 - a;
+        let s_rb = (rgb & 0x00ff_00ff) * a;
+        let s_g = ((rgb >> 8) & 0xff) * a;
+        for p in row.iter_mut() {
+            let d = *p;
+            let rb = div255_round_pair(s_rb + (d & 0x00ff_00ff) * inv);
+            let g = div255_round(s_g + ((d >> 8) & 0xff) * inv) << 8;
+            *p = 0xff00_0000 | rb | g;
+        }
+    }
 }
 
 /// Draw coverage `cov(x, y)` of `rgb` at `alpha` over the pixels of `area`
@@ -183,15 +214,34 @@ fn paint(
     if area.is_empty() || alpha == 0 {
         return;
     }
+    let solid_x0 = solid.x.max(area.x);
+    let solid_x1 = solid.right().min(area.right());
+    let has_solid_x = !solid.is_empty() && solid_x0 < solid_x1;
     for y in area.y..area.bottom() {
         let row = fb.row_mut(y as u32);
-        let inner = y >= solid.y && y < solid.bottom();
-        for x in area.x..area.right() {
-            let w =
-                if inner && x >= solid.x && x < solid.right() { u32::from(alpha) } else { weight(cov(x, y), alpha) };
-            if w > 0 {
-                let p = &mut row[x as usize];
-                *p = mix(*p, rgb, w);
+        if has_solid_x && y >= solid.y && y < solid.bottom() {
+            for x in area.x..solid_x0 {
+                let w = weight(cov(x, y), alpha);
+                if w > 0 {
+                    let p = &mut row[x as usize];
+                    *p = mix(*p, rgb, w);
+                }
+            }
+            fill_span(&mut row[solid_x0 as usize..solid_x1 as usize], rgb, alpha);
+            for x in solid_x1..area.right() {
+                let w = weight(cov(x, y), alpha);
+                if w > 0 {
+                    let p = &mut row[x as usize];
+                    *p = mix(*p, rgb, w);
+                }
+            }
+        } else {
+            for x in area.x..area.right() {
+                let w = weight(cov(x, y), alpha);
+                if w > 0 {
+                    let p = &mut row[x as usize];
+                    *p = mix(*p, rgb, w);
+                }
             }
         }
     }
@@ -199,15 +249,40 @@ fn paint(
 
 /// Fill the rectangle `r` with corners `radii`, anti-aliased.
 pub fn fill_rounded(fb: &mut dyn Framebuffer, clip: Rect, r: Rect, radii: Radii, rgb: u32, alpha: u8) {
+    let area = r.intersect(&clip).intersect(&Rect::new(0, 0, fb.width() as i32, fb.height() as i32));
+    if area.is_empty() || alpha == 0 {
+        return;
+    }
     let b = Box2::from_rect(r);
     let m = ceil(radii.max()) as i32;
-    // Between the corners every pixel is covered: the rows across the
-    // whole width, the columns between the corners in the corner rows.
-    let cross_h = Rect::new(r.x + m, r.y, r.width - 2 * m, r.height);
-    let cross_v = Rect::new(r.x, r.y + m, r.width, r.height - 2 * m);
-    paint(fb, clip, r, cross_v, rgb, alpha, |x, y| {
-        if cross_h.contains(x, y) { 1.0 } else { rounded_coverage(&b, radii, x, y) }
-    });
+    let solid_y0 = r.y + m;
+    let solid_y1 = r.bottom() - m;
+    let mid_x0 = (r.x + m).clamp(area.x, area.right());
+    let mid_x1 = (r.right() - m).clamp(mid_x0, area.right());
+    for y in area.y..area.bottom() {
+        let row = fb.row_mut(y as u32);
+        if y >= solid_y0 && y < solid_y1 {
+            fill_span(&mut row[area.x as usize..area.right() as usize], rgb, alpha);
+        } else {
+            for x in area.x..mid_x0 {
+                let w = weight(rounded_coverage(&b, radii, x, y), alpha);
+                if w > 0 {
+                    let p = &mut row[x as usize];
+                    *p = mix(*p, rgb, w);
+                }
+            }
+            if mid_x0 < mid_x1 {
+                fill_span(&mut row[mid_x0 as usize..mid_x1 as usize], rgb, alpha);
+            }
+            for x in mid_x1..area.right() {
+                let w = weight(rounded_coverage(&b, radii, x, y), alpha);
+                if w > 0 {
+                    let p = &mut row[x as usize];
+                    *p = mix(*p, rgb, w);
+                }
+            }
+        }
+    }
 }
 
 /// A border `width` pixels wide along the inside of the rounded rectangle
@@ -378,45 +453,169 @@ pub fn gauss_boxes(sigma: f32) -> [usize; 3] {
     out
 }
 
-/// One box blur of radius `r` along a line of `n` values `stride` apart,
-/// in place (outside the line counts as 0), through `tmp`.
-fn box_line(data: &mut [f32], start: usize, n: usize, stride: usize, r: usize, tmp: &mut [f32]) {
-    if r == 0 || n == 0 {
+/// One horizontal box blur pass of radius `r` from `src` into `dst` (same length `n`).
+/// Outside the line counts as 0.
+fn box_row(src: &[f32], dst: &mut [f32], r: usize) {
+    let n = src.len();
+    if n == 0 {
+        return;
+    }
+    if r == 0 {
+        dst.copy_from_slice(src);
         return;
     }
     let inv = 1.0 / (2 * r + 1) as f32;
-    let at = |i: usize| start + i * stride;
-    let mut sum = 0.0;
-    for i in 0..r.min(n) {
-        sum += data[at(i)];
+    let mut sum = 0.0f32;
+    for &v in &src[..r.min(n)] {
+        sum += v;
     }
-    for (i, t) in tmp.iter_mut().enumerate().take(n) {
-        if i + r < n {
-            sum += data[at(i + r)];
+    if n > 2 * r {
+        for i in 0..r {
+            sum += src[i + r];
+            dst[i] = sum * inv;
         }
-        *t = sum * inv;
-        if i >= r {
-            sum -= data[at(i - r)];
+        for i in r..n - r {
+            sum += src[i + r];
+            dst[i] = sum * inv;
+            sum -= src[i - r];
+        }
+        for i in n - r..n {
+            dst[i] = sum * inv;
+            sum -= src[i - r];
+        }
+    } else {
+        for (i, d) in dst.iter_mut().enumerate() {
+            if i + r < n {
+                sum += src[i + r];
+            }
+            *d = sum * inv;
+            if i >= r {
+                sum -= src[i - r];
+            }
         }
     }
-    for (i, t) in tmp.iter().enumerate().take(n) {
-        data[at(i)] = *t;
+}
+
+/// One vertical box blur pass of radius `r` from `src` into `dst` (both `w × h` row-major),
+/// traversing rows contiguously so every inner loop is stride-1 and auto-vectorizable.
+fn box_cols(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, sums: &mut [f32]) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    if r == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let inv = 1.0 / (2 * r + 1) as f32;
+    let sums = &mut sums[..w];
+    sums.fill(0.0);
+    for y in 0..r.min(h) {
+        let row = &src[y * w..(y + 1) * w];
+        for (s, &v) in sums.iter_mut().zip(row) {
+            *s += v;
+        }
+    }
+    if h > 2 * r {
+        for y in 0..r {
+            let add = &src[(y + r) * w..(y + r + 1) * w];
+            let out = &mut dst[y * w..(y + 1) * w];
+            for ((s, &a), d) in sums.iter_mut().zip(add).zip(out) {
+                let v = *s + a;
+                *s = v;
+                *d = v * inv;
+            }
+        }
+        for y in r..h - r {
+            let add = &src[(y + r) * w..(y + r + 1) * w];
+            let sub = &src[(y - r) * w..(y - r + 1) * w];
+            let out = &mut dst[y * w..(y + 1) * w];
+            for (((s, &a), &b), d) in sums.iter_mut().zip(add).zip(sub).zip(out) {
+                let v = *s + a;
+                *d = v * inv;
+                *s = v - b;
+            }
+        }
+        for y in h - r..h {
+            let sub = &src[(y - r) * w..(y - r + 1) * w];
+            let out = &mut dst[y * w..(y + 1) * w];
+            for ((s, &b), d) in sums.iter_mut().zip(sub).zip(out) {
+                let v = *s;
+                *d = v * inv;
+                *s = v - b;
+            }
+        }
+    } else {
+        for y in 0..h {
+            if y + r < h {
+                let add = &src[(y + r) * w..(y + r + 1) * w];
+                for (s, &v) in sums.iter_mut().zip(add) {
+                    *s += v;
+                }
+            }
+            let out = &mut dst[y * w..(y + 1) * w];
+            for (d, &s) in out.iter_mut().zip(sums.iter()) {
+                *d = s * inv;
+            }
+            if y >= r {
+                let sub = &src[(y - r) * w..(y - r + 1) * w];
+                for (s, &v) in sums.iter_mut().zip(sub) {
+                    *s -= v;
+                }
+            }
+        }
+    }
+}
+
+/// Blur a `w` × `h` grid of values with the three boxes, both ways, using reusable `scratch`
+/// (size `w * h`) and `sums` (size `w`) buffers.
+fn blur_grid_with(data: &mut [f32], scratch: &mut [f32], sums: &mut [f32], w: usize, h: usize, boxes: [usize; 3]) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let mut in_scratch = false;
+    for &r in &boxes {
+        if r == 0 {
+            continue;
+        }
+        let (src, dst) = if in_scratch { (&*scratch, &mut *data) } else { (&*data, &mut *scratch) };
+        for y in 0..h {
+            let off = y * w;
+            box_row(&src[off..off + w], &mut dst[off..off + w], r);
+        }
+        in_scratch = !in_scratch;
+    }
+    for &r in &boxes {
+        if r == 0 {
+            continue;
+        }
+        let (src, dst) = if in_scratch { (&*scratch, &mut *data) } else { (&*data, &mut *scratch) };
+        box_cols(src, dst, w, h, r, sums);
+        in_scratch = !in_scratch;
+    }
+    if in_scratch {
+        data.copy_from_slice(scratch);
     }
 }
 
 /// Blur a `w` × `h` grid of values with the three boxes, both ways.
 fn blur_grid(data: &mut [f32], w: usize, h: usize, boxes: [usize; 3]) {
-    let mut tmp = vec![0.0f32; w.max(h)];
+    let mut scratch = vec![0.0f32; w * h];
+    let mut sums = vec![0.0f32; w];
+    blur_grid_with(data, &mut scratch, &mut sums, w, h, boxes);
+}
+
+/// Blur a 1D line of `n` values initialized to `1.0` with the three boxes.
+fn blur_ones_1d(n: usize, boxes: [usize; 3]) -> Vec<f32> {
+    let mut a = vec![1.0f32; n];
+    let mut b = vec![0.0f32; n];
     for &r in &boxes {
-        for y in 0..h {
-            box_line(data, y * w, w, 1, r, &mut tmp);
+        if r == 0 {
+            continue;
         }
+        box_row(&a, &mut b, r);
+        core::mem::swap(&mut a, &mut b);
     }
-    for &r in &boxes {
-        for x in 0..w {
-            box_line(data, x, h, w, r, &mut tmp);
-        }
-    }
+    a
 }
 
 /// A CSS box shadow.
@@ -540,18 +739,45 @@ impl Shadow {
     /// Blend the shadow into the `region` of `fb` from `weights`, which
     /// cover `covered` (rows of its width), except over `occluder`.
     fn blend(&self, fb: &mut dyn Framebuffer, region: Rect, covered: Rect, weights: &[u8], occluder: Rect) {
+        let black = self.rgb == 0;
+        let rgb = self.rgb;
+        let blend_span = |row: &mut [u32], wslice: &[u8]| {
+            if black {
+                for (p, &a) in row.iter_mut().zip(wslice) {
+                    if a != 0 {
+                        *p = mix_black(*p, u32::from(a));
+                    }
+                }
+            } else {
+                for (p, &a) in row.iter_mut().zip(wslice) {
+                    if a != 0 {
+                        *p = mix(*p, rgb, u32::from(a));
+                    }
+                }
+            }
+        };
+        let has_occ = !occluder.is_empty();
+        let occ_x0 = occluder.x.clamp(region.x, region.right());
+        let occ_x1 = occluder.right().clamp(occ_x0, region.right());
+        let cov_w = covered.width as usize;
         for y in region.y..region.bottom() {
             let row = fb.row_mut(y as u32);
-            let wrow = (y - covered.y) as usize * covered.width as usize;
-            for x in region.x..region.right() {
-                if occluder.contains(x, y) {
-                    continue;
+            let wrow = (y - covered.y) as usize * cov_w;
+            if has_occ && y >= occluder.y && y < occluder.bottom() {
+                if region.x < occ_x0 {
+                    let w0 = wrow + (region.x - covered.x) as usize;
+                    let len = (occ_x0 - region.x) as usize;
+                    blend_span(&mut row[region.x as usize..occ_x0 as usize], &weights[w0..w0 + len]);
                 }
-                let a = u32::from(weights[wrow + (x - covered.x) as usize]);
-                if a > 0 {
-                    let p = &mut row[x as usize];
-                    *p = mix(*p, self.rgb, a);
+                if occ_x1 < region.right() {
+                    let w0 = wrow + (occ_x1 - covered.x) as usize;
+                    let len = (region.right() - occ_x1) as usize;
+                    blend_span(&mut row[occ_x1 as usize..region.right() as usize], &weights[w0..w0 + len]);
                 }
+            } else {
+                let w0 = wrow + (region.x - covered.x) as usize;
+                let len = region.width as usize;
+                blend_span(&mut row[region.x as usize..region.right() as usize], &weights[w0..w0 + len]);
             }
         }
     }
@@ -658,29 +884,46 @@ pub fn blur_backdrop(fb: &mut dyn Framebuffer, clip: Rect, r: Rect, sigma: f32) 
     let (w, h) = (work.width as usize, work.height as usize);
     let mut planes = [vec![0.0f32; w * h], vec![0.0f32; w * h], vec![0.0f32; w * h]];
     for y in 0..h {
-        let row = fb.row_mut((work.y + y as i32) as u32);
-        for x in 0..w {
-            let p = row[work.x as usize + x];
-            for (c, plane) in planes.iter_mut().enumerate() {
-                plane[y * w + x] = ((p >> (16 - 8 * c)) & 0xff) as f32;
-            }
+        let row = &fb.row_mut((work.y + y as i32) as u32)[work.x as usize..work.x as usize + w];
+        let off = y * w;
+        let (p0, rest) = planes.split_at_mut(1);
+        let (p1, p2) = rest.split_at_mut(1);
+        let r_dst = &mut p0[0][off..off + w];
+        let g_dst = &mut p1[0][off..off + w];
+        let b_dst = &mut p2[0][off..off + w];
+        for (x, &p) in row.iter().enumerate() {
+            r_dst[x] = ((p >> 16) & 0xff) as f32;
+            g_dst[x] = ((p >> 8) & 0xff) as f32;
+            b_dst[x] = (p & 0xff) as f32;
         }
     }
-    // Edges: the box sums treat outside as 0, so blur a plane of ones too
-    // and divide by it (the mean of what is there).
-    let mut ones = vec![1.0f32; w * h];
-    blur_grid(&mut ones, w, h, boxes);
+    // Edges: the box sums treat outside as 0. Because a 2D separable box blur
+    // of the constant 1.0 grid is the outer product of two 1D blurred lines,
+    // compute 1D `ones_x` and `ones_y` in O(w + h) instead of O(w * h).
+    let ones_x = blur_ones_1d(w, boxes);
+    let ones_y = blur_ones_1d(h, boxes);
+    let mut scratch = vec![0.0f32; w * h];
+    let mut sums = vec![0.0f32; w];
     for plane in &mut planes {
-        blur_grid(plane, w, h, boxes);
+        blur_grid_with(plane, &mut scratch, &mut sums, w, h, boxes);
     }
+    let rx0 = (region.x - work.x) as usize;
+    let rlen = region.width as usize;
+    let inv_x: Vec<f32> = ones_x[rx0..rx0 + rlen].iter().map(|&v| 1.0 / v.max(1e-6)).collect();
     for y in region.y..region.bottom() {
-        let row = fb.row_mut(y as u32);
-        let my = (y - work.y) as usize * w;
-        for x in region.x..region.right() {
-            let i = my + (x - work.x) as usize;
-            let n = ones[i].max(1e-6);
-            let ch = |c: usize| ((planes[c][i] / n + 0.5) as u32).min(255);
-            row[x as usize] = 0xff00_0000 | (ch(0) << 16) | (ch(1) << 8) | ch(2);
+        let row = &mut fb.row_mut(y as u32)[region.x as usize..region.right() as usize];
+        let gy = (y - work.y) as usize;
+        let inv_y = 1.0 / ones_y[gy].max(1e-6);
+        let off = gy * w + rx0;
+        let r_src = &planes[0][off..off + rlen];
+        let g_src = &planes[1][off..off + rlen];
+        let b_src = &planes[2][off..off + rlen];
+        for i in 0..rlen {
+            let inv_n = inv_x[i] * inv_y;
+            let r = ((r_src[i] * inv_n + 0.5) as u32).min(255);
+            let g = ((g_src[i] * inv_n + 0.5) as u32).min(255);
+            let b = ((b_src[i] * inv_n + 0.5) as u32).min(255);
+            row[i] = 0xff00_0000 | (r << 16) | (g << 8) | b;
         }
     }
 }

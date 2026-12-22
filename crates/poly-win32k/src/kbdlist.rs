@@ -143,6 +143,11 @@ impl LayoutSet {
         }
     }
 
+    /// Forget per-thread keyboard layout state when a thread exits.
+    pub fn thread_gone(&mut self, tid: u32) {
+        self.threads.retain(|&(t, _)| t != tid);
+    }
+
     /// The desktop's layout is `hkl` now (its settings changed): the list's
     /// entry for it and, unless a program set the process's layout, the
     /// layout of the threads that did not choose one.

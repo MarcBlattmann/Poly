@@ -232,12 +232,13 @@ impl ObjectManager {
     }
 
     /// Close every handle of an exiting process, protected ones included,
-    /// and drop its table.
+    /// release its primary token, and drop its table.
     pub fn destroy_process(&mut self, process: ProcessId) -> Result<()> {
         let record = self.processes.remove(&process).ok_or(STATUS_INVALID_PARAMETER)?;
         for (_, e) in record.table.iter() {
             self.release_handle(e.object);
         }
+        self.forget_process_token(process);
         Ok(())
     }
 

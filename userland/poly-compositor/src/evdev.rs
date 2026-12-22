@@ -91,12 +91,14 @@ impl Translator {
     /// Scale `v` from the axis range onto the output's `0..size` physical
     /// pixels, then to the logical position the seat works in.
     fn scale(v: i32, (min, max): (i32, i32), size: i32, scale: Scale) -> Fixed {
-        let span = i64::from(max) - i64::from(min);
-        if span <= 0 {
+        let span = i128::from(max) - i128::from(min);
+        if span <= 0 || size <= 0 {
             return Fixed::from_int(0);
         }
-        let pos = (i64::from(v) - i64::from(min)).clamp(0, span);
-        scale.physical_to_logical(Fixed(((pos * i64::from(size - 1).max(0) * 256) / span) as i32))
+        let pos = (i128::from(v) - i128::from(min)).clamp(0, span);
+        let max_px = i128::from(size.saturating_sub(1).max(0));
+        let fixed_raw = ((pos * max_px * 256) / span).clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32;
+        scale.physical_to_logical(Fixed(fixed_raw))
     }
 
     /// One event; at `SYN_REPORT` what the frame means is appended to
@@ -108,17 +110,17 @@ impl Translator {
                 (self.dx, self.dy, self.abs) = (0, 0, (None, None));
                 self.rest.clear();
             }
-            (EV_REL, REL_X) => self.dx += value,
-            (EV_REL, REL_Y) => self.dy += value,
+            (EV_REL, REL_X) => self.dx = self.dx.saturating_add(value),
+            (EV_REL, REL_Y) => self.dy = self.dy.saturating_add(value),
             (EV_REL, REL_WHEEL) => self.rest.push(InputEvent::PointerAxis {
                 time,
                 horizontal: false,
-                value: Fixed::from_int(-value * WHEEL_STEP),
+                value: Fixed::from_int(value.saturating_neg().saturating_mul(WHEEL_STEP)),
             }),
             (EV_REL, REL_HWHEEL) => self.rest.push(InputEvent::PointerAxis {
                 time,
                 horizontal: true,
-                value: Fixed::from_int(value * WHEEL_STEP),
+                value: Fixed::from_int(value.saturating_mul(WHEEL_STEP)),
             }),
             (EV_ABS, ABS_X) => self.abs.0 = Some(value),
             (EV_ABS, ABS_Y) => self.abs.1 = Some(value),
@@ -206,6 +208,7 @@ pub fn classify(types: &[u8], keys: &[u8], rels: &[u8], abs: &[u8]) -> Option<bo
 /// An opened event device.
 #[derive(Debug)]
 pub struct Device {
+    pub index: u32,
     pub fd: RawFd,
     pub name: String,
     pub translator: Translator,
@@ -218,8 +221,9 @@ fn ioctl_buf(fd: RawFd, request: u32, buf: &mut [u8]) -> bool {
 }
 
 impl Device {
-    /// Open and describe `path`; `None` if it is nothing the seat uses.
-    pub fn open(path: &str) -> Option<Device> {
+    /// Open and describe `path` (`/dev/input/event<index>`); `None` if it is
+    /// nothing the seat uses.
+    pub fn open(index: u32, path: &str) -> Option<Device> {
         let fd = os::open_device(path, false, true).ok()?;
         let mut types = [0u8; 4];
         let mut keys = [0u8; 96];
@@ -255,7 +259,7 @@ impl Device {
         // Our events alone (the kernel console would read keys too).
         // SAFETY: EVIOCGRAB takes its argument by value.
         let _ = unsafe { os::control(fd, EVIOCGRAB, 1) };
-        Some(Device { fd, name, translator: Translator::new(kind) })
+        Some(Device { index, fd, name, translator: Translator::new(kind) })
     }
 }
 
@@ -275,8 +279,26 @@ pub struct Evdev {
 impl Evdev {
     /// Open `/dev/input/event0` to `event31`.
     pub fn open_all() -> Evdev {
-        let devices = (0..32).filter_map(|n| Device::open(&format!("/dev/input/event{n}"))).collect();
+        let devices = (0..32u32).filter_map(|n| Device::open(n, &format!("/dev/input/event{n}"))).collect();
         Evdev { devices, queue: InputEventQueue::default() }
+    }
+
+    /// Release exclusive evdev grabs (`EVIOCGRAB(0)`) on all open devices so a
+    /// foreign compositor can receive keyboard and pointer input.
+    pub fn ungrab_all(&mut self) {
+        for dev in &self.devices {
+            // SAFETY: EVIOCGRAB takes an integer by value (0 releases the grab).
+            let _ = unsafe { os::control(dev.fd, EVIOCGRAB, 0) };
+        }
+    }
+
+    /// Reacquire exclusive evdev grabs (`EVIOCGRAB(1)`) on all open devices
+    /// after returning from a foreign compositor.
+    pub fn regrab_all(&mut self) {
+        for dev in &self.devices {
+            // SAFETY: EVIOCGRAB takes an integer by value (1 acquires the grab).
+            let _ = unsafe { os::control(dev.fd, EVIOCGRAB, 1) };
+        }
     }
 
     /// Read what device `index` has (it was readable); `time` is now in ms.
@@ -440,5 +462,17 @@ mod tests {
         assert_eq!(classify(&set(&[EV_KEY, EV_REL]), &set(&[0x110]), &set(&[REL_X, REL_Y]), &none), Some(true));
         assert_eq!(classify(&set(&[EV_KEY, EV_ABS]), &set(&[0x110]), &none, &set(&[ABS_X, ABS_Y])), Some(true));
         assert_eq!(classify(&set(&[EV_KEY]), &set(&[0x110]), &none, &none), None, "buttons alone");
+    }
+
+    #[test]
+    fn extreme_input_values_do_not_overflow() {
+        let mut mouse = Translator::new(Kind::Mouse);
+        let _ = frame(&mut mouse, &[(EV_REL, REL_X, i32::MAX), (EV_REL, REL_X, i32::MAX), (EV_REL, REL_Y, i32::MIN)]);
+        let _ = frame(&mut mouse, &[(EV_REL, REL_WHEEL, i32::MIN), (EV_REL, REL_HWHEEL, i32::MAX)]);
+
+        let mut tablet = Translator::new(Kind::Tablet { x: (i32::MIN, i32::MAX), y: (i32::MIN, i32::MAX) });
+        let _ = frame(&mut tablet, &[(EV_ABS, ABS_X, i32::MIN), (EV_ABS, ABS_Y, i32::MAX)]);
+        let mut deg = Translator::new(Kind::Tablet { x: (0, 0), y: (10, 5) });
+        let _ = frame(&mut deg, &[(EV_ABS, ABS_X, i32::MIN), (EV_ABS, ABS_Y, i32::MAX)]);
     }
 }

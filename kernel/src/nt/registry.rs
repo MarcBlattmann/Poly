@@ -27,7 +27,6 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use poly_ntobj::NtStatus;
-use poly_personality_nt::system::NtSystem;
 use poly_registry::consts::{FILETIME_UNIX_EPOCH, STATUS_REGISTRY_IO_FAILED};
 use poly_registry::defaults::{self, HIVES, Outcome};
 use poly_vfs::{At, Cred, OpenFlags, RenameFlags};
@@ -142,9 +141,12 @@ pub fn save(file: &str, data: &[u8]) -> Result<(), NtStatus> {
     })
 }
 
-/// The NT system as the first NT use makes it: the default hives, each
-/// loaded from its file when there is one.
-pub fn boot_system() -> NtSystem {
+/// Load the default registry hives from disk (if present) before constructing
+/// `NtState` so the deep VFS/ext2 calls never share a 16 KiB kernel stack with
+/// `NtState`'s 4 KiB construction frame.
+#[cold]
+#[inline(never)]
+pub fn load_boot_registry() -> poly_registry::Registry {
     let dir = store_dir();
     let mut reg = poly_registry::Registry::new();
     let outcomes = defaults::install(&mut reg, filetime_now(), &mut |f| dir.as_deref().and_then(|d| load_in(d, f)))
@@ -158,7 +160,7 @@ pub fn boot_system() -> NtSystem {
             crate::kprintln!("nt: registry: hive {} is corrupt ({status:?}); using the defaults", spec.file);
         }
     }
-    NtSystem::with_registry(reg)
+    reg
 }
 
 /// Write every hive with unsaved changes (an NT process ended, or the

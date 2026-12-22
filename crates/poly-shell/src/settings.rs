@@ -96,10 +96,12 @@ pub enum Change {
     ResetShortcuts,
     /// Quick-switch immediately to another installed desktop session.
     SwitchDesktop(String),
-    /// Install a desktop package set side-by-side (`gnome`, `plasma`).
+    /// Install a desktop package set side-by-side (`gnome`, `plasma`, `weston`, `sway`, `xfce`).
     InstallDesktop(String),
-    /// Remove a desktop package set (`gnome`, `plasma`), keeping Poly intact.
+    /// Remove a desktop package set, keeping Poly intact.
     RemoveDesktop(String),
+    /// Cancel an active desktop install/remove operation.
+    CancelDesktopJob(String),
 }
 
 impl Settings {

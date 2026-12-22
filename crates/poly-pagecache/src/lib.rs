@@ -238,6 +238,19 @@ fn hash_key(k: Key) -> usize {
     (h ^ (h >> 31)) as usize
 }
 
+/// Chunk size for `Index::slots`: 4,096 slots (~96 KiB per chunk), staying well
+/// below the kernel buddy allocator's 4 MiB maximum contiguous allocation even
+/// when caching hundreds of thousands of pages.
+const SLOT_CHUNK_SHIFT: usize = 12;
+const SLOT_CHUNK: usize = 1 << SLOT_CHUNK_SHIFT;
+const SLOT_CHUNK_MASK: usize = SLOT_CHUNK - 1;
+
+/// Chunk size for `Index::table`: 16,384 `u32` entries (64 KiB per chunk),
+/// keeping every hash-table growth well below the 4 MiB kernel allocation cap.
+const TABLE_CHUNK_SHIFT: usize = 14;
+const TABLE_CHUNK: usize = 1 << TABLE_CHUNK_SHIFT;
+const TABLE_CHUNK_MASK: usize = TABLE_CHUNK - 1;
+
 /// A page in the index, and its place in the intrusive LRU list.
 struct Slot<F> {
     page: Option<Arc<Page<F>>>,
@@ -251,9 +264,14 @@ struct Slot<F> {
 /// Every cached page, the O(1) hash index, the intrusive O(1) LRU order, the
 /// per-inode page index (for range drops/scans), and the dirty set.
 struct Index<F> {
-    slots: Vec<Slot<F>>,
-    /// Power-of-2 open-addressed hash table (`Key` -> slot index, `NONE` = empty).
-    table: Vec<u32>,
+    /// Fixed-size 96 KiB slot chunks so growth never triggers a >4 MiB contiguous allocation.
+    slots: Vec<alloc::boxed::Box<[Slot<F>]>>,
+    /// Total slot indices ever handed out (`<= slots.len() * SLOT_CHUNK`).
+    slot_count: usize,
+    /// Power-of-2 open-addressed hash table (`Key` -> slot index, `NONE` = empty),
+    /// stored in <=64 KiB chunks.
+    table: Vec<alloc::boxed::Box<[u32]>>,
+    table_len: usize,
     /// Most-recently-used slot index.
     head: u32,
     /// Least-recently-used slot index.
@@ -271,7 +289,9 @@ impl<F> Index<F> {
     fn new() -> Index<F> {
         Index {
             slots: Vec::new(),
+            slot_count: 0,
             table: Vec::new(),
+            table_len: 0,
             head: NONE,
             tail: NONE,
             free_head: NONE,
@@ -280,6 +300,28 @@ impl<F> Index<F> {
             dirty: BTreeSet::new(),
             clock: 0,
         }
+    }
+
+    #[inline]
+    fn slot(&self, idx: u32) -> &Slot<F> {
+        let i = idx as usize;
+        &self.slots[i >> SLOT_CHUNK_SHIFT][i & SLOT_CHUNK_MASK]
+    }
+
+    #[inline]
+    fn slot_mut(&mut self, idx: u32) -> &mut Slot<F> {
+        let i = idx as usize;
+        &mut self.slots[i >> SLOT_CHUNK_SHIFT][i & SLOT_CHUNK_MASK]
+    }
+
+    #[inline]
+    fn table_get(&self, pos: usize) -> u32 {
+        self.table[pos >> TABLE_CHUNK_SHIFT][pos & TABLE_CHUNK_MASK]
+    }
+
+    #[inline]
+    fn table_set(&mut self, pos: usize, val: u32) {
+        self.table[pos >> TABLE_CHUNK_SHIFT][pos & TABLE_CHUNK_MASK] = val;
     }
 
     #[inline]
@@ -295,18 +337,18 @@ impl<F> Index<F> {
 
     #[inline]
     fn find_slot(&self, key: &Key) -> Option<u32> {
-        let len = self.table.len();
+        let len = self.table_len;
         if len == 0 {
             return None;
         }
         let mask = len - 1;
         let mut pos = hash_key(*key) & mask;
         loop {
-            let idx = self.table[pos];
+            let idx = self.table_get(pos);
             if idx == NONE {
                 return None;
             }
-            if let Some(p) = &self.slots[idx as usize].page
+            if let Some(p) = &self.slot(idx).page
                 && p.key == *key
             {
                 return Some(idx);
@@ -325,9 +367,9 @@ impl<F> Index<F> {
         let idx = self.find_slot(key)?;
         let age = self.touch_age();
         let clock = self.clock;
-        if clock - self.slots[idx as usize].stamp > age {
+        if clock - self.slot(idx).stamp > age {
             let stamp = self.stamp();
-            self.slots[idx as usize].stamp = stamp;
+            self.slot_mut(idx).stamp = stamp;
             self.move_to_front(idx);
         }
         Some(idx)
@@ -341,21 +383,21 @@ impl<F> Index<F> {
     #[inline]
     fn get(&mut self, key: &Key) -> Option<Arc<Page<F>>> {
         let idx = self.get_slot_touch(key)?;
-        self.slots[idx as usize].page.as_ref().map(Arc::clone)
+        self.slot(idx).page.as_ref().map(Arc::clone)
     }
 
     /// Borrow a cached page without cloning its `Arc` (touches LRU).
     #[inline]
     fn get_ref(&mut self, key: &Key) -> Option<&Page<F>> {
         let idx = self.get_slot_touch(key)?;
-        self.slots[idx as usize].page.as_deref()
+        self.slot(idx).page.as_deref()
     }
 
     /// Look up without touching LRU.
     #[inline]
     fn peek(&self, key: &Key) -> Option<&Arc<Page<F>>> {
         let idx = self.find_slot(key)?;
-        self.slots[idx as usize].page.as_ref()
+        self.slot(idx).page.as_ref()
     }
 
     /// How many uses ago a page may have been used and still count as just
@@ -394,49 +436,57 @@ impl<F> Index<F> {
     }
 
     fn ensure_capacity(&mut self, extra: usize) {
-        let cap = self.table.len();
+        let cap = self.table_len;
         let need = self.count + extra;
         if cap == 0 || need * 8 > cap * 5 {
             let mut new_cap = cap.max(64);
             while need * 8 > new_cap * 5 {
                 new_cap *= 2;
             }
-            let mut new_table = vec![NONE; new_cap];
+            let n_chunks = new_cap.div_ceil(TABLE_CHUNK);
+            let chunk_size = new_cap.min(TABLE_CHUNK);
+            let mut new_table = Vec::with_capacity(n_chunks);
+            for _ in 0..n_chunks {
+                new_table.push(vec![NONE; chunk_size].into_boxed_slice());
+            }
             let mask = new_cap - 1;
             let mut cur = self.head;
             while cur != NONE {
-                let k = self.slots[cur as usize].page.as_ref().expect("occupied").key;
+                let s = self.slot(cur);
+                let k = s.page.as_ref().expect("occupied").key;
+                let next = s.next;
                 let mut pos = hash_key(k) & mask;
-                while new_table[pos] != NONE {
+                while new_table[pos >> TABLE_CHUNK_SHIFT][pos & TABLE_CHUNK_MASK] != NONE {
                     pos = (pos + 1) & mask;
                 }
-                new_table[pos] = cur;
-                cur = self.slots[cur as usize].next;
+                new_table[pos >> TABLE_CHUNK_SHIFT][pos & TABLE_CHUNK_MASK] = cur;
+                cur = next;
             }
             self.table = new_table;
+            self.table_len = new_cap;
         }
     }
 
     #[inline]
     fn table_insert(&mut self, key: Key, slot_idx: u32) {
-        let mask = self.table.len() - 1;
+        let mask = self.table_len - 1;
         let mut pos = hash_key(key) & mask;
-        while self.table[pos] != NONE {
+        while self.table_get(pos) != NONE {
             pos = (pos + 1) & mask;
         }
-        self.table[pos] = slot_idx;
+        self.table_set(pos, slot_idx);
     }
 
     /// Backward-shift deletion from open-addressed table (keeps zero tombstones).
     fn table_remove(&mut self, key: Key, slot_idx: u32) {
-        let len = self.table.len();
+        let len = self.table_len;
         if len == 0 {
             return;
         }
         let mask = len - 1;
         let mut pos = hash_key(key) & mask;
         loop {
-            let idx = self.table[pos];
+            let idx = self.table_get(pos);
             if idx == NONE {
                 return;
             }
@@ -448,17 +498,17 @@ impl<F> Index<F> {
         let mut hole = pos;
         let mut cur = (hole + 1) & mask;
         loop {
-            let idx = self.table[cur];
+            let idx = self.table_get(cur);
             if idx == NONE {
-                self.table[hole] = NONE;
+                self.table_set(hole, NONE);
                 return;
             }
-            let k = self.slots[idx as usize].page.as_ref().expect("occupied").key;
+            let k = self.slot(idx).page.as_ref().expect("occupied").key;
             let home = hash_key(k) & mask;
             let dist_cur = cur.wrapping_sub(home) & mask;
             let dist_hole = hole.wrapping_sub(home) & mask;
             if dist_hole < dist_cur {
-                self.table[hole] = idx;
+                self.table_set(hole, idx);
                 hole = cur;
             }
             cur = (cur + 1) & mask;
@@ -468,10 +518,11 @@ impl<F> Index<F> {
     #[inline]
     fn link_front(&mut self, idx: u32) {
         let old_head = self.head;
-        self.slots[idx as usize].prev = NONE;
-        self.slots[idx as usize].next = old_head;
+        let s = self.slot_mut(idx);
+        s.prev = NONE;
+        s.next = old_head;
         if old_head != NONE {
-            self.slots[old_head as usize].prev = idx;
+            self.slot_mut(old_head).prev = idx;
         } else {
             self.tail = idx;
         }
@@ -480,15 +531,17 @@ impl<F> Index<F> {
 
     #[inline]
     fn unlink(&mut self, idx: u32) {
-        let prev = self.slots[idx as usize].prev;
-        let next = self.slots[idx as usize].next;
+        let (prev, next) = {
+            let s = self.slot(idx);
+            (s.prev, s.next)
+        };
         if prev != NONE {
-            self.slots[prev as usize].next = next;
+            self.slot_mut(prev).next = next;
         } else {
             self.head = next;
         }
         if next != NONE {
-            self.slots[next as usize].prev = prev;
+            self.slot_mut(next).prev = prev;
         } else {
             self.tail = prev;
         }
@@ -506,16 +559,31 @@ impl<F> Index<F> {
     fn alloc_slot(&mut self, page: Arc<Page<F>>, stamp: u64) -> u32 {
         if self.free_head != NONE {
             let idx = self.free_head;
-            let s = &mut self.slots[idx as usize];
-            self.free_head = s.next;
+            let next_free = {
+                let s = self.slot_mut(idx);
+                let next = s.next;
+                s.page = Some(page);
+                s.stamp = stamp;
+                s.prev = NONE;
+                s.next = NONE;
+                next
+            };
+            self.free_head = next_free;
+            idx
+        } else {
+            let idx = self.slot_count as u32;
+            let chunk = self.slot_count >> SLOT_CHUNK_SHIFT;
+            if chunk == self.slots.len() {
+                let mut v = Vec::with_capacity(SLOT_CHUNK);
+                v.resize_with(SLOT_CHUNK, || Slot { page: None, stamp: 0, prev: NONE, next: NONE });
+                self.slots.push(v.into_boxed_slice());
+            }
+            self.slot_count += 1;
+            let s = self.slot_mut(idx);
             s.page = Some(page);
             s.stamp = stamp;
             s.prev = NONE;
             s.next = NONE;
-            idx
-        } else {
-            let idx = self.slots.len() as u32;
-            self.slots.push(Slot { page: Some(page), stamp, prev: NONE, next: NONE });
             idx
         }
     }
@@ -527,8 +595,9 @@ impl<F> Index<F> {
         // cleanly anyway.
         if let Some(existing) = self.find_slot(&key) {
             self.dirty.remove(&key);
-            self.slots[existing as usize].page = Some(page);
-            self.slots[existing as usize].stamp = stamp;
+            let s = self.slot_mut(existing);
+            s.page = Some(page);
+            s.stamp = stamp;
             self.move_to_front(existing);
             return;
         }
@@ -541,12 +610,14 @@ impl<F> Index<F> {
     }
 
     fn remove_slot(&mut self, idx: u32) -> Arc<Page<F>> {
-        let key = self.slots[idx as usize].page.as_ref().expect("occupied").key;
+        let key = self.slot(idx).page.as_ref().expect("occupied").key;
         self.table_remove(key, idx);
         self.unlink(idx);
-        let page = self.slots[idx as usize].page.take().expect("occupied");
-        self.slots[idx as usize].prev = NONE;
-        self.slots[idx as usize].next = self.free_head;
+        let free_head = self.free_head;
+        let s = self.slot_mut(idx);
+        let page = s.page.take().expect("occupied");
+        s.prev = NONE;
+        s.next = free_head;
         self.free_head = idx;
         self.count -= 1;
         if let Some(set) = self.by_inode.get_mut(&(key.fs, key.ino)) {
@@ -665,17 +736,17 @@ impl<F> Index<F> {
         let mut looked = 0usize;
         let mut cur = self.tail;
         while cur != NONE && victims.len() < excess && looked < scan_limit {
-            let prev = self.slots[cur as usize].prev;
+            let prev = self.slot(cur).prev;
             looked += 1;
             let evictable = {
-                let page = self.slots[cur as usize].page.as_ref().expect("occupied");
+                let page = self.slot(cur).page.as_ref().expect("occupied");
                 !page.dirty.load(Relaxed) && Arc::strong_count(page) == 1
             };
             if evictable {
                 victims.push(self.remove_slot(cur));
             } else {
                 let stamp = self.stamp();
-                self.slots[cur as usize].stamp = stamp;
+                self.slot_mut(cur).stamp = stamp;
                 self.move_to_front(cur);
             }
             cur = prev;

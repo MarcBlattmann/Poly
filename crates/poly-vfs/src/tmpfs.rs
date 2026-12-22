@@ -70,15 +70,21 @@ pub struct Tmpfs {
 /// The number the next tmpfs instance gets.
 static NEXT_INSTANCE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 
+/// Fast direct-indexed inode slots for the first 65,536 inodes; higher
+/// inode numbers spill into the overflow `BTreeMap`.
+const FAST_INODES: usize = 65536;
+
 impl core::fmt::Debug for Tmpfs {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let inner = self.inner.lock();
-        f.debug_struct("Tmpfs").field("inodes", &inner.nodes.len()).field("pages", &inner.pages).finish()
+        f.debug_struct("Tmpfs").field("inodes", &inner.count).field("pages", &inner.pages).finish()
     }
 }
 
 struct Inner {
-    nodes: BTreeMap<Ino, Node>,
+    fast: Vec<Option<Node>>,
+    overflow: BTreeMap<Ino, Node>,
+    count: usize,
     next_ino: Ino,
     /// Data pages held by all files.
     pages: u64,
@@ -135,8 +141,10 @@ struct Entry {
 struct Dir {
     parent: Ino,
     by_name: BTreeMap<Box<[u8]>, Entry>,
-    /// Stamp → name: the list, front (newest) last.
-    by_stamp: BTreeMap<u64, Box<[u8]>>,
+    /// Stamp → (ino, cookie, name): the list, front (newest) last.
+    /// Storing `ino` and `cookie` inline lets `readdir` stream directly
+    /// without per-entry `by_name` lookups.
+    by_stamp: BTreeMap<u64, (Ino, u64, Box<[u8]>)>,
     /// Cookie → stamp, to find where a position reads from.
     by_cookie: BTreeMap<u64, u64>,
     /// The cookie the next added entry gets, if free.
@@ -147,8 +155,8 @@ struct Dir {
     removed: bool,
 }
 
-/// One record of a listing: inode, name and `d_off`.
-type Record = (Ino, Box<[u8]>, u64);
+/// One record of a listing in a flat name buffer: inode, kind, name byte range, `d_off`.
+type BatchRecord = (Ino, FileType, usize, usize, u64);
 
 impl Dir {
     fn new(parent: Ino) -> Dir {
@@ -201,7 +209,7 @@ impl Dir {
         let cookie = self.new_cookie();
         let stamp = self.new_stamp();
         self.by_name.insert(name.into(), Entry { ino, cookie, stamp });
-        self.by_stamp.insert(stamp, name.into());
+        self.by_stamp.insert(stamp, (ino, cookie, name.into()));
         self.by_cookie.insert(cookie, stamp);
     }
 
@@ -210,8 +218,8 @@ impl Dir {
     fn replace(&mut self, name: &[u8], ino: Ino) {
         let stamp = self.new_stamp();
         if let Some(e) = self.by_name.get_mut(name) {
-            if let Some(n) = self.by_stamp.remove(&e.stamp) {
-                self.by_stamp.insert(stamp, n);
+            if let Some((_, cookie, n)) = self.by_stamp.remove(&e.stamp) {
+                self.by_stamp.insert(stamp, (ino, cookie, n));
             }
             self.by_cookie.insert(e.cookie, stamp);
             e.ino = ino;
@@ -226,38 +234,46 @@ impl Dir {
         Some(e.ino)
     }
 
-    /// The cookie of the entry at `stamp`.
-    fn cookie_at(&self, stamp: u64) -> u64 {
-        self.by_stamp.get(&stamp).and_then(|n| self.by_name.get(n)).map_or(DIR_END, |e| e.cookie)
-    }
-
-    /// Up to `max` records of the listing from position `pos` (directory
-    /// `me`), each with its `d_off`: the position of the record after it.
-    fn records(&self, me: Ino, pos: u64, max: usize) -> Vec<Record> {
-        let mut out = Vec::new();
-        let front = self.by_stamp.last_key_value().map(|(&s, _)| s);
+    /// Appends up to `max` records of the listing from position `pos`
+    /// into `out` and `names` (flat buffer, zero per-entry heap allocs).
+    fn fill_records(
+        &self,
+        inner: &Inner,
+        me: Ino,
+        pos: u64,
+        max: usize,
+        out: &mut Vec<BatchRecord>,
+        names: &mut Vec<u8>,
+    ) {
+        let front = self.by_stamp.last_key_value().map(|(&s, &(_, c, _))| (s, c));
         let start = match pos {
             0 | POS_DOTDOT => {
                 if pos == 0 {
-                    out.push((me, (*b".").into(), POS_DOTDOT));
+                    let s = names.len();
+                    names.push(b'.');
+                    out.push((me, FileType::Directory, s, names.len(), POS_DOTDOT));
                 }
-                out.push((self.parent, (*b"..").into(), front.map_or(DIR_END, |s| self.cookie_at(s))));
-                front
+                let s = names.len();
+                names.extend_from_slice(b"..");
+                out.push((self.parent, FileType::Directory, s, names.len(), front.map_or(DIR_END, |(_, c)| c)));
+                front.map(|(s, _)| s)
             }
-            POS_FRONT => front,
+            POS_FRONT => front.map(|(s, _)| s),
             DIR_END => None,
             // The entry with the largest cookie not above the position (so
             // above the end, the largest), else the front.
-            _ => self.by_cookie.range(..=pos).next_back().map(|(_, &s)| s).or(front),
+            _ => self.by_cookie.range(..=pos).next_back().map(|(_, &s)| s).or_else(|| front.map(|(s, _)| s)),
         };
-        let Some(start) = start else { return out };
+        let Some(start) = start else { return };
         let mut list = self.by_stamp.range(..=start).rev().peekable();
         while out.len() < max {
-            let Some((_, name)) = list.next() else { break };
-            let next = list.peek().map_or(DIR_END, |&(&s, _)| self.cookie_at(s));
-            out.push((self.by_name.get(name).map_or(0, |e| e.ino), name.clone(), next));
+            let Some((_, &(ino, _, ref name))) = list.next() else { break };
+            let next = list.peek().map_or(DIR_END, |&(_, &(_, c, _))| c);
+            let kind = inner.get_node(ino).map_or(FileType::Regular, |n| n.kind);
+            let s = names.len();
+            names.extend_from_slice(name);
+            out.push((ino, kind, s, names.len(), next));
         }
-        out
     }
 }
 
@@ -305,11 +321,19 @@ impl Tmpfs {
             linkable: false,
             xflags: 0,
         };
-        let mut nodes = BTreeMap::new();
-        nodes.insert(ROOT, root);
+        let mut fast = Vec::with_capacity(16);
+        fast.push(None); // slot 0 unused
+        fast.push(Some(root)); // slot 1 = ROOT
         let instance = NEXT_INSTANCE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         Tmpfs {
-            inner: SpinMutex::new(Inner { nodes, next_ino: ROOT + 1, pages: 0, inode_limit }),
+            inner: SpinMutex::new(Inner {
+                fast,
+                overflow: BTreeMap::new(),
+                count: 1,
+                next_ino: ROOT + 1,
+                pages: 0,
+                inode_limit,
+            }),
             clock,
             page_limit: core::sync::atomic::AtomicU64::new(page_limit.unwrap_or(u64::MAX)),
             instance,
@@ -326,7 +350,7 @@ impl Tmpfs {
 
     /// Inodes alive, the root included.
     pub fn inode_count(&self) -> usize {
-        self.inner.lock().nodes.len()
+        self.inner.lock().count
     }
 
     /// Bytes of data pages held.
@@ -336,12 +360,44 @@ impl Tmpfs {
 }
 
 impl Inner {
-    fn node(&self, ino: Ino) -> Result<&Node> {
-        self.nodes.get(&ino).ok_or(Errno::ENOENT)
+    #[inline]
+    fn get_node(&self, ino: Ino) -> Option<&Node> {
+        if (ino as usize) < FAST_INODES {
+            self.fast.get(ino as usize).and_then(Option::as_ref)
+        } else {
+            self.overflow.get(&ino)
+        }
     }
 
+    #[inline]
+    fn get_node_mut(&mut self, ino: Ino) -> Option<&mut Node> {
+        if (ino as usize) < FAST_INODES {
+            self.fast.get_mut(ino as usize).and_then(Option::as_mut)
+        } else {
+            self.overflow.get_mut(&ino)
+        }
+    }
+
+    fn remove_node(&mut self, ino: Ino) -> Option<Node> {
+        let removed = if (ino as usize) < FAST_INODES {
+            self.fast.get_mut(ino as usize).and_then(Option::take)
+        } else {
+            self.overflow.remove(&ino)
+        };
+        if removed.is_some() {
+            self.count -= 1;
+        }
+        removed
+    }
+
+    #[inline]
+    fn node(&self, ino: Ino) -> Result<&Node> {
+        self.get_node(ino).ok_or(Errno::ENOENT)
+    }
+
+    #[inline]
     fn node_mut(&mut self, ino: Ino) -> Result<&mut Node> {
-        self.nodes.get_mut(&ino).ok_or(Errno::ENOENT)
+        self.get_node_mut(ino).ok_or(Errno::ENOENT)
     }
 
     /// A directory that may still get entries.
@@ -362,11 +418,11 @@ impl Inner {
     }
 
     fn is_dir(&self, ino: Ino) -> bool {
-        matches!(self.nodes.get(&ino), Some(Node { data: Data::Dir(_), .. }))
+        matches!(self.get_node(ino), Some(Node { data: Data::Dir(_), .. }))
     }
 
     fn is_empty_dir(&self, ino: Ino) -> bool {
-        matches!(self.nodes.get(&ino), Some(Node { data: Data::Dir(d), .. }) if d.by_name.is_empty())
+        matches!(self.get_node(ino), Some(Node { data: Data::Dir(d), .. }) if d.by_name.is_empty())
     }
 
     /// Fails with `EEXIST` if `name` exists in live directory `dir`.
@@ -380,7 +436,7 @@ impl Inner {
             return Err(Errno::ENOSPC);
         }
         match self.inode_limit {
-            Some(limit) if self.nodes.len() as u64 >= limit => Err(Errno::ENOSPC),
+            Some(limit) if self.count as u64 >= limit => Err(Errno::ENOSPC),
             _ => Ok(()),
         }
     }
@@ -388,12 +444,21 @@ impl Inner {
     fn add(&mut self, node: Node) -> Ino {
         let ino = self.next_ino;
         self.next_ino += 1;
-        self.nodes.insert(ino, node);
+        if (ino as usize) < FAST_INODES {
+            let idx = ino as usize;
+            if idx >= self.fast.len() {
+                self.fast.resize_with(idx + 1, || None);
+            }
+            self.fast[idx] = Some(node);
+        } else {
+            self.overflow.insert(ino, node);
+        }
+        self.count += 1;
         ino
     }
 
     fn touch_dir(&mut self, dir: Ino, now: Timespec) {
-        if let Some(n) = self.nodes.get_mut(&dir) {
+        if let Some(n) = self.get_node_mut(dir) {
             n.mtime = now;
             n.ctime = now;
         }
@@ -404,10 +469,10 @@ impl Inner {
         if ino == ROOT {
             return;
         }
-        if let Some(n) = self.nodes.get(&ino)
+        if let Some(n) = self.get_node(ino)
             && n.nlink == 0
             && n.pins == 0
-            && let Some(Node { data: Data::File(p), .. }) = self.nodes.remove(&ino)
+            && let Some(Node { data: Data::File(p), .. }) = self.remove_node(ino)
         {
             self.pages -= p.pages.len() as u64;
         }
@@ -415,7 +480,7 @@ impl Inner {
 
     /// Drops one name of `ino`; a directory loses its last name at once.
     fn drop_link(&mut self, ino: Ino, now: Timespec) {
-        if let Some(n) = self.nodes.get_mut(&ino) {
+        if let Some(n) = self.get_node_mut(ino) {
             match &mut n.data {
                 Data::Dir(d) => {
                     n.nlink = 0;
@@ -429,13 +494,13 @@ impl Inner {
     }
 
     fn adjust_nlink(&mut self, ino: Ino, delta: i32) {
-        if let Some(n) = self.nodes.get_mut(&ino) {
+        if let Some(n) = self.get_node_mut(ino) {
             n.nlink = n.nlink.saturating_add_signed(delta);
         }
     }
 
     fn set_parent(&mut self, dir: Ino, parent: Ino) {
-        if let Some(Node { data: Data::Dir(d), .. }) = self.nodes.get_mut(&dir) {
+        if let Some(Node { data: Data::Dir(d), .. }) = self.get_node_mut(dir) {
             d.parent = parent;
         }
     }
@@ -446,7 +511,7 @@ impl Inner {
             if dir == ancestor {
                 return true;
             }
-            match self.nodes.get(&dir) {
+            match self.get_node(dir) {
                 Some(Node { data: Data::Dir(d), .. }) if d.parent != dir => dir = d.parent,
                 _ => return false,
             }
@@ -659,7 +724,7 @@ impl FileSystem for Tmpfs {
         if pages.is_some_and(|p| p < inner.pages) {
             return Err(Errno::EINVAL);
         }
-        if inodes.is_some_and(|n| n != 0 && n < inner.nodes.len() as u64) {
+        if inodes.is_some_and(|n| n != 0 && n < inner.count as u64) {
             return Err(Errno::EINVAL);
         }
         if let Some(p) = pages {
@@ -692,7 +757,7 @@ impl FileSystem for Tmpfs {
         let limit = self.page_limit.load(core::sync::atomic::Ordering::Relaxed);
         let total = if limit == u64::MAX { inner.pages } else { limit }.max(inner.pages);
         let free = total - inner.pages;
-        let used = inner.nodes.len() as u64;
+        let used = inner.count as u64;
         // Without a limit, as many inodes as an inode count can hold.
         let files = inner.inode_limit.unwrap_or(u64::from(u32::MAX)).max(used);
         Ok(crate::FsStats {
@@ -796,7 +861,7 @@ impl FileSystem for Tmpfs {
         let mut inner = self.inner.lock();
         inner.live_dir(dir)?;
         if let Some(limit) = inner.inode_limit
-            && inner.nodes.len() as u64 >= limit
+            && inner.count as u64 >= limit
         {
             return Err(Errno::ENOSPC);
         }
@@ -1070,31 +1135,29 @@ impl FileSystem for Tmpfs {
     }
 
     fn readdir(&self, dir: Ino, pos: u64, emit: &mut dyn FnMut(&DirEntry<'_>) -> bool) -> Result<()> {
-        // Positions and d_off values: see `DIR_END` and `Dir::records`. A
+        // Positions and d_off values: see `DIR_END` and `Dir::fill_records`. A
         // batch ends with the d_off of its last record, which is where the
         // next batch reads from. A removed directory (still open) is ENOENT
         // (getdents64(2)); one removed while listing just ends.
         let start = pos;
         let mut pos = pos;
+        let mut batch: Vec<BatchRecord> = Vec::with_capacity(READDIR_BATCH);
+        let mut names: Vec<u8> = Vec::with_capacity(READDIR_BATCH * 16);
         loop {
-            let batch: Vec<(Ino, FileType, Box<[u8]>, u64)> = {
+            batch.clear();
+            names.clear();
+            {
                 let inner = self.inner.lock();
                 let Data::Dir(d) = &inner.node(dir)?.data else { return Err(Errno::ENOTDIR) };
                 if d.removed {
                     return if pos == start { Err(Errno::ENOENT) } else { Ok(()) };
                 }
-                d.records(dir, pos, READDIR_BATCH)
-                    .into_iter()
-                    .map(|(ino, name, next)| {
-                        let kind = inner.nodes.get(&ino).map_or(FileType::Regular, |n| n.kind);
-                        (ino, kind, name, next)
-                    })
-                    .collect()
-            };
+                d.fill_records(&inner, dir, pos, READDIR_BATCH, &mut batch, &mut names);
+            }
             let Some(last) = batch.last() else { return Ok(()) };
-            let next_pos = last.3;
-            for (ino, kind, name, next) in &batch {
-                if !emit(&DirEntry { ino: *ino, kind: *kind, name, next: *next }) {
+            let next_pos = last.4;
+            for &(ino, kind, n_start, n_end, next) in &batch {
+                if !emit(&DirEntry { ino, kind, name: &names[n_start..n_end], next }) {
                     return Ok(());
                 }
             }
@@ -1120,7 +1183,7 @@ impl FileSystem for Tmpfs {
 
     fn release(&self, ino: Ino) {
         let mut inner = self.inner.lock();
-        if let Some(n) = inner.nodes.get_mut(&ino) {
+        if let Some(n) = inner.get_node_mut(ino) {
             n.pins = n.pins.saturating_sub(1);
         }
         inner.maybe_free(ino);
@@ -1177,7 +1240,7 @@ impl FileSystem for Tmpfs {
             return Err(Errno::ESTALE);
         }
         let inner = self.inner.lock();
-        match inner.nodes.get(&ino) {
+        match inner.get_node(ino) {
             Some(n) if n.nlink > 0 || n.pins > 0 => Ok(ino),
             _ => Err(Errno::ESTALE),
         }
@@ -1197,6 +1260,25 @@ pub const TMPFS_HANDLE_TYPE: i32 = 1;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type Record = (Ino, Box<[u8]>, u64);
+
+    impl Dir {
+        fn records(&self, me: Ino, pos: u64, max: usize) -> Vec<Record> {
+            let inner = Inner {
+                fast: Vec::new(),
+                overflow: BTreeMap::new(),
+                count: 0,
+                next_ino: 1,
+                pages: 0,
+                inode_limit: None,
+            };
+            let mut batch = Vec::new();
+            let mut names = Vec::new();
+            self.fill_records(&inner, me, pos, max, &mut batch, &mut names);
+            batch.into_iter().map(|(ino, _, s, e, next)| (ino, names[s..e].into(), next)).collect()
+        }
+    }
 
     fn cookie(d: &Dir, name: &[u8]) -> u64 {
         d.by_name[name].cookie

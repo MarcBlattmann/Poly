@@ -537,7 +537,12 @@ impl IoState {
 
     /// Write to a pipe and hand the data to waiting reads, oldest first.
     pub fn pipe_write(&mut self, key: &[u16], data: &[u8]) -> Result<u64, NtStatus> {
+        const MAX_ANON_PIPE_BYTES: usize = 2 << 20;
         let pipe = self.pipes.get_mut(key).ok_or(STATUS_INVALID_HANDLE)?;
+        if pipe.data.len().checked_add(data.len()).is_none_or(|total| total > MAX_ANON_PIPE_BYTES) {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
+        pipe.data.try_reserve(data.len()).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
         pipe.data.extend(data.iter().copied());
         let mut done = Vec::new();
         while !pipe.data.is_empty() {

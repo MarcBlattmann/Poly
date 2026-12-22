@@ -575,6 +575,14 @@ pub struct Scene {
     backdrops: BTreeMap<WindowId, Backdrop>,
     /// The windows' blurred shadows, kept from one frame to the next.
     shadows: super::paint::ShadowCache,
+    /// Cached logical shadow padding `(left, top, right, bottom)` for `self.theme`,
+    /// avoiding repeated `gauss_boxes()` / `sqrt()` calls in `drawn_extent()`.
+    shadow_pad: (i32, i32, i32, i32),
+}
+
+fn theme_shadow_pad(theme: &Theme) -> (i32, i32, i32, i32) {
+    let e = theme.shadow_extent(Rect::new(0, 0, 1, 1));
+    (e.x, e.y, e.right() - 1, e.bottom() - 1)
 }
 
 impl Scene {
@@ -602,6 +610,7 @@ impl Scene {
             cursor_theme: None,
             backdrops: BTreeMap::new(),
             shadows: super::paint::ShadowCache::new(),
+            shadow_pad: theme_shadow_pad(&Theme::NEUTRAL),
         };
         s.damage_all();
         s
@@ -722,6 +731,7 @@ impl Scene {
     }
 
     pub fn set_theme(&mut self, theme: Theme) {
+        self.shadow_pad = theme_shadow_pad(&theme);
         self.theme = theme;
         self.damage_all();
     }
@@ -813,7 +823,12 @@ impl Scene {
     pub fn drawn_extent(&self, w: &Window) -> Rect {
         let e = w.extent();
         match w.frame() {
-            Some(f) if !e.is_empty() => e.union(&self.theme.shadow_extent(f.outer)),
+            Some(f) if !e.is_empty() => {
+                let (pl, pt, pr, pb) = self.shadow_pad;
+                let shadow =
+                    Rect::from_edges(f.outer.x + pl, f.outer.y + pt, f.outer.right() + pr, f.outer.bottom() + pb);
+                e.union(&shadow)
+            }
             _ => e,
         }
     }
@@ -918,6 +933,9 @@ impl Scene {
 
     /// `id` and every window part of it, bottom to top.
     pub fn family(&self, id: WindowId) -> Vec<WindowId> {
+        if !self.windows.iter().any(|w| w.parent.is_some()) {
+            return if self.window(id).is_some() { alloc::vec![id] } else { Vec::new() };
+        }
         self.windows.iter().filter(|w| w.id == id || self.ancestors(w.id).contains(&id)).map(|w| w.id).collect()
     }
 
@@ -1051,16 +1069,13 @@ impl Scene {
             return;
         }
         self.update(id, |w| {
-            let (view, smooth) = (w.content.view, w.content.smooth);
-            w.content = Content {
-                width,
-                height,
-                scale: scale.max(1),
-                pixels: vec![0; width as usize * height as usize],
-                view,
-                smooth,
-                opaque: false,
-            };
+            let len = width as usize * height as usize;
+            w.content.width = width;
+            w.content.height = height;
+            w.content.scale = scale.max(1);
+            w.content.pixels.clear();
+            w.content.pixels.resize(len, 0);
+            w.content.opaque = false;
         });
     }
 

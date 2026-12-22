@@ -1345,6 +1345,58 @@ impl Gdi {
         }
     }
 
+    /// Reclaim all display DCs (common, persistent, or parked) belonging to a
+    /// destroyed window so they do not leak across window lifecycles.
+    pub fn destroy_window_dcs(&mut self, hwnd: u64) {
+        if hwnd == 0 {
+            return;
+        }
+        if let Some((w, i)) = self.parked
+            && w == hwnd
+        {
+            self.parked = None;
+            self.free.push_back(i);
+        }
+        let handles: Vec<u64> = self
+            .objs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| match o {
+                Some(Obj::Dc(d)) if matches!(d.kind, DcKind::Display { hwnd: w, .. } if w == hwnd) => {
+                    Some(u64::from(self.handle_of(i)))
+                }
+                _ => None,
+            })
+            .collect();
+        for h in handles {
+            self.free_dc(h, false);
+        }
+    }
+
+    /// Number of live non-stock GDI objects currently allocated in the table.
+    pub fn live_object_count(&self) -> usize {
+        self.objs
+            .iter()
+            .enumerate()
+            .skip(1 + STOCK_COUNT as usize)
+            .filter(|(_, o)| match o {
+                None | Some(Obj::Dead(_) | Obj::DeadDc) => false,
+                Some(Obj::Brush { deleted: true, .. }) => false,
+                Some(_) => true,
+            })
+            .count()
+    }
+
+    /// Total slot table length (stock + dynamic slots).
+    pub fn slot_capacity(&self) -> usize {
+        self.objs.len()
+    }
+
+    /// Number of freed slots queued for delayed handle reuse.
+    pub fn free_slot_count(&self) -> usize {
+        self.free.len()
+    }
+
     /// A bitmap's size and `B, G, R, A` pixels, top-down, whatever DC it is
     /// selected into (the icon and clipboard calls copy bitmaps with it).
     pub fn bitmap_bgra(&self, h: u64) -> Option<(i32, i32, Vec<u8>)> {
@@ -1488,9 +1540,8 @@ impl Gdi {
         self.finish_pending(u64::from(d.bitmap));
         if zombie {
             self.objs[i] = Some(Obj::DeadDc);
-        } else {
-            self.free.push_back(i);
         }
+        self.free.push_back(i);
     }
 
     /// An object whose deletion waited because it was selected: gone once

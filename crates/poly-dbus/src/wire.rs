@@ -256,6 +256,9 @@ impl Writer {
     }
 
     pub fn pad(&mut self, align: usize) {
+        if align <= 1 {
+            return;
+        }
         while !self.buf.len().is_multiple_of(align) {
             self.buf.push(0);
         }
@@ -357,7 +360,10 @@ impl<'a> Reader<'a> {
     }
 
     fn align(&mut self, a: usize) -> Result<()> {
-        let to = self.pos.next_multiple_of(a);
+        if a <= 1 {
+            return Ok(());
+        }
+        let to = self.pos.checked_next_multiple_of(a).ok_or(Error("alignment overflows"))?;
         if to > self.buf.len() {
             return Err(Error("padding past the end"));
         }
@@ -492,9 +498,15 @@ impl<'a> Reader<'a> {
                 Value::Struct(fields)
             }
             b'{' => {
+                if sig.len() < 4 || sig.last() != Some(&b'}') || !is_basic(sig[1]) {
+                    return Err(Error("malformed dict entry signature"));
+                }
+                let vl = complete_type(&sig[2..])?;
+                if 2 + vl + 1 != sig.len() {
+                    return Err(Error("malformed dict entry signature"));
+                }
                 self.align(8)?;
                 let k = self.value_at(&sig[1..2], depth + 1)?;
-                let vl = complete_type(&sig[2..])?;
                 let v = self.value_at(&sig[2..2 + vl], depth + 1)?;
                 Value::DictEntry(Box::new(k), Box::new(v))
             }

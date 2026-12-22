@@ -97,7 +97,7 @@ pub fn find_base(usable: impl IntoIterator<Item = (u64, u64)>) -> Option<u64> {
     usable
         .into_iter()
         .filter_map(|(start, end)| {
-            let base = start.max(PAGE).next_multiple_of(PAGE);
+            let base = start.max(PAGE).checked_next_multiple_of(PAGE)?;
             let top = base.checked_add(AREA_SIZE)?;
             (top <= end && top <= AREA_LIMIT).then_some(base)
         })
@@ -107,7 +107,8 @@ pub fn find_base(usable: impl IntoIterator<Item = (u64, u64)>) -> Option<u64> {
 /// The start-up IPI's vector for an area at `base`: its page number.
 /// `None` unless `base` is a page-aligned address the area may use.
 pub fn startup_vector(base: u64) -> Option<u8> {
-    let ok = base.is_multiple_of(PAGE) && base >= PAGE && base + AREA_SIZE <= AREA_LIMIT;
+    let ok =
+        base.is_multiple_of(PAGE) && base >= PAGE && base.checked_add(AREA_SIZE).is_some_and(|top| top <= AREA_LIMIT);
     ok.then_some((base >> 12) as u8)
 }
 
@@ -273,5 +274,13 @@ mod tests {
         assert_eq!((access(GDT[2]), flags(GDT[2])), (0x92, 0b1100));
         assert_eq!((access(GDT[3]), flags(GDT[3])), (0x9a, 0b1010), "L set, D clear");
         assert_eq!(usize::from(CODE64) / 8, 3);
+    }
+
+    #[test]
+    fn overflow_addresses_do_not_panic_or_wrap() {
+        assert_eq!(find_base([(u64::MAX - 10, u64::MAX)]), None);
+        assert_eq!(find_base([(u64::MAX, u64::MAX)]), None);
+        assert_eq!(startup_vector(u64::MAX - PAGE + 1), None);
+        assert_eq!(startup_vector(u64::MAX - AREA_SIZE + PAGE), None);
     }
 }

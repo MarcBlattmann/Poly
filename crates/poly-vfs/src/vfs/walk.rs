@@ -47,11 +47,20 @@ impl Vfs {
 
     /// The location `loc` shows: if file systems are mounted on it, the
     /// root of the topmost one (repeatedly).
+    #[inline]
     pub(crate) fn follow_mounts(&self, mut loc: Location) -> Location {
+        if !loc.mount.may_have_covering(loc.ino) {
+            return loc;
+        }
         let table = self.mounts.lock();
         for _ in 0..=table.mounts.len() + 64 {
             match Self::covering_of(&table, &loc) {
-                Some(m) => loc = Location { ino: m.root, mount: m },
+                Some(m) => {
+                    loc = Location { ino: m.root, mount: m };
+                    if !loc.mount.may_have_covering(loc.ino) {
+                        break;
+                    }
+                }
                 None => break,
             }
         }
@@ -79,6 +88,9 @@ impl Vfs {
     }
 
     pub(super) fn is_mount_point(&self, loc: &Location) -> bool {
+        if !loc.mount.may_have_covering(loc.ino) {
+            return false;
+        }
         Self::covering_of(&self.mounts.lock(), loc).is_some()
     }
 

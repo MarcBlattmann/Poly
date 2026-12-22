@@ -147,16 +147,47 @@ struct Conn {
     /// Until `BEGIN`.
     auth: Option<ServerAuth>,
     stream: Stream,
-    out: Vec<u8>,
+    /// Queued `(bytes, attached_fds)` frames; normal messages coalesce when `fds` is empty.
+    out_frames: Vec<(Vec<u8>, Vec<u32>)>,
     unique: Option<String>,
+    peer_uid: Option<u32>,
+    peer_pid: Option<u32>,
     matches: Vec<MatchRule>,
     failed: Option<String>,
+}
+
+impl Conn {
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some((last_bytes, last_fds)) = self.out_frames.last_mut()
+            && last_fds.is_empty()
+        {
+            last_bytes.extend_from_slice(bytes);
+        } else {
+            self.out_frames.push((bytes.to_vec(), Vec::new()));
+        }
+    }
+
+    fn push_frame(&mut self, bytes: Vec<u8>, fds: Vec<u32>) {
+        if fds.is_empty() {
+            self.push_bytes(&bytes);
+        } else {
+            self.out_frames.push((bytes, fds));
+        }
+    }
+
+    fn has_output(&self) -> bool {
+        !self.out_frames.is_empty()
+    }
 }
 
 /// The bus.
 #[derive(Debug)]
 pub struct Bus {
     guid: String,
+    unix_fd: bool,
     conns: BTreeMap<ConnId, Conn>,
     next_conn: u32,
     next_unique: u32,
@@ -173,11 +204,22 @@ impl Bus {
     /// A bus with this GUID (32 hexadecimal digits). Its local services
     /// have the unique name `:1.0`.
     pub fn new(guid: &str) -> Bus {
+        Self::new_inner(guid, false)
+    }
+
+    /// A bus that accepts `NEGOTIATE_UNIX_FD` and supports `SCM_RIGHTS`
+    /// file-descriptor replies via [`Self::send_local_with_fds`].
+    pub fn with_unix_fd(guid: &str) -> Bus {
+        Self::new_inner(guid, true)
+    }
+
+    fn new_inner(guid: &str, unix_fd: bool) -> Bus {
         let local_unique = String::from(":1.0");
         let mut names = BTreeMap::new();
         names.insert(local_unique.clone(), LOCAL);
         Bus {
             guid: guid.into(),
+            unix_fd,
             conns: BTreeMap::new(),
             next_conn: 1,
             next_unique: 1,
@@ -194,13 +236,20 @@ impl Bus {
 
     /// A new connection, its peer's user ID from the socket if known.
     pub fn connect(&mut self, peer_uid: Option<u32>) -> ConnId {
+        self.connect_peer(peer_uid, None)
+    }
+
+    /// A new connection with optional peer UID and PID from `SO_PEERCRED`.
+    pub fn connect_peer(&mut self, peer_uid: Option<u32>, peer_pid: Option<u32>) -> ConnId {
         let id = ConnId(self.next_conn);
         self.next_conn += 1;
         let conn = Conn {
-            auth: Some(ServerAuth::new(&self.guid, peer_uid)),
+            auth: Some(ServerAuth::with_unix_fd(&self.guid, peer_uid, self.unix_fd)),
             stream: Stream::default(),
-            out: Vec::new(),
+            out_frames: Vec::new(),
             unique: None,
+            peer_uid,
+            peer_pid,
             matches: Vec::new(),
             failed: None,
         };
@@ -214,17 +263,32 @@ impl Bus {
         self.conns.get(&id)?.failed.as_deref()
     }
 
-    /// The bytes to send to a connection.
+    /// The bytes to send to a connection (without file descriptors).
     pub fn take_output(&mut self, id: ConnId) -> Vec<u8> {
-        let Some(c) = self.conns.get_mut(&id) else { return Vec::new() };
-        let mut out = c.auth.as_mut().map(ServerAuth::take_output).unwrap_or_default();
-        out.append(&mut c.out);
+        let mut out = Vec::new();
+        for (bytes, _) in self.take_output_frames(id) {
+            out.extend_from_slice(&bytes);
+        }
         out
+    }
+
+    /// Queued `(bytes, fds)` frames to send to a connection in order.
+    pub fn take_output_frames(&mut self, id: ConnId) -> Vec<(Vec<u8>, Vec<u32>)> {
+        let Some(c) = self.conns.get_mut(&id) else { return Vec::new() };
+        let mut frames = Vec::new();
+        if let Some(auth) = c.auth.as_mut() {
+            let auth_out = auth.take_output();
+            if !auth_out.is_empty() {
+                frames.push((auth_out, Vec::new()));
+            }
+        }
+        frames.append(&mut c.out_frames);
+        frames
     }
 
     /// The connections with something to send.
     pub fn pending(&self) -> Vec<ConnId> {
-        self.conns.iter().filter(|(_, c)| !c.out.is_empty()).map(|(id, _)| *id).collect()
+        self.conns.iter().filter(|(_, c)| c.has_output()).map(|(id, _)| *id).collect()
     }
 
     /// A connection's unique name, once it said `Hello`.
@@ -259,7 +323,7 @@ impl Bus {
                 Progress::Begun(rest) => {
                     // What the exchange still had to say goes first.
                     let out = auth.take_output();
-                    c.out.extend_from_slice(&out);
+                    c.push_bytes(&out);
                     c.auth = None;
                     Some(rest)
                 }
@@ -347,7 +411,14 @@ impl Bus {
     /// Send `m` (with its own serial) to connection `to`.
     fn deliver(&mut self, to: ConnId, m: &Message) {
         if let Some(c) = self.conns.get_mut(&to) {
-            c.out.extend_from_slice(&m.encode(m.serial));
+            c.push_bytes(&m.encode(m.serial));
+        }
+    }
+
+    /// Send `m` with attached Unix file descriptors to connection `to`.
+    fn deliver_with_fds(&mut self, to: ConnId, m: &Message, fds: Vec<u32>) {
+        if let Some(c) = self.conns.get_mut(&to) {
+            c.push_frame(m.encode(m.serial), fds);
         }
     }
 
@@ -529,7 +600,35 @@ impl Bus {
                 let guid = self.guid.clone();
                 self.reply(from, &m, vec![Value::str(&guid)]);
             }
-            (DRIVER, "GetConnectionUnixUser" | "GetConnectionUnixProcessID" | "GetConnectionCredentials") => {
+            (DRIVER, "GetConnectionUnixUser") => {
+                let target = arg_str(0).and_then(|n| self.owner(&n));
+                match target {
+                    Some(LOCAL) => self.reply(from, &m, vec![Value::Uint32(0)]),
+                    Some(cid) => match self.conns.get(&cid).and_then(|c| c.peer_uid) {
+                        Some(uid) => self.reply(from, &m, vec![Value::Uint32(uid)]),
+                        None => {
+                            self.error_reply(from, &m, errors::NOT_SUPPORTED, "credentials are not tracked on this bus")
+                        }
+                    },
+                    None => self.error_reply(from, &m, errors::NAME_HAS_NO_OWNER, "name has no owner"),
+                }
+            }
+            (DRIVER, "GetConnectionUnixProcessID") => {
+                let target = arg_str(0).and_then(|n| self.owner(&n));
+                match target {
+                    Some(cid) if cid != LOCAL => match self.conns.get(&cid).and_then(|c| c.peer_pid) {
+                        Some(pid) => self.reply(from, &m, vec![Value::Uint32(pid)]),
+                        None => {
+                            self.error_reply(from, &m, errors::NOT_SUPPORTED, "credentials are not tracked on this bus")
+                        }
+                    },
+                    Some(_) => {
+                        self.error_reply(from, &m, errors::NOT_SUPPORTED, "credentials are not tracked on this bus")
+                    }
+                    None => self.error_reply(from, &m, errors::NAME_HAS_NO_OWNER, "name has no owner"),
+                }
+            }
+            (DRIVER, "GetConnectionCredentials") => {
                 self.error_reply(from, &m, errors::NOT_SUPPORTED, "credentials are not tracked on this bus")
             }
             ("org.freedesktop.DBus.Peer", "Ping") => self.reply(from, &m, vec![]),
@@ -574,18 +673,32 @@ impl Bus {
 
     /// Send a message from a local service: a reply goes to its
     /// destination, a signal to whoever matches it (or its destination).
-    pub fn send_local(&mut self, mut m: Message) {
+    pub fn send_local(&mut self, m: Message) {
+        self.send_local_with_fds(m, Vec::new());
+    }
+
+    /// Send a message from a local service with attached Unix file descriptors.
+    pub fn send_local_with_fds(&mut self, mut m: Message, fds: Vec<u32>) {
         m.sender = Some(self.local_unique.clone());
         m.serial = self.next_serial();
+        if !fds.is_empty() {
+            m.unix_fds = fds.len() as u32;
+        }
         match m.destination.clone() {
             Some(d) => {
                 if let Some(to) = self.owner(&d).filter(|&t| t != LOCAL) {
-                    self.deliver(to, &m);
+                    self.deliver_with_fds(to, &m, fds);
                 }
             }
             None if m.kind == MessageType::Signal => self.broadcast(LOCAL, &m),
             None => {}
         }
+    }
+
+    /// Peer UID of the owner of `name`, if known.
+    pub fn peer_uid_of(&self, name: &str) -> Option<u32> {
+        let id = self.owner(name)?;
+        self.conns.get(&id)?.peer_uid
     }
 }
 

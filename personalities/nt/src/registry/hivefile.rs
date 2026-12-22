@@ -134,14 +134,21 @@ fn close_kernel(sys: &mut NtSystem, b: &mut dyn crate::Backend, caller: &Caller,
     sys.reap(b);
 }
 
-/// Read a whole file.
+/// Read a whole hive file (bounded to stay under the kernel single-allocation cap).
 fn read_whole(open: &OpenFile) -> Result<Vec<u8>> {
+    const MAX_HIVE_BYTES: usize = 4 << 20;
     let mut out = Vec::new();
     let mut chunk = alloc::vec![0u8; 64 * 1024];
     loop {
         match open.read_at(out.len() as u64, &mut chunk).map_err(status_of)? {
             0 => return Ok(out),
-            n => out.extend_from_slice(&chunk[..n]),
+            n => {
+                if out.len().checked_add(n).is_none_or(|total| total > MAX_HIVE_BYTES) {
+                    return Err(STATUS_INSUFFICIENT_RESOURCES);
+                }
+                out.try_reserve(n).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                out.extend_from_slice(&chunk[..n]);
+            }
         }
     }
 }

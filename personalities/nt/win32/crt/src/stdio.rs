@@ -359,6 +359,12 @@ fn publish(f: *mut File, s: &mut Stream) {
         }
         let write = s.last == Last::Write;
         let len = s.buf.len();
+        if write && s.user_buf.is_null() && len < want {
+            // Zero the unpublished tail of the write buffer so callers inspecting `*ptr` through
+            // `_get_stream_buffer_pointers` never observe stale recycled heap bytes.
+            // SAFETY: `s.buf.capacity() >= want` and `len < want`.
+            unsafe { core::ptr::write_bytes(s.buf.as_mut_ptr().add(len), 0, want - len) };
+        }
         let b = if s.user_buf.is_null() {
             s.buf.as_ptr() as usize
         } else {

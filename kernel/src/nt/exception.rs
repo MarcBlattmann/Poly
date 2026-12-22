@@ -223,25 +223,26 @@ fn end_after_unhandled(mut k: Kernel) -> ! {
     // slots: the implicit TLS of the modules loaded.
     let teb = with(|s| s.processes.get(&k.pid)?.thread(k.tid).map(|t| t.teb)).unwrap_or(0);
     let tls: Vec<u64> = {
-        let read = |at: u64| {
+        let read = |base: u64, off: u64| {
+            let at = base.checked_add(off)?;
             let mut b = [0u8; 8];
             user::copy_from_user(&mut b, at).ok().map(|()| u64::from_le_bytes(b))
         };
-        let array = read(teb + 0x58).unwrap_or(0);
+        let array = read(teb, 0x58).unwrap_or(0);
         // And the PEB: its address, ImageBaseAddress (+0x10), Ldr (+0x18), ProcessParameters (+0x20).
-        let peb = read(teb + 0x60).unwrap_or(0);
+        let peb = read(teb, 0x60).unwrap_or(0);
         let mut v = alloc::vec![
             teb,
             array,
             peb,
-            read(peb + 0x10).unwrap_or(0),
-            read(peb + 0x18).unwrap_or(0),
-            read(peb + 0x20).unwrap_or(0)
+            read(peb, 0x10).unwrap_or(0),
+            read(peb, 0x18).unwrap_or(0),
+            read(peb, 0x20).unwrap_or(0)
         ];
         // The first 0x1d0 bytes of the PEB, after the fields above.
-        v.extend((0..58u64).map(|i| read(peb + 8 * i).unwrap_or(u64::MAX)));
+        v.extend((0..58u64).map(|i| read(peb, 8 * i).unwrap_or(u64::MAX)));
         if array != 0 {
-            v.extend((0..6u64).map(|i| read(array + 8 * i).unwrap_or(u64::MAX)));
+            v.extend((0..6u64).map(|i| read(array, 8 * i).unwrap_or(u64::MAX)));
         }
         v
     };

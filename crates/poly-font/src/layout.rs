@@ -203,14 +203,15 @@ pub fn layout(font: &Font<'_>, text: &str, opts: &LayoutOptions) -> TextLayout {
 /// padding), rendering glyphs through `cache` (`font_id` is the font's
 /// number there) at quarter-pixel positions.
 pub fn render_layout(font: &Font<'_>, font_id: u32, cache: &mut GlyphCache, l: &TextLayout, mode: RenderMode) -> Image {
-    let w = ceil(l.width) as u32 + 2;
-    let h = ceil(l.height) as u32 + 2;
+    const MAX_DIM: u32 = 16_384;
+    let w = (ceil(l.width.max(0.0)) as u32).saturating_add(2).min(MAX_DIM);
+    let h = (ceil(l.height.max(0.0)) as u32).saturating_add(2).min(MAX_DIM);
     let mut img = Image::new(w, h, mode);
     for g in &l.glyphs {
         let (whole, sub) = quantize(g.x + 1.0);
         let key = GlyphKey::new(font_id, l.size_px, g.glyph, sub, mode);
         let bm = cache.get(font, key);
-        img.draw(bm, whole, crate::math::round(g.y) as i32 + 1);
+        img.draw(bm, whole, (crate::math::round(g.y) as i32).saturating_add(1));
     }
     img
 }

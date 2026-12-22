@@ -2350,7 +2350,7 @@ pub extern "C" fn CGRectMakeWithDictionaryRepresentation(dict: Ref, rect: *mut R
     fn read_f64(dict: Ref, name: &str) -> Option<f64> {
         let k = rust_to_cf_str(name);
         // SAFETY: reads key from dictionary and checks CFNumber type ID.
-        let out = unsafe {
+        unsafe {
             let v = CFDictionaryGetValue(dict, k);
             CFRelease(k);
             if v.is_null() || CFGetTypeID(v) != CFNumberGetTypeID() {
@@ -2359,8 +2359,7 @@ pub extern "C" fn CGRectMakeWithDictionaryRepresentation(dict: Ref, rect: *mut R
                 let mut f = 0.0f64;
                 if CFNumberGetValue(v, CF_NUMBER_FLOAT64, (&raw mut f).cast()) != 0 { Some(f) } else { None }
             }
-        };
-        out
+        }
     }
     let (Some(x), Some(y), Some(w), Some(h)) =
         (read_f64(dict, "X"), read_f64(dict, "Y"), read_f64(dict, "Width"), read_f64(dict, "Height"))

@@ -127,9 +127,10 @@ impl Glyph<'_> {
     /// Row `y` with pixel `x` in bit `31 - x` (so the leftmost pixel is the
     /// top bit); 0 below the last row.
     pub fn row(&self, y: u32) -> u32 {
-        let start = y as usize * self.row_bytes;
-        let Some(bytes) = self.bits.get(start..start + self.row_bytes) else { return 0 };
-        bytes.iter().enumerate().fold(0, |acc, (i, &b)| acc | (b as u32) << (24 - 8 * i))
+        let Some(start) = (y as usize).checked_mul(self.row_bytes) else { return 0 };
+        let Some(end) = start.checked_add(self.row_bytes) else { return 0 };
+        let Some(bytes) = self.bits.get(start..end) else { return 0 };
+        bytes.iter().take(4).enumerate().fold(0, |acc, (i, &b)| acc | (b as u32) << (24 - 8 * i))
     }
 
     /// Whether pixel (`x`, `y`) is set; false outside the glyph.

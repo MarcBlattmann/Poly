@@ -48,16 +48,18 @@ impl Vfs {
         check_path(path)?;
         let start = Self::start(ctx, at);
         let mut walk = Walk::restricted(self, cred, ctx.root.loc().clone(), &start, resolve);
-        let ((loc, named), created, made) = if !flags.contains(OpenFlags::CREAT) {
-            (walk.resolve_named(start, path, follow)?, false, None)
+        let ((loc, named), cached_attr, created, made) = if !flags.contains(OpenFlags::CREAT) {
+            let (found, attr) = walk.resolve_named_with_attr(start, path, follow)?;
+            (found, attr, false, None)
         } else {
-            self.open_creat(&mut walk, ctx, start, path, flags, mode)?
+            let (found, created, made) = self.open_creat(&mut walk, ctx, start, path, flags, mode)?;
+            (found, None, created, made)
         };
         // A file the file system created and opened in one step is open
         // already: whatever fails from here on gives its handle back.
-        let (fs, ino) = (loc.mount.sb.fs.clone(), loc.ino);
-        let opened = self.open_found(cred, loc, named, created, made, flags);
-        if let (Err(_), Some(h)) = (&opened, made) {
+        let rollback = made.map(|h| (loc.mount.sb.fs.clone(), loc.ino, h));
+        let opened = self.open_found(cred, loc, cached_attr, named, created, made, flags);
+        if let (Err(_), Some((fs, ino, h))) = (&opened, rollback) {
             fs.close_handle(ino, h, flags, false);
         }
         opened
@@ -66,10 +68,12 @@ impl Vfs {
     /// The rest of [`open_resolve`](Self::open_resolve), once the walk
     /// found (or created) the file at `loc`. `made` is the handle of a file
     /// created open ([`FileSystem::create_open`]).
+    #[allow(clippy::too_many_arguments)]
     fn open_found(
         &self,
         cred: &Cred,
         loc: Location,
+        cached_attr: Option<Attr>,
         named: Option<(Location, Vec<u8>)>,
         created: bool,
         made: Option<u64>,
@@ -80,7 +84,10 @@ impl Vfs {
             dir: dir.ino,
             name: name.into_boxed_slice(),
         });
-        let attr = loc.attr()?;
+        let attr = match cached_attr {
+            Some(a) => a,
+            None => loc.attr()?,
+        };
         let path_only = flags.contains(OpenFlags::PATH);
         if attr.kind == FileType::Symlink && !path_only {
             // Only reachable with O_NOFOLLOW.

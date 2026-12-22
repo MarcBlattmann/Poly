@@ -202,7 +202,13 @@ impl Server {
     /// The objects of `interface` client `c` has.
     pub(super) fn devices(&mut self, c: ClientId, interface: &str) -> Vec<ObjectId> {
         let Some(client) = self.clients.get(&c) else { return Vec::new() };
-        client.objects.iter().filter(|(_, o)| o.interface.name == interface).map(|(id, _)| ObjectId(*id)).collect()
+        if interface == wl_pointer::NAME {
+            return client.pointers.clone();
+        }
+        if interface == wl_keyboard::NAME {
+            return client.keyboards.clone();
+        }
+        client.objects.iter().filter(|(_, o)| o.interface.name == interface).map(|(id, _)| ObjectId(id)).collect()
     }
 
     /// Whether `id` of client `c` is still a `wl_surface`: a client reuses

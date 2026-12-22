@@ -387,7 +387,9 @@ pub fn human_kib(kib: u64) -> String {
     if kib < 1024 {
         return alloc::format!("{kib} KB");
     }
-    let (value, unit) = if kib < 1024 * 1024 { (kib * 10 / 1024, "MB") } else { (kib * 10 / (1024 * 1024), "GB") };
+    let kib128 = u128::from(kib);
+    let (value, unit) =
+        if kib < 1024 * 1024 { (kib128 * 10 / 1024, "MB") } else { (kib128 * 10 / (1024 * 1024), "GB") };
     alloc::format!("{}.{} {unit}", value / 10, value % 10)
 }
 
