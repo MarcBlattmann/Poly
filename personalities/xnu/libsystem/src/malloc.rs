@@ -81,7 +81,7 @@ fn registry() -> &'static mut ZoneRegistry {
     if !*done {
         *done = true;
         // SAFETY: `DEFAULT_ZONE` is a valid `'static` `MallocZone` on its own page.
-        let dz = unsafe { &raw mut (*DEFAULT_ZONE.get()).zone };
+        let dz = unsafe { &raw mut DEFAULT_ZONE.get().zone };
         reg.register(dz);
     }
     reg
@@ -594,8 +594,7 @@ extern "C" fn malloc_good_size(size: usize) -> usize {
 #[unsafe(no_mangle)]
 extern "C" fn malloc_default_zone() -> *mut MallocZone {
     // SAFETY: `DEFAULT_ZONE` is a valid static fallback.
-    let z = registry().first().unwrap_or_else(|| unsafe { &raw mut (*DEFAULT_ZONE.get()).zone });
-    z
+    registry().first().unwrap_or_else(|| unsafe { &raw mut DEFAULT_ZONE.get().zone })
 }
 
 #[unsafe(no_mangle)]
@@ -620,11 +619,11 @@ extern "C" fn malloc_default_purgeable_zone() -> *mut MallocZone {
         let pz = if p as usize != mman::FAILED && !p.is_null() {
             let z = p.cast::<MallocZone>();
             // SAFETY: fresh 4 KiB RW page holds `MallocZone`.
-            unsafe { z.write(make_purgeable_zone(16, b"DefaultPurgeableMallocZone\0".as_ptr())) };
+            unsafe { z.write(make_purgeable_zone(16, c"DefaultPurgeableMallocZone".as_ptr().cast())) };
             z
         } else {
             // SAFETY: static page-isolated fallback when `mmap` is unavailable.
-            unsafe { &raw mut (*PURGEABLE_ZONE_FALLBACK.get()).zone }
+            unsafe { &raw mut PURGEABLE_ZONE_FALLBACK.get().zone }
         };
         *slot = pz;
         reg.register(pz);
@@ -655,7 +654,7 @@ unsafe extern "C" fn malloc_destroy_zone(zone: *mut MallocZone) {
         return;
     }
     // SAFETY: never free the static default or purgeable zones.
-    if zone == unsafe { &raw mut (*DEFAULT_ZONE.get()).zone } || zone == unsafe { *PURGEABLE_PTR.get() } {
+    if zone == unsafe { &raw mut DEFAULT_ZONE.get().zone } || zone == unsafe { *PURGEABLE_PTR.get() } {
         return;
     }
     registry().unregister(zone);
@@ -689,8 +688,7 @@ unsafe extern "C" fn malloc_get_zone_name(zone: *mut MallocZone) -> *const u8 {
         return core::ptr::null();
     }
     // SAFETY: caller provides a valid zone pointer.
-    let r = unsafe { (*zone).zone_name };
-    r
+    unsafe { (*zone).zone_name }
 }
 
 #[unsafe(no_mangle)]
@@ -721,8 +719,7 @@ unsafe extern "C" fn malloc_get_all_zones(
 unsafe extern "C" fn malloc_zone_malloc(zone: *mut MallocZone, size: usize) -> *mut c_void {
     let z = if zone.is_null() { malloc_default_zone() } else { zone };
     // SAFETY: invoke zone's `malloc` callback.
-    let p = unsafe { (*z).malloc.map_or(core::ptr::null_mut(), |f| f(z, size)) };
-    p
+    unsafe { (*z).malloc.map_or(core::ptr::null_mut(), |f| f(z, size)) }
 }
 
 #[unsafe(no_mangle)]
@@ -784,7 +781,7 @@ unsafe extern "C" fn malloc_zone_from_ptr(p: *const c_void) -> *mut MallocZone {
     // SAFETY: fallback check on our internal heap.
     if unsafe { heap().usable_size(p as *mut u8) }.is_ok() {
         // SAFETY: static default zone pointer.
-        unsafe { &raw mut (*DEFAULT_ZONE.get()).zone }
+        unsafe { &raw mut DEFAULT_ZONE.get().zone }
     } else {
         core::ptr::null_mut()
     }

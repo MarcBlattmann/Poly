@@ -45,13 +45,13 @@ fn cg_srgb_color_space() -> *const c_void {
         // SAFETY: RTLD_DEFAULT (-2) looks up already-loaded CoreGraphics symbols.
         unsafe {
             if fptr == 0 {
-                fptr = dlsym((-2isize) as *mut c_void, b"CGColorSpaceCreateWithName\0".as_ptr()) as usize;
+                fptr = dlsym((-2isize) as *mut c_void, c"CGColorSpaceCreateWithName".as_ptr().cast()) as usize;
                 if fptr != 0 {
                     CG_CS_CREATE_NAME_FN.store(fptr, Ordering::Release);
                 }
             }
             if kptr == 0 {
-                kptr = dlsym((-2isize) as *mut c_void, b"kCGColorSpaceSRGB\0".as_ptr()) as usize;
+                kptr = dlsym((-2isize) as *mut c_void, c"kCGColorSpaceSRGB".as_ptr().cast()) as usize;
                 if kptr != 0 {
                     CG_CS_SRGB_KEY.store(kptr, Ordering::Release);
                 }
@@ -73,7 +73,7 @@ fn cg_color_create_generic_rgb(r: f64, g: f64, b: f64, a: f64) -> *const c_void 
     let mut ptr = CG_COLOR_CREATE_FN.load(Ordering::Acquire);
     if ptr == 0 {
         // SAFETY: RTLD_DEFAULT (-2) looks up an already-loaded CoreGraphics symbol.
-        ptr = unsafe { dlsym((-2isize) as *mut c_void, b"CGColorCreateGenericRGB\0".as_ptr()) as usize };
+        ptr = unsafe { dlsym((-2isize) as *mut c_void, c"CGColorCreateGenericRGB".as_ptr().cast()) as usize };
         if ptr != 0 {
             CG_COLOR_CREATE_FN.store(ptr, Ordering::Release);
         }
@@ -327,7 +327,7 @@ fn apply_cg_fill(r: f64, g: f64, b: f64, a: f64) {
     let mut ptr = CG_CTX_SET_FILL_FN.load(Ordering::Acquire);
     if ptr == 0 {
         // SAFETY: RTLD_DEFAULT (-2) looks up already-loaded CoreGraphics symbol.
-        ptr = unsafe { dlsym((-2isize) as *mut c_void, b"CGContextSetRGBFillColor\0".as_ptr()) as usize };
+        ptr = unsafe { dlsym((-2isize) as *mut c_void, c"CGContextSetRGBFillColor".as_ptr().cast()) as usize };
         if ptr != 0 {
             CG_CTX_SET_FILL_FN.store(ptr, Ordering::Release);
         }
@@ -347,7 +347,7 @@ fn apply_cg_stroke(r: f64, g: f64, b: f64, a: f64) {
     let mut ptr = CG_CTX_SET_STROKE_FN.load(Ordering::Acquire);
     if ptr == 0 {
         // SAFETY: RTLD_DEFAULT (-2) looks up already-loaded CoreGraphics symbol.
-        ptr = unsafe { dlsym((-2isize) as *mut c_void, b"CGContextSetRGBStrokeColor\0".as_ptr()) as usize };
+        ptr = unsafe { dlsym((-2isize) as *mut c_void, c"CGContextSetRGBStrokeColor".as_ptr().cast()) as usize };
         if ptr != 0 {
             CG_CTX_SET_STROKE_FN.store(ptr, Ordering::Release);
         }
@@ -377,7 +377,7 @@ extern "C" fn i_set_stroke(this: u64, _cmd: u64) {
 extern "C" fn cs_srgb(_cls: u64, _cmd: u64) -> u64 {
     let obj = alloc_obj(&NSCOLORSPACE_CLASS.0);
     // SAFETY: autorelease allocated NSColorSpace.
-    unsafe { objc_msgSend(obj, sel_registerName(b"autorelease\0".as_ptr())) }
+    unsafe { objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast())) }
 }
 extern "C" fn cs_cg_color_space(_this: u64, _cmd: u64) -> u64 {
     cg_srgb_color_space() as u64
@@ -411,7 +411,7 @@ extern "C" fn font_label_size(_cls: u64, _cmd: u64) -> f64 {
 fn alloc_font() -> u64 {
     let obj = alloc_obj(&NSFONT_CLASS.0);
     // SAFETY: autorelease allocated NSFont.
-    unsafe { objc_msgSend(obj, sel_registerName(b"autorelease\0".as_ptr())) }
+    unsafe { objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast())) }
 }
 extern "C" fn font_of_size(_cls: u64, _cmd: u64, _sz: f64) -> u64 {
     alloc_font()
@@ -446,7 +446,7 @@ extern "C" fn font_name(_this: u64, _cmd: u64) -> u64 {
 extern "C" fn font_descriptor(_this: u64, _cmd: u64) -> u64 {
     let obj = alloc_obj(&NSFONTDESCRIPTOR_CLASS.0);
     // SAFETY: autorelease allocated NSFontDescriptor.
-    unsafe { objc_msgSend(obj, sel_registerName(b"autorelease\0".as_ptr())) }
+    unsafe { objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast())) }
 }
 extern "C" fn font_with_desc(_cls: u64, _cmd: u64, _desc: u64, _sz: f64) -> u64 {
     alloc_font()
@@ -487,8 +487,8 @@ extern "C" fn fd_with_attrs(_cls: u64, _cmd: u64, _attrs: u64) -> u64 {
 extern "C" fn fd_attrs(_this: u64, _cmd: u64) -> u64 {
     // SAFETY: returns an empty autoreleased `NSDictionary`.
     unsafe {
-        let cls = objc_getClass(b"NSDictionary\0".as_ptr());
-        if cls != 0 { objc_msgSend(cls, sel_registerName(b"dictionary\0".as_ptr())) } else { 0 }
+        let cls = objc_getClass(c"NSDictionary".as_ptr().cast());
+        if cls != 0 { objc_msgSend(cls, sel_registerName(c"dictionary".as_ptr().cast())) } else { 0 }
     }
 }
 extern "C" fn fd_obj_for_key(_this: u64, _cmd: u64, _key: u64) -> u64 {
@@ -506,7 +506,7 @@ extern "C" fn fd_derive_size(this: u64, _cmd: u64, _sz: f64) -> u64 {
 extern "C" fn fm_shared(_cls: u64, _cmd: u64) -> u64 {
     let obj = alloc_obj(&NSFONTMANAGER_CLASS.0);
     // SAFETY: autorelease NSFontManager.
-    unsafe { objc_msgSend(obj, sel_registerName(b"autorelease\0".as_ptr())) }
+    unsafe { objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast())) }
 }
 extern "C" fn fm_available(_this: u64, _cmd: u64) -> u64 {
     menu::make_array(&[])

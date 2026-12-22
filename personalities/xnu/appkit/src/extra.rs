@@ -213,12 +213,12 @@ extern "C" fn status_bar_thickness(_this: u64, _cmd: u64) -> f64 {
 extern "C" fn status_bar_item_with_len(_this: u64, _cmd: u64, _len: f64) -> u64 {
     let obj = alloc_obj(&NSSTATUSITEM_CLASS.0);
     // SAFETY: convenience method returns autoreleased NSStatusItem.
-    unsafe { objc_msgSend(obj, sel_registerName(b"autorelease\0".as_ptr())) }
+    unsafe { objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast())) }
 }
 extern "C" fn status_item_button(_this: u64, _cmd: u64) -> u64 {
     let obj = alloc_obj(&NSSTATUSBARBUTTON_CLASS.0);
     // SAFETY: autorelease NSStatusBarButton.
-    unsafe { objc_msgSend(obj, sel_registerName(b"autorelease\0".as_ptr())) }
+    unsafe { objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast())) }
 }
 extern "C" fn print_info_shared(_cls: u64, _cmd: u64) -> u64 {
     let mut st = lock();
@@ -253,13 +253,13 @@ extern "C" fn ax_remote_token(_cls: u64, _cmd: u64, elem: u64) -> u64 {
     bytes[8..16].copy_from_slice(&elem.to_le_bytes());
     // SAFETY: construct an autoreleased 16-byte NSData token via `+[NSData dataWithBytes:length:]`.
     unsafe {
-        let data_cls = crate::objc_getClass(b"NSData\0".as_ptr());
+        let data_cls = crate::objc_getClass(c"NSData".as_ptr().cast());
         if data_cls == 0 {
             return 0;
         }
         let f: unsafe extern "C" fn(u64, u64, *const u8, usize) -> u64 =
             core::mem::transmute(objc_msgSend as *const ());
-        f(data_cls, sel_registerName(b"dataWithBytes:length:\0".as_ptr()), bytes.as_ptr(), bytes.len())
+        f(data_cls, sel_registerName(c"dataWithBytes:length:".as_ptr().cast()), bytes.as_ptr(), bytes.len())
     }
 }
 extern "C" fn ax_register_pid(_cls: u64, _cmd: u64, _pid: i32) {}
@@ -619,7 +619,7 @@ static NSSERVICEENTRY_RO: Shared<Ro> = Shared(Ro {
     instance_size: 8,
     reserved: 0,
     ivar_layout: 0,
-    name: b"_NSServiceEntry\0".as_ptr(),
+    name: c"_NSServiceEntry".as_ptr().cast(),
     methods: &raw const NSSERVICEENTRY_INST_M.0 as *const u8,
     protocols: 0,
     ivars: 0,
@@ -633,7 +633,7 @@ static NSSERVICEENTRY_META_RO: Shared<Ro> = Shared(Ro {
     instance_size: 40,
     reserved: 0,
     ivar_layout: 0,
-    name: b"_NSServiceEntry\0".as_ptr(),
+    name: c"_NSServiceEntry".as_ptr().cast(),
     methods: ptr::null(),
     protocols: 0,
     ivars: 0,
@@ -673,7 +673,7 @@ static NSSERVICESMENUUPDATER_RO: Shared<Ro> = Shared(Ro {
     instance_size: 8,
     reserved: 0,
     ivar_layout: 0,
-    name: b"_NSServicesMenuUpdater\0".as_ptr(),
+    name: c"_NSServicesMenuUpdater".as_ptr().cast(),
     methods: &raw const NSSERVICESMENUUPDATER_INST_M.0 as *const u8,
     protocols: 0,
     ivars: 0,
@@ -687,7 +687,7 @@ static NSSERVICESMENUUPDATER_META_RO: Shared<Ro> = Shared(Ro {
     instance_size: 40,
     reserved: 0,
     ivar_layout: 0,
-    name: b"_NSServicesMenuUpdater\0".as_ptr(),
+    name: c"_NSServicesMenuUpdater".as_ptr().cast(),
     methods: ptr::null(),
     protocols: 0,
     ivars: 0,
@@ -717,7 +717,7 @@ static NSSTATUSITEM_RO: Shared<Ro> = Shared(Ro {
     instance_size: 8,
     reserved: 0,
     ivar_layout: 0,
-    name: b"NSStatusItem\0".as_ptr(),
+    name: c"NSStatusItem".as_ptr().cast(),
     methods: &raw const NSSTATUSITEM_INST_M.0 as *const u8,
     protocols: 0,
     ivars: 0,
@@ -730,7 +730,7 @@ static NSSTATUSITEM_META_RO: Shared<Ro> = Shared(Ro {
     instance_size: 40,
     reserved: 0,
     ivar_layout: 0,
-    name: b"NSStatusItem\0".as_ptr(),
+    name: c"NSStatusItem".as_ptr().cast(),
     methods: ptr::null(),
     protocols: 0,
     ivars: 0,

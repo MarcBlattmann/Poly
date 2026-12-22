@@ -3,7 +3,7 @@
 //! All logic lives in [`poly_libsystem::blocks`]; this module exports the
 //! C entry points and class symbols and wires them to `libsystem_malloc`.
 
-use core::ffi::c_void;
+use core::ffi::{c_char, c_void};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use poly_libsystem::blocks::{self, BlockRuntime};
 
@@ -47,8 +47,8 @@ struct ObjcRo {
 
 #[repr(C)]
 struct ObjcMethod {
-    name: *const u8,
-    types: *const u8,
+    name: *const c_char,
+    types: *const c_char,
     imp: *const (),
 }
 
@@ -124,8 +124,8 @@ static BLOCK_CLS_METHODS: Shared<ObjcMethodList<1>> = Shared(ObjcMethodList {
     entsize: 24,
     count: 1,
     entries: [ObjcMethod {
-        name: b"initialize\0".as_ptr(),
-        types: b"v16@0:8\0".as_ptr(),
+        name: c"initialize".as_ptr(),
+        types: c"v16@0:8".as_ptr(),
         imp: blk_initialize as *const (),
     }],
 });
@@ -134,27 +134,23 @@ static BLOCK_NONHEAP_METHODS: Shared<ObjcMethodList<11>> = Shared(ObjcMethodList
     entsize: 24,
     count: 11,
     entries: [
-        ObjcMethod { name: b"copy\0".as_ptr(), types: b"@16@0:8\0".as_ptr(), imp: blk_copy as *const () },
+        ObjcMethod { name: c"copy".as_ptr(), types: c"@16@0:8".as_ptr(), imp: blk_copy as *const () },
         ObjcMethod {
-            name: b"copyWithZone:\0".as_ptr(),
-            types: b"@24@0:8^{_NSZone=}16\0".as_ptr(),
+            name: c"copyWithZone:".as_ptr(),
+            types: c"@24@0:8^{_NSZone=}16".as_ptr(),
             imp: blk_copy_zone as *const (),
         },
-        ObjcMethod { name: b"retain\0".as_ptr(), types: b"@16@0:8\0".as_ptr(), imp: blk_retain_noop as *const () },
-        ObjcMethod { name: b"release\0".as_ptr(), types: b"v16@0:8\0".as_ptr(), imp: blk_release as *const () },
-        ObjcMethod { name: b"autorelease\0".as_ptr(), types: b"@16@0:8\0".as_ptr(), imp: blk_autorelease as *const () },
+        ObjcMethod { name: c"retain".as_ptr(), types: c"@16@0:8".as_ptr(), imp: blk_retain_noop as *const () },
+        ObjcMethod { name: c"release".as_ptr(), types: c"v16@0:8".as_ptr(), imp: blk_release as *const () },
+        ObjcMethod { name: c"autorelease".as_ptr(), types: c"@16@0:8".as_ptr(), imp: blk_autorelease as *const () },
+        ObjcMethod { name: c"retainCount".as_ptr(), types: c"Q16@0:8".as_ptr(), imp: blk_retain_count as *const () },
+        ObjcMethod { name: c"self".as_ptr(), types: c"@16@0:8".as_ptr(), imp: blk_self as *const () },
+        ObjcMethod { name: c"class".as_ptr(), types: c"#16@0:8".as_ptr(), imp: blk_class as *const () },
+        ObjcMethod { name: c"isEqual:".as_ptr(), types: c"B24@0:8@16".as_ptr(), imp: blk_is_equal as *const () },
+        ObjcMethod { name: c"hash".as_ptr(), types: c"Q16@0:8".as_ptr(), imp: blk_hash as *const () },
         ObjcMethod {
-            name: b"retainCount\0".as_ptr(),
-            types: b"Q16@0:8\0".as_ptr(),
-            imp: blk_retain_count as *const (),
-        },
-        ObjcMethod { name: b"self\0".as_ptr(), types: b"@16@0:8\0".as_ptr(), imp: blk_self as *const () },
-        ObjcMethod { name: b"class\0".as_ptr(), types: b"#16@0:8\0".as_ptr(), imp: blk_class as *const () },
-        ObjcMethod { name: b"isEqual:\0".as_ptr(), types: b"B24@0:8@16\0".as_ptr(), imp: blk_is_equal as *const () },
-        ObjcMethod { name: b"hash\0".as_ptr(), types: b"Q16@0:8\0".as_ptr(), imp: blk_hash as *const () },
-        ObjcMethod {
-            name: b"respondsToSelector:\0".as_ptr(),
-            types: b"B24@0:8:16\0".as_ptr(),
+            name: c"respondsToSelector:".as_ptr(),
+            types: c"B24@0:8:16".as_ptr(),
             imp: blk_responds as *const (),
         },
     ],
@@ -164,27 +160,23 @@ static BLOCK_MALLOC_METHODS: Shared<ObjcMethodList<11>> = Shared(ObjcMethodList 
     entsize: 24,
     count: 11,
     entries: [
-        ObjcMethod { name: b"copy\0".as_ptr(), types: b"@16@0:8\0".as_ptr(), imp: blk_copy as *const () },
+        ObjcMethod { name: c"copy".as_ptr(), types: c"@16@0:8".as_ptr(), imp: blk_copy as *const () },
         ObjcMethod {
-            name: b"copyWithZone:\0".as_ptr(),
-            types: b"@24@0:8^{_NSZone=}16\0".as_ptr(),
+            name: c"copyWithZone:".as_ptr(),
+            types: c"@24@0:8^{_NSZone=}16".as_ptr(),
             imp: blk_copy_zone as *const (),
         },
-        ObjcMethod { name: b"retain\0".as_ptr(), types: b"@16@0:8\0".as_ptr(), imp: blk_retain_malloc as *const () },
-        ObjcMethod { name: b"release\0".as_ptr(), types: b"v16@0:8\0".as_ptr(), imp: blk_release as *const () },
-        ObjcMethod { name: b"autorelease\0".as_ptr(), types: b"@16@0:8\0".as_ptr(), imp: blk_autorelease as *const () },
+        ObjcMethod { name: c"retain".as_ptr(), types: c"@16@0:8".as_ptr(), imp: blk_retain_malloc as *const () },
+        ObjcMethod { name: c"release".as_ptr(), types: c"v16@0:8".as_ptr(), imp: blk_release as *const () },
+        ObjcMethod { name: c"autorelease".as_ptr(), types: c"@16@0:8".as_ptr(), imp: blk_autorelease as *const () },
+        ObjcMethod { name: c"retainCount".as_ptr(), types: c"Q16@0:8".as_ptr(), imp: blk_retain_count as *const () },
+        ObjcMethod { name: c"self".as_ptr(), types: c"@16@0:8".as_ptr(), imp: blk_self as *const () },
+        ObjcMethod { name: c"class".as_ptr(), types: c"#16@0:8".as_ptr(), imp: blk_class as *const () },
+        ObjcMethod { name: c"isEqual:".as_ptr(), types: c"B24@0:8@16".as_ptr(), imp: blk_is_equal as *const () },
+        ObjcMethod { name: c"hash".as_ptr(), types: c"Q16@0:8".as_ptr(), imp: blk_hash as *const () },
         ObjcMethod {
-            name: b"retainCount\0".as_ptr(),
-            types: b"Q16@0:8\0".as_ptr(),
-            imp: blk_retain_count as *const (),
-        },
-        ObjcMethod { name: b"self\0".as_ptr(), types: b"@16@0:8\0".as_ptr(), imp: blk_self as *const () },
-        ObjcMethod { name: b"class\0".as_ptr(), types: b"#16@0:8\0".as_ptr(), imp: blk_class as *const () },
-        ObjcMethod { name: b"isEqual:\0".as_ptr(), types: b"B24@0:8@16\0".as_ptr(), imp: blk_is_equal as *const () },
-        ObjcMethod { name: b"hash\0".as_ptr(), types: b"Q16@0:8\0".as_ptr(), imp: blk_hash as *const () },
-        ObjcMethod {
-            name: b"respondsToSelector:\0".as_ptr(),
-            types: b"B24@0:8:16\0".as_ptr(),
+            name: c"respondsToSelector:".as_ptr(),
+            types: c"B24@0:8:16".as_ptr(),
             imp: blk_responds as *const (),
         },
     ],

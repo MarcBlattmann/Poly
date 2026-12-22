@@ -458,7 +458,7 @@ fn build_default_ttf(family: &str, postscript: &str) -> Vec<u8> {
         out[rec + 8..rec + 12].copy_from_slice(&(off as u32).to_be_bytes());
         out[rec + 12..rec + 16].copy_from_slice(&(body.len() as u32).to_be_bytes());
         out.extend_from_slice(body);
-        while out.len() % 4 != 0 {
+        while !out.len().is_multiple_of(4) {
             out.push(0);
         }
     }

@@ -125,7 +125,7 @@ pub(crate) fn make_array(objs: &[u64]) -> u64 {
     // Autorelease so caller gets standard ObjC non-owning convention.
     if arr != 0 {
         // SAFETY: `arr` is a valid toll-free-bridged `NSArray`.
-        unsafe { objc_msgSend(arr, sel_registerName(b"autorelease\0".as_ptr())) }
+        unsafe { objc_msgSend(arr, sel_registerName(c"autorelease".as_ptr().cast())) }
     } else {
         0
     }
@@ -176,7 +176,7 @@ extern "C" fn menu_set_delegate(this: u64, _cmd: u64, del: u64) {
 }
 
 extern "C" fn menu_autoenables(this: u64, _cmd: u64) -> i8 {
-    with_store(|s| i8::from(s.menus.get(&this).map_or(true, |m| m.autoenables)))
+    with_store(|s| i8::from(s.menus.get(&this).is_none_or(|m| m.autoenables)))
 }
 
 extern "C" fn menu_set_autoenables(this: u64, _cmd: u64, v: i8) {
@@ -358,7 +358,7 @@ extern "C" fn menu_set_submenu_for_item(this: u64, _cmd: u64, sub: u64, item: u6
 }
 
 extern "C" fn menu_allows_plugins(this: u64, _cmd: u64) -> i8 {
-    with_store(|s| i8::from(s.menus.get(&this).map_or(true, |m| m.allows_plugins)))
+    with_store(|s| i8::from(s.menus.get(&this).is_none_or(|m| m.allows_plugins)))
 }
 
 extern "C" fn menu_set_allows_plugins(this: u64, _cmd: u64, v: i8) {
@@ -366,7 +366,7 @@ extern "C" fn menu_set_allows_plugins(this: u64, _cmd: u64, v: i8) {
 }
 
 extern "C" fn menu_shows_state_col(this: u64, _cmd: u64) -> i8 {
-    with_store(|s| i8::from(s.menus.get(&this).map_or(true, |m| m.shows_state_col)))
+    with_store(|s| i8::from(s.menus.get(&this).is_none_or(|m| m.shows_state_col)))
 }
 
 extern "C" fn menu_set_shows_state_col(this: u64, _cmd: u64, v: i8) {
@@ -408,7 +408,7 @@ extern "C" fn item_cls_separator(_cls: u64, _cmd: u64) -> u64 {
         s.items.insert(obj, MenuItemData { separator: true, enabled: false, ..MenuItemData::default() });
     });
     // SAFETY: autorelease freshly allocated separator item.
-    unsafe { objc_msgSend(obj, sel_registerName(b"autorelease\0".as_ptr())) }
+    unsafe { objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast())) }
 }
 
 extern "C" fn item_cls_section_header(_cls: u64, _cmd: u64, title: u64) -> u64 {
@@ -418,7 +418,7 @@ extern "C" fn item_cls_section_header(_cls: u64, _cmd: u64, title: u64) -> u64 {
         s.items.insert(obj, MenuItemData { title: t, enabled: false, ..MenuItemData::default() });
     });
     // SAFETY: autorelease freshly allocated section header item.
-    unsafe { objc_msgSend(obj, sel_registerName(b"autorelease\0".as_ptr())) }
+    unsafe { objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast())) }
 }
 
 extern "C" fn item_cls_uses_user_keq(_cls: u64, _cmd: u64) -> i8 {
@@ -562,7 +562,7 @@ extern "C" fn item_menu(this: u64, _cmd: u64) -> u64 {
 }
 
 extern "C" fn item_enabled(this: u64, _cmd: u64) -> i8 {
-    with_store(|s| i8::from(s.items.get(&this).map_or(true, |i| i.enabled)))
+    with_store(|s| i8::from(s.items.get(&this).is_none_or(|i| i.enabled)))
 }
 
 extern "C" fn item_set_enabled(this: u64, _cmd: u64, v: i8) {
@@ -630,7 +630,7 @@ extern "C" fn item_set_view(this: u64, _cmd: u64, v: u64) {
 }
 
 extern "C" fn item_auto_loc(this: u64, _cmd: u64) -> i8 {
-    with_store(|s| i8::from(s.items.get(&this).map_or(true, |i| i.auto_loc)))
+    with_store(|s| i8::from(s.items.get(&this).is_none_or(|i| i.auto_loc)))
 }
 
 extern "C" fn item_set_auto_loc(this: u64, _cmd: u64, v: i8) {
@@ -638,7 +638,7 @@ extern "C" fn item_set_auto_loc(this: u64, _cmd: u64, v: i8) {
 }
 
 extern "C" fn item_auto_mirror(this: u64, _cmd: u64) -> i8 {
-    with_store(|s| i8::from(s.items.get(&this).map_or(true, |i| i.auto_mirror)))
+    with_store(|s| i8::from(s.items.get(&this).is_none_or(|i| i.auto_mirror)))
 }
 
 extern "C" fn item_set_auto_mirror(this: u64, _cmd: u64, v: i8) {

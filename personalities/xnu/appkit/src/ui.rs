@@ -66,8 +66,12 @@ impl UiState {
     }
 }
 
+struct UiCell(core::cell::UnsafeCell<Option<UiState>>);
+// SAFETY: all accesses are serialized by `UI_LOCK`.
+unsafe impl Sync for UiCell {}
+
 static UI_LOCK: AtomicBool = AtomicBool::new(false);
-static mut UI_STATE: Option<UiState> = None;
+static UI_STATE: UiCell = UiCell(core::cell::UnsafeCell::new(None));
 
 struct UiGuard;
 impl Drop for UiGuard {
@@ -79,13 +83,13 @@ impl core::ops::Deref for UiGuard {
     type Target = UiState;
     fn deref(&self) -> &Self::Target {
         // SAFETY: guarded by `UI_LOCK`.
-        unsafe { (&*(&raw const UI_STATE)).as_ref().unwrap_unchecked() }
+        unsafe { (*UI_STATE.0.get()).as_ref().unwrap_unchecked() }
     }
 }
 impl core::ops::DerefMut for UiGuard {
     fn deref_mut(&mut self) -> &mut Self::Target {
         // SAFETY: guarded by `UI_LOCK`.
-        unsafe { (&mut *(&raw mut UI_STATE)).as_mut().unwrap_unchecked() }
+        unsafe { (*UI_STATE.0.get()).as_mut().unwrap_unchecked() }
     }
 }
 
@@ -95,8 +99,9 @@ fn ui_lock() -> UiGuard {
     }
     // SAFETY: exclusive access under `UI_LOCK`.
     unsafe {
-        if (&*(&raw const UI_STATE)).is_none() {
-            UI_STATE = Some(UiState::new());
+        let slot = &mut *UI_STATE.0.get();
+        if slot.is_none() {
+            *slot = Some(UiState::new());
         }
     }
     UiGuard
@@ -204,13 +209,13 @@ pub extern "C" fn screen_device_description(_this: u64, _cmd: u64) -> u64 {
     let key = crate::ax::rust_to_cfstring("NSScreenNumber") as u64;
     // SAFETY: construct NSNumber @(1) and NSDictionary via ObjC runtime.
     unsafe {
-        let num_cls = objc_getClass(b"NSNumber\0".as_ptr());
-        let sel_u32 = sel_registerName(b"numberWithUnsignedInt:\0".as_ptr());
+        let num_cls = objc_getClass(c"NSNumber".as_ptr().cast());
+        let sel_u32 = sel_registerName(c"numberWithUnsignedInt:".as_ptr().cast());
         let f_num: extern "C" fn(u64, u64, u32) -> u64 = core::mem::transmute(objc_msgSend as *const ());
         let num = if num_cls != 0 { f_num(num_cls, sel_u32, 1) } else { 0 };
 
-        let dict_cls = objc_getClass(b"NSDictionary\0".as_ptr());
-        let sel_dict = sel_registerName(b"dictionaryWithObject:forKey:\0".as_ptr());
+        let dict_cls = objc_getClass(c"NSDictionary".as_ptr().cast());
+        let sel_dict = sel_registerName(c"dictionaryWithObject:forKey:".as_ptr().cast());
         let f_dict: extern "C" fn(u64, u64, u64, u64) -> u64 = core::mem::transmute(objc_msgSend as *const ());
         if dict_cls != 0 && num != 0 && key != 0 { f_dict(dict_cls, sel_dict, num, key) } else { 0 }
     }
@@ -219,7 +224,7 @@ pub extern "C" fn screen_color_space(_this: u64, _cmd: u64) -> u64 {
     // SAFETY: invoke `+[NSColorSpace sRGBColorSpace]`.
     unsafe {
         let cls = (&raw const crate::NSCOLORSPACE_CLASS.0) as u64;
-        objc_msgSend(cls, sel_registerName(b"sRGBColorSpace\0".as_ptr()))
+        objc_msgSend(cls, sel_registerName(c"sRGBColorSpace".as_ptr().cast()))
     }
 }
 pub extern "C" fn screen_depth(_this: u64, _cmd: u64) -> i32 {
@@ -245,7 +250,7 @@ pub extern "C" fn win_content_view(this: u64, _cmd: u64) -> u64 {
     drop(ui);
     let v = alloc_obj(&crate::NSVIEW_CLASS.0);
     // SAFETY: call `-[NSView init]` on default contentView.
-    let v = unsafe { objc_msgSend(v, sel_registerName(b"init\0".as_ptr())) };
+    let v = unsafe { objc_msgSend(v, sel_registerName(c"init".as_ptr().cast())) };
     let mut ui = ui_lock();
     ui.win_content_views.insert(this, v);
     ui.view_windows.insert(v, this);
@@ -325,7 +330,10 @@ pub extern "C" fn win_bg_color(this: u64, _cmd: u64) -> u64 {
     }
     // SAFETY: invoke `+[NSColor windowBackgroundColor]`.
     unsafe {
-        objc_msgSend((&raw const crate::NSCOLOR_CLASS.0) as u64, sel_registerName(b"windowBackgroundColor\0".as_ptr()))
+        objc_msgSend(
+            (&raw const crate::NSCOLOR_CLASS.0) as u64,
+            sel_registerName(c"windowBackgroundColor".as_ptr().cast()),
+        )
     }
 }
 pub extern "C" fn win_set_bg_color(this: u64, _cmd: u64, color: u64) {
@@ -451,7 +459,7 @@ pub extern "C" fn view_layer(this: u64, _cmd: u64) -> u64 {
     if wants {
         // SAFETY: lazily materialize a backing CALayer when `wantsLayer` is true.
         unsafe {
-            let layer = objc_msgSend(this, sel_registerName(b"makeBackingLayer\0".as_ptr()));
+            let layer = objc_msgSend(this, sel_registerName(c"makeBackingLayer".as_ptr().cast()));
             if layer != 0 {
                 swap_retained(&mut ui_lock().view_layers, this, layer);
                 return layer;
@@ -466,8 +474,8 @@ pub extern "C" fn view_set_layer(this: u64, _cmd: u64, layer: u64) {
 pub extern "C" fn view_make_backing_layer(_this: u64, _cmd: u64) -> u64 {
     // SAFETY: instantiate a `CALayer` if QuartzCore is loaded.
     unsafe {
-        let cls = objc_getClass(b"CALayer\0".as_ptr());
-        if cls != 0 { objc_msgSend(cls, sel_registerName(b"layer\0".as_ptr())) } else { 0 }
+        let cls = objc_getClass(c"CALayer".as_ptr().cast());
+        if cls != 0 { objc_msgSend(cls, sel_registerName(c"layer".as_ptr().cast())) } else { 0 }
     }
 }
 pub extern "C" fn view_appearance(this: u64, _cmd: u64) -> u64 {
@@ -524,12 +532,12 @@ extern "C" fn ev_other_event(
 ) -> u64 {
     let obj = alloc_obj(&NSEVENT_CLASS.0);
     // SAFETY: autorelease allocated NSEvent.
-    unsafe { objc_msgSend(obj, sel_registerName(b"autorelease\0".as_ptr())) }
+    unsafe { objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast())) }
 }
 extern "C" fn ev_add_monitor(_cls: u64, _cmd: u64, _mask: u64, _handler: u64) -> u64 {
     let obj = alloc_obj(&NSEVENT_CLASS.0);
     // SAFETY: autorelease monitor token.
-    unsafe { objc_msgSend(obj, sel_registerName(b"autorelease\0".as_ptr())) }
+    unsafe { objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast())) }
 }
 extern "C" fn ev_chars(_this: u64, _cmd: u64) -> u64 {
     crate::ax::rust_to_cfstring("") as u64
@@ -584,7 +592,7 @@ extern "C" fn gfx_with_cg(_cls: u64, _cmd: u64, cg: *const c_void, flipped: i8) 
         ui.gfx_flipped.insert(obj, flipped != 0);
     }
     // SAFETY: autorelease NSGraphicsContext.
-    unsafe { objc_msgSend(obj, sel_registerName(b"autorelease\0".as_ptr())) }
+    unsafe { objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast())) }
 }
 extern "C" fn gfx_cg_context(this: u64, _cmd: u64) -> *const c_void {
     ui_lock().gfx_cg_contexts.get(&this).copied().unwrap_or(0) as *const c_void
@@ -635,9 +643,9 @@ pub(crate) extern "C" fn dummy_cgimage(_this: u64, _cmd: u64) -> u64 {
     const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
     // SAFETY: resolve CoreGraphics C constructors from the loaded image set.
     let img = unsafe {
-        let cs_fn = dlsym(RTLD_DEFAULT, b"CGColorSpaceCreateDeviceRGB\0".as_ptr());
-        let ctx_fn = dlsym(RTLD_DEFAULT, b"CGBitmapContextCreate\0".as_ptr());
-        let img_fn = dlsym(RTLD_DEFAULT, b"CGBitmapContextCreateImage\0".as_ptr());
+        let cs_fn = dlsym(RTLD_DEFAULT, c"CGColorSpaceCreateDeviceRGB".as_ptr().cast());
+        let ctx_fn = dlsym(RTLD_DEFAULT, c"CGBitmapContextCreate".as_ptr().cast());
+        let img_fn = dlsym(RTLD_DEFAULT, c"CGBitmapContextCreateImage".as_ptr().cast());
         if cs_fn.is_null() || ctx_fn.is_null() || img_fn.is_null() {
             return 0;
         }
@@ -664,7 +672,7 @@ extern "C" fn rep_with_data(_cls: u64, _cmd: u64, data: u64) -> u64 {
     }
     let obj = alloc_obj(&crate::NSBITMAPIMAGEREP_CLASS.0);
     // SAFETY: autorelease newly allocated NSBitmapImageRep.
-    unsafe { objc_msgSend(obj, sel_registerName(b"autorelease\0".as_ptr())) }
+    unsafe { objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast())) }
 }
 extern "C" fn reps_with_data(cls: u64, cmd: u64, data: u64) -> u64 {
     let rep = rep_with_data(cls, cmd, data);
@@ -673,12 +681,12 @@ extern "C" fn reps_with_data(cls: u64, cmd: u64, data: u64) -> u64 {
     }
     // SAFETY: build single-element NSArray containing `rep`.
     unsafe {
-        let arr_cls = objc_getClass(b"NSArray\0".as_ptr());
+        let arr_cls = objc_getClass(c"NSArray".as_ptr().cast());
         if arr_cls == 0 {
             return 0;
         }
         let f: unsafe extern "C" fn(u64, u64, u64) -> u64 = core::mem::transmute(objc_msgSend as *const ());
-        f(arr_cls, sel_registerName(b"arrayWithObject:\0".as_ptr()), rep)
+        f(arr_cls, sel_registerName(c"arrayWithObject:".as_ptr().cast()), rep)
     }
 }
 extern "C" fn rep_cs_name(_this: u64, _cmd: u64) -> u64 {
@@ -687,7 +695,7 @@ extern "C" fn rep_cs_name(_this: u64, _cmd: u64) -> u64 {
 extern "C" fn anim_current(_cls: u64, _cmd: u64) -> u64 {
     let obj = alloc_obj(&crate::NSANIMATIONCONTEXT_CLASS.0);
     // SAFETY: autorelease NSAnimationContext.
-    unsafe { objc_msgSend(obj, sel_registerName(b"autorelease\0".as_ptr())) }
+    unsafe { objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast())) }
 }
 extern "C" fn anim_run_group(cls: u64, _cmd: u64, changes: u64) {
     let ctx = anim_current(cls, 0);

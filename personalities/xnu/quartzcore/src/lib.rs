@@ -573,11 +573,11 @@ extern "C" fn ca_layer_sublayers(this: u64, _cmd: u64) -> u64 {
             return 0;
         }
         let f_cls: extern "C" fn(*const u8) -> u64 = core::mem::transmute(get_cls);
-        let arr_cls = f_cls(b"NSArray\0".as_ptr());
+        let arr_cls = f_cls(c"NSArray".as_ptr().cast());
         if arr_cls == 0 {
             return 0;
         }
-        let sel = sel_registerName(b"arrayWithObjects:count:\0".as_ptr());
+        let sel = sel_registerName(c"arrayWithObjects:count:".as_ptr().cast());
         let f_arr: extern "C" fn(u64, u64, *const u64, usize) -> u64 = core::mem::transmute(objc_msgSend as *const ());
         f_arr(arr_cls, sel, subs.as_ptr(), subs.len())
     }
@@ -588,8 +588,8 @@ extern "C" fn ca_layer_set_sublayers(this: u64, _cmd: u64, arr: u64) {
     if arr != 0 {
         // SAFETY: read elements from `NSArray` via `-count` and `-objectAtIndex:`.
         unsafe {
-            let count = objc_msgSend(arr, sel_registerName(b"count\0".as_ptr())) as usize;
-            let sel_at = sel_registerName(b"objectAtIndex:\0".as_ptr());
+            let count = objc_msgSend(arr, sel_registerName(c"count".as_ptr().cast())) as usize;
+            let sel_at = sel_registerName(c"objectAtIndex:".as_ptr().cast());
             let f_at: extern "C" fn(u64, u64, usize) -> u64 = core::mem::transmute(objc_msgSend as *const ());
             for i in 0..count.min(4096) {
                 let c = f_at(arr, sel_at, i);
@@ -845,8 +845,8 @@ extern "C" fn ca_layer_new_cls(cls: u64, _cmd: u64) -> u64 {
         if obj == 0 {
             return 0;
         }
-        let obj = objc_msgSend(obj, sel_registerName(b"init\0".as_ptr()));
-        objc_msgSend(obj, sel_registerName(b"autorelease\0".as_ptr()))
+        let obj = objc_msgSend(obj, sel_registerName(c"init".as_ptr().cast()));
+        objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast()))
     }
 }
 
@@ -1163,7 +1163,7 @@ extern "C" fn ca_context_remote(_cls: u64, _cmd: u64, _opts: u64) -> u64 {
             return 0;
         }
         ensure_context(&mut lock(), obj);
-        objc_msgSend(obj, sel_registerName(b"autorelease\0".as_ptr()))
+        objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast()))
     }
 }
 extern "C" fn ca_context_cgs(cls: u64, cmd: u64, _conn: u32, opts: u64) -> u64 {

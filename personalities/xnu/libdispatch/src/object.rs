@@ -3,7 +3,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::ffi::c_void;
+use core::ffi::{c_char, c_void};
 
 use poly_dispatch::data::DispatchData;
 use poly_dispatch::group::Group;
@@ -80,7 +80,7 @@ struct ObjcRo {
     instance_size: u32,
     reserved: u32,
     ivar_layout: usize,
-    name: *const u8,
+    name: *const c_char,
     methods: *const u8,
     protocols: usize,
     ivars: usize,
@@ -90,8 +90,8 @@ struct ObjcRo {
 
 #[repr(C)]
 struct ObjcMethod {
-    name: *const u8,
-    types: *const u8,
+    name: *const c_char,
+    types: *const c_char,
     imp: *const (),
 }
 
@@ -149,25 +149,17 @@ static OS_DISPATCH_INST_METHODS: Shared<ObjcMethodList<9>> = Shared(ObjcMethodLi
     entsize: 24,
     count: 9,
     entries: [
-        ObjcMethod { name: b"retain\0".as_ptr(), types: b"@16@0:8\0".as_ptr(), imp: os_obj_retain as *const () },
-        ObjcMethod { name: b"release\0".as_ptr(), types: b"v16@0:8\0".as_ptr(), imp: os_obj_release as *const () },
+        ObjcMethod { name: c"retain".as_ptr(), types: c"@16@0:8".as_ptr(), imp: os_obj_retain as *const () },
+        ObjcMethod { name: c"release".as_ptr(), types: c"v16@0:8".as_ptr(), imp: os_obj_release as *const () },
+        ObjcMethod { name: c"autorelease".as_ptr(), types: c"@16@0:8".as_ptr(), imp: os_obj_autorelease as *const () },
+        ObjcMethod { name: c"retainCount".as_ptr(), types: c"Q16@0:8".as_ptr(), imp: os_obj_retain_count as *const () },
+        ObjcMethod { name: c"self".as_ptr(), types: c"@16@0:8".as_ptr(), imp: os_obj_self as *const () },
+        ObjcMethod { name: c"class".as_ptr(), types: c"#16@0:8".as_ptr(), imp: os_obj_class as *const () },
+        ObjcMethod { name: c"isEqual:".as_ptr(), types: c"B24@0:8@16".as_ptr(), imp: os_obj_is_equal as *const () },
+        ObjcMethod { name: c"hash".as_ptr(), types: c"Q16@0:8".as_ptr(), imp: os_obj_hash as *const () },
         ObjcMethod {
-            name: b"autorelease\0".as_ptr(),
-            types: b"@16@0:8\0".as_ptr(),
-            imp: os_obj_autorelease as *const (),
-        },
-        ObjcMethod {
-            name: b"retainCount\0".as_ptr(),
-            types: b"Q16@0:8\0".as_ptr(),
-            imp: os_obj_retain_count as *const (),
-        },
-        ObjcMethod { name: b"self\0".as_ptr(), types: b"@16@0:8\0".as_ptr(), imp: os_obj_self as *const () },
-        ObjcMethod { name: b"class\0".as_ptr(), types: b"#16@0:8\0".as_ptr(), imp: os_obj_class as *const () },
-        ObjcMethod { name: b"isEqual:\0".as_ptr(), types: b"B24@0:8@16\0".as_ptr(), imp: os_obj_is_equal as *const () },
-        ObjcMethod { name: b"hash\0".as_ptr(), types: b"Q16@0:8\0".as_ptr(), imp: os_obj_hash as *const () },
-        ObjcMethod {
-            name: b"respondsToSelector:\0".as_ptr(),
-            types: b"B24@0:8:16\0".as_ptr(),
+            name: c"respondsToSelector:".as_ptr(),
+            types: c"B24@0:8:16".as_ptr(),
             imp: os_obj_responds as *const (),
         },
     ],
@@ -177,8 +169,8 @@ static OS_DISPATCH_CLS_METHODS: Shared<ObjcMethodList<1>> = Shared(ObjcMethodLis
     entsize: 24,
     count: 1,
     entries: [ObjcMethod {
-        name: b"initialize\0".as_ptr(),
-        types: b"v16@0:8\0".as_ptr(),
+        name: c"initialize".as_ptr(),
+        types: c"v16@0:8".as_ptr(),
         imp: os_obj_initialize as *const (),
     }],
 });
@@ -189,7 +181,7 @@ static OS_DISPATCH_RO: Shared<ObjcRo> = Shared(ObjcRo {
     instance_size: 24,
     reserved: 0,
     ivar_layout: 0,
-    name: b"OS_dispatch_object\0".as_ptr(),
+    name: c"OS_dispatch_object".as_ptr(),
     methods: (&raw const OS_DISPATCH_INST_METHODS.0).cast(),
     protocols: 0,
     ivars: 0,
@@ -203,7 +195,7 @@ static OS_DISPATCH_META_RO: Shared<ObjcRo> = Shared(ObjcRo {
     instance_size: 40,
     reserved: 0,
     ivar_layout: 0,
-    name: b"OS_dispatch_object\0".as_ptr(),
+    name: c"OS_dispatch_object".as_ptr(),
     methods: (&raw const OS_DISPATCH_CLS_METHODS.0).cast(),
     protocols: 0,
     ivars: 0,

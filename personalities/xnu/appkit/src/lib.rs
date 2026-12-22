@@ -583,13 +583,13 @@ fn render_view_tree(view_obj: u64, cg_ctx: *const c_void, fallback_size: Size, d
             f_trans(cg_ctx, frame.origin.x, frame.origin.y);
         }
 
-        let sel_draw = sel_registerName(b"drawRect:\0".as_ptr());
+        let sel_draw = sel_registerName(c"drawRect:".as_ptr().cast());
         let f_draw: extern "C" fn(u64, u64, Rect) = core::mem::transmute(objc_msgSend as *const ());
         f_draw(view_obj, sel_draw, bounds);
 
         let layer = ui::view_layer_opt(view_obj);
         if layer != 0 {
-            let sel_render = sel_registerName(b"renderInContext:\0".as_ptr());
+            let sel_render = sel_registerName(c"renderInContext:".as_ptr().cast());
             let f_render: extern "C" fn(u64, u64, *const c_void) = core::mem::transmute(objc_msgSend as *const ());
             f_render(layer, sel_render, cg_ctx);
         }
@@ -778,7 +778,7 @@ extern "C" fn app_shared(cls: u64, _cmd: u64) -> u64 {
     }
     NSApp.store(obj, Ordering::Release);
     // SAFETY: invoke `-init` on the freshly allocated application instance.
-    let inited = unsafe { objc_msgSend(obj, sel_registerName(b"init\0".as_ptr())) };
+    let inited = unsafe { objc_msgSend(obj, sel_registerName(c"init".as_ptr().cast())) };
     let final_obj = if inited != 0 { inited } else { obj };
     NSApp.store(final_obj, Ordering::Release);
     final_obj
@@ -877,15 +877,15 @@ static APP_FINISHED_LAUNCHING: AtomicBool = AtomicBool::new(false);
 fn notify_app_launch(this: u64, notif_name: *const CFConstStr, delegate_sel: &[u8]) {
     // SAFETY: construct NSNotification, invoke optional delegate selector, and post to defaultCenter.
     unsafe {
-        let notif_cls = objc_getClass(b"NSNotification\0".as_ptr());
-        let sel_with = sel_registerName(b"notificationWithName:object:\0".as_ptr());
+        let notif_cls = objc_getClass(c"NSNotification".as_ptr().cast());
+        let sel_with = sel_registerName(c"notificationWithName:object:".as_ptr().cast());
         let f_notif: extern "C" fn(u64, u64, u64, u64) -> u64 = core::mem::transmute(objc_msgSend as *const ());
         let notif = if notif_cls != 0 { f_notif(notif_cls, sel_with, notif_name as u64, this) } else { 0 };
 
         let del = APP_DELEGATE.load(Ordering::Acquire);
         if del != 0 && notif != 0 {
             let sel = sel_registerName(delegate_sel.as_ptr());
-            let sel_resp = sel_registerName(b"respondsToSelector:\0".as_ptr());
+            let sel_resp = sel_registerName(c"respondsToSelector:".as_ptr().cast());
             let f_resp: extern "C" fn(u64, u64, u64) -> i8 = core::mem::transmute(objc_msgSend as *const ());
             if f_resp(del, sel_resp, sel) != 0 {
                 let f_call: extern "C" fn(u64, u64, u64) = core::mem::transmute(objc_msgSend as *const ());
@@ -893,11 +893,11 @@ fn notify_app_launch(this: u64, notif_name: *const CFConstStr, delegate_sel: &[u
             }
         }
 
-        let nc_cls = objc_getClass(b"NSNotificationCenter\0".as_ptr());
+        let nc_cls = objc_getClass(c"NSNotificationCenter".as_ptr().cast());
         if nc_cls != 0 && notif != 0 {
-            let nc = objc_msgSend(nc_cls, sel_registerName(b"defaultCenter\0".as_ptr()));
+            let nc = objc_msgSend(nc_cls, sel_registerName(c"defaultCenter".as_ptr().cast()));
             if nc != 0 {
-                let sel_post = sel_registerName(b"postNotification:\0".as_ptr());
+                let sel_post = sel_registerName(c"postNotification:".as_ptr().cast());
                 let f_post: extern "C" fn(u64, u64, u64) = core::mem::transmute(objc_msgSend as *const ());
                 f_post(nc, sel_post, notif);
             }
@@ -1085,7 +1085,7 @@ extern "C" fn win_set_background_color(this: u64, cmd: u64, color: u64) {
     }
 }
 extern "C" fn win_is_opaque(this: u64, _cmd: u64) -> i8 {
-    i8::from(win_of(&lock(), this).map_or(true, |w| w.opaque))
+    i8::from(win_of(&lock(), this).is_none_or(|w| w.opaque))
 }
 extern "C" fn win_set_opaque(this: u64, _cmd: u64, opaque: i8) {
     let mut st = lock();
@@ -1314,14 +1314,14 @@ extern "C" fn view_set_wants_layer(this: u64, _cmd: u64, flag: i8) {
         // SAFETY: on macOS AppKit, enabling `wantsLayer` creates a backing `CALayer`
         // via `[view makeBackingLayer]` and installs it via `[view setLayer:]`.
         unsafe {
-            let layer = objc_msgSend(this, sel_registerName(b"makeBackingLayer\0".as_ptr()));
+            let layer = objc_msgSend(this, sel_registerName(c"makeBackingLayer".as_ptr().cast()));
             if layer != 0 {
                 if bounds.size.width > 0.0 && bounds.size.height > 0.0 {
-                    let sel_frame = sel_registerName(b"setFrame:\0".as_ptr());
+                    let sel_frame = sel_registerName(c"setFrame:".as_ptr().cast());
                     let f_frame: extern "C" fn(u64, u64, Rect) = core::mem::transmute(objc_msgSend as *const ());
                     f_frame(layer, sel_frame, bounds);
                 }
-                let sel_set = sel_registerName(b"setLayer:\0".as_ptr());
+                let sel_set = sel_registerName(c"setLayer:".as_ptr().cast());
                 let f_set: extern "C" fn(u64, u64, u64) = core::mem::transmute(objc_msgSend as *const ());
                 f_set(this, sel_set, layer);
             }
@@ -1359,7 +1359,7 @@ pub(crate) fn make_color(c: Color) -> u64 {
     let obj = alloc_obj(&NSCOLOR_CLASS.0);
     lock().colors.insert(obj, c);
     // SAFETY: convenience constructors return autoreleased objects.
-    unsafe { objc_msgSend(obj, sel_registerName(b"autorelease\0".as_ptr())) }
+    unsafe { objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast())) }
 }
 
 // NSAppearance
@@ -2030,7 +2030,7 @@ extern "C" fn img_copy(this: u64, _cmd: u64, _zone: u64) -> u64 {
 extern "C" fn img_with_size_handler(_cls: u64, _cmd: u64, _sz: Size, _flipped: i8, _handler: u64) -> u64 {
     let obj = alloc_obj(&NSIMAGE_CLASS.0);
     // SAFETY: autorelease freshly allocated NSImage.
-    unsafe { objc_msgSend(obj, sel_registerName(b"autorelease\0".as_ptr())) }
+    unsafe { objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast())) }
 }
 
 static NSIMAGE_CLS_METHODS: Shared<List<3>> = Shared(List {
@@ -2156,10 +2156,10 @@ extern "C" fn ws_notification_center(_this: u64, _cmd: u64) -> u64 {
     }
     // SAFETY: instantiate an `NSNotificationCenter` for `NSWorkspace`.
     let nc = unsafe {
-        let cls = objc_getClass(b"NSNotificationCenter\0".as_ptr());
+        let cls = objc_getClass(c"NSNotificationCenter".as_ptr().cast());
         if cls != 0 {
-            let inst = objc_msgSend(cls, sel_registerName(b"alloc\0".as_ptr()));
-            objc_msgSend(inst, sel_registerName(b"init\0".as_ptr()))
+            let inst = objc_msgSend(cls, sel_registerName(c"alloc".as_ptr().cast()));
+            objc_msgSend(inst, sel_registerName(c"init".as_ptr().cast()))
         } else {
             0
         }
@@ -2181,8 +2181,8 @@ extern "C" fn ws_ret_nil(_this: u64, _cmd: u64) -> u64 {
 extern "C" fn ws_running_apps(_this: u64, _cmd: u64) -> u64 {
     // SAFETY: returns an empty autoreleased `NSArray`.
     unsafe {
-        let cls = objc_getClass(b"NSArray\0".as_ptr());
-        if cls != 0 { objc_msgSend(cls, sel_registerName(b"array\0".as_ptr())) } else { 0 }
+        let cls = objc_getClass(c"NSArray".as_ptr().cast());
+        if cls != 0 { objc_msgSend(cls, sel_registerName(c"array".as_ptr().cast())) } else { 0 }
     }
 }
 

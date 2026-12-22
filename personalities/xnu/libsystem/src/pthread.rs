@@ -303,7 +303,7 @@ extern "C" fn pthread_mach_thread_np(t: usize) -> u32 {
     }
     // SAFETY: Mach trap without arguments; cached once so send-right refcount is not incremented on repeated calls.
     let port = unsafe { mach_thread_self() };
-    if port != 0 && thr == current_thread() as *const Thread {
+    if port != 0 && core::ptr::eq(thr, current_thread()) {
         // SAFETY: as above.
         unsafe { (*thr).mach_port.store(port, Ordering::Release) };
     }
@@ -322,7 +322,7 @@ unsafe extern "C" fn pthread_threadid_np(thread: *const Thread, id: *mut u64) ->
             return ESRCH;
         }
         let mut tid = (*t).tid.load(Ordering::Acquire);
-        if tid == 0 && t == current_thread() as *const Thread {
+        if tid == 0 && core::ptr::eq(t, current_thread()) {
             tid = __thread_selfid();
             if tid == 0 {
                 tid = 1;
