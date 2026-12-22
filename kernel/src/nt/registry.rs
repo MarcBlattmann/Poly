@@ -31,8 +31,6 @@ use poly_registry::consts::{FILETIME_UNIX_EPOCH, STATUS_REGISTRY_IO_FAILED};
 use poly_registry::defaults::{self, HIVES, Outcome};
 use poly_vfs::{At, Cred, OpenFlags, RenameFlags};
 
-/// Below a disk's root: where the hive files go.
-pub const DIR: &str = "poly/nt/registry";
 /// A hive file's extension.
 pub const EXTENSION: &str = ".hive";
 
@@ -56,10 +54,36 @@ pub fn store_dir() -> Option<String> {
     let mut store = STORE.lock();
     store
         .get_or_insert_with(|| {
-            fs::disk::mounts().into_iter().filter(|m| !m.read_only).find_map(|m| {
-                let base = m.path.trim_end_matches('/');
-                is_dir(&format!("{base}/poly")).then(|| format!("{base}/{DIR}"))
-            })
+            let vfs = fs::vfs();
+            let ctx = vfs.root_context().ok();
+            let mut candidates = Vec::new();
+            for m in fs::disk::mounts().into_iter().filter(|m| !m.read_only) {
+                let path = ctx
+                    .as_ref()
+                    .and_then(|c| vfs.mount_path(c, m.mount_id).ok())
+                    .map(|p| String::from_utf8_lossy(&p).into_owned())
+                    .unwrap_or_else(|| m.path.clone());
+                let base = path.trim_end_matches('/');
+                let has_poly = is_dir(&format!("{base}/poly"));
+                let has_nt = has_poly && is_dir(&format!("{base}/poly/nt"));
+                let stats = m.ext2.stats();
+                let bs = u64::from(stats.block_size);
+                let total_bytes = stats.blocks.saturating_mul(bs);
+                let free_bytes = stats.free_blocks.saturating_mul(bs);
+                let candidate =
+                    poly_personality_nt::layout::StoreMount { path, has_poly, has_nt, total_bytes, free_bytes };
+                if candidate.has_poly && !candidate.fits_nt() {
+                    crate::kprintln!(
+                        "nt: skipping {} for Windows C:/registry ({} MiB total, {} MiB free; need >= {} MiB)",
+                        candidate.path,
+                        candidate.total_bytes >> 20,
+                        candidate.free_bytes >> 20,
+                        poly_personality_nt::layout::MIN_NT_DISK_BYTES >> 20,
+                    );
+                }
+                candidates.push(candidate);
+            }
+            poly_personality_nt::layout::select_nt_store_mount(&candidates)
         })
         .clone()
 }

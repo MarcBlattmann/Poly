@@ -1303,9 +1303,10 @@ fn configure(tree: &mut RootTree) {
     for (path, data) in PAGES {
         tree.file(&format!("{PAGES_DIR}/{path}"), 0o644, data.as_bytes());
     }
-    for d in ["proc", "sys", "dev", "run", "root"] {
+    for d in ["proc", "sys", "dev", "run", "root", "poly", "poly/nt", "poly/nt/c"] {
         tree.dir(d, 0o755);
     }
+    tree.dir("poly/nt/registry", 0o700);
     tree.dir("tmp", 0o1777);
     tree.dir("home/poly", 0o755);
 }
@@ -1621,7 +1622,8 @@ if cp -a /{OVERLAY_DIR}/. \"$D/\"; then
 else
     echo \"overlay: copying Poly's files failed\"
 fi
-{links}if grep -q ' /settings ' /proc/mounts; then
+{links}mkdir -p \"$D/poly/nt/c\" \"$D/poly/nt/registry\"
+if grep -q ' /settings ' /proc/mounts; then
     mkdir -p \"$D/settings\" && mount -o bind /settings \"$D/settings\" || echo \"overlay: /settings is not bound\"
 fi
 ",
@@ -2539,7 +2541,7 @@ pub fn desktop_boot_test(kernel: &Path, syms: &Arc<Symbols>) -> Result {
     };
     let initrd = write_initramfs(&files)?;
     let state = root().join("target/poly-chromium-desktop-state.img");
-    std::fs::write(&state, crate::ext2disk::image()?).map_err(|e| format!("{}: {e}", state.display()))?;
+    std::fs::write(&state, crate::desktop::state_disk_image()?).map_err(|e| format!("{}: {e}", state.display()))?;
     eprintln!("==> boot test: the desktop from Chromium's disk: Poly's apps, the settings disk, the default browser");
     let init = format!("{INIT_ARGS} poly.net=qemu poly.mount=virtio1:/settings");
     let mut qemu_args = crate::net::nic_args(None, false);
@@ -2952,6 +2954,7 @@ mod tests {
         for path in crate::desktop::TEST_ONLY_PATHS {
             assert!(script.contains(&format!("\"$D/{path}\"")), "{path}");
         }
+        assert!(script.contains("mkdir -p \"$D/poly/nt/c\" \"$D/poly/nt/registry\""));
         assert!(script.contains("mount -o bind /settings \"$D/settings\""));
         // awk is linked where no link is, and update-alternatives' is kept.
         assert!(

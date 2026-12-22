@@ -106,6 +106,11 @@ pub trait Host {
         path: &str,
         msi: &poly_pkg::windows::msi::MsiInfo,
     ) -> Result<Vec<(String, String, Option<String>)>, String>;
+    /// Extract the embedded PE/EXE bootstrapper from a CustomAction wrapper
+    /// `.msi` into a temporary directory under `C:` and return the `argv` to
+    /// launch via [`Host::run_windows`].
+    fn extract_msi_wrapper(&mut self, path: &str, msi: &poly_pkg::windows::msi::MsiInfo)
+    -> Result<Vec<String>, String>;
     /// Remove an `.msi`-installed Windows app by its manifest `slug` (desktop
     /// files, icons, recorded installed files, and empty created directories).
     fn delete_msi(&mut self, slug: &str) -> Result<(), String>;
@@ -418,10 +423,29 @@ impl InstallerApp {
         cx.redraw();
     }
 
-    /// Start the Windows installer, or the app's uninstaller (ADR 0230).
+    /// Start the Windows installer, wrapper MSI bootstrapper, or app uninstaller (ADR 0230).
     fn start_program(&mut self, cx: &mut Cx) {
         let argv = match &self.model.removal {
             Some(Removal::Windows { command, .. }) => command.clone(),
+            _ if self.model.msi.as_ref().is_some_and(|m| m.wrapper_exe().is_some()) => {
+                let msi = self.model.msi.clone().expect("checked");
+                let path = self.model.path.clone();
+                match self.host.extract_msi_wrapper(&path, &msi) {
+                    Ok(argv) if !argv.is_empty() => argv,
+                    Ok(_) => {
+                        self.model.fail("The embedded installer could not be extracted.");
+                        self.report_end();
+                        cx.redraw();
+                        return;
+                    }
+                    Err(why) => {
+                        self.model.fail(&alloc::format!("The embedded installer could not be extracted: {why}."));
+                        self.report_end();
+                        cx.redraw();
+                        return;
+                    }
+                }
+            }
             _ => alloc::vec![self.model.path.clone()],
         };
         self.host.report(&alloc::format!("running {}", argv.join(" ")));

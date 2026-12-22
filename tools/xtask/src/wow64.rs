@@ -72,6 +72,8 @@ pub const SYSTEM_MODULES: &[&str] = &[
     // The audio endpoint and session classes (audio plan W2).
     "mmdevapi.dll",
     "audioses.dll",
+    // DirectWrite: 32-bit Chrome statically imports DWriteCreateFactory.
+    "dwrite.dll",
 ];
 
 /// The 32-bit system programs (installed in `SysWOW64` with the DLLs), built from the Win32

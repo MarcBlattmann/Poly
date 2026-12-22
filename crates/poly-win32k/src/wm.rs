@@ -968,23 +968,24 @@ impl Wm {
     fn create(&mut self, ctx: Ctx, s: CreateSpec) -> Reply {
         let Some(class) = self.find_class(ctx.pid, &s.class) else { return err(ERROR_CANNOT_FIND_WND_CLASS) };
         let child = s.style & WS_CHILD != 0;
-        let (parent, owner) = if s.parent == HWND_MESSAGE {
+        let req_parent = normalize_hwnd_sentinel(s.parent);
+        let (parent, owner) = if req_parent == HWND_MESSAGE {
             (self.message, 0)
         } else if child {
-            if s.parent == 0 {
+            if req_parent == 0 {
                 return err(ERROR_TLW_WITH_WSCHILD);
             }
-            if !self.is_window(s.parent) {
+            if !self.is_window(req_parent) {
                 return err(ERROR_INVALID_WINDOW_HANDLE);
             }
-            (s.parent as u32, 0)
-        } else if s.parent == 0 {
+            (req_parent as u32, 0)
+        } else if req_parent == 0 {
             (self.desktop, 0)
         } else {
-            if !self.is_window(s.parent) {
+            if !self.is_window(req_parent) {
                 return err(ERROR_INVALID_WINDOW_HANDLE);
             }
-            (self.desktop, self.root(s.parent as u32))
+            (self.desktop, self.root(req_parent as u32))
         };
         // A layered child window needs a manifest that declares Windows 8
         // support: without one it is not created, and no last error is set
@@ -1422,7 +1423,7 @@ impl Wm {
             p.children.clone()
         };
         let mut raised: Vec<u32> = Vec::new();
-        let (new, below) = match after {
+        let (new, below) = match normalize_hwnd_sentinel(after) {
             HWND_TOP | HWND_TOPMOST | HWND_NOTOPMOST => {
                 // Owned windows stay above their owner (Learn: "An owned
                 // window is always above its owner in the z-order");
@@ -1458,7 +1459,14 @@ impl Wm {
     }
 
     fn set_parent(&mut self, hwnd: u32, parent: u64) -> Reply {
-        let new_parent = if parent == 0 { self.desktop } else { parent as u32 };
+        let req_parent = normalize_hwnd_sentinel(parent);
+        let new_parent = if req_parent == 0 {
+            self.desktop
+        } else if req_parent == HWND_MESSAGE {
+            self.message
+        } else {
+            req_parent as u32
+        };
         if !self.is_window(u64::from(new_parent)) {
             return err(ERROR_INVALID_WINDOW_HANDLE);
         }
@@ -1488,12 +1496,13 @@ impl Wm {
         parent: u64,
         after: u64,
     ) -> Reply {
-        let p = if parent == 0 {
+        let req_parent = normalize_hwnd_sentinel(parent);
+        let p = if req_parent == 0 {
             self.desktop
-        } else if parent == HWND_MESSAGE {
+        } else if req_parent == HWND_MESSAGE {
             self.message
         } else {
-            parent as u32
+            req_parent as u32
         };
         let Some(pw) = self.get(u64::from(p)) else { return Reply::Handle { hwnd: 0 } };
         // The class the caller can see (its own or a system one), else one another process
@@ -3768,5 +3777,80 @@ mod pointer_tests {
         assert_eq!(counts.sends, 0);
         assert_eq!(counts.timers, 0);
         assert_eq!(counts.attached, 0);
+    }
+
+    #[test]
+    fn wow64_zero_extended_hwnd_sentinels_work_for_message_windows_and_zorder() {
+        let mut wm = Wm::new();
+        let c = Ctx { pid: 1, tid: 1, now: 1 };
+        let mut fx = Effects::default();
+        let cls: Vec<u16> = "Chrome_MessageWindow".encode_utf16().collect();
+        let _ = wm.handle(
+            c,
+            Request::RegisterClass {
+                spec: ClassSpec { name: cls.clone(), wndproc: 0x1000, unicode: true, ..ClassSpec::default() },
+            },
+            &mut fx,
+        );
+
+        // 32-bit user32 widens `(HWND)-3` (`HWND_MESSAGE`) to `0x0000_0000_FFFF_FFFD`.
+        let wow64_hwnd_message: u64 = 0xFFFF_FFFD;
+        let Reply::Created { created } = wm.handle(
+            c,
+            Request::CreateWindow {
+                spec: CreateSpec {
+                    class: ClassRef::Name { name: cls.clone() },
+                    parent: wow64_hwnd_message,
+                    ..CreateSpec::default()
+                },
+            },
+            &mut fx,
+        ) else {
+            panic!("expected Created for 32-bit HWND_MESSAGE");
+        };
+        let hwnd = created.hwnd;
+        let _ = wm.handle(c, Request::FinishCreate { hwnd }, &mut fx);
+        let Reply::Window { info } = wm.handle(c, Request::Window { hwnd: u64::from(hwnd) }, &mut fx) else {
+            panic!("expected Window info");
+        };
+        assert!(info.message_only, "window created with 32-bit HWND_MESSAGE must be message-only");
+
+        // FindWindowExW with 32-bit HWND_MESSAGE finds the message-only window.
+        assert_eq!(
+            wm.handle(
+                c,
+                Request::FindWindow {
+                    class: Some(ClassRef::Name { name: cls.clone() }),
+                    title: None,
+                    parent: wow64_hwnd_message,
+                    after: 0,
+                },
+                &mut fx,
+            ),
+            Reply::Handle { hwnd }
+        );
+
+        // SetParent with 32-bit HWND_MESSAGE reparents a normal window to message-only.
+        let top = create(&mut wm, c, "Chrome_MessageWindow", WS_POPUP, 0, 0);
+        assert!(matches!(
+            wm.handle(c, Request::SetParent { hwnd: top, parent: wow64_hwnd_message }, &mut fx),
+            Reply::Handle { hwnd: old } if old != 0
+        ));
+        let Reply::Window { info: top_info } = wm.handle(c, Request::Window { hwnd: u64::from(top) }, &mut fx) else {
+            panic!("expected Window info");
+        };
+        assert!(top_info.message_only);
+
+        // ZOrder with 32-bit zero-extended HWND_TOPMOST (0xFFFF_FFFF) and HWND_NOTOPMOST (0xFFFF_FFFE).
+        let a = create(&mut wm, c, "Chrome_MessageWindow", WS_POPUP, 0, 0);
+        let b = create(&mut wm, c, "Chrome_MessageWindow", WS_POPUP, 0, 0);
+        assert_eq!(
+            wm.handle(c, Request::ZOrder { hwnd: a, after: 0xFFFF_FFFF, apply: true }, &mut fx),
+            Reply::Bool { value: true }
+        );
+        assert_eq!(
+            wm.handle(c, Request::ZOrder { hwnd: b, after: 0xFFFF_FFFE, apply: true }, &mut fx),
+            Reply::Bool { value: true }
+        );
     }
 }

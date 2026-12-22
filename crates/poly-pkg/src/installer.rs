@@ -26,7 +26,7 @@ use crate::flatpak::{self, FlatpakInfo, FlatpakKind};
 use crate::format::{self, Format};
 use crate::macos::MacPackageInfo;
 use crate::rpm::{self, RpmInfo};
-use crate::windows::msi::MsiInfo;
+use crate::windows::msi::{MsiInfo, MsiPayload};
 use crate::windows::program::Program;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -325,7 +325,20 @@ impl Installer {
         it.phase = Phase::Ready;
         it.have_lists = true;
         match msi {
-            Ok(msi) => it.msi = Some(msi),
+            Ok(msi) => {
+                if let MsiPayload::Empty { custom_action_count } = msi.payload {
+                    let why = if custom_action_count > 0 {
+                        alloc::format!(
+                            "This Windows Installer package contains no standard files and relies on {custom_action_count} custom installer {} with no runnable installer Poly can extract.",
+                            if custom_action_count == 1 { "action" } else { "actions" }
+                        )
+                    } else {
+                        "This Windows Installer package contains no installable files or applications.".to_string()
+                    };
+                    it.phase = Phase::Refused(why);
+                }
+                it.msi = Some(msi);
+            }
             Err(e) => it.phase = Phase::Refused(e.describe().to_string()),
         }
         it
@@ -693,6 +706,13 @@ impl Installer {
                     .to_string()
             }
             Phase::Ready if self.program.is_some() => "Run starts this Windows program. Nothing is installed.".to_string(),
+            Phase::Ready if self.msi.as_ref().and_then(MsiInfo::wrapper_exe).is_some() => {
+                let exe = self.msi.as_ref().and_then(MsiInfo::wrapper_exe).expect("checked");
+                alloc::format!(
+                    "This Windows Installer package wraps an embedded installer ({}). Install extracts and runs it as on Windows; when it is done, what it installed is in the launcher and in Applications.",
+                    exe.file_name
+                )
+            }
             Phase::Ready if self.msi.is_some() => {
                 "Install unpacks this Windows Installer package into C: and adds its apps to the launcher and to Applications."
                     .to_string()
@@ -742,8 +762,17 @@ impl Installer {
             Phase::Working(_) => self.activity.clone(),
             Phase::Done => match self.apps.first() {
                 Some((_, name)) => alloc::format!("{name} is installed. It is in the launcher and in Applications."),
-                None if self.program.is_some() => {
+                None if self.program.is_some()
+                    || self.msi.as_ref().is_some_and(|m| m.wrapper_exe().is_some()) =>
+                {
                     "The installer has ended. It added no app to the launcher.".to_string()
+                }
+                None if self.msi.is_some() => {
+                    let count = self.msi.as_ref().map_or(0, |m| m.file_count);
+                    alloc::format!(
+                        "Installed {count} {} into C:, but this package provides no launchable application.",
+                        if count == 1 { "file" } else { "files" }
+                    )
                 }
                 None => alloc::format!("{} is installed.", self.name()),
             },
@@ -879,6 +908,9 @@ impl Installer {
     /// The step after `done` (`None`: the first), if one is left.
     fn next_step(&self, done: Option<Step>) -> Option<Step> {
         let all: Vec<(Step, bool)> = match &self.removal {
+            None if self.msi.as_ref().is_some_and(|m| m.wrapper_exe().is_some()) => {
+                alloc::vec![(Step::Program, true)]
+            }
             None if self.image.is_some() || self.msi.is_some() || self.mac.is_some() => {
                 alloc::vec![(Step::Place, true)]
             }
@@ -1113,7 +1145,11 @@ impl Installer {
             return None;
         }
         self.apps = found;
-        self.installed = self.program.as_ref().map(|p| p.version.clone());
+        self.installed = self
+            .program
+            .as_ref()
+            .map(|p| p.version.clone())
+            .or_else(|| self.msi.as_ref().filter(|m| !m.version.is_empty()).map(|m| m.version.clone()));
         self.phase = Phase::Done;
         None
     }
@@ -1718,6 +1754,7 @@ Description: scientific calculator\n A GTK 3 calculator.\n";
             file_count: 3,
             bits: Some(64),
             icon: None,
+            payload: MsiPayload::Files,
         };
         let mut it = Installer::for_msi("/home/poly/Downloads/widget.msi", Ok(info));
         assert_eq!(it.task, Task::Msi);
@@ -1743,6 +1780,63 @@ Description: scientific calculator\n A GTK 3 calculator.\n";
         // Refused MSI.
         let bad = Installer::for_msi("/tmp/broken.msi", Err(crate::Error::Compression));
         assert_eq!(bad.phase, Phase::Refused(crate::Error::Compression.describe().into()));
+
+        // Empty / CustomAction-only MSI is refused with an actionable explanation instead of silently saying Done.
+        let empty_info = MsiInfo {
+            name: "Script Only".into(),
+            version: "1.0".into(),
+            manufacturer: "Acme".into(),
+            size: 10_000,
+            payload: MsiPayload::Empty { custom_action_count: 2 },
+            ..MsiInfo::default()
+        };
+        let empty = Installer::for_msi("/tmp/script.msi", Ok(empty_info));
+        assert!(matches!(&empty.phase, Phase::Refused(why) if why.contains("2 custom installer actions")));
+        assert_eq!(empty.buttons(), [("Close", Action::Close)]);
+
+        // Wrapper MSI runs via Step::Program (extract + run embedded bootstrapper).
+        let wrapper_info = MsiInfo {
+            name: "Google Chrome".into(),
+            version: "159.0.8154.113".into(),
+            manufacturer: "Google LLC".into(),
+            size: 120_000_000,
+            installed_size: 118_000_000,
+            bits: Some(64),
+            payload: MsiPayload::WrapperExe(crate::windows::msi::MsiWrapperExe {
+                stream: "GoogleUpdateSetup.exe".into(),
+                file_name: "GoogleUpdateSetup.exe".into(),
+                arguments: "/silent /install".into(),
+                size: 118_000_000,
+            }),
+            ..MsiInfo::default()
+        };
+        let mut wrap = Installer::for_msi("/home/poly/Downloads/chrome.msi", Ok(wrapper_info));
+        assert_eq!(wrap.phase, Phase::Ready);
+        assert!(wrap.message().contains("GoogleUpdateSetup.exe"));
+        assert_eq!(wrap.start(), Some(Vec::new()));
+        assert_eq!(wrap.phase, Phase::Working(Step::Program));
+        wrap.finished(true, |_| alloc::vec![("poly-windows-google-chrome.desktop".into(), "Google Chrome".into())]);
+        assert_eq!(wrap.phase, Phase::Done);
+        assert_eq!(wrap.installed.as_deref(), Some("159.0.8154.113"));
+
+        // Standard MSI with extracted files but 0 shortcuts states clearly that no launchable app was provided.
+        let lib_info = MsiInfo {
+            name: "Runtime Libs".into(),
+            version: "1.0".into(),
+            file_count: 4,
+            installed_size: 80_000,
+            payload: MsiPayload::Files,
+            ..MsiInfo::default()
+        };
+        let mut lib_it = Installer::for_msi("/tmp/libs.msi", Ok(lib_info));
+        assert_eq!(lib_it.start(), Some(Vec::new()));
+        lib_it.finished(true, |_| Vec::new());
+        assert_eq!(lib_it.phase, Phase::Done);
+        assert!(
+            lib_it
+                .message()
+                .contains("Installed 4 files into C:, but this package provides no launchable application.")
+        );
 
         // Uninstall an MSI app.
         let plan = Plan {

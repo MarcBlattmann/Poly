@@ -803,3 +803,49 @@ fn install_if_missing_creates_once_and_keeps_edits() {
     let n = f.read_at(0, &mut got).unwrap();
     assert_eq!(&got[..n], edited);
 }
+
+#[test]
+fn select_nt_store_mount_skips_tiny_settings_disk_and_picks_spacious_disk() {
+    let tiny_settings = StoreMount {
+        path: "/settings".into(),
+        has_poly: true,
+        has_nt: true, // Even if a prior ENOSPC run left partial /settings/poly/nt behind.
+        total_bytes: 8 << 20,
+        free_bytes: 2 << 20,
+    };
+    let root_disk =
+        StoreMount { path: "/".into(), has_poly: true, has_nt: true, total_bytes: 5 << 30, free_bytes: 4 << 30 };
+    // desktop --chromium: /settings mounted first (8 MiB), / mounted second (5 GiB).
+    assert_eq!(select_nt_store_mount(&[tiny_settings.clone(), root_disk.clone()]), Some("/poly/nt/registry".into()));
+
+    // Enlarged 64 MiB /settings without poly/nt still loses to spacious root disk with poly/nt.
+    let state_64m = StoreMount {
+        path: "/settings".into(),
+        has_poly: true,
+        has_nt: false,
+        total_bytes: 64 << 20,
+        free_bytes: 60 << 20,
+    };
+    assert_eq!(select_nt_store_mount(&[state_64m.clone(), root_disk.clone()]), Some("/poly/nt/registry".into()));
+
+    // desktop --chrome-win: dedicated Windows disk /winc (with poly/nt) beats 64 MiB /mnt settings disk.
+    let winc = StoreMount {
+        path: "/winc".into(),
+        has_poly: true,
+        has_nt: true,
+        total_bytes: 600 << 20,
+        free_bytes: 200 << 20,
+    };
+    let mnt_64m = StoreMount { path: "/mnt".into(), ..state_64m };
+    assert_eq!(select_nt_store_mount(&[mnt_64m.clone(), winc]), Some("/winc/poly/nt/registry".into()));
+
+    // Initramfs-only desktop: 64 MiB /mnt state disk fits C: persistently.
+    assert_eq!(select_nt_store_mount(&[mnt_64m]), Some("/mnt/poly/nt/registry".into()));
+
+    // Legacy 8 MiB-only settings disk: refused so NT falls back to tmpfs /nt/c instead of ENOSPC.
+    assert_eq!(select_nt_store_mount(&[tiny_settings]), None);
+
+    // Mount without /poly is ignored even if large.
+    let no_poly = StoreMount { has_poly: false, has_nt: false, ..root_disk };
+    assert_eq!(select_nt_store_mount(&[no_poly]), None);
+}

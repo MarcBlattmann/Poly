@@ -83,6 +83,52 @@ pub fn image() -> Result<Vec<u8>, String> {
     Ok(mem)
 }
 
+/// Build a clean ext2 state disk of `bytes` size (with `/poly` created, and optionally restoring
+/// `/poly/shell.conf` bytes when migrating an undersized legacy state disk).
+pub fn state_image(bytes: usize, shell_conf: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let mut mem = vec![0u8; bytes];
+    let err = |what: &str, e: poly_vfs::Errno| format!("desktop state disk: {what}: {}", e.name());
+    {
+        let disk = RamDisk::new(&mut mem, 512).ok_or("desktop state disk: bad RAM disk")?;
+        let io = DeviceIo::new(disk);
+        let opts = FormatOptions {
+            block_size: 4096,
+            uuid: *b"poly-desk-state1",
+            label: *b"poly-state\0\0\0\0\0\0",
+            time: TIME,
+            ..FormatOptions::default()
+        };
+        poly_ext2::format(&io, &opts).map_err(|e| err("format", e))?;
+        let fs = Ext2::mount(&io, Arc::new(FixedClock), MountOptions::default())
+            .map_err(|e| format!("desktop state disk: mount: {e}"))?;
+        let poly = fs.mkdir(fs.root(), b"poly", 0o755, 0, 0).map_err(|e| err("poly", e))?;
+        if let Some(conf) = shell_conf {
+            let file = fs.create(poly, b"shell.conf", &node(0o644)).map_err(|e| err("shell.conf", e))?;
+            fs.write(file, 0, conf).map_err(|e| err("shell.conf", e))?;
+        }
+        fs.unmount().map_err(|e| err("unmount", e))?;
+    }
+    Ok(mem)
+}
+
+/// Read `/poly/shell.conf` from an existing ext2 state image, if present and readable.
+pub fn read_shell_conf(image: &[u8]) -> Option<Vec<u8>> {
+    let mut mem = image.to_vec();
+    let disk = RamDisk::new(&mut mem, 512)?;
+    let io = DeviceIo::new(disk);
+    let fs = Ext2::mount(&io, Arc::new(FixedClock), MountOptions { read_only: true, ordered: true }).ok()?;
+    let poly = fs.lookup(fs.root(), b"poly").ok()?;
+    let conf = fs.lookup(poly, b"shell.conf").ok()?;
+    let size = fs.getattr(conf).ok()?.size as usize;
+    if size > 1 << 20 {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    let got = fs.read(conf, 0, &mut buf).ok()?;
+    buf.truncate(got);
+    Some(buf)
+}
+
 /// Write the image next to `test_disk` (the test disk image) and return
 /// its path. Rewritten before every boot, like the test disk.
 pub fn write_next_to(test_disk: &Path) -> Result<std::path::PathBuf, String> {

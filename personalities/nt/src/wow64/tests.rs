@@ -182,6 +182,29 @@ fn memory_basic_information_has_the_32_bit_layout() {
 }
 
 #[test]
+fn section_basic_information_has_the_32_bit_layout() {
+    let mut c = Caller32::new();
+    let handle_out = c.put32(0);
+    let max_size = c.put(&0x4000u64.to_le_bytes());
+    assert_eq!(
+        c.call(Service::CreateSection, &[handle_out, 0x000F_001F, 0, max_size, 0x04, 0x0800_0000, 0]),
+        STATUS_SUCCESS
+    );
+    let h = c.u32_at(handle_out);
+    let sbi = c.put(&[0u8; 16]);
+    let ret = c.put32(0);
+    assert_eq!(c.call(Service::QuerySection, &[h, 0, sbi, 16, ret]), STATUS_SUCCESS);
+    assert_eq!(c.u32_at(ret), 16);
+    assert_eq!(c.u32_at(sbi), 0, "BaseAddress");
+    assert_eq!(c.u32_at(sbi + 4), 0x0800_0000, "AllocationAttributes: SEC_COMMIT");
+    let max = u64::from(c.u32_at(sbi + 8)) | (u64::from(c.u32_at(sbi + 12)) << 32);
+    assert_eq!(max, 0x4000, "MaximumSize");
+    // A buffer shorter than 16 bytes fails with STATUS_INFO_LENGTH_MISMATCH.
+    assert_eq!(c.call(Service::QuerySection, &[h, 0, sbi, 12, ret]), STATUS_INFO_LENGTH_MISMATCH);
+    assert_eq!(c.u32_at(ret), 16);
+}
+
+#[test]
 fn an_unconverted_structure_and_an_unknown_service_are_not_implemented() {
     let mut c = Caller32::new();
     // NtCreateThreadEx's attribute list is not converted yet.
