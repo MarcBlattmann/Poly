@@ -800,6 +800,9 @@ pub fn rasterize_subpaths(
         area.fill(0.0);
 
         for &(x0, ey0, x1, ey1) in &edges {
+            if !x0.is_finite() || !ey0.is_finite() || !x1.is_finite() || !ey1.is_finite() {
+                continue;
+            }
             let (mut ax, mut ay, mut bx, mut by, dir) =
                 if ey0 <= ey1 { (x0, ey0, x1, ey1, 1.0) } else { (x1, ey1, x0, ey0, -1.0) };
             if by <= y0 || ay >= y1 {
@@ -825,31 +828,41 @@ pub fn rasterize_subpaths(
             let (sx, sy, ex, ey, sdir) = if ax <= bx { (ax, ay, bx, by, dir) } else { (bx, by, ax, ay, -dir) };
             let dx = ex - sx;
             if dx <= 1e-12 {
-                let ix = floor_f64(sx) as isize;
-                if ix < 0 {
+                if sx < 0.0 {
                     cover[0] += dy_full;
                     area[0] += dy_full;
-                } else if (ix as usize) < width {
-                    let u = ix as usize;
-                    cover[u] += dy_full;
-                    area[u] += dy_full * (1.0 - (sx - ix as f64));
+                } else if sx < w_f {
+                    let u = floor_f64(sx) as usize;
+                    if u < width {
+                        cover[u] += dy_full;
+                        area[u] += dy_full * (1.0 - (sx - u as f64));
+                    }
                 }
                 continue;
             }
             let mut cx = sx;
             let mut cy = sy;
-            while cx < ex - 1e-12 {
-                let cell = floor_f64(cx);
-                let next_x = (cell + 1.0).min(ex);
+            if cx < 0.0 {
+                let next_x = 0.0_f64.min(ex);
                 let next_y = cy + (ey - cy) * ((next_x - cx) / (ex - cx));
                 let dy = (next_y - cy) * sdir;
-                let ix = cell as isize;
-                let mid_x = 0.5 * (cx + next_x);
-                if ix < 0 {
-                    cover[0] += dy;
-                    area[0] += dy;
-                } else if (ix as usize) < width {
-                    let u = ix as usize;
+                cover[0] += dy;
+                area[0] += dy;
+                cx = next_x;
+                cy = next_y;
+            }
+            let end_x = ex.min(w_f);
+            while cx < end_x - 1e-12 {
+                let cell = floor_f64(cx);
+                let next_x = (cell + 1.0).min(end_x);
+                if next_x <= cx {
+                    break;
+                }
+                let next_y = cy + (ey - cy) * ((next_x - cx) / (ex - cx));
+                let dy = (next_y - cy) * sdir;
+                let u = cell as usize;
+                if u < width {
+                    let mid_x = 0.5 * (cx + next_x);
                     cover[u] += dy;
                     area[u] += dy * (1.0 - (mid_x - cell));
                 }

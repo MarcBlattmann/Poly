@@ -9,11 +9,12 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_void};
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use poly_cg::{AffineTransform, PathElement, Point, Rect, Size};
 use poly_ct::{NAME_COPYRIGHT, NAME_FULL, NAME_POSTSCRIPT, NAME_STYLE, NAME_UNIQUE, NAME_VERSION, ShapedRun};
 
@@ -103,6 +104,7 @@ unsafe extern "C" {
     fn CFStringGetTypeID() -> CFTypeID;
     fn CFNumberGetTypeID() -> CFTypeID;
     fn CFDictionaryGetTypeID() -> CFTypeID;
+    fn CFRetain(cf: Ref) -> Ref;
     fn CFRelease(cf: Ref);
 
     fn CFStringGetLength(s: Ref) -> CFIndex;
@@ -282,15 +284,38 @@ key_const!(K_VAR_MIN_KEY, kCTFontVariationAxisMinimumValueKey, "NSCTFontVariatio
 
 // ----- Font registry & objects -----
 
+type FontBytes = Arc<Vec<u8>>;
+
 struct FontEntry {
     family: String,
     postscript: String,
     full: String,
-    bytes: Vec<u8>,
+    bytes: FontBytes,
 }
 
+static REGISTRY_LOCK: AtomicBool = AtomicBool::new(false);
 static REGISTRY: Global<Vec<FontEntry>> = Global::new(Vec::new());
-static REGISTRY_INIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static REGISTRY_INIT: AtomicBool = AtomicBool::new(false);
+
+struct RegGuard;
+impl core::ops::Deref for RegGuard {
+    type Target = Vec<FontEntry>;
+    fn deref(&self) -> &Vec<FontEntry> {
+        // SAFETY: `REGISTRY_LOCK` is held.
+        unsafe { &*REGISTRY.get() }
+    }
+}
+impl core::ops::DerefMut for RegGuard {
+    fn deref_mut(&mut self) -> &mut Vec<FontEntry> {
+        // SAFETY: `REGISTRY_LOCK` is held exclusively.
+        unsafe { REGISTRY.get() }
+    }
+}
+impl Drop for RegGuard {
+    fn drop(&mut self) {
+        REGISTRY_LOCK.store(false, Ordering::Release);
+    }
+}
 
 fn build_default_ttf(family: &str, postscript: &str) -> Vec<u8> {
     let num_glyphs: u16 = 96; // 0 = .notdef, 1..=95 = ASCII 0x20..=0x7E
@@ -465,32 +490,68 @@ fn build_default_ttf(family: &str, postscript: &str) -> Vec<u8> {
     out
 }
 
-fn registry() -> &'static mut Vec<FontEntry> {
-    // SAFETY: lazily initializes built-in system fonts once.
-    let reg = unsafe { REGISTRY.get() };
-    if !REGISTRY_INIT.swap(true, core::sync::atomic::Ordering::AcqRel) && reg.is_empty() {
-        for (fam, ps) in [
-            (".AppleSystemUIFont", ".SFNS-Regular"),
-            ("Helvetica", "Helvetica"),
-            ("Helvetica Neue", "HelveticaNeue"),
-            ("Arial", "ArialMT"),
-            ("Times", "Times-Roman"),
-            ("Courier", "Courier"),
-            ("Menlo", "Menlo-Regular"),
+fn read_disk_font(path: &[u8]) -> Option<FontBytes> {
+    // SAFETY: `path` is NUL-terminated.
+    let fd = unsafe { open(path.as_ptr() as *const c_char, O_RDONLY) };
+    if fd < 0 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        // SAFETY: valid read buffer.
+        let n = unsafe { read(fd, chunk.as_mut_ptr() as *mut c_void, chunk.len()) };
+        if n <= 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..n as usize]);
+    }
+    // SAFETY: closes our descriptor.
+    unsafe { close(fd) };
+    if poly_ct::scaled_metrics(&bytes, 12.0).is_some() { Some(Arc::new(bytes)) } else { None }
+}
+
+fn registry() -> RegGuard {
+    while REGISTRY_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+    let mut guard = RegGuard;
+    if !REGISTRY_INIT.load(Ordering::Acquire) {
+        let sans = read_disk_font(b"/usr/share/poly/fonts/Geist-Regular.ttf\0")
+            .or_else(|| read_disk_font(b"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf\0"));
+        let sans_bold = read_disk_font(b"/usr/share/poly/fonts/Geist-SemiBold.ttf\0")
+            .or_else(|| read_disk_font(b"/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf\0"));
+        let serif = read_disk_font(b"/usr/share/poly/fonts/AveriaSerifLibre-Regular.ttf\0")
+            .or_else(|| read_disk_font(b"/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf\0"));
+        let mono = read_disk_font(b"/usr/share/poly/fonts/GeistMono-Regular.ttf\0")
+            .or_else(|| read_disk_font(b"/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf\0"));
+        for (fam, ps, disk) in [
+            (".AppleSystemUIFont", ".SFNS-Regular", &sans),
+            (".AppleSystemUIFont", ".SFNS-Bold", &sans_bold),
+            ("Helvetica", "Helvetica", &sans),
+            ("Helvetica Neue", "HelveticaNeue", &sans),
+            ("Arial", "ArialMT", &sans),
+            ("DejaVu Sans", "DejaVuSans", &sans),
+            ("Times", "Times-Roman", &serif),
+            ("Times New Roman", "TimesNewRomanPSMT", &serif),
+            ("Courier", "Courier", &mono),
+            ("Menlo", "Menlo-Regular", &mono),
         ] {
-            let bytes = build_default_ttf(fam, ps);
-            reg.push(FontEntry {
+            let bytes =
+                disk.as_ref().or(sans.as_ref()).cloned().unwrap_or_else(|| Arc::new(build_default_ttf(fam, ps)));
+            guard.push(FontEntry {
                 family: String::from(fam),
                 postscript: String::from(ps),
                 full: String::from(fam),
                 bytes,
             });
         }
+        REGISTRY_INIT.store(true, Ordering::Release);
     }
-    reg
+    guard
 }
 
-fn find_font_by_name(name: &str) -> Option<Vec<u8>> {
+fn find_font_by_name(name: &str) -> Option<FontBytes> {
     let reg = registry();
     reg.iter()
         .find(|e| e.postscript == name || e.family == name || e.full == name)
@@ -501,7 +562,7 @@ fn find_font_by_name(name: &str) -> Option<Vec<u8>> {
 #[repr(C)]
 struct DescriptorObj {
     header: Header,
-    bytes: Option<Vec<u8>>,
+    bytes: Option<FontBytes>,
     attrs: Ref,
     size: f64,
 }
@@ -509,7 +570,7 @@ struct DescriptorObj {
 #[repr(C)]
 struct FontObj {
     header: Header,
-    bytes: Vec<u8>,
+    bytes: FontBytes,
     size: f64,
     matrix: AffineTransform,
 }
@@ -551,7 +612,7 @@ fn as_font(font: Ref) -> Option<&'static FontObj> {
     // SAFETY: lazily initialized immortal fallback `FontObj` guarded by `FALLBACK_LOCK`.
     let slot = unsafe { FALLBACK_FONT.get() };
     if slot.is_none() {
-        let bytes = registry().first().map(|e| e.bytes.clone()).unwrap_or_default();
+        let bytes = registry().first().map(|e| e.bytes.clone()).unwrap_or_else(|| Arc::new(Vec::new()));
         *slot = Some(FontObj {
             header: Header::new(&FONT_CLASS, TYPE_FONT),
             bytes,
@@ -655,7 +716,7 @@ fn rust_to_cf_str(s: &str) -> Ref {
     unsafe { CFStringCreateWithBytes(core::ptr::null(), s.as_ptr(), s.len() as CFIndex, CF_STRING_UTF8, 0) }
 }
 
-fn make_font(bytes: Vec<u8>, size: f64, matrix: Option<AffineTransform>) -> Ref {
+fn make_font(bytes: FontBytes, size: f64, matrix: Option<AffineTransform>) -> Ref {
     let pt = if size > 0.0 { size } else { 12.0 };
     Box::into_raw(Box::new(FontObj {
         header: Header::new(&FONT_CLASS, TYPE_FONT),
@@ -691,7 +752,7 @@ pub extern "C" fn CTFontManagerCreateFontDescriptorFromData(data: Ref) -> Ref {
     }
     Box::into_raw(Box::new(DescriptorObj {
         header: Header::new(&DESC_CLASS, TYPE_DESCRIPTOR),
-        bytes: Some(bytes),
+        bytes: Some(Arc::new(bytes)),
         attrs: core::ptr::null(),
         size: 0.0,
     })) as Ref
@@ -730,7 +791,7 @@ pub extern "C" fn CTFontManagerRegisterFontsForURL(url: Ref, _scope: u32, _error
     let family = poly_ct::copy_family_name(&bytes).unwrap_or_default();
     let postscript = poly_ct::copy_name(&bytes, NAME_POSTSCRIPT).unwrap_or_default();
     let full = poly_ct::copy_name(&bytes, NAME_FULL).unwrap_or_default();
-    registry().push(FontEntry { family, postscript, full, bytes });
+    registry().push(FontEntry { family, postscript, full, bytes: Arc::new(bytes) });
     1
 }
 
@@ -943,12 +1004,15 @@ pub extern "C" fn CTFontCreateForString(font: Ref, string: Ref, range: CFRange) 
     if poly_ct::glyphs_for_utf16(&f.bytes, slice, &mut gids) {
         return make_font(f.bytes.clone(), f.size, Some(f.matrix));
     }
-    // Search registered fonts for one covering the first character.
-    for entry in registry() {
-        let mut test = alloc::vec![0u16; slice.len()];
-        if poly_ct::glyphs_for_utf16(&entry.bytes, slice, &mut test) {
-            return make_font(entry.bytes.clone(), f.size, Some(f.matrix));
-        }
+    let matched = {
+        let reg = registry();
+        reg.iter().find_map(|entry| {
+            let mut test = alloc::vec![0u16; slice.len()];
+            poly_ct::glyphs_for_utf16(&entry.bytes, slice, &mut test).then(|| entry.bytes.clone())
+        })
+    };
+    if let Some(bytes) = matched {
+        return make_font(bytes, f.size, Some(f.matrix));
     }
     make_font(f.bytes.clone(), f.size, Some(f.matrix))
 }
@@ -1635,6 +1699,9 @@ pub extern "C" fn CTFontCopyDefaultCascadeListForLanguages(_font: Ref, _language
     }
 }
 
+static CG_FONT_CACHE_LOCK: AtomicBool = AtomicBool::new(false);
+static CG_FONT_CACHE: Global<Vec<(usize, usize, usize)>> = Global::new(Vec::new());
+
 #[unsafe(no_mangle)]
 pub extern "C" fn CTFontCopyGraphicsFont(font: Ref, attributes: *mut Ref) -> Ref {
     if !attributes.is_null() {
@@ -1644,8 +1711,22 @@ pub extern "C" fn CTFontCopyGraphicsFont(font: Ref, attributes: *mut Ref) -> Ref
     let Some(f) = as_font(font) else {
         return core::ptr::null();
     };
+    let key_ptr = f.bytes.as_ptr() as usize;
+    let key_len = f.bytes.len();
+    while CG_FONT_CACHE_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+    // SAFETY: guarded by `CG_FONT_CACHE_LOCK`.
+    let cached = unsafe {
+        (*CG_FONT_CACHE.get()).iter().find(|&&(p, l, _)| p == key_ptr && l == key_len).map(|&(_, _, cg)| cg as Ref)
+    };
+    CG_FONT_CACHE_LOCK.store(false, Ordering::Release);
+    if let Some(cg_font) = cached {
+        // SAFETY: retains immortal cached CGFontRef for caller's owned reference.
+        return unsafe { CFRetain(cg_font) };
+    }
     // SAFETY: valid `FontObj`; creates CGFont via CoreGraphics data provider.
-    unsafe {
+    let cg_font = unsafe {
         let data = CFDataCreate(core::ptr::null(), f.bytes.as_ptr(), f.bytes.len() as CFIndex);
         if data.is_null() {
             return core::ptr::null();
@@ -1658,7 +1739,22 @@ pub extern "C" fn CTFontCopyGraphicsFont(font: Ref, attributes: *mut Ref) -> Ref
         let cg_font = CGFontCreateWithDataProvider(provider);
         CGDataProviderRelease(provider);
         cg_font
+    };
+    if !cg_font.is_null() {
+        while CG_FONT_CACHE_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
+        }
+        // SAFETY: guarded by `CG_FONT_CACHE_LOCK`; retains one cache ref so the cached CGFont stays alive.
+        unsafe {
+            let cache = CG_FONT_CACHE.get();
+            if !cache.iter().any(|&(p, l, _)| p == key_ptr && l == key_len) {
+                let _ = CFRetain(cg_font);
+                cache.push((key_ptr, key_len, cg_font as usize));
+            }
+        }
+        CG_FONT_CACHE_LOCK.store(false, Ordering::Release);
     }
+    cg_font
 }
 
 #[unsafe(no_mangle)]

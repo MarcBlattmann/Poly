@@ -392,6 +392,10 @@ pub struct Window {
     hidden: bool,
     /// Maximized or tiled: the frame shows a restore button.
     maximized: bool,
+    /// Corner radius (logical px) for a compositor-drawn drop shadow under an
+    /// unframed client-drawn window (e.g. macOS `FULL_SIZE_CONTENT_VIEW`). `0`
+    /// disables the shadow.
+    own_frame_shadow_radius: u32,
 }
 
 impl Window {
@@ -403,6 +407,11 @@ impl Window {
     /// Maximized or tiled (the frame's middle button restores).
     pub fn is_maximized(&self) -> bool {
         self.maximized
+    }
+
+    /// Logical corner radius for an unframed window's compositor shadow (`0` = none).
+    pub fn own_frame_shadow_radius(&self) -> u32 {
+        self.own_frame_shadow_radius
     }
 
     pub fn id(&self) -> WindowId {
@@ -819,17 +828,24 @@ impl Scene {
     }
 
     /// Everything drawing window `w` touches, logical: its extent and its
-    /// frame's shadow.
+    /// frame's (or own-frame) shadow.
     pub fn drawn_extent(&self, w: &Window) -> Rect {
         let e = w.extent();
-        match w.frame() {
-            Some(f) if !e.is_empty() => {
+        if e.is_empty() {
+            return e;
+        }
+        let shadow_box = match w.frame() {
+            Some(f) => Some(f.outer),
+            None if w.own_frame_shadow_radius > 0 => Some(e),
+            None => None,
+        };
+        match shadow_box {
+            Some(b) => {
                 let (pl, pt, pr, pb) = self.shadow_pad;
-                let shadow =
-                    Rect::from_edges(f.outer.x + pl, f.outer.y + pt, f.outer.right() + pr, f.outer.bottom() + pb);
+                let shadow = Rect::from_edges(b.x + pl, b.y + pt, b.right() + pr, b.bottom() + pb);
                 e.union(&shadow)
             }
-            _ => e,
+            None => e,
         }
     }
 
@@ -851,8 +867,17 @@ impl Scene {
             parent: None,
             hidden: false,
             maximized: false,
+            own_frame_shadow_radius: 0,
         });
         id
+    }
+
+    /// Draw a compositor drop shadow under an unframed window using logical
+    /// corner `radius` (`0` disables the shadow).
+    pub fn set_own_frame_shadow(&mut self, id: WindowId, radius: u32) {
+        if self.window(id).is_some_and(|w| w.own_frame_shadow_radius != radius) {
+            self.update(id, |w| w.own_frame_shadow_radius = radius);
+        }
     }
 
     /// Minimize a window (`true`: not drawn, not hit) or show it again.

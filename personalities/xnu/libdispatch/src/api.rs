@@ -1355,6 +1355,7 @@ pub extern "C" fn dispatch_main() -> ! {
 #[unsafe(no_mangle)]
 pub extern "C" fn _dispatch_main_queue_callback_4CF(_msg: *mut c_void) {
     drain_main_queue();
+    crate::engine::pump_non_main();
 }
 
 #[unsafe(no_mangle)]

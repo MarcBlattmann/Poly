@@ -692,6 +692,26 @@ fn framed_windows_cast_a_soft_shadow_that_is_damaged_with_them() {
 }
 
 #[test]
+fn own_frame_shadow_darkens_around_unframed_window_and_damages_with_it() {
+    let mut scene = Scene::new(300, 200, 1);
+    let id = window(&mut scene, 100, 60, 100, 60, 1, 0xff10_2030, false);
+    scene.set_own_frame_shadow(id, 10);
+    scene.set_active(id, true);
+    let mut fb = MemoryFramebuffer::new(300, 200);
+    scene.render(&mut fb);
+    let outer = Rect::new(100, 60, 100, 60);
+    let near = fb.pixel(150, (outer.bottom() + 4) as u32).unwrap() & 0xff;
+    let farther = fb.pixel(150, (outer.bottom() + 24) as u32).unwrap() & 0xff;
+    let far = fb.pixel(5, 5).unwrap() & 0xff;
+    assert!(near < farther && farther <= far, "{near} {farther} {far}");
+    assert_eq!(far, BG & 0xff);
+    assert_eq!(fb.pixel(150, 90), Some(0x10_20_30));
+    scene.set_position(id, 20, 60);
+    scene.render(&mut fb);
+    assert_eq!(fb.pixel(150, (outer.bottom() + 4) as u32).map(|p| p & 0xff), Some(BG & 0xff));
+}
+
+#[test]
 fn shadows_stay_off_the_rows_a_shell_keeps() {
     let mut scene = Scene::new(300, 200, 1);
     scene.set_reserved_top(24);

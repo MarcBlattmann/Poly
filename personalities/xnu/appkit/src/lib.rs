@@ -56,6 +56,7 @@ unsafe extern "C" {
     fn write(fd: i32, buf: *const c_void, n: usize) -> isize;
     fn abort() -> !;
     fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
+    fn _NSGetExecutablePath(buf: *mut u8, size: *mut u32) -> i32;
     fn usleep(usec: u32) -> i32;
     fn class_createInstance(cls: u64, extra_bytes: usize) -> u64;
     fn objc_getClass(name: *const u8) -> u64;
@@ -422,6 +423,20 @@ impl Drop for Guard {
     }
 }
 
+fn is_bundled_gui_app() -> bool {
+    let mut buf = [0u8; 512];
+    let mut len = buf.len() as u32;
+    // SAFETY: `_NSGetExecutablePath` writes a NUL-terminated path into `buf` up to `len`.
+    if unsafe { _NSGetExecutablePath(buf.as_mut_ptr(), &raw mut len) } != 0 {
+        return false;
+    }
+    let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let Ok(path) = core::str::from_utf8(&buf[..nul]) else {
+        return false;
+    };
+    path.contains(".app/Contents/MacOS/")
+}
+
 pub(crate) fn lock() -> Guard {
     while LOCKED.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         core::hint::spin_loop();
@@ -430,8 +445,14 @@ pub(crate) fn lock() -> Guard {
     unsafe {
         let s = &mut *STATE.0.get();
         if s.is_none() {
+            let mut app = Application::new();
+            if is_bundled_gui_app() {
+                // Bundled `.app` GUI apps default to Regular activation policy on macOS
+                // (unbundled CLI tools remain Prohibited until they opt in).
+                app.activation_policy = poly_appkit::application::ActivationPolicy::Regular;
+            }
             *s = Some(AppKitState {
-                app: Application::new(),
+                app,
                 appearances: AppearanceStore::new(),
                 appearance_objs: BTreeMap::new(),
                 main_screen: Screen::main_default(),
@@ -478,16 +499,22 @@ pub(crate) fn alloc_obj(cls: &ClassObj) -> u64 {
     }
 }
 
+fn is_macos_fullsize_titled(mask: WindowStyleMask) -> bool {
+    mask.contains(WindowStyleMask::TITLED) && mask.contains(WindowStyleMask::FULL_SIZE_CONTENT_VIEW)
+}
+
 fn alloc_backing_for(w: &Window) -> Option<BackingStore> {
     let cr = w.content_rect_for_frame_rect(w.frame);
     let scale = w.backing_scale_factor().max(1.0);
     let pw = ((cr.size.width * scale) as u32).clamp(1, 2560);
     let ph = ((cr.size.height * scale) as u32).clamp(1, 2048);
-    let fmt = if w.opaque { PixelFormat::Bgrx8888 } else { PixelFormat::Bgra8888 };
+    let fmt =
+        if w.opaque && !is_macos_fullsize_titled(w.style_mask) { PixelFormat::Bgrx8888 } else { PixelFormat::Bgra8888 };
     BackingStore::new(pw, ph, fmt)
 }
 
-fn apply_bridge_notes(st: &mut AppKitState, notes: Vec<BridgeNotification>) {
+fn apply_bridge_notes(st: &mut AppKitState, notes: Vec<BridgeNotification>) -> Vec<(u64, bool)> {
+    let mut focus_changes = Vec::new();
     for note in notes {
         match note {
             BridgeNotification::Connected { width, height, scale } => {
@@ -507,7 +534,23 @@ fn apply_bridge_notes(st: &mut AppKitState, notes: Vec<BridgeNotification>) {
                     st.backings.insert(window, buf);
                 }
             }
+            BridgeNotification::FocusChanged { window, focused } => {
+                if let Some((&obj, _)) = st.obj_to_window.iter().find(|&(_, &wid)| wid == window) {
+                    focus_changes.push((obj, focused));
+                }
+            }
             _ => {}
+        }
+    }
+    focus_changes
+}
+
+fn dispatch_focus_notifications(changes: Vec<(u64, bool)>) {
+    for (win_obj, focused) in changes {
+        if focused {
+            notify_window(win_obj, &raw const DATA_N_WIN_BECOME_KEY, b"windowDidBecomeKey:\0");
+        } else {
+            notify_window(win_obj, &raw const DATA_N_WIN_RESIGN_KEY, b"windowDidResignKey:\0");
         }
     }
 }
@@ -520,15 +563,15 @@ fn ensure_ws_connected(st: &mut AppKitState) {
         if !was_connected {
             // Briefly wait for the compositor's `Welcome` record so `NSScreen.mainScreen`
             // and initial window coordinates use the real output size and scale.
-            for _ in 0..20 {
+            for _ in 0..200 {
                 let notes = st.bridge.poll_events(&mut st.app, &mut st.windows, &mut st.transport);
                 let got_welcome = notes.iter().any(|n| matches!(n, BridgeNotification::Connected { .. }));
                 apply_bridge_notes(st, notes);
                 if got_welcome {
                     break;
                 }
-                // SAFETY: brief 2ms sleep awaiting immediate compositor Welcome reply.
-                unsafe { usleep(2_000) };
+                // SAFETY: brief 5ms sleep awaiting immediate compositor Welcome reply.
+                unsafe { usleep(5_000) };
             }
         }
     }
@@ -565,6 +608,8 @@ fn render_view_tree(view_obj: u64, cg_ctx: *const c_void, fallback_size: Size, d
     }
     let frame = view_frame(view_obj, 0);
     let mut bounds = view_bounds(view_obj, 0);
+    let layer = ui::view_layer_opt(view_obj);
+    let subs = ui::view_subviews_vec(view_obj);
     if depth == 0 && (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) {
         bounds = Rect::new(0.0, 0.0, fallback_size.width, fallback_size.height);
     }
@@ -583,19 +628,18 @@ fn render_view_tree(view_obj: u64, cg_ctx: *const c_void, fallback_size: Size, d
             f_trans(cg_ctx, frame.origin.x, frame.origin.y);
         }
 
-        let sel_draw = sel_registerName(c"drawRect:".as_ptr().cast());
-        let f_draw: extern "C" fn(u64, u64, Rect) = core::mem::transmute(objc_msgSend as *const ());
-        f_draw(view_obj, sel_draw, bounds);
-
-        let layer = ui::view_layer_opt(view_obj);
         if layer != 0 {
             let sel_render = sel_registerName(c"renderInContext:".as_ptr().cast());
             let f_render: extern "C" fn(u64, u64, *const c_void) = core::mem::transmute(objc_msgSend as *const ());
             f_render(layer, sel_render, cg_ctx);
+        } else {
+            let sel_draw = sel_registerName(c"drawRect:".as_ptr().cast());
+            let f_draw: extern "C" fn(u64, u64, Rect) = core::mem::transmute(objc_msgSend as *const ());
+            f_draw(view_obj, sel_draw, bounds);
         }
     }
 
-    for sub in ui::view_subviews_vec(view_obj) {
+    for sub in subs {
         render_view_tree(sub, cg_ctx, fallback_size, depth + 1);
     }
 
@@ -617,6 +661,152 @@ impl Drop for RenderGuard {
     }
 }
 
+fn sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0 || !x.is_finite() {
+        return 0.0;
+    }
+    let mut g = if x >= 1.0 { x * 0.5 } else { 1.0 };
+    for _ in 0..8 {
+        g = 0.5 * (g + x / g);
+    }
+    g
+}
+
+fn blend_premul_pixel(dst: [u8; 4], sr: f64, sg: f64, sb: f64, sa: f64) -> [u8; 4] {
+    let sa = sa.clamp(0.0, 1.0);
+    let inv = 1.0 - sa;
+    let b = (sb * sa + f64::from(dst[0]) * inv + 0.5).clamp(0.0, 255.0) as u8;
+    let g = (sg * sa + f64::from(dst[1]) * inv + 0.5).clamp(0.0, 255.0) as u8;
+    let r = (sr * sa + f64::from(dst[2]) * inv + 0.5).clamp(0.0, 255.0) as u8;
+    let a = (255.0 * sa + f64::from(dst[3]) * inv + 0.5).clamp(0.0, 255.0) as u8;
+    [b, g, r, a]
+}
+
+fn draw_traffic_light(
+    backing: &mut BackingStore,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    fill: (f64, f64, f64),
+    stroke: (f64, f64, f64),
+) {
+    let w = backing.width as usize;
+    let h = backing.height as usize;
+    let stride = backing.stride as usize;
+    let x0 = ((cx - radius - 1.5).max(0.0) as usize).min(w);
+    let y0 = ((cy - radius - 1.5).max(0.0) as usize).min(h);
+    let x1 = ((cx + radius + 2.0).max(0.0) as usize).min(w);
+    let y1 = ((cy + radius + 2.0).max(0.0) as usize).min(h);
+    let inner_r = (radius - 0.85).max(0.5);
+    for py in y0..y1 {
+        let dy = (py as f64 + 0.5) - cy;
+        let row = py * stride;
+        for px in x0..x1 {
+            let dx = (px as f64 + 0.5) - cx;
+            let dist = sqrt_f64(dx * dx + dy * dy);
+            let outer_cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+            if outer_cov <= 0.0 {
+                continue;
+            }
+            let inner_t = (inner_r + 0.5 - dist).clamp(0.0, 1.0);
+            let r = stroke.0 + (fill.0 - stroke.0) * inner_t;
+            let g = stroke.1 + (fill.1 - stroke.1) * inner_t;
+            let b = stroke.2 + (fill.2 - stroke.2) * inner_t;
+            let off = row + px * 4;
+            let dst = [backing.pixels[off], backing.pixels[off + 1], backing.pixels[off + 2], backing.pixels[off + 3]];
+            let out = blend_premul_pixel(dst, r, g, b, outer_cov);
+            backing.pixels[off..off + 4].copy_from_slice(&out);
+        }
+    }
+}
+
+/// Draw native macOS `NSThemeFrame` window controls (close/minimize/zoom traffic
+/// lights) and apply 10pt anti-aliased rounded corners + hairline border for
+/// titled `NSWindowStyleMaskFullSizeContentView` windows.
+fn draw_macos_fullsize_window_chrome(
+    backing: &mut BackingStore,
+    style_mask: WindowStyleMask,
+    scale: f64,
+    active: bool,
+) {
+    let w = backing.width as usize;
+    let h = backing.height as usize;
+    if w < 80 || h < 40 {
+        return;
+    }
+
+    // 1. Traffic lights centered in macOS's 40pt unified titlebar/tab strip.
+    let s = scale.clamp(1.0, 4.0);
+    let r = 6.0 * s;
+    let cy = 20.0 * s;
+    let inactive = ((209.0, 209.0, 214.0), (185.0, 185.0, 190.0));
+    let buttons = [
+        (20.0 * s, style_mask.contains(WindowStyleMask::CLOSABLE), ((255.0, 95.0, 87.0), (224.0, 68.0, 62.0))),
+        (40.0 * s, style_mask.contains(WindowStyleMask::MINIATURIZABLE), ((254.0, 188.0, 46.0), (216.0, 158.0, 36.0))),
+        (60.0 * s, style_mask.contains(WindowStyleMask::RESIZABLE), ((40.0, 200.0, 64.0), (26.0, 171.0, 41.0))),
+    ];
+    for (cx, enabled, colors) in buttons {
+        let (fill, stroke) = if active && enabled { colors } else { inactive };
+        draw_traffic_light(backing, cx, cy, r, fill, stroke);
+    }
+
+    // 2. 10pt rounded corners + subtle 1px hairline border around the perimeter.
+    let corner_r = (10.0 * s).min(0.5 * (w.min(h) as f64));
+    let hw = w as f64 * 0.5;
+    let hh = h as f64 * 0.5;
+    let stride = backing.stride as usize;
+    let corner_px = (corner_r as usize + 3).min(w / 2).min(h / 2);
+
+    for py in 0..h {
+        let near_v = py < corner_px || py + corner_px >= h;
+        let row = py * stride;
+        let y_c = py as f64 + 0.5;
+        let qy = (y_c - hh).abs() - (hh - corner_r);
+        let oy = qy.max(0.0);
+
+        let mut apply_px = |px: usize| {
+            let x_c = px as f64 + 0.5;
+            let qx = (x_c - hw).abs() - (hw - corner_r);
+            let ox = qx.max(0.0);
+            let dist = sqrt_f64(ox * ox + oy * oy) + qx.max(qy).min(0.0) - corner_r;
+            let off = row + px * 4;
+            if dist >= 0.5 {
+                backing.pixels[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
+                return;
+            }
+            let mut p =
+                [backing.pixels[off], backing.pixels[off + 1], backing.pixels[off + 2], backing.pixels[off + 3]];
+            // Outer 1px hairline rim (`-1.0 <= dist < 0.5`) and subtle inner top highlight.
+            if dist >= -1.1 {
+                let border_a = if active { 0.18 } else { 0.12 };
+                p = blend_premul_pixel(p, 0.0, 0.0, 0.0, border_a);
+            } else if py <= (corner_px.min(3)) && dist >= -2.1 {
+                p = blend_premul_pixel(p, 255.0, 255.0, 255.0, 0.35);
+            }
+            if dist > -0.5 {
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                for ch in &mut p {
+                    *ch = (f64::from(*ch) * cov + 0.5).clamp(0.0, 255.0) as u8;
+                }
+            }
+            backing.pixels[off..off + 4].copy_from_slice(&p);
+        };
+
+        if near_v {
+            for px in 0..w {
+                apply_px(px);
+            }
+        } else {
+            for px in 0..2.min(w) {
+                apply_px(px);
+            }
+            for px in w.saturating_sub(2)..w {
+                apply_px(px);
+            }
+        }
+    }
+}
+
 fn render_and_flush_window(win_obj: u64) {
     if win_obj == 0 {
         return;
@@ -626,7 +816,7 @@ fn render_and_flush_window(win_obj: u64) {
     }
     let _guard = RenderGuard;
 
-    let (id, cw, ch, scale, opaque, mut backing) = {
+    let (id, cw, ch, scale, opaque, style_mask, active, mut backing) = {
         let mut st = lock();
         let st = &mut *st;
         ensure_ws_connected(st);
@@ -639,7 +829,11 @@ fn render_and_flush_window(win_obj: u64) {
         let scale = w.backing_scale_factor().max(1.0);
         let pw = ((cr.size.width * scale) as u32).clamp(1, 2560);
         let ph = ((cr.size.height * scale) as u32).clamp(1, 2048);
-        let fmt = if w.opaque { PixelFormat::Bgrx8888 } else { PixelFormat::Bgra8888 };
+        let fmt = if w.opaque && !is_macos_fullsize_titled(w.style_mask) {
+            PixelFormat::Bgrx8888
+        } else {
+            PixelFormat::Bgra8888
+        };
         let existing = st.backings.remove(&id);
         let backing = match existing {
             Some(b) if b.width == pw && b.height == ph && b.format == fmt => b,
@@ -648,7 +842,7 @@ fn render_and_flush_window(win_obj: u64) {
                 None => return,
             },
         };
-        (id, cr.size.width.max(1.0), cr.size.height.max(1.0), scale, w.opaque, backing)
+        (id, cr.size.width.max(1.0), cr.size.height.max(1.0), scale, w.opaque, w.style_mask, w.key || w.main, backing)
     };
 
     // Paint opaque/window background color before running `drawRect:` and `CALayer` compositing.
@@ -690,8 +884,8 @@ fn render_and_flush_window(win_obj: u64) {
         };
 
         if !cg_ctx.is_null() {
-            let (gfx_obj, prev_gfx) = ui::push_cg_context(cg_ctx.cast_const(), false);
             let content_view = ui::window_content_view_opt(win_obj);
+            let (gfx_obj, prev_gfx) = ui::push_cg_context(cg_ctx.cast_const(), false);
             if content_view != 0 {
                 render_view_tree(content_view, cg_ctx.cast_const(), Size::new(cw, ch), 0);
             }
@@ -713,6 +907,10 @@ fn render_and_flush_window(win_obj: u64) {
         }
     }
 
+    if is_macos_fullsize_titled(style_mask) {
+        draw_macos_fullsize_window_chrome(&mut backing, style_mask, scale, active);
+    }
+
     let mut st = lock();
     let st = &mut *st;
     st.backings.insert(id, backing);
@@ -721,28 +919,44 @@ fn render_and_flush_window(win_obj: u64) {
     }
 }
 
+fn flush_ca_transactions() {
+    // SAFETY: invoke `+[CATransaction flush]` on main run loop turn so registered
+    // Core Animation commit handlers (e.g. `CATransactionCoordinator`) fire promptly.
+    unsafe {
+        let cls = objc_getClass(c"CATransaction".as_ptr().cast());
+        if cls != 0 {
+            objc_msgSend(cls, sel_registerName(c"flush".as_ptr().cast()));
+        }
+    }
+}
+
 fn pump_bridge_and_flush() {
-    let visible_wins: Vec<u64> = {
+    flush_ca_transactions();
+    let (focus_changes, visible_wins): (Vec<(u64, bool)>, Vec<u64>) = {
         let mut st = lock();
         let st = &mut *st;
         ensure_ws_connected(st);
         let notes = st.bridge.poll_events(&mut st.app, &mut st.windows, &mut st.transport);
-        apply_bridge_notes(st, notes);
+        let focus_changes = apply_bridge_notes(st, notes);
         if !st.transport.is_connected() {
             return;
         }
         // SAFETY: plain CoreFoundation monotonic wall clock query.
         let now = unsafe { CFAbsoluteTimeGetCurrent() };
-        if now - st.last_pump_flush < 0.05 {
-            return;
-        }
-        st.last_pump_flush = now;
-        st.obj_to_window
-            .iter()
-            .filter_map(|(&obj, &id)| st.windows.get(&id).and_then(|w| w.visible.then_some(obj)))
-            .collect()
+        let should_flush = !focus_changes.is_empty() || now - st.last_pump_flush >= 0.25;
+        let wins = if should_flush {
+            st.last_pump_flush = now;
+            st.obj_to_window
+                .iter()
+                .filter_map(|(&obj, &id)| st.windows.get(&id).and_then(|w| w.visible.then_some(obj)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (focus_changes, wins)
     };
 
+    dispatch_focus_notifications(focus_changes);
     for win_obj in visible_wins {
         render_and_flush_window(win_obj);
     }
@@ -842,13 +1056,27 @@ extern "C" fn app_effective_appearance(_this: u64, _cmd: u64) -> u64 {
 }
 extern "C" fn app_noop(_this: u64, _cmd: u64) {}
 extern "C" fn app_noop1(_this: u64, _cmd: u64, _a: u64) {}
+static DISPATCH_MAIN_CB_FN: AtomicUsize = AtomicUsize::new(0);
+
+fn drain_libdispatch() {
+    let f = cached_cg_sym(&DISPATCH_MAIN_CB_FN, b"_dispatch_main_queue_callback_4CF\0");
+    if f != 0 {
+        // SAFETY: `_dispatch_main_queue_callback_4CF(void *msg)` drains pending main dispatch work.
+        unsafe {
+            let cb: extern "C" fn(*mut c_void) = core::mem::transmute(f);
+            cb(core::ptr::null_mut());
+        }
+    }
+}
+
 extern "C" fn app_run(this: u64, _cmd: u64) {
     app_finish_launching(this, _cmd);
     lock().app.is_running = true;
     while lock().app.is_running {
+        drain_libdispatch();
         pump_bridge_and_flush();
         // SAFETY: runs the main CFRunLoop until `[NSApp stop:]` clears `is_running`.
-        unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.016, 0) };
+        let _ = unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.016, 0) };
     }
 }
 extern "C" fn app_terminate(this: u64, _cmd: u64, sender: u64) {
@@ -905,19 +1133,186 @@ fn notify_app_launch(this: u64, notif_name: *const CFConstStr, delegate_sel: &[u
     }
 }
 
+fn post_notification(notif_name: *const CFConstStr, obj: u64) {
+    // SAFETY: construct NSNotification and post to `[NSNotificationCenter defaultCenter]`.
+    unsafe {
+        let notif_cls = objc_getClass(c"NSNotification".as_ptr().cast());
+        let nc_cls = objc_getClass(c"NSNotificationCenter".as_ptr().cast());
+        if notif_cls == 0 || nc_cls == 0 {
+            return;
+        }
+        let sel_with = sel_registerName(c"notificationWithName:object:".as_ptr().cast());
+        let f_notif: extern "C" fn(u64, u64, u64, u64) -> u64 = core::mem::transmute(objc_msgSend as *const ());
+        let notif = f_notif(notif_cls, sel_with, notif_name as u64, obj);
+        if notif == 0 {
+            return;
+        }
+        let nc = objc_msgSend(nc_cls, sel_registerName(c"defaultCenter".as_ptr().cast()));
+        if nc != 0 {
+            let sel_post = sel_registerName(c"postNotification:".as_ptr().cast());
+            let f_post: extern "C" fn(u64, u64, u64) = core::mem::transmute(objc_msgSend as *const ());
+            f_post(nc, sel_post, notif);
+        }
+    }
+}
+
+pub(crate) fn notify_window(win: u64, notif_name: *const CFConstStr, delegate_sel: &[u8]) {
+    if win == 0 {
+        return;
+    }
+    // SAFETY: build NSNotification, invoke optional window delegate method, and post to defaultCenter.
+    unsafe {
+        let notif_cls = objc_getClass(c"NSNotification".as_ptr().cast());
+        if notif_cls == 0 {
+            return;
+        }
+        let sel_with = sel_registerName(c"notificationWithName:object:".as_ptr().cast());
+        let f_notif: extern "C" fn(u64, u64, u64, u64) -> u64 = core::mem::transmute(objc_msgSend as *const ());
+        let notif = f_notif(notif_cls, sel_with, notif_name as u64, win);
+        if notif == 0 {
+            return;
+        }
+        let del = ui::win_delegate(win, 0);
+        if del != 0 && !delegate_sel.is_empty() {
+            let sel = sel_registerName(delegate_sel.as_ptr());
+            let sel_resp = sel_registerName(c"respondsToSelector:".as_ptr().cast());
+            let f_resp: extern "C" fn(u64, u64, u64) -> i8 = core::mem::transmute(objc_msgSend as *const ());
+            if f_resp(del, sel_resp, sel) != 0 {
+                let f_call: extern "C" fn(u64, u64, u64) = core::mem::transmute(objc_msgSend as *const ());
+                f_call(del, sel, notif);
+            }
+        }
+        let nc_cls = objc_getClass(c"NSNotificationCenter".as_ptr().cast());
+        if nc_cls != 0 {
+            let nc = objc_msgSend(nc_cls, sel_registerName(c"defaultCenter".as_ptr().cast()));
+            if nc != 0 {
+                let sel_post = sel_registerName(c"postNotification:".as_ptr().cast());
+                let f_post: extern "C" fn(u64, u64, u64) = core::mem::transmute(objc_msgSend as *const ());
+                f_post(nc, sel_post, notif);
+            }
+        }
+    }
+}
+
+pub(crate) fn window_content_bounds(win_obj: u64) -> Rect {
+    let st = lock();
+    win_of(&st, win_obj).map_or(Rect::ZERO, |w| {
+        let cr = w.content_rect_for_frame_rect(w.frame);
+        Rect::new(0.0, 0.0, cr.size.width.max(0.0), cr.size.height.max(0.0))
+    })
+}
+
+fn sync_view_layer_frame(view_obj: u64, size: Size) {
+    let layer = ui::view_layer_opt(view_obj);
+    if layer == 0 {
+        return;
+    }
+    let layer_rect = Rect::new(0.0, 0.0, size.width.max(0.0), size.height.max(0.0));
+    // SAFETY: update backing `CALayer` frame to match view bounds size.
+    unsafe {
+        let sel_frame = sel_registerName(c"setFrame:".as_ptr().cast());
+        let f_frame: extern "C" fn(u64, u64, Rect) = core::mem::transmute(objc_msgSend as *const ());
+        f_frame(layer, sel_frame, layer_rect);
+    }
+}
+
+fn sync_window_content_view_size(win_obj: u64) {
+    let cv = ui::window_content_view_opt(win_obj);
+    if cv == 0 {
+        return;
+    }
+    let cb = window_content_bounds(win_obj);
+    // SAFETY: invoke `-[NSView setFrame:]` on the window's contentView.
+    unsafe {
+        let sel_frame = sel_registerName(c"setFrame:".as_ptr().cast());
+        let f_frame: extern "C" fn(u64, u64, Rect) = core::mem::transmute(objc_msgSend as *const ());
+        f_frame(cv, sel_frame, cb);
+    }
+}
+
+extern "C" fn app_main_window(_this: u64, _cmd: u64) -> u64 {
+    let st = lock();
+    let Some(id) = st.app.main_window else { return 0 };
+    st.obj_to_window.iter().find_map(|(&obj, &wid)| (wid == id).then_some(obj)).unwrap_or(0)
+}
+extern "C" fn app_key_window(_this: u64, _cmd: u64) -> u64 {
+    let st = lock();
+    let Some(id) = st.app.key_window else { return 0 };
+    st.obj_to_window.iter().find_map(|(&obj, &wid)| (wid == id).then_some(obj)).unwrap_or(0)
+}
+extern "C" fn app_windows(_this: u64, _cmd: u64) -> u64 {
+    let objs: Vec<u64> = {
+        let st = lock();
+        st.obj_to_window.keys().copied().collect()
+    };
+    menu::make_array(&objs)
+}
+extern "C" fn app_window_with_number(_this: u64, _cmd: u64, num: i64) -> u64 {
+    let st = lock();
+    st.obj_to_window.iter().find_map(|(&obj, &wid)| (wid.0 == num).then_some(obj)).unwrap_or(0)
+}
+
 extern "C" fn app_finish_launching(this: u64, _cmd: u64) {
     if APP_FINISHED_LAUNCHING.swap(true, Ordering::AcqRel) {
         return;
     }
-    {
+    let became_active = {
         let mut st = lock();
         st.app.finish_launching();
+        let became =
+            if st.app.activation_policy == poly_appkit::application::ActivationPolicy::Regular && !st.app.is_active {
+                st.app.is_active = true;
+                true
+            } else {
+                false
+            };
         let st = &mut *st;
         ensure_ws_connected(st);
-    }
+        became
+    };
     notify_app_launch(this, &raw const DATA_N_APP_DID_LAUNCH, b"applicationWillFinishLaunching:\0");
     notify_app_launch(this, &raw const DATA_N_APP_DID_LAUNCH, b"applicationDidFinishLaunching:\0");
+    if became_active {
+        notify_app_launch(this, &raw const DATA_N_APP_WILL_BECOME, b"applicationWillBecomeActive:\0");
+        notify_app_launch(this, &raw const DATA_N_APP_DID_BECOME, b"applicationDidBecomeActive:\0");
+    }
 }
+extern "C" fn app_activate_ignoring(this: u64, _cmd: u64, _flag: i8) {
+    let became = {
+        let mut st = lock();
+        let was = st.app.is_active;
+        st.app.is_active = true;
+        !was
+    };
+    if became {
+        notify_app_launch(this, &raw const DATA_N_APP_WILL_BECOME, b"applicationWillBecomeActive:\0");
+        notify_app_launch(this, &raw const DATA_N_APP_DID_BECOME, b"applicationDidBecomeActive:\0");
+    }
+}
+
+extern "C" fn win_numbers_with_options(_cls: u64, _cmd: u64, _opts: u64) -> u64 {
+    let ids: Vec<i64> = {
+        let st = lock();
+        st.windows.values().filter(|w| w.visible).map(|w| w.id.0).collect()
+    };
+    let mut nums = Vec::with_capacity(ids.len());
+    // SAFETY: box visible window IDs as NSNumber objects.
+    unsafe {
+        let num_cls = objc_getClass(c"NSNumber".as_ptr().cast());
+        let sel = sel_registerName(c"numberWithInteger:".as_ptr().cast());
+        let f: extern "C" fn(u64, u64, i64) -> u64 = core::mem::transmute(objc_msgSend as *const ());
+        for id in ids {
+            if num_cls != 0 {
+                let n = f(num_cls, sel, id);
+                if n != 0 {
+                    nums.push(n);
+                }
+            }
+        }
+    }
+    menu::make_array(&nums)
+}
+
 extern "C" fn app_stop(_this: u64, _cmd: u64, _sender: u64) {
     lock().app.stop();
     // SAFETY: wake and stop the main CFRunLoop so `app_run` returns immediately.
@@ -1034,42 +1429,97 @@ extern "C" fn win_content_layout_rect(this: u64, _cmd: u64) -> Rect {
     win_of(&lock(), this).map_or(Rect::ZERO, |w| w.content_layout_rect())
 }
 extern "C" fn win_set_content_size(this: u64, _cmd: u64, size: Size) {
-    let mut st = lock();
-    let st = &mut *st;
-    let Some(&id) = st.obj_to_window.get(&this) else { return };
-    if let Some(w) = st.windows.get_mut(&id) {
-        w.set_content_size(size);
-        if let Some(buf) = alloc_backing_for(w) {
-            st.backings.insert(id, buf);
-        }
-        st.bridge.update_geometry(w, &mut st.transport);
-    }
-}
-extern "C" fn win_set_frame_origin(this: u64, _cmd: u64, origin: Point) {
-    let mut st = lock();
-    let st = &mut *st;
-    let Some(&id) = st.obj_to_window.get(&this) else { return };
-    if let Some(w) = st.windows.get_mut(&id) {
-        w.set_frame_origin(origin);
-        st.bridge.update_geometry(w, &mut st.transport);
-    }
-}
-extern "C" fn win_set_frame_display(this: u64, _cmd: u64, frame: Rect, display: i8) {
-    {
+    let changed = {
         let mut st = lock();
         let st = &mut *st;
         let Some(&id) = st.obj_to_window.get(&this) else { return };
         if let Some(w) = st.windows.get_mut(&id) {
+            let old = w.frame;
+            w.set_content_size(size);
+            if let Some(buf) = alloc_backing_for(w) {
+                st.backings.insert(id, buf);
+            }
+            st.bridge.update_geometry(w, &mut st.transport);
+            (old.size != w.frame.size, old.origin != w.frame.origin)
+        } else {
+            (false, false)
+        }
+    };
+    if changed.0 {
+        sync_window_content_view_size(this);
+        notify_window(this, &raw const DATA_N_WIN_RESIZE, b"windowDidResize:\0");
+    }
+    if changed.1 {
+        notify_window(this, &raw const DATA_N_WIN_MOVE, b"windowDidMove:\0");
+    }
+}
+extern "C" fn win_set_frame_origin(this: u64, _cmd: u64, origin: Point) {
+    let moved = {
+        let mut st = lock();
+        let st = &mut *st;
+        let Some(&id) = st.obj_to_window.get(&this) else { return };
+        if let Some(w) = st.windows.get_mut(&id) {
+            let old = w.frame.origin;
+            w.set_frame_origin(origin);
+            st.bridge.update_geometry(w, &mut st.transport);
+            old != w.frame.origin
+        } else {
+            false
+        }
+    };
+    if moved {
+        notify_window(this, &raw const DATA_N_WIN_MOVE, b"windowDidMove:\0");
+    }
+}
+extern "C" fn win_set_frame_display(this: u64, _cmd: u64, frame: Rect, display: i8) {
+    let (resized, moved) = {
+        let mut st = lock();
+        let st = &mut *st;
+        let Some(&id) = st.obj_to_window.get(&this) else { return };
+        if let Some(w) = st.windows.get_mut(&id) {
+            let old = w.frame;
             w.set_frame(frame);
             if let Some(buf) = alloc_backing_for(w) {
                 st.backings.insert(id, buf);
             }
             st.bridge.update_geometry(w, &mut st.transport);
+            (old.size != w.frame.size, old.origin != w.frame.origin)
+        } else {
+            (false, false)
         }
+    };
+    if resized {
+        sync_window_content_view_size(this);
+        notify_window(this, &raw const DATA_N_WIN_RESIZE, b"windowDidResize:\0");
+    }
+    if moved {
+        notify_window(this, &raw const DATA_N_WIN_MOVE, b"windowDidMove:\0");
     }
     if display != 0 {
         render_and_flush_window(this);
     }
+}
+extern "C" fn win_content_rect_for_frame(this: u64, _cmd: u64, frame: Rect) -> Rect {
+    win_of(&lock(), this).map_or(frame, |w| w.content_rect_for_frame_rect(frame))
+}
+extern "C" fn win_frame_rect_for_content(this: u64, _cmd: u64, content: Rect) -> Rect {
+    win_of(&lock(), this).map_or(content, |w| w.frame_rect_for_content_rect(content))
+}
+extern "C" fn win_convert_rect_to_screen(this: u64, _cmd: u64, r: Rect) -> Rect {
+    let origin = win_of(&lock(), this).map_or(Point::ZERO, |w| w.frame.origin);
+    Rect::new(r.origin.x + origin.x, r.origin.y + origin.y, r.size.width, r.size.height)
+}
+extern "C" fn win_convert_rect_from_screen(this: u64, _cmd: u64, r: Rect) -> Rect {
+    let origin = win_of(&lock(), this).map_or(Point::ZERO, |w| w.frame.origin);
+    Rect::new(r.origin.x - origin.x, r.origin.y - origin.y, r.size.width, r.size.height)
+}
+extern "C" fn win_convert_point_to_screen(this: u64, _cmd: u64, p: Point) -> Point {
+    let origin = win_of(&lock(), this).map_or(Point::ZERO, |w| w.frame.origin);
+    Point::new(p.x + origin.x, p.y + origin.y)
+}
+extern "C" fn win_convert_point_from_screen(this: u64, _cmd: u64, p: Point) -> Point {
+    let origin = win_of(&lock(), this).map_or(Point::ZERO, |w| w.frame.origin);
+    Point::new(p.x - origin.x, p.y - origin.y)
 }
 extern "C" fn win_flush_window(this: u64, _cmd: u64) {
     render_and_flush_window(this);
@@ -1127,62 +1577,83 @@ extern "C" fn win_is_main(this: u64, _cmd: u64) -> i8 {
 extern "C" fn win_can_become_key(this: u64, _cmd: u64) -> i8 {
     i8::from(win_of(&lock(), this).is_some_and(|w| w.can_become_key_window()))
 }
-extern "C" fn win_make_key_and_order_front(this: u64, _cmd: u64, _sender: u64) {
-    {
+extern "C" fn win_make_key_window(this: u64, _cmd: u64) {
+    let became_key = {
         let mut st = lock();
         let st = &mut *st;
-        ensure_ws_connected(st);
         let policy = st.app.activation_policy;
         let Some(&id) = st.obj_to_window.get(&this) else { return };
         if let Some(w) = st.windows.get_mut(&id) {
-            w.make_key_and_order_front(policy);
-            if w.key {
+            let was_key = w.key;
+            if w.can_become_key_window() && policy != poly_appkit::application::ActivationPolicy::Prohibited {
+                w.key = true;
                 st.app.key_window = Some(id);
             }
-            if w.main {
-                st.app.main_window = Some(id);
-            }
-            st.bridge.set_visible(w, true, &mut st.transport);
+            !was_key && w.key
+        } else {
+            false
         }
+    };
+    if became_key {
+        notify_window(this, &raw const DATA_N_WIN_BECOME_KEY, b"windowDidBecomeKey:\0");
     }
-    render_and_flush_window(this);
 }
-extern "C" fn win_order_front(this: u64, _cmd: u64, _sender: u64) {
-    {
+extern "C" fn win_make_main_window(this: u64, _cmd: u64) {
+    let became_main = {
         let mut st = lock();
         let st = &mut *st;
-        ensure_ws_connected(st);
+        let policy = st.app.activation_policy;
         let Some(&id) = st.obj_to_window.get(&this) else { return };
         if let Some(w) = st.windows.get_mut(&id) {
-            w.order_front();
-            st.bridge.set_visible(w, true, &mut st.transport);
+            let was_main = w.main;
+            if w.can_become_main_window(policy) {
+                w.main = true;
+                st.app.main_window = Some(id);
+            }
+            !was_main && w.main
+        } else {
+            false
         }
+    };
+    let _ = became_main;
+}
+extern "C" fn win_make_key_and_order_front(this: u64, _cmd: u64, sender: u64) {
+    // SAFETY: dispatch through `[self orderFront:]`, `[self makeKeyWindow]`, and
+    // `[self makeMainWindow]` so `NSWindow` subclasses overriding `orderWindow:relativeTo:`
+    // (such as Chromium's `NativeWidgetMacNSWindow`) receive visibility transitions.
+    unsafe {
+        let sel_order = sel_registerName(c"orderFront:".as_ptr().cast());
+        let f_order: extern "C" fn(u64, u64, u64) = core::mem::transmute(objc_msgSend as *const ());
+        f_order(this, sel_order, sender);
+        objc_msgSend(this, sel_registerName(c"makeKeyWindow".as_ptr().cast()));
+        objc_msgSend(this, sel_registerName(c"makeMainWindow".as_ptr().cast()));
     }
-    render_and_flush_window(this);
+}
+extern "C" fn win_order_front(this: u64, _cmd: u64, _sender: u64) {
+    // SAFETY: route through `[self orderWindow:NSWindowAbove relativeTo:0]`.
+    unsafe {
+        let sel = sel_registerName(c"orderWindow:relativeTo:".as_ptr().cast());
+        let f: extern "C" fn(u64, u64, i64, i64) = core::mem::transmute(objc_msgSend as *const ());
+        f(this, sel, 1, 0);
+    }
 }
 extern "C" fn win_order_front_regardless(this: u64, cmd: u64) {
     win_order_front(this, cmd, 0);
 }
 extern "C" fn win_order_back(this: u64, _cmd: u64, _sender: u64) {
-    {
-        let mut st = lock();
-        let st = &mut *st;
-        ensure_ws_connected(st);
-        let Some(&id) = st.obj_to_window.get(&this) else { return };
-        if let Some(w) = st.windows.get_mut(&id) {
-            w.order_back();
-            st.bridge.set_visible(w, true, &mut st.transport);
-        }
+    // SAFETY: route through `[self orderWindow:NSWindowBelow relativeTo:0]`.
+    unsafe {
+        let sel = sel_registerName(c"orderWindow:relativeTo:".as_ptr().cast());
+        let f: extern "C" fn(u64, u64, i64, i64) = core::mem::transmute(objc_msgSend as *const ());
+        f(this, sel, -1, 0);
     }
-    render_and_flush_window(this);
 }
 extern "C" fn win_order_out(this: u64, _cmd: u64, _sender: u64) {
-    let mut st = lock();
-    let st = &mut *st;
-    let Some(&id) = st.obj_to_window.get(&this) else { return };
-    if let Some(w) = st.windows.get_mut(&id) {
-        w.order_out();
-        st.bridge.set_visible(w, false, &mut st.transport);
+    // SAFETY: route through `[self orderWindow:NSWindowOut relativeTo:0]`.
+    unsafe {
+        let sel = sel_registerName(c"orderWindow:relativeTo:".as_ptr().cast());
+        let f: extern "C" fn(u64, u64, i64, i64) = core::mem::transmute(objc_msgSend as *const ());
+        f(this, sel, 0, 0);
     }
 }
 extern "C" fn win_order_window(this: u64, _cmd: u64, mode: i64, _other: i64) {
@@ -1191,20 +1662,25 @@ extern "C" fn win_order_window(this: u64, _cmd: u64, mode: i64, _other: i64) {
         1 => WindowOrderingMode::Above,
         _ => WindowOrderingMode::Out,
     };
-    let became_visible = {
+    let (became_visible, is_vis) = {
         let mut st = lock();
         let st = &mut *st;
         ensure_ws_connected(st);
         let Some(&id) = st.obj_to_window.get(&this) else { return };
         if let Some(w) = st.windows.get_mut(&id) {
+            let was = w.visible;
             w.order_window(m);
             st.bridge.set_visible(w, w.visible, &mut st.transport);
-            w.visible
+            (!was && w.visible, w.visible)
         } else {
-            false
+            (false, false)
         }
     };
-    if became_visible {
+    if is_vis {
+        sync_window_content_view_size(this);
+        if became_visible {
+            notify_window(this, &raw const DATA_N_WIN_OCCL, b"windowDidChangeOcclusionState:\0");
+        }
         render_and_flush_window(this);
     }
 }
@@ -1243,12 +1719,112 @@ extern "C" fn view_frame(this: u64, _cmd: u64) -> Rect {
     st.views.get(id).map_or(Rect::ZERO, |v| v.frame)
 }
 extern "C" fn view_set_frame(this: u64, _cmd: u64, frame: Rect) {
-    let mut st = lock();
-    let id = ensure_view(&mut st, this, frame);
-    if let Some(v) = st.views.get_mut(id) {
-        v.set_frame_origin(frame.origin);
+    let std_frame = frame.standardize();
+    let (old_frame, new_size) = {
+        let mut st = lock();
+        let id = ensure_view(&mut st, this, std_frame);
+        let old = st.views.get(id).map_or(Rect::ZERO, |v| v.frame);
+        if let Some(v) = st.views.get_mut(id) {
+            v.set_frame_origin(std_frame.origin);
+            let _ = v.set_frame_size(std_frame.size);
+        }
+        (old, std_frame.size)
+    };
+    sync_view_layer_frame(this, new_size);
+    if old_frame.size != new_size {
+        // SAFETY: notify subviews via `-[NSView resizeSubviewsWithOldSize:]`.
+        unsafe {
+            let sel = sel_registerName(c"resizeSubviewsWithOldSize:".as_ptr().cast());
+            let f: extern "C" fn(u64, u64, Size) = core::mem::transmute(objc_msgSend as *const ());
+            f(this, sel, old_frame.size);
+        }
     }
-    st.views.resize_view(id, frame.size);
+    if old_frame != std_frame {
+        post_notification(&raw const DATA_N_VIEW_FRAME, this);
+    }
+}
+extern "C" fn view_set_frame_size(this: u64, _cmd: u64, size: Size) {
+    let cur = view_frame(this, 0);
+    view_set_frame(this, 0, Rect::new(cur.origin.x, cur.origin.y, size.width, size.height));
+}
+extern "C" fn view_set_frame_origin(this: u64, _cmd: u64, origin: Point) {
+    let cur = view_frame(this, 0);
+    view_set_frame(this, 0, Rect::new(origin.x, origin.y, cur.size.width, cur.size.height));
+}
+extern "C" fn view_set_bounds_size(this: u64, _cmd: u64, size: Size) {
+    let mut st = lock();
+    let id = ensure_view(&mut st, this, Rect::ZERO);
+    if let Some(v) = st.views.get_mut(id) {
+        v.set_bounds_size(size);
+    }
+}
+extern "C" fn view_set_bounds_origin(this: u64, _cmd: u64, origin: Point) {
+    let mut st = lock();
+    let id = ensure_view(&mut st, this, Rect::ZERO);
+    if let Some(v) = st.views.get_mut(id) {
+        v.set_bounds_origin(origin);
+    }
+}
+extern "C" fn view_resize_subviews_with_old_size(this: u64, _cmd: u64, old_size: Size) {
+    let subs = ui::view_subviews_vec(this);
+    // SAFETY: invoke `-[NSView resizeWithOldSuperviewSize:]` on each subview.
+    unsafe {
+        let sel = sel_registerName(c"resizeWithOldSuperviewSize:".as_ptr().cast());
+        let f: extern "C" fn(u64, u64, Size) = core::mem::transmute(objc_msgSend as *const ());
+        for sub in subs {
+            f(sub, sel, old_size);
+        }
+    }
+}
+extern "C" fn view_resize_with_old_superview_size(this: u64, _cmd: u64, old_size: Size) {
+    let sup = ui::view_superview(this, 0);
+    if sup == 0 {
+        return;
+    }
+    let mask = ui::view_autoresizing(this, 0);
+    if mask == 0 {
+        return;
+    }
+    let new_sup_size = view_frame(sup, 0).size;
+    let dx = new_sup_size.width - old_size.width;
+    let dy = new_sup_size.height - old_size.height;
+    if dx == 0.0 && dy == 0.0 {
+        return;
+    }
+    let mut f = view_frame(this, 0);
+    let flex_min_x = (mask & 1) != 0;
+    let flex_w = (mask & 2) != 0;
+    let flex_max_x = (mask & 4) != 0;
+    let flex_min_y = (mask & 8) != 0;
+    let flex_h = (mask & 16) != 0;
+    let flex_max_y = (mask & 32) != 0;
+
+    let x_parts = (flex_min_x as u8) + (flex_w as u8) + (flex_max_x as u8);
+    if x_parts > 0 {
+        let share = dx / f64::from(x_parts);
+        if flex_min_x {
+            f.origin.x += share;
+        }
+        if flex_w {
+            f.size.width = (f.size.width + share).max(0.0);
+        }
+    }
+    let y_parts = (flex_min_y as u8) + (flex_h as u8) + (flex_max_y as u8);
+    if y_parts > 0 {
+        let share = dy / f64::from(y_parts);
+        if flex_min_y {
+            f.origin.y += share;
+        }
+        if flex_h {
+            f.size.height = (f.size.height + share).max(0.0);
+        }
+    }
+    // SAFETY: update frame via `-[NSView setFrame:]` so subclasses and notifications run.
+    unsafe {
+        let sel = sel_registerName(c"setFrame:".as_ptr().cast());
+        let call: extern "C" fn(u64, u64, Rect) = core::mem::transmute(objc_msgSend as *const ());
+        call(this, sel, f);
+    }
 }
 extern "C" fn view_bounds(this: u64, _cmd: u64) -> Rect {
     let mut st = lock();
@@ -1517,7 +2093,7 @@ static NSAPP_INST_METHODS: Shared<List<69>> = Shared(List {
         m!("appearance", "@16@0:8", app_appearance),
         m!("setAppearance:", "v24@0:8@16", app_set_appearance),
         m!("effectiveAppearance", "@16@0:8", app_effective_appearance),
-        m!("activateIgnoringOtherApps:", "v20@0:8c16", app_noop1),
+        m!("activateIgnoringOtherApps:", "v20@0:8c16", app_activate_ignoring),
         m!("updateWindows", "v16@0:8", app_noop),
         m!("hide:", "v24@0:8@16", app_noop1),
         m!("unhide:", "v24@0:8@16", app_noop1),
@@ -1526,12 +2102,12 @@ static NSAPP_INST_METHODS: Shared<List<69>> = Shared(List {
         m!("arrangeInFront:", "v24@0:8@16", app_noop1),
         m!("orderFrontStandardAboutPanel:", "v24@0:8@16", app_noop1),
         m!("dockTile", "@16@0:8", app_nil),
-        m!("mainWindow", "@16@0:8", app_nil),
-        m!("keyWindow", "@16@0:8", app_nil),
+        m!("mainWindow", "@16@0:8", app_main_window),
+        m!("keyWindow", "@16@0:8", app_key_window),
         m!("modalWindow", "@16@0:8", app_nil),
-        m!("windows", "@16@0:8", ws_running_apps),
-        m!("orderedWindows", "@16@0:8", ws_running_apps),
-        m!("windowWithWindowNumber:", "@24@0:8q16", ui::ret_nil1),
+        m!("windows", "@16@0:8", app_windows),
+        m!("orderedWindows", "@16@0:8", app_windows),
+        m!("windowWithWindowNumber:", "@24@0:8q16", app_window_with_number),
         m!("enumerateWindowsWithOptions:usingBlock:", "v32@0:8Q16@?24", ui::noop2),
         m!("currentEvent", "@16@0:8", app_current_event),
         m!("postEvent:atStart:", "v28@0:8@16c24", app_post_event),
@@ -1625,7 +2201,7 @@ static NSWIN_CLS_METHODS: Shared<List<8>> = Shared(List {
         m!("setAllowsAutomaticWindowTabbing:", "v20@0:8c16", ui::noop1),
         m!("allowsAutomaticWindowTabbing", "c16@0:8", ui::ret_no),
         m!("userTabbingPreference", "q16@0:8", ui::ret_zero_i64),
-        m!("windowNumbersWithOptions:", "@24@0:8Q16", ui::ret_empty_array),
+        m!("windowNumbersWithOptions:", "@24@0:8Q16", win_numbers_with_options),
         m!("menuChanged:", "v24@0:8@16", ui::noop1),
         m!("removeFrameUsingName:", "v24@0:8@16", ui::noop1),
     ],
@@ -1732,15 +2308,15 @@ static NSWIN_INST_METHODS: Shared<List<178>> = Shared(List {
         m!(
             "convertRectToScreen:",
             "{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16",
-            ui::id_rect_1
+            win_convert_rect_to_screen
         ),
         m!(
             "convertRectFromScreen:",
             "{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16",
-            ui::id_rect_1
+            win_convert_rect_from_screen
         ),
-        m!("convertPointToScreen:", "{CGPoint=dd}32@0:8{CGPoint=dd}16", ui::id_point_1),
-        m!("convertPointFromScreen:", "{CGPoint=dd}32@0:8{CGPoint=dd}16", ui::id_point_1),
+        m!("convertPointToScreen:", "{CGPoint=dd}32@0:8{CGPoint=dd}16", win_convert_point_to_screen),
+        m!("convertPointFromScreen:", "{CGPoint=dd}32@0:8{CGPoint=dd}16", win_convert_point_from_screen),
         m!(
             "convertRectToBacking:",
             "{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16",
@@ -1756,12 +2332,12 @@ static NSWIN_INST_METHODS: Shared<List<178>> = Shared(List {
         m!(
             "contentRectForFrameRect:",
             "{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16",
-            ui::id_rect_1
+            win_content_rect_for_frame
         ),
         m!(
             "frameRectForContentRect:",
             "{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16",
-            ui::id_rect_1
+            win_frame_rect_for_content
         ),
         m!(
             "backingAlignedRect:options:",
@@ -1842,8 +2418,8 @@ static NSWIN_INST_METHODS: Shared<List<178>> = Shared(List {
             ui::id_rect
         ),
         m!("setFrameTopLeftPoint:", "v32@0:8{CGPoint=dd}16", ui::noop_point),
-        m!("makeKeyWindow", "v16@0:8", ui::noop0),
-        m!("makeMainWindow", "v16@0:8", ui::noop0),
+        m!("makeKeyWindow", "v16@0:8", win_make_key_window),
+        m!("makeMainWindow", "v16@0:8", win_make_main_window),
         m!("resignKeyWindow", "v16@0:8", ui::noop0),
         m!("resignMainWindow", "v16@0:8", ui::noop0),
         m!("windowTitlebarLayoutDirection", "q16@0:8", ui::ret_zero_i64),
@@ -1863,12 +2439,12 @@ static NSVIEW_INST_METHODS: Shared<List<132>> = Shared(List {
         m!("initWithCoder:", "@24@0:8@16", ui::ret_self_1),
         m!("frame", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", view_frame),
         m!("setFrame:", "v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16", view_set_frame),
-        m!("setFrameSize:", "v32@0:8{CGSize=dd}16", ui::noop_size),
-        m!("setFrameOrigin:", "v32@0:8{CGPoint=dd}16", ui::noop_point),
+        m!("setFrameSize:", "v32@0:8{CGSize=dd}16", view_set_frame_size),
+        m!("setFrameOrigin:", "v32@0:8{CGPoint=dd}16", view_set_frame_origin),
         m!("bounds", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", view_bounds),
         m!("setBounds:", "v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16", view_set_bounds),
-        m!("setBoundsSize:", "v32@0:8{CGSize=dd}16", ui::noop_size),
-        m!("setBoundsOrigin:", "v32@0:8{CGPoint=dd}16", ui::noop_point),
+        m!("setBoundsSize:", "v32@0:8{CGSize=dd}16", view_set_bounds_size),
+        m!("setBoundsOrigin:", "v32@0:8{CGPoint=dd}16", view_set_bounds_origin),
         m!("isFlipped", "c16@0:8", view_is_flipped),
         m!("isHidden", "c16@0:8", view_is_hidden),
         m!("isHiddenOrHasHiddenAncestor", "c16@0:8", view_is_hidden),
@@ -1954,7 +2530,7 @@ static NSVIEW_INST_METHODS: Shared<List<132>> = Shared(List {
         m!("discardCursorRects", "v16@0:8", ui::noop0),
         m!("addCursorRect:cursor:", "v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48", ui::noop_rect1),
         m!("hitTest:", "@32@0:8{CGPoint=dd}16", ui::ret_nil),
-        m!("isDescendantOf:", "c24@0:8@16", ui::ret_no1),
+        m!("isDescendantOf:", "c24@0:8@16", ui::view_is_descendant_of),
         m!("setNextKeyView:", "v24@0:8@16", ui::noop1),
         m!("nextKeyView", "@16@0:8", ui::ret_nil),
         m!("canBecomeKeyView", "c16@0:8", ui::ret_yes),
@@ -1986,8 +2562,8 @@ static NSVIEW_INST_METHODS: Shared<List<132>> = Shared(List {
         m!("acceptsFirstMouse:", "c24@0:8@16", ui::ret_yes),
         m!("mouseDownCanMoveWindow", "c16@0:8", ui::ret_no),
         m!("isInFullScreenMode", "c16@0:8", ui::ret_no),
-        m!("resizeSubviewsWithOldSize:", "v32@0:8{CGSize=dd}16", ui::noop_size),
-        m!("resizeWithOldSuperviewSize:", "v32@0:8{CGSize=dd}16", ui::noop_size),
+        m!("resizeSubviewsWithOldSize:", "v32@0:8{CGSize=dd}16", view_resize_subviews_with_old_size),
+        m!("resizeWithOldSuperviewSize:", "v32@0:8{CGSize=dd}16", view_resize_with_old_superview_size),
         m!("viewDidHide", "v16@0:8", ui::noop0),
         m!("viewDidUnhide", "v16@0:8", ui::noop0),
         m!("updateTrackingAreas", "v16@0:8", ui::noop0),

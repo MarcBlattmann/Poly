@@ -44,6 +44,8 @@ pub(super) fn draw(
         if let Some(f) = &placed.frame {
             draw_shadow(scene, shadows, fb, clip, w, f, s);
             draw_frame(scene, fb, clip, w, f, s);
+        } else if w.own_frame_shadow_radius() > 0 {
+            draw_own_frame_shadow(scene, shadows, fb, clip, w, &placed, s);
         }
         draw_content(fb, clip, w, &placed, s);
     }
@@ -260,6 +262,29 @@ fn draw_shadow(
     let r = s.px(CORNER_RADIUS);
     let occluder = Rect::new(outer.x, outer.y + r, outer.width, outer.height - r);
     shadow.scaled(s).draw_cached(shadows, fb, clip, outer, Radii::top(r as f32), occluder);
+}
+
+/// Soft drop shadow under an unframed client-drawn window (such as macOS
+/// `NSWindowStyleMaskFullSizeContentView`), rounded on all four corners.
+fn draw_own_frame_shadow(
+    scene: &Scene,
+    shadows: &mut ShadowCache,
+    fb: &mut dyn Framebuffer,
+    clip: Rect,
+    w: &Window,
+    placed: &Placed,
+    s: Scale,
+) {
+    let Some(shadow) = scene.theme().shadow(w.is_active()) else { return };
+    let top = s.px(scene.reserved_top());
+    let clip = clip.intersect(&Rect::new(clip.x, top, clip.width, (clip.bottom() - top).max(0)));
+    let outer = placed.surface;
+    if outer.is_empty() {
+        return;
+    }
+    let r = s.px(w.own_frame_shadow_radius() as i32).min(outer.width / 2).min(outer.height / 2);
+    let occluder = Rect::new(outer.x + r, outer.y + r, (outer.width - 2 * r).max(0), (outer.height - 2 * r).max(0));
+    shadow.scaled(s).draw_cached(shadows, fb, clip, outer, Radii::all(r as f32), occluder);
 }
 
 /// The title, from the left of the text area, vertically centred, cut off
