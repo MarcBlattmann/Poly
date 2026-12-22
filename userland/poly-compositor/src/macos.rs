@@ -22,14 +22,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 use poly_appkit::window_server::{
     BufferId, DEFAULT_SOCKET_NAME, FromCompositor, MAX_INLINE_DATA, PixelFormat, Stream, SurfaceId, ToCompositor,
-    VERSION, WsCursor,
+    VERSION, WsCursor, WsGlassRegion, WsGlassStyle,
 };
 use poly_bridge::clipboard::{ClipboardFormat, ClipboardHub};
 use poly_bridge::dnd::{DndAction, DndOffer, DndSession, DndSessionState};
 use poly_bridge::home::{HomeConfig, World};
 use poly_rt::fs;
 use poly_rt::net::{UnixListener, UnixStream};
-use poly_wayland::compose::{NamedCursor, Rect, Scene, WindowId};
+use poly_wayland::compose::{GlassRegion, GlassStyle, NamedCursor, Rect, Scene, WindowId};
 use poly_wayland::server::{InternalEvent, Server};
 
 /// The scene owner tag for macOS surfaces: disjoint from Wayland client IDs
@@ -188,11 +188,11 @@ impl MacOsSurfaces {
                 let tag = OWNER_TAG | (u64::from(client) << 32) | u64::from(*surface);
                 let window = scene.add_window(tag, *framed);
                 // Titled macOS full-size-content-view windows draw their own
-                // integrated titlebar/tab strip with 10pt rounded corners and
-                // rely on the window server for their drop shadow.
+                // integrated titlebar/tab strip with 14pt Tahoe rounded corners
+                // and rely on the window server for their drop shadow.
                 const MACOS_TITLED_FULLSIZE: u64 = 1 | (1 << 15);
                 if !*framed && (*style_mask & MACOS_TITLED_FULLSIZE) == MACOS_TITLED_FULLSIZE {
-                    scene.set_own_frame_shadow(window, 10);
+                    scene.set_own_frame_shadow(window, 14);
                 }
                 scene.set_hidden(window, true);
                 self.surfaces.insert(
@@ -311,6 +311,12 @@ impl MacOsSurfaces {
                     && let Ok(offer) = DndOffer::from_native(World::MacOs, *native_actions, fmt, data, &self.home)
                 {
                     actions.push(Action::DragStart { client, surface: *surface, offer });
+                }
+            }
+            ToCompositor::SetGlassRegions { surface, regions } => {
+                if let Some(w) = self.window(client, *surface) {
+                    let converted: Vec<GlassRegion> = regions.iter().map(ws_to_compose_glass).collect();
+                    scene.set_glass_regions(w, converted);
                 }
             }
         }
@@ -556,6 +562,29 @@ fn blit_damage(
     if let Some(count) = translucent.borrow_mut().get_mut(&window) {
         *count = count.saturating_sub(gone).saturating_add(came);
         scene.set_opaque(window, *count == 0);
+    }
+}
+
+fn ws_to_compose_glass(r: &WsGlassRegion) -> GlassRegion {
+    let style = match r.style {
+        WsGlassStyle::Regular => GlassStyle::Regular,
+        WsGlassStyle::Clear => GlassStyle::Clear,
+        WsGlassStyle::Titlebar => GlassStyle::Titlebar,
+        WsGlassStyle::Popover => GlassStyle::Popover,
+        WsGlassStyle::Sidebar => GlassStyle::Sidebar,
+        WsGlassStyle::Hud => GlassStyle::Hud,
+    };
+    GlassRegion {
+        rect: Rect::new(r.x, r.y, r.width as i32, r.height as i32),
+        corner_radius: r.corner_radius,
+        corner_mask: r.corner_mask,
+        style,
+        tint_rgba: r.tint_rgba,
+        blur_radius: r.blur_radius,
+        refraction_16ths: r.refraction_16ths,
+        specular_rim: r.specular_rim,
+        saturation_pct: r.saturation_pct,
+        dark: r.dark,
     }
 }
 
@@ -1486,5 +1515,30 @@ mod tests {
         );
         assert!(acts.iter().any(|a| matches!(a, Action::DropBuffer(1, 99))));
         mac.clear_client(1, &mut scene);
+    }
+
+    #[test]
+    fn set_glass_regions_updates_scene_window() {
+        let mut scene = Scene::new(640, 480, 1);
+        let mut mac = MacOsSurfaces::new();
+        let bufs = TestBuffers(BTreeMap::new());
+        mac.apply(
+            1,
+            &mut scene,
+            &ToCompositor::CreateSurface { surface: 1, style_mask: 1 | (1 << 15), scale: 1, framed: false },
+            &bufs,
+        );
+        let win = mac.window(1, 1).unwrap();
+        assert_eq!(scene.window(win).unwrap().own_frame_shadow_radius(), 14);
+        assert!(scene.window(win).unwrap().glass_regions().is_empty());
+
+        let region = WsGlassRegion::preset(0, 0, 400, 40, WsGlassStyle::Titlebar, 14, false);
+        mac.apply(1, &mut scene, &ToCompositor::SetGlassRegions { surface: 1, regions: vec![region] }, &bufs);
+        let got = scene.window(win).unwrap().glass_regions();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].rect, Rect::new(0, 0, 400, 40));
+        assert_eq!(got[0].style, GlassStyle::Titlebar);
+        assert_eq!(got[0].corner_radius, 14);
+        assert!(scene.backdrop(win).is_some());
     }
 }

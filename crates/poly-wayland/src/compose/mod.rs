@@ -17,6 +17,7 @@
 mod busy;
 mod cursors;
 mod frame;
+pub mod glass;
 pub mod paint;
 mod render;
 mod scale;
@@ -26,6 +27,10 @@ pub mod xcursor;
 
 pub use cursors::NamedCursor;
 pub use frame::{BORDER, BUTTON_GAP, CLOSE_SIZE, CORNER_RADIUS, RESIZE_REACH, TITLE_HEIGHT, Theme};
+pub use glass::{
+    CORNER_BOTTOM_LEFT, CORNER_BOTTOM_RIGHT, CORNER_TOP_LEFT, CORNER_TOP_RIGHT, CORNERS_ALL, CORNERS_TOP, GlassCache,
+    GlassRegion, GlassStyle,
+};
 pub use scale::{Scale, UNIT as SCALE_UNIT};
 pub use scene::{
     BUSY_PHASES, BUSY_SIZE, Backdrop, CURSOR_SIZE, Content, CursorLook, Hit, Placement, Scene, View, Window, WindowId,

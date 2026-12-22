@@ -220,6 +220,28 @@ struct ContextState {
     invalidated: bool,
 }
 
+struct BackdropLayerState {
+    enabled: bool,
+    window_server_aware: bool,
+    scale: f64,
+    bleed_amount: f64,
+    allows_in_place_filtering: bool,
+    group_name: u64,
+}
+
+impl Default for BackdropLayerState {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            window_server_aware: true,
+            scale: 1.0,
+            bleed_amount: 0.0,
+            allows_in_place_filtering: false,
+            group_name: 0,
+        }
+    }
+}
+
 struct CaState {
     layers: LayerTree,
     surfaces: SurfaceStore,
@@ -229,6 +251,7 @@ struct CaState {
     bg_color_handles: BTreeMap<LayerId, u64>,
     host_context_ids: BTreeMap<LayerId, u32>,
     metal_devices: BTreeMap<LayerId, u64>,
+    backdrop_layers: BTreeMap<LayerId, BackdropLayerState>,
     drawable_objs: BTreeMap<(LayerId, u32), Box<DrawableObj>>,
     contexts: BTreeMap<u64, ContextState>,
     next_context_id: u32,
@@ -324,6 +347,7 @@ fn lock() -> Guard {
                 bg_color_handles: BTreeMap::new(),
                 host_context_ids: BTreeMap::new(),
                 metal_devices: BTreeMap::new(),
+                backdrop_layers: BTreeMap::new(),
                 drawable_objs: BTreeMap::new(),
                 contexts: BTreeMap::new(),
                 next_context_id: 1,
@@ -1142,6 +1166,101 @@ extern "C" fn ca_dlink_target_timestamp(this: u64, _cmd: u64) -> f64 {
     dl.timestamp + 1.0 / (dl.preferred_fps.max(1) as f64)
 }
 
+// --- CABackdropLayer methods ---
+
+extern "C" fn ca_backdrop_init(this: u64, _cmd: u64) -> u64 {
+    if this != 0 {
+        let mut st = lock();
+        let id = ensure_layer(&mut st, this);
+        st.backdrop_layers.entry(id).or_default();
+    }
+    this
+}
+
+extern "C" fn ca_backdrop_is_enabled(this: u64, _cmd: u64) -> i8 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    i8::from(st.backdrop_layers.entry(id).or_default().enabled)
+}
+
+extern "C" fn ca_backdrop_set_enabled(this: u64, _cmd: u64, v: i8) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.backdrop_layers.entry(id).or_default().enabled = v != 0;
+    st.layers.mark_dirty(id);
+}
+
+extern "C" fn ca_backdrop_group_name(this: u64, _cmd: u64) -> u64 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.backdrop_layers.entry(id).or_default().group_name
+}
+
+extern "C" fn ca_backdrop_set_group_name(this: u64, _cmd: u64, name: u64) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.backdrop_layers.entry(id).or_default().group_name = name;
+}
+
+extern "C" fn ca_backdrop_scale(this: u64, _cmd: u64) -> f64 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.backdrop_layers.entry(id).or_default().scale
+}
+
+extern "C" fn ca_backdrop_set_scale(this: u64, _cmd: u64, scale: f64) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.backdrop_layers.entry(id).or_default().scale = if scale > 0.0 && scale.is_finite() { scale } else { 1.0 };
+}
+
+extern "C" fn ca_backdrop_ws_aware(this: u64, _cmd: u64) -> i8 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    i8::from(st.backdrop_layers.entry(id).or_default().window_server_aware)
+}
+
+extern "C" fn ca_backdrop_set_ws_aware(this: u64, _cmd: u64, v: i8) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.backdrop_layers.entry(id).or_default().window_server_aware = v != 0;
+}
+
+extern "C" fn ca_backdrop_bleed(this: u64, _cmd: u64) -> f64 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.backdrop_layers.entry(id).or_default().bleed_amount
+}
+
+extern "C" fn ca_backdrop_set_bleed(this: u64, _cmd: u64, bleed: f64) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.backdrop_layers.entry(id).or_default().bleed_amount = bleed.max(0.0);
+}
+
+extern "C" fn ca_backdrop_in_place(this: u64, _cmd: u64) -> i8 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    i8::from(st.backdrop_layers.entry(id).or_default().allows_in_place_filtering)
+}
+
+extern "C" fn ca_backdrop_set_in_place(this: u64, _cmd: u64, v: i8) {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    st.backdrop_layers.entry(id).or_default().allows_in_place_filtering = v != 0;
+}
+
+extern "C" fn ca_backdrop_poly_active(this: u64, _cmd: u64) -> i8 {
+    let mut st = lock();
+    let id = ensure_layer(&mut st, this);
+    let active = {
+        let b = st.backdrop_layers.entry(id).or_default();
+        b.enabled && b.window_server_aware
+    };
+    let hidden = st.layers.get(id).is_some_and(|l| l.hidden);
+    i8::from(active && !hidden)
+}
+
 // --- CATransaction class methods ---
 
 extern "C" fn ca_tx_begin(_cls: u64, _cmd: u64) {
@@ -1466,6 +1585,27 @@ static CAMETALDISPLAYLINK_INSTANCE_METHODS: Shared<List<7>> = Shared(List {
     ],
 });
 
+static CABACKDROPLAYER_INSTANCE_METHODS: Shared<List<14>> = Shared(List {
+    entsize: 24,
+    count: 14,
+    entries: [
+        m!("init", "@16@0:8", ca_backdrop_init),
+        m!("isEnabled", "c16@0:8", ca_backdrop_is_enabled),
+        m!("setEnabled:", "v20@0:8c16", ca_backdrop_set_enabled),
+        m!("groupName", "@16@0:8", ca_backdrop_group_name),
+        m!("setGroupName:", "v24@0:8@16", ca_backdrop_set_group_name),
+        m!("scale", "d16@0:8", ca_backdrop_scale),
+        m!("setScale:", "v24@0:8d16", ca_backdrop_set_scale),
+        m!("windowServerAware", "c16@0:8", ca_backdrop_ws_aware),
+        m!("setWindowServerAware:", "v20@0:8c16", ca_backdrop_set_ws_aware),
+        m!("bleedAmount", "d16@0:8", ca_backdrop_bleed),
+        m!("setBleedAmount:", "v24@0:8d16", ca_backdrop_set_bleed),
+        m!("allowsInPlaceFiltering", "c16@0:8", ca_backdrop_in_place),
+        m!("setAllowsInPlaceFiltering:", "v20@0:8c16", ca_backdrop_set_in_place),
+        m!("polyIsActiveBackdrop", "c16@0:8", ca_backdrop_poly_active),
+    ],
+});
+
 static CALAYER_CLASS_METHODS: Shared<List<2>> = Shared(List {
     entsize: 24,
     count: 2,
@@ -1732,13 +1872,55 @@ define_class!(
     core::ptr::null()
 );
 
+static CABACKDROPLAYER_RO: Shared<Ro> = Shared(Ro {
+    flags: 0,
+    instance_start: 8,
+    instance_size: 8,
+    reserved: 0,
+    ivar_layout: 0,
+    name: c"CABackdropLayer".as_ptr().cast::<u8>(),
+    methods: &raw const CABACKDROPLAYER_INSTANCE_METHODS.0 as *const u8,
+    protocols: 0,
+    ivars: 0,
+    weak_ivar_layout: 0,
+    properties: 0,
+});
+static CABACKDROPLAYER_META_RO: Shared<Ro> = Shared(Ro {
+    flags: 1,
+    instance_start: 40,
+    instance_size: 40,
+    reserved: 0,
+    ivar_layout: 0,
+    name: c"CABackdropLayer".as_ptr().cast::<u8>(),
+    methods: core::ptr::null(),
+    protocols: 0,
+    ivars: 0,
+    weak_ivar_layout: 0,
+    properties: 0,
+});
+static CABACKDROPLAYER_META: Shared<ClassObj> = Shared(ClassObj {
+    isa: &raw const OBJC_METACLASS_NSOBJECT,
+    superclass: &raw const CALAYER_META.0,
+    cache: &raw const OBJC_EMPTY_CACHE,
+    vtable: 0,
+    data: &raw const CABACKDROPLAYER_META_RO.0,
+});
+static CABACKDROPLAYER_CLASS: Shared<ClassObj> = Shared(ClassObj {
+    isa: &raw const CABACKDROPLAYER_META.0,
+    superclass: &raw const CALAYER_CLASS.0,
+    cache: &raw const OBJC_EMPTY_CACHE,
+    vtable: 0,
+    data: &raw const CABACKDROPLAYER_RO.0,
+});
+
 #[used]
 #[unsafe(link_section = "__DATA,__objc_classlist,regular,no_dead_strip")]
-static CLASS_LIST: Shared<[*const ClassObj; 11]> = Shared([
+static CLASS_LIST: Shared<[*const ClassObj; 12]> = Shared([
     &raw const CALAYER_CLASS.0,
     &raw const CALAYERHOST_CLASS.0,
     &raw const CAMETALLAYER_CLASS.0,
     &raw const CAMETALDRAWABLE_CLASS.0,
+    &raw const CABACKDROPLAYER_CLASS.0,
     &raw const CAOPENGLLAYER_CLASS.0,
     &raw const CASHAPELAYER_CLASS.0,
     &raw const CATRANSFORMLAYER_CLASS.0,

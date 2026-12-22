@@ -46,6 +46,9 @@ pub const MAX_TEXT: usize = 4096;
 /// Maximum number of top-level menu titles carried by one `SetMenuBar` record.
 pub const MAX_MENU_TITLES: usize = 64;
 
+/// Maximum number of Liquid Glass backdrop regions carried by one `SetGlassRegions` record.
+pub const MAX_GLASS_REGIONS: usize = 32;
+
 /// Maximum inline byte payload carried by a single pasteboard or drag record
 /// (stays under the 16-bit [`MAX_RECORD`] framing ceiling).
 pub const MAX_INLINE_DATA: usize = 60_000;
@@ -125,6 +128,103 @@ impl SourcePixelLayout {
         match self {
             Self::Bgra8888Premul | Self::Rgba8888Premul | Self::Argb8888Premul => PixelFormat::Bgra8888,
             Self::Bgra8888Opaque | Self::Rgba8888Opaque | Self::Argb8888Opaque => PixelFormat::Bgrx8888,
+        }
+    }
+}
+
+/// Liquid Glass backdrop material style sent over the Window Server protocol.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WsGlassStyle {
+    #[default]
+    Regular = 0,
+    Clear = 1,
+    Titlebar = 2,
+    Popover = 3,
+    Sidebar = 4,
+    Hud = 5,
+}
+
+impl WsGlassStyle {
+    fn to_wire(self) -> u8 {
+        self as u8
+    }
+
+    fn from_wire(v: u8) -> Result<Self, WireError> {
+        match v {
+            0 => Ok(Self::Regular),
+            1 => Ok(Self::Clear),
+            2 => Ok(Self::Titlebar),
+            3 => Ok(Self::Popover),
+            4 => Ok(Self::Sidebar),
+            5 => Ok(Self::Hud),
+            _ => Err(WireError::BadValue),
+        }
+    }
+}
+
+/// Corner bitmask constants for [`WsGlassRegion::corner_mask`].
+pub const WS_GLASS_CORNERS_TOP: u8 = 0x03;
+pub const WS_GLASS_CORNERS_ALL: u8 = 0x0F;
+
+/// One behind-window Liquid Glass region in window-local top-down logical px.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WsGlassRegion {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub corner_radius: u16,
+    pub corner_mask: u8,
+    pub style: WsGlassStyle,
+    pub tint_rgba: [u8; 4],
+    pub blur_radius: u8,
+    pub refraction_16ths: u8,
+    pub specular_rim: u8,
+    pub saturation_pct: u8,
+    pub dark: bool,
+}
+
+impl WsGlassRegion {
+    /// Construct a region with tuned macOS Tahoe defaults for `style`.
+    pub const fn preset(
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        style: WsGlassStyle,
+        corner_radius: u16,
+        dark: bool,
+    ) -> Self {
+        let (tint_rgba, blur_radius, refraction_16ths, specular_rim, saturation_pct, corner_mask) = match (style, dark)
+        {
+            (WsGlassStyle::Regular, false) => ([246, 248, 252, 108], 18, 88, 195, 132, WS_GLASS_CORNERS_ALL),
+            (WsGlassStyle::Regular, true) => ([28, 30, 38, 128], 18, 88, 135, 126, WS_GLASS_CORNERS_ALL),
+            (WsGlassStyle::Clear, false) => ([250, 252, 255, 52], 12, 120, 230, 124, WS_GLASS_CORNERS_ALL),
+            (WsGlassStyle::Clear, true) => ([24, 26, 32, 68], 12, 120, 165, 120, WS_GLASS_CORNERS_ALL),
+            (WsGlassStyle::Titlebar, false) => ([244, 247, 252, 136], 20, 72, 185, 135, WS_GLASS_CORNERS_TOP),
+            (WsGlassStyle::Titlebar, true) => ([28, 31, 38, 148], 20, 72, 130, 128, WS_GLASS_CORNERS_TOP),
+            (WsGlassStyle::Popover, false) => ([248, 250, 255, 142], 20, 64, 200, 130, WS_GLASS_CORNERS_ALL),
+            (WsGlassStyle::Popover, true) => ([30, 32, 40, 156], 20, 64, 140, 124, WS_GLASS_CORNERS_ALL),
+            (WsGlassStyle::Sidebar, false) => ([240, 243, 249, 138], 22, 48, 150, 136, WS_GLASS_CORNERS_ALL),
+            (WsGlassStyle::Sidebar, true) => ([24, 26, 32, 156], 22, 48, 110, 128, WS_GLASS_CORNERS_ALL),
+            (WsGlassStyle::Hud, false) => ([244, 246, 250, 148], 18, 80, 210, 134, WS_GLASS_CORNERS_ALL),
+            (WsGlassStyle::Hud, true) => ([20, 22, 28, 168], 18, 80, 150, 128, WS_GLASS_CORNERS_ALL),
+        };
+        Self {
+            x,
+            y,
+            width,
+            height,
+            corner_radius,
+            corner_mask,
+            style,
+            tint_rgba,
+            blur_radius,
+            refraction_16ths,
+            specular_rim,
+            saturation_pct,
+            dark,
         }
     }
 }
@@ -458,6 +558,10 @@ pub enum ToCompositor {
         format: String,
         data: Vec<u8>,
     },
+    SetGlassRegions {
+        surface: SurfaceId,
+        regions: Vec<WsGlassRegion>,
+    },
 }
 
 /// Poly compositor → AppKit client.
@@ -649,6 +753,7 @@ mod kind {
     pub const SET_PASTEBOARD: u16 = 0x000B;
     pub const CLEAR_PASTEBOARD: u16 = 0x000C;
     pub const START_DRAG: u16 = 0x000D;
+    pub const SET_GLASS_REGIONS: u16 = 0x000E;
 
     // Compositor → client
     pub const WELCOME: u16 = 0x8001;
@@ -727,6 +832,27 @@ impl Record for ToCompositor {
             Self::StartDrag { surface, actions, format, data } => {
                 Out::new(out, kind::START_DRAG).u32(*surface).u64(*actions).string(format).blob(data).done()
             }
+            Self::SetGlassRegions { surface, regions } => {
+                let count = regions.len().min(MAX_GLASS_REGIONS);
+                let mut o = Out::new(out, kind::SET_GLASS_REGIONS).u32(*surface).u16(count as u16);
+                for r in regions.iter().take(count) {
+                    o = o
+                        .i32(r.x)
+                        .i32(r.y)
+                        .u32(r.width)
+                        .u32(r.height)
+                        .u16(r.corner_radius)
+                        .u8(r.corner_mask)
+                        .u8(r.style.to_wire())
+                        .bytes(&r.tint_rgba)
+                        .u8(r.blur_radius)
+                        .u8(r.refraction_16ths)
+                        .u8(r.specular_rim)
+                        .u8(r.saturation_pct)
+                        .bool(r.dark);
+                }
+                o.done();
+            }
         }
     }
 
@@ -776,6 +902,45 @@ impl Record for ToCompositor {
             kind::CLEAR_PASTEBOARD => Self::ClearPasteboard,
             kind::START_DRAG => {
                 Self::StartDrag { surface: b.u32()?, actions: b.u64()?, format: b.string()?, data: b.blob()? }
+            }
+            kind::SET_GLASS_REGIONS => {
+                let surface = b.u32()?;
+                let count = usize::from(b.u16()?);
+                if count > MAX_GLASS_REGIONS {
+                    return Err(WireError::BadValue);
+                }
+                let mut regions = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let x = b.i32()?;
+                    let y = b.i32()?;
+                    let width = b.u32()?;
+                    let height = b.u32()?;
+                    let corner_radius = b.u16()?;
+                    let corner_mask = b.u8()?;
+                    let style = WsGlassStyle::from_wire(b.u8()?)?;
+                    let tint_rgba = b.take::<4>()?;
+                    let blur_radius = b.u8()?;
+                    let refraction_16ths = b.u8()?;
+                    let specular_rim = b.u8()?;
+                    let saturation_pct = b.u8()?;
+                    let dark = b.bool()?;
+                    regions.push(WsGlassRegion {
+                        x,
+                        y,
+                        width,
+                        height,
+                        corner_radius,
+                        corner_mask,
+                        style,
+                        tint_rgba,
+                        blur_radius,
+                        refraction_16ths,
+                        specular_rim,
+                        saturation_pct,
+                        dark,
+                    });
+                }
+                Self::SetGlassRegions { surface, regions }
             }
             other => return Err(WireError::UnknownKind(other)),
         })
@@ -1352,6 +1517,7 @@ struct SurfaceEntry {
     active_buffer: Option<(BufferId, u32, u32, u32, PixelFormat)>,
     last_geometry: (i32, i32, u32, u32),
     last_visible: bool,
+    last_glass_regions: Vec<WsGlassRegion>,
 }
 
 /// Client-side bridge translating `NSWindow` / `NSView` / `NSApplication`
@@ -1428,8 +1594,16 @@ impl WindowServerBridge {
         let scale = crate::math::round(window.backing_scale_factor()).max(1.0) as u32;
         let geom = appkit_content_to_poly_geometry(window, f64::from(self.output_height));
 
-        self.win_to_surface
-            .insert(window.id, SurfaceEntry { surface, active_buffer: None, last_geometry: geom, last_visible: false });
+        self.win_to_surface.insert(
+            window.id,
+            SurfaceEntry {
+                surface,
+                active_buffer: None,
+                last_geometry: geom,
+                last_visible: false,
+                last_glass_regions: Vec::new(),
+            },
+        );
         self.surface_to_win.insert(surface, window.id);
 
         let mut out = Vec::new();
@@ -1494,6 +1668,24 @@ impl WindowServerBridge {
             return;
         };
         send_record(transport, &ToCompositor::SetCursor { surface: entry.surface, cursor }, None);
+    }
+
+    /// Update per-window behind-window Liquid Glass regions if changed.
+    pub fn set_glass_regions(
+        &mut self,
+        window_id: WindowId,
+        regions: &[WsGlassRegion],
+        transport: &mut impl Transport,
+    ) {
+        let Some(entry) = self.win_to_surface.get_mut(&window_id) else {
+            return;
+        };
+        let clamped: Vec<WsGlassRegion> = regions.iter().take(MAX_GLASS_REGIONS).copied().collect();
+        if entry.last_glass_regions == clamped {
+            return;
+        }
+        entry.last_glass_regions = clamped.clone();
+        send_record(transport, &ToCompositor::SetGlassRegions { surface: entry.surface, regions: clamped }, None);
     }
 
     /// Publish an `NSPasteboard` update in UTI `format` to the compositor's
@@ -1972,5 +2164,38 @@ mod tests {
                 BridgeNotification::DragLeave { window: WindowId(1) },
             ]
         );
+    }
+
+    #[test]
+    fn glass_regions_wire_round_trip_and_dedup() {
+        let screen = Screen::main_default();
+        let mut transport = Loopback { to_comp: Vec::new(), to_app: Vec::new() };
+        let mut bridge = WindowServerBridge::new();
+        let win = Window::new(
+            WindowId(1),
+            AppRect::new(0.0, 0.0, 400.0, 300.0),
+            WindowStyleMask::new(WindowStyleMask::TITLED | WindowStyleMask::FULL_SIZE_CONTENT_VIEW),
+            BackingStoreType::Buffered,
+            false,
+            screen,
+        );
+        let sid = bridge.create_window(&win, &mut transport);
+        transport.to_comp.clear();
+
+        let regions = vec![
+            WsGlassRegion::preset(0, 0, 400, 40, WsGlassStyle::Titlebar, 14, false),
+            WsGlassRegion::preset(16, 60, 180, 120, WsGlassStyle::Clear, 16, true),
+        ];
+        bridge.set_glass_regions(WindowId(1), &regions, &mut transport);
+        let sent_len = transport.to_comp.len();
+        assert!(sent_len > 0);
+        // Identical regions are deduplicated (no duplicate wire traffic).
+        bridge.set_glass_regions(WindowId(1), &regions, &mut transport);
+        assert_eq!(transport.to_comp.len(), sent_len);
+
+        let mut stream = Stream::<ToCompositor>::new();
+        stream.push(&transport.to_comp);
+        assert_eq!(stream.next_record(), Some(Ok(ToCompositor::SetGlassRegions { surface: sid, regions })));
+        assert_eq!(stream.next_record(), None);
     }
 }
