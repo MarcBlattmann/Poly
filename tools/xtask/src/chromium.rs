@@ -1277,6 +1277,13 @@ pub const PASSWD: &str = "root:x:0:0:root:/root:/bin/bash\n\
                           nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n\
                           poly:x:1000:1000:Poly:/home/poly:/bin/bash\n";
 pub const GROUP: &str = "root:x:0:\nnogroup:x:65534:\npoly:x:1000:\n";
+/// `/etc/hosts` (hosts(5)): maps `poly` to loopback so `sudo` and local
+/// tools resolve the hostname without warnings.
+pub const HOSTS: &str = "127.0.0.1\tlocalhost poly\n::1\tlocalhost ip6-localhost ip6-loopback\n";
+/// `/etc/sudoers.d/poly` (mode 0440): allows the live desktop user `poly` to
+/// run `sudo` commands (e.g. `sudo apt install ...`) from Konsole without an
+/// unknown password prompt.
+pub const SUDOERS_POLY: &str = "poly ALL=(ALL) NOPASSWD: ALL\n";
 
 /// `master` (a passwd(5) or group(5) file) with the entries of `ours` whose
 /// names it does not have, at the end.
@@ -1296,6 +1303,10 @@ pub fn with_user(master: &str, ours: &str) -> String {
 fn configure(tree: &mut RootTree) {
     tree.file("etc/passwd", 0o644, PASSWD.as_bytes());
     tree.file("etc/group", 0o644, GROUP.as_bytes());
+    tree.file("etc/hostname", 0o644, b"poly\n");
+    tree.file("etc/hosts", 0o644, HOSTS.as_bytes());
+    tree.dir("etc/sudoers.d", 0o750);
+    tree.file("etc/sudoers.d/poly", 0o440, SUDOERS_POLY.as_bytes());
     // QEMU user networking's built-in DNS resolver (poly.net=qemu).
     tree.file("etc/resolv.conf", 0o644, b"nameserver 10.0.2.3\n");
     // A fixed machine id (machine-id(5)): D-Bus and Chromium read it.
@@ -1576,7 +1587,15 @@ pub fn poly_files(opts: &PolyFiles) -> Result<crate::initramfs::Tree> {
     file("usr/local/bin/poly-session-bus", 0o755, SESSION_BUS_SCRIPT.as_bytes().to_vec());
     file("etc/poly-desktop.env", 0o644, desktop_env().into_bytes());
     file("etc/poly-desktop.args", 0o644, format!("{}\n", opts.compositor_args.join(" ")).into_bytes());
+    file("etc/hostname", 0o644, b"poly\n".to_vec());
+    file("etc/hosts", 0o644, HOSTS.as_bytes().to_vec());
+    file("etc/sudoers.d/poly", 0o440, SUDOERS_POLY.as_bytes().to_vec());
     file("etc/xdg/mimeapps.list", 0o644, mimeapps_list().into_bytes());
+    file(
+        crate::desktop::FOREIGN_BRIDGE_AUTOSTART_PATH,
+        0o644,
+        crate::desktop::FOREIGN_BRIDGE_AUTOSTART_FILE.as_bytes().to_vec(),
+    );
     file("etc/apt/sources.list.d/debian.sources", 0o644, apt_sources().into_bytes());
     file("etc/apt/apt.conf.d/90poly", 0o644, APT_CONF.as_bytes().to_vec());
     file(&format!("usr/share/applications/{DESKTOP_ID}"), 0o644, desktop_file(opts.test_page).into_bytes());
@@ -1618,6 +1637,8 @@ pub fn overlay_script() -> String {
 D=$1
 rm -f {}
 if cp -a /{OVERLAY_DIR}/. \"$D/\"; then
+    chmod 0750 \"$D/etc/sudoers.d\" 2>/dev/null || true
+    chmod 0440 \"$D/etc/sudoers.d/poly\" 2>/dev/null || true
     echo \"overlay: Poly's files are on the disk\"
 else
     echo \"overlay: copying Poly's files failed\"
@@ -2985,5 +3006,8 @@ mod tests {
         let env = desktop_env();
         assert!(env.contains("[ -x /usr/bin/Xwayland ] && export DISPLAY=:0\n"));
         assert!(env.contains("export DEBIAN_FRONTEND=noninteractive\n"));
+        assert!(HOSTS.contains("127.0.0.1\tlocalhost poly\n"));
+        assert_eq!(SUDOERS_POLY, "poly ALL=(ALL) NOPASSWD: ALL\n");
+        assert!(script.contains("chmod 0440 \"$D/etc/sudoers.d/poly\""));
     }
 }

@@ -234,7 +234,8 @@ pub fn devices_sized((w, h): (u32, u32)) -> Vec<String> {
 /// The programs in the desktop's image (`/bin/<name>`), all native
 /// programs built on every host (ADR 0125, ADR 0133), Poly's own Files
 /// and Terminal among them (ADR 0134).
-pub const PROGRAMS: [&str; 5] = ["poly-compositor", "notify-send", "poly-files", "poly-terminal", "poly-installer"];
+pub const PROGRAMS: [&str; 6] =
+    ["poly-compositor", "notify-send", "poly-files", "poly-terminal", "poly-installer", "poly-foreign-bridged"];
 
 /// The programs of the test apps, in the image only with `--test-apps`.
 pub const TEST_PROGRAMS: [&str; 2] = ["wl-demo", "wl-client"];
@@ -2716,7 +2717,7 @@ mod tests {
         // shell has nothing to list.
         assert_eq!(
             programs(false),
-            ["poly-compositor", "notify-send", "poly-files", "poly-terminal", "poly-installer"]
+            ["poly-compositor", "notify-send", "poly-files", "poly-terminal", "poly-installer", "poly-foreign-bridged"]
         );
         assert!(application_files(false).is_empty());
         assert!(windows_app_files(false).is_empty());

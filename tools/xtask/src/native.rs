@@ -40,7 +40,7 @@ use std::sync::Arc;
 /// The native programs `userland/native/` builds, as `/bin/<name>`: the
 /// test programs, the compositor and desktop, `notify-send`, the
 /// desktop's Wayland test clients, and Poly's Files, Terminal and installer.
-pub const PROGRAMS: [&str; 9] = [
+pub const PROGRAMS: [&str; 10] = [
     "native-hello",
     "native-child",
     "poly-compositor",
@@ -50,6 +50,7 @@ pub const PROGRAMS: [&str; 9] = [
     "poly-files",
     "poly-terminal",
     "poly-installer",
+    "poly-foreign-bridged",
 ];
 
 /// Programs `userland/native/` builds that are not native programs: no
