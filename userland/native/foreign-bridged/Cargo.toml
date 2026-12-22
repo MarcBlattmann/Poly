@@ -1,0 +1,20 @@
+[package]
+name = "poly-foreign-bridged-native"
+description = "/bin/poly-foreign-bridged: Poly's foreign-desktop bridge daemon (userland/poly-foreign-bridged) as a native Poly program"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "poly-foreign-bridged"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+poly-foreign-bridged = { path = "../../poly-foreign-bridged" }
+poly-rt = { path = "../../../crates/poly-rt" }
+
+[lints]
+workspace = true

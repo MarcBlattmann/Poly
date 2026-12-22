@@ -61,6 +61,8 @@ const PLASMA_MINIMAL_PACKAGES: &[PinnedPackage] = &[
     PinnedPackage { name: "kwin-wayland", version: "6.3.*" },
     PinnedPackage { name: "qt6-svg-plugins", version: "6.8.*" },
     PinnedPackage { name: "dolphin", version: "25.*" },
+    PinnedPackage { name: "ark", version: "25.*" },
+    PinnedPackage { name: "unzip", version: "6.*" },
     PinnedPackage { name: "konsole", version: "25.*" },
     PinnedPackage { name: "xdg-desktop-portal-kde", version: "6.3.*" },
     PinnedPackage { name: "dbus-user-session", version: "1.16.*" },
@@ -742,6 +744,10 @@ mod tests {
         assert!(remove_plasma.post_remove_autoremove);
         assert_eq!(remove_plasma.disk_delta_mb, -710);
         assert_eq!(remove_plasma.fallback_session_id, Some("poly"));
+
+        let install_plasma = plan_install("plasma", DesktopState::NotInstalled).unwrap();
+        assert!(install_plasma.packages.contains(&String::from("ark")));
+        assert!(install_plasma.packages.contains(&String::from("unzip")));
     }
 
     #[test]

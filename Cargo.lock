@@ -391,9 +391,13 @@ dependencies = [
 name = "poly-foreign-bridged"
 version = "0.0.1"
 dependencies = [
+ "poly-appkit",
  "poly-dbus",
  "poly-foreign-bridge",
+ "poly-rt",
  "poly-session",
+ "poly-wayland",
+ "poly-win32k",
 ]
 
 [[package]]

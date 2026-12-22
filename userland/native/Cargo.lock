@@ -60,10 +60,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "poly-appkit"
+version = "0.0.1"
+dependencies = [
+ "poly-bridge",
+ "poly-cg",
+ "poly-ct",
+]
+
+[[package]]
 name = "poly-binfmt"
 version = "0.0.1"
 dependencies = [
  "poly-abi",
+]
+
+[[package]]
+name = "poly-bridge"
+version = "0.0.1"
+dependencies = [
+ "poly-png",
+]
+
+[[package]]
+name = "poly-cf"
+version = "0.0.1"
+dependencies = [
+ "poly-libsystem",
+]
+
+[[package]]
+name = "poly-cg"
+version = "0.0.1"
+dependencies = [
+ "poly-iosurface",
+ "poly-libm",
 ]
 
 [[package]]
@@ -74,12 +105,15 @@ version = "0.0.1"
 name = "poly-compositor"
 version = "0.0.1"
 dependencies = [
+ "poly-appkit",
+ "poly-bridge",
  "poly-dbus",
  "poly-drm",
  "poly-fbdev",
  "poly-font",
  "poly-input",
  "poly-rt",
+ "poly-session",
  "poly-shell",
  "poly-wayland",
  "poly-win32k",
@@ -103,8 +137,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "poly-cpio"
+version = "0.0.1"
+dependencies = [
+ "poly-vfs",
+]
+
+[[package]]
 name = "poly-crypto"
 version = "0.0.1"
+
+[[package]]
+name = "poly-ct"
+version = "0.0.1"
+dependencies = [
+ "poly-cg",
+ "poly-font",
+]
 
 [[package]]
 name = "poly-dbus"
@@ -160,6 +209,34 @@ name = "poly-font"
 version = "0.0.1"
 
 [[package]]
+name = "poly-foreign-bridge"
+version = "0.0.1"
+dependencies = [
+ "poly-dbus",
+]
+
+[[package]]
+name = "poly-foreign-bridged"
+version = "0.0.1"
+dependencies = [
+ "poly-appkit",
+ "poly-dbus",
+ "poly-foreign-bridge",
+ "poly-rt",
+ "poly-session",
+ "poly-wayland",
+ "poly-win32k",
+]
+
+[[package]]
+name = "poly-foreign-bridged-native"
+version = "0.0.1"
+dependencies = [
+ "poly-foreign-bridged",
+ "poly-rt",
+]
+
+[[package]]
 name = "poly-gfx"
 version = "0.0.1"
 
@@ -192,10 +269,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "poly-iosurface"
+version = "0.0.1"
+
+[[package]]
+name = "poly-libm"
+version = "0.0.1"
+
+[[package]]
+name = "poly-libsystem"
+version = "0.0.1"
+
+[[package]]
 name = "poly-lnk"
 version = "0.0.1"
 dependencies = [
  "poly-com",
+]
+
+[[package]]
+name = "poly-mac-pkg"
+version = "0.0.1"
+dependencies = [
+ "poly-cf",
+ "poly-compress",
+ "poly-cpio",
+ "poly-crypto",
+ "poly-png",
+ "poly-vfs",
 ]
 
 [[package]]
@@ -262,6 +363,7 @@ version = "0.0.1"
 dependencies = [
  "poly-compress",
  "poly-lnk",
+ "poly-mac-pkg",
  "poly-pe",
  "poly-png",
  "poly-registry",
@@ -304,6 +406,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "poly-session"
+version = "0.0.1"
+dependencies = [
+ "poly-crypto",
+ "poly-dbus",
+]
+
+[[package]]
 name = "poly-shell"
 version = "0.0.1"
 dependencies = [
@@ -312,6 +422,7 @@ dependencies = [
  "poly-gfx",
  "poly-input",
  "poly-png",
+ "poly-session",
  "poly-wayland",
  "poly-x509",
 ]
