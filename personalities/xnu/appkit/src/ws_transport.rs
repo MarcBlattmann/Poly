@@ -20,8 +20,10 @@ const SCM_RIGHTS: i32 = 0x01;
 const MSG_DONTWAIT: i32 = 0x80;
 
 const O_RDWR: i32 = 0x0002;
+const O_NONBLOCK: i32 = 0x0004;
 const O_CREAT: i32 = 0x0200;
 const O_TRUNC: i32 = 0x0400;
+const F_SETFL: i32 = 4;
 
 const PROT_READ: i32 = 0x01;
 const PROT_WRITE: i32 = 0x02;
@@ -41,6 +43,7 @@ unsafe extern "C" {
     fn ftruncate(fd: i32, length: i64) -> i32;
     fn unlink(path: *const u8) -> i32;
     fn close(fd: i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> i32;
     fn getpid() -> i32;
@@ -287,10 +290,15 @@ impl Transport for UnixWsTransport {
         if self.sock < 0 {
             return 0;
         }
+        // Poly's `libSystem` `recv()` delegates to `read()` without translating
+        // `MSG_DONTWAIT`, so temporarily enable `O_NONBLOCK` on the socket while
+        // draining incoming compositor records so the main thread never blocks.
+        // SAFETY: valid socket fd and Darwin `F_SETFL` / `O_NONBLOCK`.
+        unsafe { fcntl(self.sock, F_SETFL, O_NONBLOCK) };
         let mut total = 0usize;
         let mut buf = [0u8; 4096];
         loop {
-            // SAFETY: valid buffer and non-blocking `MSG_DONTWAIT` receive.
+            // SAFETY: valid buffer and non-blocking socket receive.
             let n = unsafe { recv(self.sock, buf.as_mut_ptr().cast(), buf.len(), MSG_DONTWAIT) };
             if n > 0 {
                 let count = n as usize;
@@ -305,6 +313,10 @@ impl Transport for UnixWsTransport {
             } else {
                 break;
             }
+        }
+        if self.sock >= 0 {
+            // SAFETY: restore blocking mode for `send`/`sendmsg`.
+            unsafe { fcntl(self.sock, F_SETFL, 0) };
         }
         total
     }

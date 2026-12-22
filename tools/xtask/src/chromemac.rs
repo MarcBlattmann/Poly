@@ -1776,9 +1776,55 @@ const CHROME_MAC_DESKTOP: &str = "\
 Type=Application
 Name=Google Chrome (macOS)
 Comment=Unmodified macOS Chrome for Testing on Poly OS
-Exec=/bin/chrome-mac --single-process --no-sandbox --disable-gpu --no-first-run --user-data-dir=/tmp/chrome data:text/html,<h1>PolyOS</h1>
+Exec=/bin/chrome-mac --single-process --no-sandbox --disable-gpu --no-first-run --user-data-dir=/tmp/chrome file:///var/poly-chrome.html
 Categories=Network;WebBrowser;
 ";
+
+const POLY_CHROME_TEST_HTML: &str = r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Poly OS — macOS Chrome 157</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: Helvetica, Arial, sans-serif; background: #ff6347; color: #ffffff; }
+  .hero { background: #1e88e5; padding: 36px 44px; border-bottom: 6px solid #0d47a1; }
+  h1 { margin: 0 0 10px 0; font-size: 46px; font-weight: 700; letter-spacing: -0.5px; }
+  .sub { font-size: 22px; opacity: 0.95; }
+  .cards { display: flex; gap: 24px; padding: 36px 44px; }
+  .card { flex: 1; background: #ffffff; color: #1a1a1a; border-radius: 14px; padding: 24px 28px; box-shadow: 0 8px 24px rgba(0,0,0,0.2); }
+  .card h2 { margin: 0 0 10px 0; font-size: 24px; color: #0d47a1; }
+  .card p { margin: 0; font-size: 18px; line-height: 1.5; }
+  .badge { display: inline-block; margin-top: 16px; padding: 8px 16px; background: #2e7d32; color: #fff; border-radius: 8px; font-weight: 700; font-size: 18px; }
+</style>
+</head>
+<body>
+  <div class="hero">
+    <h1>Poly OS — Live macOS Chrome</h1>
+    <div class="sub">Unmodified Google Chrome for Testing 157.0.8103.38 (x86_64) running natively on Poly Desktop</div>
+  </div>
+  <div class="cards">
+    <div class="card">
+      <h2>Blink + Skia + Viz Software Compositor</h2>
+      <p>Full multi-layer browser UI and HTML/CSS webpage composited via IOSurface, CoreAnimation CALayer, CoreText, and AppKit WindowServerBridge.</p>
+    </div>
+    <div class="card">
+      <h2>Live V8 JavaScript Engine</h2>
+      <p id="js-out">Running JavaScript...</p>
+      <div class="badge" id="js-badge">Checking V8...</div>
+    </div>
+  </div>
+  <script>
+    const m = navigator.userAgent.match(/Chrome\/[\d.]+/);
+    document.getElementById('js-out').textContent =
+      'Rendered live in-guest by ' + (m ? m[0] : navigator.userAgent) +
+      ' — viewport ' + window.innerWidth + 'x' + window.innerHeight +
+      ' (2 + 2 = ' + (2 + 2) + ').';
+    document.getElementById('js-badge').textContent = 'JS + DOM + CSS VERIFIED';
+  </script>
+</body>
+</html>
+"#;
 
 /// Build (or reuse) a desktop ext4 disk with Poly Desktop (`poly-compositor`,
 /// fonts, wallpapers, cursors), all 52 real macOS frameworks, `PolyCocoaDemo.app`,
@@ -1792,7 +1838,7 @@ pub fn desktop_disk(fresh: bool) -> Result<PathBuf> {
     let native_progs = crate::native::build()?;
     let desk_tree = crate::desktop::image_files(false, false)?;
 
-    let mut parts: Vec<&[u8]> = vec![VERSION.as_bytes(), b"desktop-v1", &demo_bin];
+    let mut parts: Vec<&[u8]> = vec![VERSION.as_bytes(), b"desktop-v2", &demo_bin, POLY_CHROME_TEST_HTML.as_bytes()];
     for f in &staged.files {
         parts.push(f.path.as_bytes());
         parts.push(&f.bytes);
@@ -1827,6 +1873,7 @@ pub fn desktop_disk(fresh: bool) -> Result<PathBuf> {
     tree.file("Applications/PolyCocoaDemo.app/Contents/MacOS/PolyCocoaDemo", 0o755, &demo_bin);
     tree.file("usr/share/applications/poly-cocoa-demo.desktop", 0o644, COCOA_DEMO_DESKTOP.as_bytes());
     tree.file("usr/share/applications/google-chrome-mac.desktop", 0o644, CHROME_MAC_DESKTOP.as_bytes());
+    tree.file("var/poly-chrome.html", 0o644, POLY_CHROME_TEST_HTML.as_bytes());
 
     let started = std::time::Instant::now();
     crate::rootdisk::write_image_poly_ext2(&tree, &image)?;
@@ -1902,9 +1949,7 @@ fn desktop_command(args: &[String]) -> Result {
                     "--disable-gpu".into(),
                     "--no-first-run".into(),
                     "--user-data-dir=/tmp/chrome".into(),
-                    "--enable-logging=stderr".into(),
-                    "--v=1".into(),
-                    "data:text/html,<h1>PolyOS</h1>".into(),
+                    "file:///var/poly-chrome.html".into(),
                 ]
             } else {
                 extra_args
@@ -1942,7 +1987,12 @@ fn desktop_command(args: &[String]) -> Result {
             text.contains("shown at")
         };
         if ready {
-            let wait_ms = if mode == "cocoa" { 1500 } else { 8000 };
+            let wait_ms = if mode == "cocoa" {
+                1500
+            } else {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
+                rem.clamp(8000, 20_000)
+            };
             std::thread::sleep(std::time::Duration::from_millis(wait_ms));
             qmp.screendump(&shot_png)?;
             qmp.screendump(&shot_ppm)?;

@@ -57,6 +57,7 @@ unsafe extern "C" {
     fn sendto(s: i32, buf: *const c_void, len: usize, flags: i32, to: *const c_void, tolen: u32) -> isize;
     fn recvmsg(s: i32, msg: *mut c_void, flags: i32) -> isize;
     fn ioctl(fd: i32, req: usize, ...) -> i32;
+    fn __ulock_wait(operation: u32, addr: *mut c_void, value: u64, timeout: u32) -> i32;
     fn abort() -> !;
     fn getenv(name: *const u8) -> *const u8;
     fn fputc(c: i32, f: *mut File) -> i32;
@@ -857,12 +858,32 @@ extern "C" fn clock_gettime_nsec_np(clk_id: i32) -> u64 {
     }
 }
 
+static SLEEP_WORD: u32 = 0;
+
+fn sleep_usec(mut usec: u64) {
+    while usec > 0 {
+        let chunk = usec.min(u64::from(u32::MAX)) as u32;
+        // SAFETY: `SLEEP_WORD` is a valid aligned static u32; `UL_COMPARE_AND_WAIT = 1`
+        // waits `chunk` microseconds because `*addr == 0`.
+        let _ = unsafe { __ulock_wait(1, (&raw const SLEEP_WORD).cast_mut().cast(), 0, chunk) };
+        usec -= u64::from(chunk);
+    }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nanosleep(req: *const Timespec, rem: *mut Timespec) -> i32 {
     if req.is_null() {
         crate::set_errno(EFAULT);
         return -1;
     }
+    // SAFETY: caller provides a valid `Timespec`.
+    let (sec, nsec) = unsafe { ((*req).tv_sec, (*req).tv_nsec) };
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+        crate::set_errno(EINVAL);
+        return -1;
+    }
+    let usec = (sec as u64).saturating_mul(1_000_000).saturating_add((nsec as u64).div_ceil(1_000));
+    sleep_usec(usec);
     if !rem.is_null() {
         // SAFETY: caller provides optional `rem`.
         unsafe {
@@ -874,12 +895,14 @@ unsafe extern "C" fn nanosleep(req: *const Timespec, rem: *mut Timespec) -> i32 
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn usleep(_usec: u32) -> i32 {
+extern "C" fn usleep(usec: u32) -> i32 {
+    sleep_usec(u64::from(usec));
     0
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn sleep(_seconds: u32) -> u32 {
+extern "C" fn sleep(seconds: u32) -> u32 {
+    sleep_usec(u64::from(seconds).saturating_mul(1_000_000));
     0
 }
 

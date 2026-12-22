@@ -436,6 +436,16 @@ extern "C" fn inc_add_block(this: u64, _cmd: u64, name: u64, obj: u64, queue: u6
     objc_class::autorelease(number::number_with_u64_owned(token_id))
 }
 
+extern "C" fn inc_remove_observer_filtered(this: u64, _cmd: u64, obs: u64, name: u64, obj: u64) {
+    if obs == 0 {
+        return;
+    }
+    let name_opt = if name == 0 { None } else { Some(string::to_rust_string(name)) };
+    center_table(this).with(|t| {
+        t.remove_observer_filtered(obs, name_opt.as_deref(), obj);
+    });
+}
+
 extern "C" fn inc_remove_observer(this: u64, _cmd: u64, obs: u64) {
     if obs == 0 {
         return;
@@ -519,6 +529,7 @@ pub mod notification_center {
             m!("addObserver:selector:name:object:", "v48@0:8@16:24@32@40", inc_add_observer),
             m!("addObserverForName:object:queue:usingBlock:", "@48@0:8@16@24@32@?40", inc_add_block),
             m!("removeObserver:", "v24@0:8@16", inc_remove_observer),
+            m!("removeObserver:name:object:", "v40@0:8@16@24@32", inc_remove_observer_filtered),
             m!("postNotification:", "v24@0:8@16", inc_post_notification),
             m!("postNotificationName:object:", "v32@0:8@16@24", inc_post_2),
             m!("postNotificationName:object:userInfo:", "v40@0:8@16@24@32", inc_post_3),

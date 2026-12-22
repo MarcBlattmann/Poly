@@ -21,7 +21,7 @@ use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_void};
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use poly_iosurface::{
     DirtyRect, IO_RETURN_BAD_ARGUMENT, IO_RETURN_SUCCESS, IdRegistry, LOCK_READ_ONLY, PAGE_SIZE, PlaneSpec,
     SurfaceLayout, SurfaceSpec, SurfaceState,
@@ -183,17 +183,40 @@ extern "C" fn __atomic_load_16(_p: *const u8, _order: i32) -> u128 {
     crash("16-byte atomics are not supported")
 }
 
-struct Global<T>(UnsafeCell<T>);
-// SAFETY: single-threaded v0 runtime.
-unsafe impl<T> Sync for Global<T> {}
-impl<T> Global<T> {
-    const fn new(v: T) -> Self {
-        Self(UnsafeCell::new(v))
+struct SpinLock<T> {
+    locked: AtomicBool,
+    val: UnsafeCell<T>,
+}
+// SAFETY: access to `val` is serialized by `locked`.
+unsafe impl<T> Sync for SpinLock<T> {}
+struct SpinGuard<'a, T>(&'a SpinLock<T>);
+impl<T> core::ops::Deref for SpinGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // SAFETY: lock held.
+        unsafe { &*self.0.val.get() }
     }
-    #[allow(clippy::mut_from_ref)]
-    unsafe fn get(&self) -> &mut T {
-        // SAFETY: single-threaded v0 runtime.
-        unsafe { &mut *self.0.get() }
+}
+impl<T> core::ops::DerefMut for SpinGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: lock held exclusively.
+        unsafe { &mut *self.0.val.get() }
+    }
+}
+impl<T> Drop for SpinGuard<'_, T> {
+    fn drop(&mut self) {
+        self.0.locked.store(false, Ordering::Release);
+    }
+}
+impl<T> SpinLock<T> {
+    const fn new(v: T) -> Self {
+        Self { locked: AtomicBool::new(false), val: UnsafeCell::new(v) }
+    }
+    fn lock(&self) -> SpinGuard<'_, T> {
+        while self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
+        }
+        SpinGuard(self)
     }
 }
 
@@ -220,11 +243,10 @@ struct Tables {
     by_port: BTreeMap<MachPort, IOSurfaceID>,
 }
 
-static TABLES: Global<Tables> = Global::new(Tables { by_id: IdRegistry::new(), by_port: BTreeMap::new() });
+static TABLES: SpinLock<Tables> = SpinLock::new(Tables { by_id: IdRegistry::new(), by_port: BTreeMap::new() });
 
-fn tables() -> &'static mut Tables {
-    // SAFETY: single-threaded v0 runtime.
-    unsafe { TABLES.get() }
+fn tables() -> SpinGuard<'static, Tables> {
+    TABLES.lock()
 }
 
 fn new_surface_obj(backing: *mut Backing) -> Ref {
@@ -556,10 +578,11 @@ pub extern "C" fn IOSurfaceGetID(surface: Ref) -> IOSurfaceID {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn IOSurfaceLookup(id: IOSurfaceID) -> Ref {
-    let Some(&ptr) = tables().by_id.get(id) else {
-        return core::ptr::null();
-    };
-    new_surface_obj(ptr)
+    let ptr = tables().by_id.get(id).copied();
+    match ptr {
+        Some(ptr) => new_surface_obj(ptr),
+        None => core::ptr::null(),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -674,7 +697,8 @@ pub extern "C" fn IOSurfaceGetBaseAddressOfPlane(surface: Ref, plane: usize) -> 
 pub extern "C" fn IOSurfaceLock(surface: Ref, options: u32, seed: *mut u32) -> IOReturn {
     // SAFETY: valid surface ref; optional `seed` out pointer.
     unsafe {
-        let (rc, s) = backing(surface).state.lock(options);
+        let b = backing(surface);
+        let (rc, s) = b.state.lock(options);
         if !seed.is_null() {
             *seed = s;
         }
@@ -774,7 +798,7 @@ pub extern "C" fn IOSurfaceLookupFromMachPort(port: MachPort) -> Ref {
     if port == 0 || port == u32::MAX {
         return core::ptr::null();
     }
-    let Some(&id) = tables().by_port.get(&port) else {
+    let Some(id) = tables().by_port.get(&port).copied() else {
         return core::ptr::null();
     };
     IOSurfaceLookup(id)

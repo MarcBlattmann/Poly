@@ -89,7 +89,7 @@ pub struct Source {
     order: CFIndex,
     ctx: SourceContext,
     valid: bool,
-    signalled: bool,
+    signalled: AtomicBool,
 }
 
 type TimerCallout = Option<unsafe extern "C" fn(Ref, *mut c_void)>;
@@ -140,9 +140,9 @@ pub struct RunLoop {
     /// Items added for `kCFRunLoopCommonModes`, added to new common modes.
     common_items: Vec<Ref>,
     current: Ref,
-    stopped: bool,
-    waiting: bool,
-    wake_pending: bool,
+    stopped: AtomicBool,
+    waiting: AtomicBool,
+    wake_pending: AtomicBool,
     port: Option<u32>,
 }
 
@@ -178,9 +178,9 @@ fn make_run_loop(own_source: bool) -> Ref {
             common: alloc::vec![mode_name],
             common_items: Vec::new(),
             current: core::ptr::null(),
-            stopped: false,
-            waiting: false,
-            wake_pending: false,
+            stopped: AtomicBool::new(false),
+            waiting: AtomicBool::new(false),
+            wake_pending: AtomicBool::new(false),
             port: crate::sys::new_port(),
         }
     });
@@ -359,17 +359,38 @@ fn contains(rl: Ref, item: Ref, name: Ref, k: Kind) -> bool {
     }
 }
 
-/// Take `item` out of every mode of the main loop (invalidation).
-fn remove_everywhere(item: Ref, k: Kind) {
-    let rl = main_loop();
-    let names: Vec<Ref> = rl_mut(rl).modes.iter().map(|m| m.name).collect();
-    for n in names {
-        remove(rl, item, n, k);
+fn all_loops() -> Vec<Ref> {
+    lock_loops();
+    let mut out = Vec::new();
+    // SAFETY: protected by `LOOPS_LOCK`.
+    let m = unsafe { *MAIN.get() };
+    if !m.is_null() {
+        out.push(m);
     }
-    let ci = &mut rl_mut(rl).common_items;
-    if let Some(p) = ci.iter().position(|&x| x == item) {
-        let x = ci.remove(p);
-        base::release(x);
+    // SAFETY: protected by `LOOPS_LOCK`.
+    if let Some(map) = unsafe { THREAD_LOOPS.get().as_ref() } {
+        for &rl in map.values() {
+            if !rl.is_null() && !out.contains(&rl) {
+                out.push(rl);
+            }
+        }
+    }
+    unlock_loops();
+    out
+}
+
+/// Take `item` out of every mode of every run loop (invalidation).
+fn remove_everywhere(item: Ref, k: Kind) {
+    for rl in all_loops() {
+        let names: Vec<Ref> = rl_mut(rl).modes.iter().map(|m| m.name).collect();
+        for n in names {
+            remove(rl, item, n, k);
+        }
+        let ci = &mut rl_mut(rl).common_items;
+        if let Some(p) = ci.iter().position(|&x| x == item) {
+            let x = ci.remove(p);
+            base::release(x);
+        }
     }
 }
 
@@ -401,15 +422,18 @@ fn notify(rl: Ref, mode: usize, activity: u64) {
 /// Perform the signalled sources of the mode by order; with `one`, only
 /// the first. Whether any ran.
 fn do_sources(rl: Ref, mode: usize, one: bool) -> bool {
-    let mut ready: Vec<Ref> =
-        rl_mut(rl).modes[mode].sources.iter().copied().filter(|&s| source(s).valid && source(s).signalled).collect();
+    let mut ready: Vec<Ref> = rl_mut(rl).modes[mode]
+        .sources
+        .iter()
+        .copied()
+        .filter(|&s| source(s).valid && source(s).signalled.load(Ordering::Acquire))
+        .collect();
     ready.sort_by_key(|&s| source(s).order);
     let mut any = false;
     for s in ready {
         base::retain(s);
         let src = source(s);
-        if src.valid && src.signalled {
-            src.signalled = false;
+        if src.valid && src.signalled.swap(false, Ordering::AcqRel) {
             let (f, info) = (src.ctx.perform, src.ctx.info);
             if let Some(f) = f {
                 // SAFETY: the program's function.
@@ -426,7 +450,7 @@ fn do_sources(rl: Ref, mode: usize, one: bool) -> bool {
 }
 
 fn any_signalled(rl: Ref, mode: usize) -> bool {
-    rl_mut(rl).modes[mode].sources.iter().any(|&s| source(s).valid && source(s).signalled)
+    rl_mut(rl).modes[mode].sources.iter().any(|&s| source(s).valid && source(s).signalled.load(Ordering::Acquire))
 }
 
 fn next_timer(rl: Ref, mode: usize) -> Option<f64> {
@@ -482,8 +506,7 @@ impl FloorLike for f64 {
 /// Sleep until `until` (absolute time) or a wake-up.
 fn wait(rl: Ref, until: f64) {
     let l = rl_mut(rl);
-    if l.wake_pending {
-        l.wake_pending = false;
+    if l.wake_pending.swap(false, Ordering::AcqRel) {
         return;
     }
     let left = until - crate::date::now();
@@ -493,9 +516,10 @@ fn wait(rl: Ref, until: f64) {
     let ms = (left * 1000.0).min(f64::from(u32::MAX - 1)) as u32 + 1;
     match l.port {
         Some(p) => {
-            l.waiting = true;
+            l.waiting.store(true, Ordering::Release);
             crate::sys::wait_port(p, ms);
-            rl_mut(rl).waiting = false;
+            rl_mut(rl).waiting.store(false, Ordering::Release);
+            rl_mut(rl).wake_pending.store(false, Ordering::Release);
         }
         None => while crate::date::now() < until {},
     }
@@ -503,7 +527,6 @@ fn wait(rl: Ref, until: f64) {
 
 /// Run the current thread's loop in mode `name`.
 fn run(name: Ref, seconds: f64, return_after: bool) -> i32 {
-    let rl = current_loop();
     if name.is_null() || same_name(name, common_modes()) {
         crate::sys::stderr(
             alloc::format!(
@@ -514,6 +537,7 @@ fn run(name: Ref, seconds: f64, return_after: bool) -> i32 {
         );
         return RUN_FINISHED;
     }
+    let rl = current_loop();
     let Some(mode) = mode_index(rl, name, false) else { return RUN_FINISHED };
     if is_empty(&rl_mut(rl).modes[mode]) {
         return RUN_FINISHED;
@@ -522,7 +546,7 @@ fn run(name: Ref, seconds: f64, return_after: bool) -> i32 {
     let deadline = if seconds > 0.0 { start + seconds.min(1e10) } else { start };
     let previous = rl_mut(rl).current;
     rl_mut(rl).current = rl_mut(rl).modes[mode].name;
-    rl_mut(rl).stopped = false;
+    rl_mut(rl).stopped.store(false, Ordering::Release);
     notify(rl, mode, ENTRY);
     let result = loop {
         notify(rl, mode, BEFORE_TIMERS);
@@ -532,7 +556,7 @@ fn run(name: Ref, seconds: f64, return_after: bool) -> i32 {
         if handled && return_after {
             break RUN_HANDLED_SOURCE;
         }
-        if rl_mut(rl).stopped {
+        if rl_mut(rl).stopped.load(Ordering::Acquire) {
             break RUN_STOPPED;
         }
         let now = crate::date::now();
@@ -540,11 +564,13 @@ fn run(name: Ref, seconds: f64, return_after: bool) -> i32 {
         if !poll {
             let until = next_timer(rl, mode).map_or(deadline, |t| t.min(deadline));
             notify(rl, mode, BEFORE_WAITING);
-            wait(rl, until);
+            if !any_signalled(rl, mode) && !rl_mut(rl).stopped.load(Ordering::Acquire) {
+                wait(rl, until);
+            }
             notify(rl, mode, AFTER_WAITING);
         }
         do_timers(rl, mode);
-        if rl_mut(rl).stopped {
+        if rl_mut(rl).stopped.load(Ordering::Acquire) {
             break RUN_STOPPED;
         }
         if seconds <= 0.0 || crate::date::now() >= deadline {
@@ -555,7 +581,7 @@ fn run(name: Ref, seconds: f64, return_after: bool) -> i32 {
         }
     };
     notify(rl, mode, EXIT);
-    rl_mut(rl).stopped = false;
+    rl_mut(rl).stopped.store(false, Ordering::Release);
     rl_mut(rl).current = previous;
     result
 }
@@ -641,7 +667,7 @@ pub extern "C" fn CFRunLoopRun() {
 pub extern "C" fn CFRunLoopStop(rl: Ref) {
     let l = rl_mut(rl);
     if !l.current.is_null() {
-        l.stopped = true;
+        l.stopped.store(true, Ordering::Release);
         CFRunLoopWakeUp(rl);
     }
 }
@@ -649,7 +675,7 @@ pub extern "C" fn CFRunLoopStop(rl: Ref) {
 #[unsafe(no_mangle)]
 pub extern "C" fn CFRunLoopWakeUp(rl: Ref) {
     let l = rl_mut(rl);
-    l.wake_pending = true;
+    l.wake_pending.store(true, Ordering::Release);
     if let Some(p) = l.port {
         crate::sys::wake_port(p);
     }
@@ -657,7 +683,7 @@ pub extern "C" fn CFRunLoopWakeUp(rl: Ref) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CFRunLoopIsWaiting(rl: Ref) -> Boolean {
-    rl_mut(rl).waiting as Boolean
+    rl_mut(rl).waiting.load(Ordering::Acquire) as Boolean
 }
 
 #[unsafe(no_mangle)]
@@ -694,6 +720,7 @@ pub extern "C" fn CFRunLoopAddCommonMode(rl: Ref, name: Ref) {
 pub extern "C" fn CFRunLoopAddSource(rl: Ref, s: Ref, mode: Ref) {
     if source(s).valid {
         add(rl, s, mode, Kind::Source);
+        CFRunLoopWakeUp(rl);
     }
 }
 
@@ -711,6 +738,7 @@ pub extern "C" fn CFRunLoopContainsSource(rl: Ref, s: Ref, mode: Ref) -> Boolean
 pub extern "C" fn CFRunLoopAddTimer(rl: Ref, t: Ref, mode: Ref) {
     if timer(t).valid {
         add(rl, t, mode, Kind::Timer);
+        CFRunLoopWakeUp(rl);
     }
 }
 
@@ -766,7 +794,13 @@ pub unsafe extern "C" fn CFRunLoopSourceCreate(alloc: Ref, order: CFIndex, ctx: 
         // SAFETY: the program's function.
         c.info = unsafe { r(c.info) } as *mut c_void;
     }
-    base::make(alloc, id::SOURCE, false, |h| Source { h, order, ctx: c, valid: true, signalled: false }) as Ref
+    base::make(alloc, id::SOURCE, false, |h| Source {
+        h,
+        order,
+        ctx: c,
+        valid: true,
+        signalled: AtomicBool::new(false),
+    }) as Ref
 }
 
 #[unsafe(no_mangle)]
@@ -788,7 +822,7 @@ pub unsafe extern "C" fn CFRunLoopSourceGetContext(s: Ref, ctx: *mut SourceConte
 pub extern "C" fn CFRunLoopSourceSignal(s: Ref) {
     let src = source(s);
     if src.valid {
-        src.signalled = true;
+        src.signalled.store(true, Ordering::Release);
     }
 }
 
@@ -806,7 +840,7 @@ pub extern "C" fn CFRunLoopSourceInvalidate(s: Ref) {
     remove_everywhere(s, Kind::Source);
     let src = source(s);
     src.valid = false;
-    src.signalled = false;
+    src.signalled.store(false, Ordering::Release);
     base::release(s);
 }
 
@@ -851,6 +885,11 @@ pub extern "C" fn CFRunLoopTimerGetNextFireDate(t: Ref) -> f64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn CFRunLoopTimerSetNextFireDate(t: Ref, fire: f64) {
     timer(t).next = fire;
+    for rl in all_loops() {
+        if rl_mut(rl).modes.iter().any(|m| m.timers.contains(&t)) {
+            CFRunLoopWakeUp(rl);
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1017,4 +1056,5 @@ pub unsafe extern "C" fn CFRunLoopPerformBlock(rl: Ref, mode: Ref, block: *const
             rl_mut(rl).modes[i].blocks.push(copied);
         }
     }
+    CFRunLoopWakeUp(rl);
 }

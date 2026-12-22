@@ -381,7 +381,7 @@ pub fn bounding_rects_for_glyphs(data: &[u8], size: f64, glyphs: &[u16], out: Op
         }
         pen_x += f64::from(font.advance(gid)) * scale;
     }
-    total
+    if total.is_null() { Rect::ZERO } else { total }
 }
 
 /// Convert a glyph outline to a [`poly_cg::Path`] scaled to `size` and

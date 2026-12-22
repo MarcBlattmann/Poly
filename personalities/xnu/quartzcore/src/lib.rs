@@ -44,6 +44,8 @@ unsafe extern "C" {
     fn class_createInstance(cls: u64, extra_bytes: usize) -> u64;
     fn sel_registerName(name: *const u8) -> u64;
     fn objc_msgSend(obj: u64, sel: u64) -> u64;
+    fn _Block_copy(a_block: *const c_void) -> *mut c_void;
+    fn _Block_release(a_block: *const c_void);
     static __CFConstantStringClassReference: u8;
     #[link_name = "OBJC_CLASS_$_NSObject"]
     static OBJC_CLASS_NSOBJECT: ClassObj;
@@ -231,6 +233,52 @@ struct CaState {
     contexts: BTreeMap<u64, ContextState>,
     next_context_id: u32,
     display_links: BTreeMap<u64, DisplayLinkState>,
+    /// Commit handlers registered via `+[CATransaction addCommitHandler:forPhase:]` as `(phase, copied_block_ptr)`.
+    commit_handlers: Vec<(u32, usize)>,
+    /// Completion blocks registered via `+[CATransaction setCompletionBlock:]`.
+    completion_blocks: Vec<usize>,
+}
+
+#[repr(C)]
+struct BlockLiteral {
+    isa: *const c_void,
+    flags: i32,
+    reserved: i32,
+    invoke: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+fn invoke_and_release_block(ptr: usize) {
+    if ptr == 0 {
+        return;
+    }
+    let blk = ptr as *mut c_void;
+    // SAFETY: `blk` was copied via `_Block_copy` and conforms to the Clang Block ABI.
+    let invoke = unsafe { (*(blk as *const BlockLiteral)).invoke };
+    if let Some(f) = invoke {
+        // SAFETY: invoking a valid `void (^)(void)` block.
+        unsafe { f(blk) };
+    }
+    // SAFETY: balances `_Block_copy`.
+    unsafe { _Block_release(blk) };
+}
+
+fn drain_tx_handlers() {
+    for _ in 0..8 {
+        let (mut handlers, completions) = {
+            let mut st = lock();
+            if st.commit_handlers.is_empty() && st.completion_blocks.is_empty() {
+                break;
+            }
+            (core::mem::take(&mut st.commit_handlers), core::mem::take(&mut st.completion_blocks))
+        };
+        handlers.sort_by_key(|&(phase, _)| phase);
+        for (_, ptr) in handlers {
+            invoke_and_release_block(ptr);
+        }
+        for ptr in completions {
+            invoke_and_release_block(ptr);
+        }
+    }
 }
 
 static LOCKED: AtomicBool = AtomicBool::new(false);
@@ -280,6 +328,8 @@ fn lock() -> Guard {
                 contexts: BTreeMap::new(),
                 next_context_id: 1,
                 display_links: BTreeMap::new(),
+                commit_handlers: Vec::new(),
+                completion_blocks: Vec::new(),
             });
         }
     }
@@ -624,6 +674,24 @@ extern "C" fn ca_layer_set_background_color(this: u64, _cmd: u64, color: u64) {
     st.layers.set_background_color(id, decode_cg_color(color));
 }
 
+fn subtree_has_visuals(st: &CaState, id: LayerId, depth: usize) -> bool {
+    if depth >= 32 {
+        return false;
+    }
+    let Some(l) = st.layers.get(id) else {
+        return false;
+    };
+    if l.hidden || l.opacity <= 0.0 {
+        return false;
+    }
+    let has_bg = l.background_color.is_some_and(|c| c.a > 0.0);
+    let has_contents = !matches!(l.contents, LayerContents::None);
+    if has_bg || has_contents {
+        return true;
+    }
+    l.sublayers.iter().any(|&c| subtree_has_visuals(st, c, depth + 1))
+}
+
 extern "C" fn ca_layer_render_in_context(this: u64, _cmd: u64, cg_ctx: *const c_void) {
     if this == 0 || cg_ctx.is_null() {
         return;
@@ -654,6 +722,12 @@ extern "C" fn ca_layer_render_in_context(this: u64, _cmd: u64, cg_ctx: *const c_
     let root_id = ensure_layer(&mut st, this);
     let mut hosted_roots = Vec::new();
     refresh_subtree_contents(&mut st, root_id, &mut hosted_roots, 0);
+
+    let any_visual =
+        subtree_has_visuals(&st, root_id, 0) || hosted_roots.iter().any(|&hr| subtree_has_visuals(&st, hr, 0));
+    if !any_visual {
+        return;
+    }
 
     // Seed framebuffer with current CGBitmapContext contents so transparent layers blend over it.
     let mut fb = vec![0u32; total];
@@ -1075,9 +1149,31 @@ extern "C" fn ca_tx_begin(_cls: u64, _cmd: u64) {
 }
 extern "C" fn ca_tx_commit(_cls: u64, _cmd: u64) {
     let _ = lock().layers.commit_transaction();
+    drain_tx_handlers();
 }
 extern "C" fn ca_tx_flush(_cls: u64, _cmd: u64) {
     let _ = lock().layers.flush_transactions();
+    drain_tx_handlers();
+}
+extern "C" fn ca_tx_add_commit_handler(_cls: u64, _cmd: u64, block: u64, phase: u32) {
+    if block == 0 {
+        return;
+    }
+    // SAFETY: copy Objective-C block onto heap before storing.
+    let copied = unsafe { _Block_copy(block as *const c_void) } as usize;
+    if copied != 0 {
+        lock().commit_handlers.push((phase, copied));
+    }
+}
+extern "C" fn ca_tx_set_completion_block(_cls: u64, _cmd: u64, block: u64) {
+    if block == 0 {
+        return;
+    }
+    // SAFETY: copy Objective-C block onto heap before storing.
+    let copied = unsafe { _Block_copy(block as *const c_void) } as usize;
+    if copied != 0 {
+        lock().completion_blocks.push(copied);
+    }
 }
 extern "C" fn ca_tx_lock(_cls: u64, _cmd: u64) {
     lock().layers.transactions.lock();
@@ -1162,7 +1258,7 @@ extern "C" fn ca_context_remote(_cls: u64, _cmd: u64, _opts: u64) -> u64 {
         if obj == 0 {
             return 0;
         }
-        ensure_context(&mut lock(), obj);
+        let _ = ensure_context(&mut lock(), obj);
         objc_msgSend(obj, sel_registerName(c"autorelease".as_ptr().cast()))
     }
 }
@@ -1176,9 +1272,9 @@ macro_rules! m {
     };
 }
 
-static CALAYER_INSTANCE_METHODS: Shared<List<95>> = Shared(List {
+static CALAYER_INSTANCE_METHODS: Shared<List<115>> = Shared(List {
     entsize: 24,
-    count: 95,
+    count: 115,
     entries: [
         m!("init", "@16@0:8", ca_layer_init),
         m!("renderInContext:", "v24@0:8^{CGContext=}16", ca_layer_render_in_context),
@@ -1279,6 +1375,26 @@ static CALAYER_INSTANCE_METHODS: Shared<List<95>> = Shared(List {
             "{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48",
             ca_id_rect
         ),
+        m!("contentsHeadroom", "d16@0:8", ca_ret_one_f64),
+        m!("setContentsHeadroom:", "v24@0:8d16", ca_noop_f64),
+        m!("wantsExtendedDynamicRangeContent", "c16@0:8", ca_ret_no),
+        m!("setWantsExtendedDynamicRangeContent:", "v20@0:8c16", ca_noop1),
+        m!("EDRMetadata", "@16@0:8", ca_ret_nil),
+        m!("setEDRMetadata:", "v24@0:8@16", ca_noop1),
+        m!("toneMapMode", "@16@0:8", ca_ret_nil),
+        m!("setToneMapMode:", "v24@0:8@16", ca_noop1),
+        m!("preferredDynamicRange", "@16@0:8", ca_ret_nil),
+        m!("setPreferredDynamicRange:", "v24@0:8@16", ca_noop1),
+        m!("cornerCurve", "@16@0:8", ca_ret_nil),
+        m!("setCornerCurve:", "v24@0:8@16", ca_noop1),
+        m!("contentsFormat", "@16@0:8", ca_ret_nil),
+        m!("setContentsFormat:", "v24@0:8@16", ca_noop1),
+        m!("contentsCenter", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", ca_ret_unit_rect),
+        m!("setContentsCenter:", "v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16", ca_noop_rect),
+        m!("filters", "@16@0:8", ca_ret_nil),
+        m!("setFilters:", "v24@0:8@16", ca_noop1),
+        m!("compositingFilter", "@16@0:8", ca_ret_nil),
+        m!("setCompositingFilter:", "v24@0:8@16", ca_noop1),
     ],
 });
 
@@ -1365,9 +1481,9 @@ static CACONTEXT_CLASS_METHODS: Shared<List<2>> = Shared(List {
     ],
 });
 
-static CATX_CLASS_METHODS: Shared<List<13>> = Shared(List {
+static CATX_CLASS_METHODS: Shared<List<14>> = Shared(List {
     entsize: 24,
-    count: 13,
+    count: 14,
     entries: [
         m!("begin", "v16@0:8", ca_tx_begin),
         m!("commit", "v16@0:8", ca_tx_commit),
@@ -1381,7 +1497,8 @@ static CATX_CLASS_METHODS: Shared<List<13>> = Shared(List {
         m!("valueForKey:", "@24@0:8@16", ca_ret_nil1),
         m!("setValue:forKey:", "v32@0:8@16@24", ca_noop2),
         m!("completionBlock", "@?16@0:8", ca_ret_nil),
-        m!("setCompletionBlock:", "v24@0:8@?16", ca_noop1),
+        m!("setCompletionBlock:", "v24@0:8@?16", ca_tx_set_completion_block),
+        m!("addCommitHandler:forPhase:", "v28@0:8@?16I24", ca_tx_add_commit_handler),
     ],
 });
 

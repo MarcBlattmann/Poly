@@ -242,25 +242,90 @@ pub extern "C" fn screen_can_gamut(_this: u64, _cmd: u64, _gamut: i64) -> i8 {
 
 // ---- NSWindow extras -------------------------------------------------------
 
+fn notify_subtree_will_move_to_window(view: u64, win: u64, depth: usize) {
+    if view == 0 || depth >= 32 {
+        return;
+    }
+    // SAFETY: notify NSView subclass of upcoming window attachment/detachment.
+    unsafe {
+        let sel = sel_registerName(c"viewWillMoveToWindow:".as_ptr().cast());
+        let f: extern "C" fn(u64, u64, u64) = core::mem::transmute(objc_msgSend as *const ());
+        f(view, sel, win);
+    }
+    for sub in view_subviews_vec(view) {
+        notify_subtree_will_move_to_window(sub, win, depth + 1);
+    }
+}
+
+fn notify_subtree_did_move_to_window(view: u64, depth: usize) {
+    if view == 0 || depth >= 32 {
+        return;
+    }
+    // SAFETY: notify NSView subclass after window attachment/detachment.
+    unsafe {
+        objc_msgSend(view, sel_registerName(c"viewDidMoveToWindow".as_ptr().cast()));
+    }
+    for sub in view_subviews_vec(view) {
+        notify_subtree_did_move_to_window(sub, depth + 1);
+    }
+}
+
 pub extern "C" fn win_content_view(this: u64, _cmd: u64) -> u64 {
     let ui = ui_lock();
     if let Some(&v) = ui.win_content_views.get(&this) {
         return v;
     }
     drop(ui);
+    let cb = crate::window_content_bounds(this);
     let v = alloc_obj(&crate::NSVIEW_CLASS.0);
-    // SAFETY: call `-[NSView init]` on default contentView.
-    let v = unsafe { objc_msgSend(v, sel_registerName(c"init".as_ptr().cast())) };
+    // SAFETY: call `-[NSView initWithFrame:]` on default contentView sized to window content rect.
+    let v = unsafe {
+        let sel = sel_registerName(c"initWithFrame:".as_ptr().cast());
+        let f: extern "C" fn(u64, u64, Rect) -> u64 = core::mem::transmute(objc_msgSend as *const ());
+        f(v, sel, cb)
+    };
     let mut ui = ui_lock();
     ui.win_content_views.insert(this, v);
     ui.view_windows.insert(v, this);
     v
 }
 pub extern "C" fn win_set_content_view(this: u64, _cmd: u64, view: u64) {
-    let mut ui = ui_lock();
-    swap_retained(&mut ui.win_content_views, this, view);
+    let old = ui_lock().win_content_views.get(&this).copied().unwrap_or(0);
+    if old == view {
+        return;
+    }
+    if old != 0 {
+        // SAFETY: keep `old` alive across `swap_retained` until `viewDidMoveToWindow` completes.
+        unsafe { objc_retain(old) };
+        notify_subtree_will_move_to_window(old, 0, 0);
+        ui_lock().view_windows.remove(&old);
+    }
     if view != 0 {
-        ui.view_windows.insert(view, this);
+        notify_subtree_will_move_to_window(view, this, 0);
+    }
+    {
+        let mut ui = ui_lock();
+        swap_retained(&mut ui.win_content_views, this, view);
+        if view != 0 {
+            ui.view_windows.insert(view, this);
+        }
+    }
+    if old != 0 {
+        notify_subtree_did_move_to_window(old, 0);
+        // SAFETY: balance temporary retain acquired above.
+        unsafe { objc_release(old) };
+    }
+    if view != 0 {
+        let cb = crate::window_content_bounds(this);
+        if cb.size.width > 0.0 || cb.size.height > 0.0 {
+            // SAFETY: size the newly installed contentView to the window's content bounds.
+            unsafe {
+                let sel = sel_registerName(c"setFrame:".as_ptr().cast());
+                let f: extern "C" fn(u64, u64, Rect) = core::mem::transmute(objc_msgSend as *const ());
+                f(view, sel, cb);
+            }
+        }
+        notify_subtree_did_move_to_window(view, 0);
     }
 }
 pub extern "C" fn win_delegate(this: u64, _cmd: u64) -> u64 {
@@ -388,54 +453,133 @@ pub extern "C" fn view_window(this: u64, _cmd: u64) -> u64 {
     }
     0
 }
+pub extern "C" fn view_is_descendant_of(this: u64, _cmd: u64, ancestor: u64) -> i8 {
+    if this == 0 || ancestor == 0 {
+        return 0;
+    }
+    let ui = ui_lock();
+    let mut cur = this;
+    for _ in 0..32 {
+        if cur == ancestor {
+            return 1;
+        }
+        match ui.view_superviews.get(&cur).copied() {
+            Some(p) if p != 0 && p != cur => cur = p,
+            _ => break,
+        }
+    }
+    0
+}
+
 pub extern "C" fn view_add_subview(this: u64, _cmd: u64, sub: u64) {
+    view_add_subview_pos(this, _cmd, sub, 1, 0);
+}
+pub extern "C" fn view_add_subview_pos(this: u64, _cmd: u64, sub: u64, pos: i64, other: u64) {
     if sub == 0 || sub == this {
         return;
     }
-    let mut ui = ui_lock();
-    let list = ui.view_subviews.entry(this).or_default();
-    if !list.contains(&sub) {
-        list.push(sub);
+    let old_sup = ui_lock().view_superviews.get(&sub).copied().unwrap_or(0);
+    let old_win = view_window(sub, 0);
+    let new_win = view_window(this, 0);
+    // SAFETY: invoke `viewWillMoveToSuperview:` before hierarchy mutation.
+    unsafe {
+        let sel = sel_registerName(c"viewWillMoveToSuperview:".as_ptr().cast());
+        let f: extern "C" fn(u64, u64, u64) = core::mem::transmute(objc_msgSend as *const ());
+        f(sub, sel, this);
+    }
+    if old_win != new_win {
+        notify_subtree_will_move_to_window(sub, new_win, 0);
+    }
+    let need_retain = {
+        let mut ui = ui_lock();
+        if old_sup != 0
+            && old_sup != this
+            && let Some(old_list) = ui.view_subviews.get_mut(&old_sup)
+        {
+            old_list.retain(|&x| x != sub);
+        }
+        let list = ui.view_subviews.entry(this).or_default();
+        let existed = list.iter().position(|&x| x == sub);
+        if let Some(idx) = existed {
+            list.remove(idx);
+        }
+        if other != 0
+            && let Some(rel_idx) = list.iter().position(|&x| x == other)
+        {
+            let insert_at = if pos < 0 { rel_idx } else { (rel_idx + 1).min(list.len()) };
+            list.insert(insert_at, sub);
+        } else if pos < 0 {
+            list.insert(0, sub);
+        } else {
+            list.push(sub);
+        }
         ui.view_superviews.insert(sub, this);
-        drop(ui);
+        existed.is_none() && old_sup == 0
+    };
+    if need_retain {
         // SAFETY: retain subview owned by superview.
         unsafe { objc_retain(sub) };
-    } else {
-        ui.view_superviews.insert(sub, this);
     }
-}
-pub extern "C" fn view_add_subview_pos(this: u64, _cmd: u64, sub: u64, _pos: i64, _other: u64) {
-    view_add_subview(this, _cmd, sub);
+    // SAFETY: invoke `viewDidMoveToSuperview` after hierarchy mutation.
+    unsafe {
+        objc_msgSend(sub, sel_registerName(c"viewDidMoveToSuperview".as_ptr().cast()));
+    }
+    if old_win != new_win {
+        notify_subtree_did_move_to_window(sub, 0);
+    }
 }
 pub extern "C" fn view_remove_from_superview(this: u64, _cmd: u64) {
-    let mut ui = ui_lock();
-    // Clear any window's firstResponder if it is `this` or a descendant of `this`.
-    let to_clear: alloc::vec::Vec<u64> = ui
-        .win_first_responders
-        .iter()
-        .filter_map(|(&win, &fr)| {
-            let mut cur = fr;
-            for _ in 0..32 {
-                if cur == this {
-                    return Some(win);
-                }
-                match ui.view_superviews.get(&cur).copied() {
-                    Some(p) if p != 0 && p != cur => cur = p,
-                    _ => break,
-                }
-            }
-            None
-        })
-        .collect();
-    for win in to_clear {
-        ui.win_first_responders.remove(&win);
+    let old_win = view_window(this, 0);
+    // SAFETY: notify view before detaching from superview/window.
+    unsafe {
+        let sel = sel_registerName(c"viewWillMoveToSuperview:".as_ptr().cast());
+        let f: extern "C" fn(u64, u64, u64) = core::mem::transmute(objc_msgSend as *const ());
+        f(this, sel, 0);
     }
-    if let Some(parent) = ui.view_superviews.remove(&this)
-        && let Some(list) = ui.view_subviews.get_mut(&parent)
-        && let Some(pos) = list.iter().position(|&x| x == this)
-    {
-        list.remove(pos);
-        drop(ui);
+    if old_win != 0 {
+        notify_subtree_will_move_to_window(this, 0, 0);
+    }
+    let removed = {
+        let mut ui = ui_lock();
+        // Clear any window's firstResponder if it is `this` or a descendant of `this`.
+        let to_clear: alloc::vec::Vec<u64> = ui
+            .win_first_responders
+            .iter()
+            .filter_map(|(&win, &fr)| {
+                let mut cur = fr;
+                for _ in 0..32 {
+                    if cur == this {
+                        return Some(win);
+                    }
+                    match ui.view_superviews.get(&cur).copied() {
+                        Some(p) if p != 0 && p != cur => cur = p,
+                        _ => break,
+                    }
+                }
+                None
+            })
+            .collect();
+        for win in to_clear {
+            ui.win_first_responders.remove(&win);
+        }
+        if let Some(parent) = ui.view_superviews.remove(&this)
+            && let Some(list) = ui.view_subviews.get_mut(&parent)
+            && let Some(pos) = list.iter().position(|&x| x == this)
+        {
+            list.remove(pos);
+            true
+        } else {
+            false
+        }
+    };
+    // SAFETY: notify view after detaching from superview/window.
+    unsafe {
+        objc_msgSend(this, sel_registerName(c"viewDidMoveToSuperview".as_ptr().cast()));
+    }
+    if old_win != 0 {
+        notify_subtree_did_move_to_window(this, 0);
+    }
+    if removed {
         // SAFETY: release superview's retained reference.
         unsafe { objc_release(this) };
     }
@@ -470,6 +614,18 @@ pub extern "C" fn view_layer(this: u64, _cmd: u64) -> u64 {
 }
 pub extern "C" fn view_set_layer(this: u64, _cmd: u64, layer: u64) {
     swap_retained(&mut ui_lock().view_layers, this, layer);
+    if layer != 0 {
+        let f = crate::view_frame(this, 0);
+        if f.size.width > 0.0 || f.size.height > 0.0 {
+            let r = Rect::new(0.0, 0.0, f.size.width, f.size.height);
+            // SAFETY: sync newly attached layer frame with view size.
+            unsafe {
+                let sel_frame = sel_registerName(c"setFrame:".as_ptr().cast());
+                let f_frame: extern "C" fn(u64, u64, Rect) = core::mem::transmute(objc_msgSend as *const ());
+                f_frame(layer, sel_frame, r);
+            }
+        }
+    }
 }
 pub extern "C" fn view_make_backing_layer(_this: u64, _cmd: u64) -> u64 {
     // SAFETY: instantiate a `CALayer` if QuartzCore is loaded.
