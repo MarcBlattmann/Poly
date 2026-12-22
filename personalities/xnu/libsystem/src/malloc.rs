@@ -455,9 +455,8 @@ impl ZonePage {
 
 static DEFAULT_ZONE: crate::Global<ZonePage> =
     crate::Global::new(ZonePage::new(make_zone(10, c"DefaultMallocZone".as_ptr().cast::<u8>())));
-static PURGEABLE_ZONE_FALLBACK: crate::Global<ZonePage> = crate::Global::new(ZonePage::new(
-    make_purgeable_zone(16, c"DefaultPurgeableMallocZone".as_ptr().cast::<u8>()),
-));
+static PURGEABLE_ZONE_FALLBACK: crate::Global<ZonePage> =
+    crate::Global::new(ZonePage::new(make_purgeable_zone(16, c"DefaultPurgeableMallocZone".as_ptr().cast::<u8>())));
 
 // ------------------------------------------------ standard C allocator
 
