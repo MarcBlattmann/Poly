@@ -198,18 +198,18 @@ impl WsGlassRegion {
     ) -> Self {
         let (tint_rgba, blur_radius, refraction_16ths, specular_rim, saturation_pct, corner_mask) = match (style, dark)
         {
-            (WsGlassStyle::Regular, false) => ([246, 248, 252, 108], 18, 88, 195, 132, WS_GLASS_CORNERS_ALL),
-            (WsGlassStyle::Regular, true) => ([28, 30, 38, 128], 18, 88, 135, 126, WS_GLASS_CORNERS_ALL),
-            (WsGlassStyle::Clear, false) => ([250, 252, 255, 52], 12, 120, 230, 124, WS_GLASS_CORNERS_ALL),
-            (WsGlassStyle::Clear, true) => ([24, 26, 32, 68], 12, 120, 165, 120, WS_GLASS_CORNERS_ALL),
-            (WsGlassStyle::Titlebar, false) => ([244, 247, 252, 136], 20, 72, 185, 135, WS_GLASS_CORNERS_TOP),
-            (WsGlassStyle::Titlebar, true) => ([28, 31, 38, 148], 20, 72, 130, 128, WS_GLASS_CORNERS_TOP),
-            (WsGlassStyle::Popover, false) => ([248, 250, 255, 142], 20, 64, 200, 130, WS_GLASS_CORNERS_ALL),
-            (WsGlassStyle::Popover, true) => ([30, 32, 40, 156], 20, 64, 140, 124, WS_GLASS_CORNERS_ALL),
-            (WsGlassStyle::Sidebar, false) => ([240, 243, 249, 138], 22, 48, 150, 136, WS_GLASS_CORNERS_ALL),
-            (WsGlassStyle::Sidebar, true) => ([24, 26, 32, 156], 22, 48, 110, 128, WS_GLASS_CORNERS_ALL),
-            (WsGlassStyle::Hud, false) => ([244, 246, 250, 148], 18, 80, 210, 134, WS_GLASS_CORNERS_ALL),
-            (WsGlassStyle::Hud, true) => ([20, 22, 28, 168], 18, 80, 150, 128, WS_GLASS_CORNERS_ALL),
+            (WsGlassStyle::Regular, false) => ([248, 250, 255, 58], 7, 208, 235, 160, WS_GLASS_CORNERS_ALL),
+            (WsGlassStyle::Regular, true) => ([24, 28, 38, 86], 7, 208, 180, 148, WS_GLASS_CORNERS_ALL),
+            (WsGlassStyle::Clear, false) => ([252, 254, 255, 22], 4, 240, 245, 145, WS_GLASS_CORNERS_ALL),
+            (WsGlassStyle::Clear, true) => ([20, 24, 34, 38], 4, 240, 195, 138, WS_GLASS_CORNERS_ALL),
+            (WsGlassStyle::Titlebar, false) => ([244, 247, 252, 118], 12, 128, 175, 140, WS_GLASS_CORNERS_TOP),
+            (WsGlassStyle::Titlebar, true) => ([26, 30, 38, 134], 12, 128, 130, 132, WS_GLASS_CORNERS_TOP),
+            (WsGlassStyle::Popover, false) => ([248, 250, 255, 96], 11, 160, 215, 148, WS_GLASS_CORNERS_ALL),
+            (WsGlassStyle::Popover, true) => ([28, 32, 42, 118], 11, 160, 160, 138, WS_GLASS_CORNERS_ALL),
+            (WsGlassStyle::Sidebar, false) => ([242, 245, 251, 108], 14, 128, 185, 142, WS_GLASS_CORNERS_ALL),
+            (WsGlassStyle::Sidebar, true) => ([22, 26, 34, 136], 14, 128, 135, 134, WS_GLASS_CORNERS_ALL),
+            (WsGlassStyle::Hud, false) => ([246, 248, 254, 84], 9, 192, 225, 152, WS_GLASS_CORNERS_ALL),
+            (WsGlassStyle::Hud, true) => ([18, 22, 30, 112], 9, 192, 170, 142, WS_GLASS_CORNERS_ALL),
         };
         Self {
             x,

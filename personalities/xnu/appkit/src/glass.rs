@@ -53,7 +53,8 @@ struct GlassViewState {
 
 impl Default for GlassViewState {
     fn default() -> Self {
-        Self { style: 0, corner_radius: 14.0, tint_color: 0, content_view: 0 }
+        // Measured macOS 27.2.1 `NSGlassEffectView` defaults (`style = 0`, `cornerRadius = 8.0`).
+        Self { style: 0, corner_radius: 8.0, tint_color: 0, content_view: 0 }
     }
 }
 
@@ -65,7 +66,8 @@ struct GlassContainerState {
 
 impl Default for GlassContainerState {
     fn default() -> Self {
-        Self { spacing: 8.0, content_view: 0 }
+        // Measured macOS 27.2.1 `NSGlassEffectContainerView` default (`spacing = 0.0`).
+        Self { spacing: 0.0, content_view: 0 }
     }
 }
 
@@ -186,11 +188,11 @@ pub(crate) fn punch_glass_hole(backing: &mut BackingStore, r: &WsGlassRegion, sc
 
 fn material_to_glass_style(material: i64) -> (WsGlassStyle, u16, u8) {
     match material {
-        3 | 10 => (WsGlassStyle::Titlebar, 14, WS_GLASS_CORNERS_TOP), // Titlebar, HeaderView
-        5 | 6 | 17 => (WsGlassStyle::Popover, 12, WS_GLASS_CORNERS_ALL), // Menu, Popover, ToolTip
-        7 => (WsGlassStyle::Sidebar, 14, 0x09),                       // Sidebar (flush right seam: TL + BL rounded)
-        13 => (WsGlassStyle::Hud, 16, WS_GLASS_CORNERS_ALL),          // HudWindow
-        _ => (WsGlassStyle::Regular, 14, WS_GLASS_CORNERS_ALL),       // WindowBackground, UnderWindowBackground, etc.
+        3 | 10 => (WsGlassStyle::Titlebar, 16, WS_GLASS_CORNERS_TOP), // Titlebar, HeaderView
+        5 | 6 | 17 => (WsGlassStyle::Popover, 14, WS_GLASS_CORNERS_ALL), // Menu, Popover, ToolTip
+        7 => (WsGlassStyle::Sidebar, 16, 0x09),                       // Sidebar (flush right seam: TL + BL rounded)
+        13 => (WsGlassStyle::Hud, 18, WS_GLASS_CORNERS_ALL),          // HudWindow
+        _ => (WsGlassStyle::Regular, 16, WS_GLASS_CORNERS_ALL),       // WindowBackground, UnderWindowBackground, etc.
     }
 }
 
@@ -426,7 +428,7 @@ extern "C" fn gv_set_style(this: u64, _cmd: u64, style: i64) {
 }
 
 extern "C" fn gv_corner_radius(this: u64, _cmd: u64) -> f64 {
-    glock().glass_views.get(&this).map_or(14.0, |s| s.corner_radius)
+    glock().glass_views.get(&this).map_or(8.0, |s| s.corner_radius)
 }
 
 extern "C" fn gv_set_corner_radius(this: u64, _cmd: u64, radius: f64) {
@@ -514,7 +516,7 @@ extern "C" fn gc_init_with_frame(this: u64, cmd: u64, frame: Rect) -> u64 {
 }
 
 extern "C" fn gc_spacing(this: u64, _cmd: u64) -> f64 {
-    glock().glass_containers.get(&this).map_or(8.0, |s| s.spacing)
+    glock().glass_containers.get(&this).map_or(0.0, |s| s.spacing)
 }
 
 extern "C" fn gc_set_spacing(this: u64, _cmd: u64, spacing: f64) {

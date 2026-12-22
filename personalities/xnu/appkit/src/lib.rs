@@ -864,25 +864,26 @@ fn draw_macos_fullsize_window_chrome(
     }
 
     let s = scale.clamp(1.0, 4.0);
-    let tb_h = ((42.0 * s) as usize).min(h);
+    let tb_h = ((40.0 * s) as usize).min(h);
     apply_titlebar_glass_translucency(backing, tb_h, s);
 
-    // 1. Traffic lights centered in macOS's 40pt unified titlebar/tab strip.
-    let r = 6.0 * s;
-    let cy = 20.0 * s;
+    // 1. Traffic lights centered in macOS's 40pt unified titlebar/tab strip
+    //    (measured Chrome 157 on macOS 27.2.1: Ø=13–14pt at x=19, 42.5, 65.5, cy=19.5).
+    let r = 6.5 * s;
+    let cy = 19.5 * s;
     let inactive = ((209.0, 209.0, 214.0), (185.0, 185.0, 190.0));
     let buttons = [
-        (20.0 * s, style_mask.contains(WindowStyleMask::CLOSABLE), ((255.0, 95.0, 87.0), (224.0, 68.0, 62.0))),
-        (40.0 * s, style_mask.contains(WindowStyleMask::MINIATURIZABLE), ((254.0, 188.0, 46.0), (216.0, 158.0, 36.0))),
-        (60.0 * s, style_mask.contains(WindowStyleMask::RESIZABLE), ((40.0, 200.0, 64.0), (26.0, 171.0, 41.0))),
+        (19.0 * s, style_mask.contains(WindowStyleMask::CLOSABLE), ((255.0, 95.0, 87.0), (224.0, 68.0, 62.0))),
+        (42.5 * s, style_mask.contains(WindowStyleMask::MINIATURIZABLE), ((254.0, 188.0, 46.0), (216.0, 158.0, 36.0))),
+        (65.5 * s, style_mask.contains(WindowStyleMask::RESIZABLE), ((40.0, 200.0, 64.0), (26.0, 171.0, 41.0))),
     ];
     for (cx, enabled, colors) in buttons {
         let (fill, stroke) = if active && enabled { colors } else { inactive };
         draw_traffic_light(backing, cx, cy, r, fill, stroke);
     }
 
-    // 2. 14pt Tahoe concentric rounded corners + crisp hairline border.
-    let corner_r = (14.0 * s).min(0.5 * (w.min(h) as f64));
+    // 2. 16pt Tahoe concentric rounded corners + crisp hairline border (measured on Chrome 157).
+    let corner_r = (16.0 * s).min(0.5 * (w.min(h) as f64));
     let hw = w as f64 * 0.5;
     let hh = h as f64 * 0.5;
     let stride = backing.stride as usize;
@@ -970,7 +971,7 @@ fn render_and_flush_window(win_obj: u64) {
         if !has_titlebar_glass {
             glass_regions.insert(
                 0,
-                WsGlassRegion::preset(0, 0, (cw + 0.5) as u32, 42.min(ch as u32), WsGlassStyle::Titlebar, 14, false),
+                WsGlassRegion::preset(0, 0, (cw + 0.5) as u32, 40.min(ch as u32), WsGlassStyle::Titlebar, 16, false),
             );
         }
     }
