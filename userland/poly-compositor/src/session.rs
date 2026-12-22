@@ -228,6 +228,7 @@ impl SystemBus {
         let _ = fs::create_dir_all(SYSTEM_BUS_DIR);
         let _ = fs::remove_file(SYSTEM_BUS_PATH);
         let listener = UnixListener::bind(SYSTEM_BUS_PATH)?;
+        let _ = fs::set_mode(SYSTEM_BUS_PATH, 0o666);
         let mut bus = Bus::with_unix_fd(&guid());
         bus.request_local_name(poly_session::login1::LOGIN1_NAME);
         let mut login = poly_session::login1::LoginManager::new();

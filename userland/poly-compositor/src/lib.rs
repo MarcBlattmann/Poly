@@ -689,8 +689,11 @@ fn run(args: &[String]) -> Result<u8, String> {
     let _ = fs::remove_file(&path);
     let listener = UnixListener::bind(&path).map_err(|e| format!("{path}: {e}"))?;
     let dump_path = o.dump.clone().unwrap_or_else(|| fs::join(&dir, "poly-compositor.ppm"));
-    // Requests for a picture (what SIGUSR1 was on Linux).
-    let control = os::Control::open(&control_path(&dir)).map_err(|e| format!("the control pipe: {e}"))?;
+    // Requests for a picture (what SIGUSR1 was on Linux). Temporarily closed
+    // while a foreign desktop owns the display so `poly-installer` opens its
+    // own Wayland window directly inside that desktop instead of handing off to
+    // the paused `poly-compositor` FIFO.
+    let mut control = Some(os::Control::open(&control_path(&dir)).map_err(|e| format!("the control pipe: {e}"))?);
 
     // The screen: KMS if the card has an output, else fbdev for the
     // desktop (ADR 0116).
@@ -817,8 +820,11 @@ fn run(args: &[String]) -> Result<u8, String> {
         // A child ended (launched apps, Xwayland, the client to run), a
         // request for a picture.
         fds.extend(os::child_poll_fds());
-        let control_at = fds.len();
-        fds.push(os::PollFd::readable(control.fd()));
+        let control_at = control.as_ref().map(|c| {
+            let at = fds.len();
+            fds.push(os::PollFd::readable(c.fd()));
+            at
+        });
         // The card's events: flips and display changes.
         let card_fd = screen.kms().and_then(|k| k.fd());
         let card_at = fds.len();
@@ -866,8 +872,10 @@ fn run(args: &[String]) -> Result<u8, String> {
         let mut to_install: Vec<String> = Vec::new();
         let mut to_uninstall: Vec<String> = Vec::new();
         let mut rescan = false;
-        if fds[control_at].revents != 0 {
-            for line in control.take_lines() {
+        if let (Some(at), Some(ctl)) = (control_at, control.as_ref())
+            && fds[at].revents != 0
+        {
+            for line in ctl.take_lines() {
                 if line.trim() == "dump" {
                     dump = true;
                 } else if let Some(c) = launch::Control::parse(&line) {
@@ -1045,6 +1053,11 @@ fn run(args: &[String]) -> Result<u8, String> {
                     let _ = fs::remove_file(&path);
                     return Ok(0);
                 }
+                // Close and unlink the control FIFO while the foreign desktop owns
+                // the display so `poly-installer` opens its own Wayland window inside
+                // the active desktop instead of writing to our paused FIFO.
+                control.take();
+                let _ = fs::remove_file("/run/user/1000/poly-compositor.ctl");
                 execute_direct_switch(
                     &switch,
                     &mut screen,
@@ -1054,6 +1067,9 @@ fn run(args: &[String]) -> Result<u8, String> {
                     bus_address.as_deref(),
                     xw.as_ref().map(|x| x.display_env()),
                 );
+                control = os::Control::open(&control_path(&dir))
+                    .inspect_err(|e| eprintln!("poly-compositor: reopen control pipe: {e}"))
+                    .ok();
             }
         }
 
