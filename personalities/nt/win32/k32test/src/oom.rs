@@ -203,6 +203,25 @@ pub(super) unsafe fn run(cmd: &[u16]) -> ! {
             job_parent()
         }
         if contains(cmd, b"--oom-child") {
+            let ready_name = if contains(cmd, b"--oom-child 0") {
+                w!("Local\\PolyOomReady0")
+            } else if contains(cmd, b"--oom-child 1") {
+                w!("Local\\PolyOomReady1")
+            } else if contains(cmd, b"--oom-child 2") {
+                w!("Local\\PolyOomReady2")
+            } else {
+                w!("Local\\PolyOomReady3")
+            };
+            let ready = CreateEventW(np(), 1, 0, ready_name);
+            let go = CreateEventW(np(), 1, 0, w!("Local\\PolyOomGo"));
+            if ready != 0 {
+                SetEvent(ready);
+                CloseHandle(ready);
+            }
+            if go != 0 {
+                WaitForSingleObject(go, 30_000);
+                CloseHandle(go);
+            }
             let (n, error) = commit_until_refused(&mut chunks);
             // Hold it a moment, so the others hit the limit while this holds part of it.
             Sleep(500);
@@ -230,14 +249,38 @@ pub(super) unsafe fn run(cmd: &[u16]) -> ! {
         }
         release(&[p]);
 
-        // Four processes at once.
+        // Four processes at once: wait until every child has finished ntdll/kernel32
+        // initialization before releasing them to commit, so an early child cannot exhaust
+        // the commit limit while a sibling is still growing its initial ntdll stack.
         out(b"k32test: oom: four processes commit until refused\n");
+        let go = CreateEventW(np(), 1, 0, w!("Local\\PolyOomGo"));
+        check(go != 0);
+        ResetEvent(go);
+        let ready_names = [
+            w!("Local\\PolyOomReady0"),
+            w!("Local\\PolyOomReady1"),
+            w!("Local\\PolyOomReady2"),
+            w!("Local\\PolyOomReady3"),
+        ];
+        let mut ready = [0isize; 4];
+        for (slot, &name) in ready.iter_mut().zip(&ready_names) {
+            let h = CreateEventW(np(), 1, 0, name);
+            check(h != 0);
+            ResetEvent(h);
+            *slot = h;
+        }
+        let child_cmds: [&[u8]; 4] = [
+            b"k32test.exe --oom-child 0",
+            b"k32test.exe --oom-child 1",
+            b"k32test.exe --oom-child 2",
+            b"k32test.exe --oom-child 3",
+        ];
         let mut si = [0u8; 104];
         si[..4].copy_from_slice(&104u32.to_le_bytes());
         let mut procs = [0isize; 4];
-        for slot in procs.iter_mut() {
+        for (slot, cmdline) in procs.iter_mut().zip(child_cmds) {
             let mut line = [0u16; 64];
-            for (d, &c) in line.iter_mut().zip(b"k32test.exe --oom-child") {
+            for (d, &c) in line.iter_mut().zip(cmdline) {
                 *d = u16::from(c);
             }
             let mut pi = [0u8; 24];
@@ -247,12 +290,18 @@ pub(super) unsafe fn run(cmd: &[u16]) -> ! {
             *slot = isize::from_le_bytes(pi[0..8].try_into().unwrap());
             CloseHandle(isize::from_le_bytes(pi[8..16].try_into().unwrap()));
         }
+        for &r in &ready {
+            check(WaitForSingleObject(r, 30_000) == WAIT_OBJECT_0);
+            CloseHandle(r);
+        }
+        check(SetEvent(go) != 0);
         for &h in &procs {
             check(WaitForSingleObject(h, 120_000) == WAIT_OBJECT_0);
             let mut code = STILL_ACTIVE;
             check(GetExitCodeProcess(h, &mut code) != 0 && code == CHILD_PASS);
             CloseHandle(h);
         }
+        CloseHandle(go);
         // And memory is there again afterwards.
         let p = VirtualAlloc(core::ptr::null_mut(), CHUNK, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         check(!p.is_null());
