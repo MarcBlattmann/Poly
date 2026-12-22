@@ -59,6 +59,10 @@ impl<T> Global<T> {
         Global(core::cell::UnsafeCell::new(v))
     }
 
+    const fn as_ptr(&self) -> *const T {
+        self.0.get()
+    }
+
     /// The value.
     ///
     /// # Safety
@@ -118,6 +122,74 @@ static HEAP: Malloc = Malloc;
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     base::crash("internal error")
+}
+
+/// Lock-free 64-entry flight recorder for CoreFoundation (registers with XNU via `SYS_POLY_SET_TRACE_RING`).
+pub(crate) mod flight {
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    const CAP: usize = 64;
+    const SYS_POLY_SET_TRACE_RING: u64 = 0x5000_0003;
+    const LIB_TAG: &[u8] = b"CoreFoundation\0";
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Entry {
+        tag_ptr: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        ret: u64,
+    }
+
+    #[repr(C)]
+    struct Ring {
+        head: AtomicU32,
+        capacity: u32,
+        name_ptr: u64,
+        entries: UnsafeCell<[Entry; CAP]>,
+    }
+
+    // SAFETY: diagnostic ring read by kernel only on fault.
+    unsafe impl Sync for Ring {}
+
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    static RING: Ring = Ring {
+        head: AtomicU32::new(0),
+        capacity: CAP as u32,
+        name_ptr: 0,
+        entries: UnsafeCell::new([Entry { tag_ptr: 0, a0: 0, a1: 0, a2: 0, ret: 0 }; CAP]),
+    };
+
+    #[inline]
+    pub(crate) fn record(tag: &'static [u8], a0: u64, a1: u64, a2: u64, ret: u64) {
+        if !REGISTERED.swap(true, Ordering::AcqRel) {
+            let ptr = &raw const RING as *mut Ring;
+            // SAFETY: one-time init before kernel reads ring.
+            unsafe { (*ptr).name_ptr = LIB_TAG.as_ptr() as u64 };
+            #[cfg(target_arch = "x86_64")]
+            {
+                let _r: u64;
+                // SAFETY: Poly-private XNU syscall `SYS_POLY_SET_TRACE_RING`.
+                unsafe {
+                    core::arch::asm!(
+                        "syscall",
+                        inlateout("rax") SYS_POLY_SET_TRACE_RING => _r,
+                        in("rdi") ptr as u64,
+                        lateout("rcx") _,
+                        lateout("r11") _,
+                        options(nostack),
+                    );
+                }
+            }
+        }
+        let idx = RING.head.fetch_add(1, Ordering::Relaxed) as usize % CAP;
+        // SAFETY: diagnostic ring buffer.
+        unsafe {
+            (*RING.entries.get())[idx] = Entry { tag_ptr: tag.as_ptr() as u64, a0, a1, a2, ret };
+        }
+    }
 }
 
 /// `core` refers to the 16-byte atomic load of the compiler's runtime from

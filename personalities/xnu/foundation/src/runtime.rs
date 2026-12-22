@@ -11,7 +11,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use poly_foundation::notification::NotificationTable;
 use poly_foundation::version::{DEFAULT_OS_BUILD, DEFAULT_OS_VERSION, OperatingSystemVersion};
 
@@ -47,11 +47,11 @@ extern "C" fn ipi_host_name(_this: u64, _cmd: u64) -> u64 {
 }
 
 extern "C" fn ipi_processor_count(_this: u64, _cmd: u64) -> usize {
-    1
+    4
 }
 
 extern "C" fn ipi_physical_memory(_this: u64, _cmd: u64) -> u64 {
-    512 * 1024 * 1024
+    4 * 1024 * 1024 * 1024
 }
 
 extern "C" fn ipi_system_uptime(_this: u64, _cmd: u64) -> f64 {
@@ -166,6 +166,40 @@ extern "C" fn ipi_is_at_least(_this: u64, _cmd: u64, min: OperatingSystemVersion
     i8::from(poly_foundation::version::is_at_least(DEFAULT_OS_VERSION, min))
 }
 
+extern "C" fn ipi_zero_i64(_this: u64, _cmd: u64) -> i64 {
+    0
+}
+
+extern "C" fn ipi_no(_this: u64, _cmd: u64) -> i8 {
+    0
+}
+
+extern "C" fn ipi_noop(_this: u64, _cmd: u64) {}
+
+extern "C" fn ipi_noop1(_this: u64, _cmd: u64, _arg: u64) {}
+
+extern "C" fn ipi_user_name(_this: u64, _cmd: u64) -> u64 {
+    string::from_rust_str("root")
+}
+
+extern "C" fn ipi_begin_activity(_this: u64, _cmd: u64, _opts: u64, _reason: u64) -> u64 {
+    // SAFETY: allocate a simple NSObject token for `beginActivityWithOptions:reason:`.
+    let obj = unsafe { sys::class_createInstance((&raw const sys::OBJC_CLASS_NSOBJECT) as u64, 0) };
+    objc_class::autorelease(obj)
+}
+
+extern "C" fn ipi_perform_activity(_this: u64, _cmd: u64, _opts: u64, _reason: u64, block: u64) {
+    if block != 0 {
+        // SAFETY: Clang block layout has `invoke` function pointer at offset 16.
+        let invoke = unsafe { *((block + 16) as *const usize) };
+        if invoke != 0 {
+            // SAFETY: block invoke signature `void (*)(void *block)`.
+            let f: extern "C" fn(u64) = unsafe { core::mem::transmute(invoke) };
+            f(block);
+        }
+    }
+}
+
 pub mod process_info {
     use super::*;
     define_class! {
@@ -179,8 +213,11 @@ pub mod process_info {
         instance_size: 8,
         instance_methods: [
             m!("processName", "@16@0:8", ipi_process_name),
+            m!("setProcessName:", "v24@0:8@16", ipi_noop1),
             m!("processIdentifier", "i16@0:8", ipi_pid),
             m!("hostName", "@16@0:8", ipi_host_name),
+            m!("userName", "@16@0:8", ipi_user_name),
+            m!("fullUserName", "@16@0:8", ipi_user_name),
             m!("processorCount", "Q16@0:8", ipi_processor_count),
             m!("activeProcessorCount", "Q16@0:8", ipi_processor_count),
             m!("physicalMemory", "Q16@0:8", ipi_physical_memory),
@@ -191,6 +228,19 @@ pub mod process_info {
             m!("operatingSystemVersion", "{?=qqq}16@0:8", ipi_os_version),
             m!("operatingSystemVersionString", "@16@0:8", ipi_os_version_string),
             m!("isOperatingSystemAtLeastVersion:", "c40@0:8{?=qqq}16", ipi_is_at_least),
+            m!("thermalState", "q16@0:8", ipi_zero_i64),
+            m!("isLowPowerModeEnabled", "c16@0:8", ipi_no),
+            m!("isMacCatalystApp", "c16@0:8", ipi_no),
+            m!("isiOSAppOnMac", "c16@0:8", ipi_no),
+            m!("beginActivityWithOptions:reason:", "@32@0:8Q16@24", ipi_begin_activity),
+            m!("endActivity:", "v24@0:8@16", ipi_noop1),
+            m!("performActivityWithOptions:reason:usingBlock:", "v40@0:8Q16@24@?32", ipi_perform_activity),
+            m!("disableSuddenTermination", "v16@0:8", ipi_noop),
+            m!("enableSuddenTermination", "v16@0:8", ipi_noop),
+            m!("disableAutomaticTermination:", "v24@0:8@16", ipi_noop1),
+            m!("enableAutomaticTermination:", "v24@0:8@16", ipi_noop1),
+            m!("automaticTerminationSupportEnabled", "c16@0:8", ipi_no),
+            m!("setAutomaticTerminationSupportEnabled:", "v20@0:8c16", ipi_noop1),
         ],
         class_methods: [
             m!("processInfo", "@16@0:8", c_process_info),
@@ -392,9 +442,15 @@ extern "C" fn inc_remove_observer(this: u64, _cmd: u64, obs: u64) {
     }
     let maybe_block = center_table(this).with(|t| {
         t.remove_observer(obs);
-        // Check if `obs` is an NSNumber block token.
-        let tok_id = objc_class::send0(obs, objc_class::sel(b"unsignedLongLongValue\0"));
-        t.remove_token(tok_id)
+        // Only query `unsignedLongLongValue` if `obs` actually responds to it
+        // (i.e. it is an NSNumber block token, not an arbitrary observer object).
+        let sel_ull = objc_class::sel(b"unsignedLongLongValue\0");
+        if objc_class::send1(obs, objc_class::sel(b"respondsToSelector:\0"), sel_ull) as i8 != 0 {
+            let tok_id = objc_class::send0(obs, sel_ull);
+            t.remove_token(tok_id)
+        } else {
+            None
+        }
     });
     if let Some(blk) = maybe_block
         && blk != 0
@@ -525,6 +581,8 @@ struct RunLoopObj {
 }
 
 static MAIN_RUN_LOOP: AtomicU64 = AtomicU64::new(0);
+static RUN_LOOP_TABLE_LOCK: AtomicBool = AtomicBool::new(false);
+static RUN_LOOP_TABLE: ThreadTable = ThreadTable(core::cell::UnsafeCell::new(alloc::collections::BTreeMap::new()));
 
 extern "C" fn crl_main(_cls: u64, _cmd: u64) -> u64 {
     let cur = MAIN_RUN_LOOP.load(Ordering::Acquire);
@@ -545,6 +603,37 @@ extern "C" fn crl_main(_cls: u64, _cmd: u64) -> u64 {
             existing
         }
     }
+}
+
+extern "C" fn crl_current(cls: u64, cmd: u64) -> u64 {
+    // SAFETY: plain pthread query.
+    if unsafe { sys::pthread_main_np() } != 0 {
+        return crl_main(cls, cmd);
+    }
+    // SAFETY: plain pthread query.
+    let tid = unsafe { sys::pthread_self() };
+    while RUN_LOOP_TABLE_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+    // SAFETY: guarded by `RUN_LOOP_TABLE_LOCK`.
+    let existing = unsafe { (*RUN_LOOP_TABLE.0.get()).get(&tid).copied() };
+    RUN_LOOP_TABLE_LOCK.store(false, Ordering::Release);
+    if let Some(obj) = existing {
+        return obj;
+    }
+    // SAFETY: allocate per-thread `NSRunLoop` backed by `CFRunLoopGetCurrent()`.
+    let inst = unsafe { sys::class_createInstance((&raw const run_loop::CLASS.0) as u64, 0) };
+    // SAFETY: `CFRunLoopGetCurrent` returns the calling thread's run loop.
+    let cf = unsafe { sys::CFRunLoopGetCurrent() };
+    // SAFETY: valid `RunLoopObj`.
+    unsafe { (*(inst as *mut RunLoopObj)).cf = cf };
+    while RUN_LOOP_TABLE_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+    // SAFETY: guarded by `RUN_LOOP_TABLE_LOCK`.
+    unsafe { (*RUN_LOOP_TABLE.0.get()).insert(tid, inst) };
+    RUN_LOOP_TABLE_LOCK.store(false, Ordering::Release);
+    inst
 }
 
 extern "C" fn irl_get_cf(this: u64, _cmd: u64) -> Ref {
@@ -627,7 +716,7 @@ pub mod run_loop {
             m!("addTimer:forMode:", "v32@0:8@16@24", irl_add_timer),
         ],
         class_methods: [
-            m!("currentRunLoop", "@16@0:8", crl_main),
+            m!("currentRunLoop", "@16@0:8", crl_current),
             m!("mainRunLoop", "@16@0:8", crl_main),
         ]
     }
@@ -765,13 +854,92 @@ struct ThreadObj {
 }
 
 static MAIN_THREAD: AtomicU64 = AtomicU64::new(0);
+static IS_MULTITHREADED: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn cth_main(_cls: u64, _cmd: u64) -> u64 {
-    let cur = MAIN_THREAD.load(Ordering::Acquire);
-    if cur != 0 {
-        return cur;
+unsafe extern "C" {
+    fn pthread_create(
+        thread: *mut *mut c_void,
+        attr: *const c_void,
+        start: extern "C" fn(*mut c_void) -> *mut c_void,
+        arg: *mut c_void,
+    ) -> i32;
+    fn pthread_detach(thread: *mut c_void) -> i32;
+}
+
+struct DetachCtx {
+    target: u64,
+    sel: u64,
+    arg: u64,
+}
+
+extern "C" fn detach_trampoline(raw: *mut c_void) -> *mut c_void {
+    // SAFETY: `raw` was boxed by `cth_detach_selector`.
+    let ctx = unsafe { Box::from_raw(raw.cast::<DetachCtx>()) };
+    if ctx.target != 0 && ctx.sel != 0 {
+        objc_class::send1(ctx.target, ctx.sel, ctx.arg);
     }
-    // SAFETY: allocate singleton main `NSThread`.
+    objc_class::release(ctx.target);
+    objc_class::release(ctx.arg);
+    core::ptr::null_mut()
+}
+
+extern "C" fn cth_is_multithreaded(_cls: u64, _cmd: u64) -> i8 {
+    i8::from(IS_MULTITHREADED.load(Ordering::Acquire))
+}
+
+extern "C" fn cth_detach_selector(_cls: u64, _cmd: u64, sel: u64, target: u64, arg: u64) {
+    IS_MULTITHREADED.store(true, Ordering::Release);
+    let ctx =
+        Box::into_raw(Box::new(DetachCtx { target: objc_class::retain(target), sel, arg: objc_class::retain(arg) }));
+    let mut tid: *mut c_void = core::ptr::null_mut();
+    // SAFETY: spawn a real detached pthread running `detach_trampoline`.
+    let rc = unsafe { pthread_create(&mut tid, core::ptr::null(), detach_trampoline, ctx.cast()) };
+    if rc == 0 && !tid.is_null() {
+        // SAFETY: valid pthread handle from `pthread_create`.
+        unsafe { pthread_detach(tid) };
+    } else {
+        // Fallback: run synchronously if thread spawn failed.
+        detach_trampoline(ctx.cast());
+    }
+}
+
+extern "C" fn cth_thread_priority(_cls: u64, _cmd: u64) -> f64 {
+    0.5
+}
+
+extern "C" fn cth_set_thread_priority(_cls: u64, _cmd: u64, _p: f64) -> i8 {
+    1
+}
+
+extern "C" fn ith_set_stack_size(this: u64, _cmd: u64, sz: usize) {
+    // SAFETY: valid `ThreadObj`.
+    unsafe { (*(this as *mut ThreadObj)).stack_size = sz };
+}
+
+extern "C" fn ith_cancel(this: u64, _cmd: u64) {
+    // SAFETY: valid `ThreadObj`.
+    unsafe { (*(this as *mut ThreadObj)).cancelled = 1 };
+}
+
+extern "C" fn ith_start(this: u64, _cmd: u64) {
+    IS_MULTITHREADED.store(true, Ordering::Release);
+    // SAFETY: valid `ThreadObj`.
+    unsafe {
+        let t = &mut *(this as *mut ThreadObj);
+        t.executing = 0;
+        t.finished = 1;
+    }
+}
+
+struct ThreadTable(core::cell::UnsafeCell<alloc::collections::BTreeMap<usize, u64>>);
+// SAFETY: all accesses to `THREAD_TABLE` are serialized by `THREAD_TABLE_LOCK`.
+unsafe impl Sync for ThreadTable {}
+
+static THREAD_TABLE_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static THREAD_TABLE: ThreadTable = ThreadTable(core::cell::UnsafeCell::new(alloc::collections::BTreeMap::new()));
+
+fn make_thread_obj() -> u64 {
+    // SAFETY: allocate an `NSThread` instance.
     let inst = unsafe { sys::class_createInstance((&raw const thread::CLASS.0) as u64, 0) };
     // SAFETY: create thread dictionary (owned +1) and empty name.
     let dict = unsafe {
@@ -793,9 +961,23 @@ extern "C" fn cth_main(_cls: u64, _cmd: u64) -> u64 {
         t.finished = 0;
         t.cancelled = 0;
     }
+    inst
+}
+
+extern "C" fn cth_main(_cls: u64, _cmd: u64) -> u64 {
+    let cur = MAIN_THREAD.load(Ordering::Acquire);
+    if cur != 0 {
+        return cur;
+    }
+    let inst = make_thread_obj();
     match MAIN_THREAD.compare_exchange(0, inst, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => inst,
         Err(existing) => {
+            // SAFETY: valid `ThreadObj` being disposed after losing the init race.
+            let (dict, empty_name) = unsafe {
+                let t = &*(inst as *const ThreadObj);
+                (t.dict, t.name)
+            };
             objc_class::release(dict);
             objc_class::release(empty_name);
             // SAFETY: dispose extra instance.
@@ -803,6 +985,32 @@ extern "C" fn cth_main(_cls: u64, _cmd: u64) -> u64 {
             existing
         }
     }
+}
+
+extern "C" fn cth_current(cls: u64, cmd: u64) -> u64 {
+    // SAFETY: plain pthread query.
+    if unsafe { sys::pthread_main_np() } != 0 {
+        return cth_main(cls, cmd);
+    }
+    // SAFETY: plain pthread query.
+    let tid = unsafe { sys::pthread_self() };
+    while THREAD_TABLE_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+    // SAFETY: guarded by `THREAD_TABLE_LOCK`.
+    let existing = unsafe { (*THREAD_TABLE.0.get()).get(&tid).copied() };
+    THREAD_TABLE_LOCK.store(false, Ordering::Release);
+    if let Some(obj) = existing {
+        return obj;
+    }
+    let inst = make_thread_obj();
+    while THREAD_TABLE_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+    // SAFETY: guarded by `THREAD_TABLE_LOCK`.
+    unsafe { (*THREAD_TABLE.0.get()).insert(tid, inst) };
+    THREAD_TABLE_LOCK.store(false, Ordering::Release);
+    inst
 }
 
 extern "C" fn cth_is_main(_cls: u64, _cmd: u64) -> i8 {
@@ -878,14 +1086,21 @@ pub mod thread {
             m!("name", "@16@0:8", ith_name),
             m!("setName:", "v24@0:8@16", ith_set_name),
             m!("stackSize", "Q16@0:8", ith_stack_size),
+            m!("setStackSize:", "v24@0:8Q16", ith_set_stack_size),
             m!("isExecuting", "c16@0:8", ith_executing),
             m!("isFinished", "c16@0:8", ith_finished),
             m!("isCancelled", "c16@0:8", ith_cancelled),
+            m!("cancel", "v16@0:8", ith_cancel),
+            m!("start", "v16@0:8", ith_start),
         ],
         class_methods: [
-            m!("currentThread", "@16@0:8", cth_main),
+            m!("currentThread", "@16@0:8", cth_current),
             m!("mainThread", "@16@0:8", cth_main),
             m!("isMainThread", "c16@0:8", cth_is_main),
+            m!("isMultiThreaded", "c16@0:8", cth_is_multithreaded),
+            m!("detachNewThreadSelector:toTarget:withObject:", "v40@0:8:16@24@32", cth_detach_selector),
+            m!("threadPriority", "d16@0:8", cth_thread_priority),
+            m!("setThreadPriority:", "c24@0:8d16", cth_set_thread_priority),
             m!("callStackSymbols", "@16@0:8", cth_call_stack),
             m!("sleepForTimeInterval:", "v24@0:8d16", cth_sleep),
         ]
@@ -898,6 +1113,7 @@ pub mod thread {
 struct DefaultsObj {
     isa: *const ClassObj,
     suite: u64,
+    registered: u64,
 }
 
 static STANDARD_DEFAULTS: AtomicU64 = AtomicU64::new(0);
@@ -943,8 +1159,46 @@ extern "C" fn iud_dealloc(this: u64, _cmd: u64) {
     // SAFETY: valid `DefaultsObj`.
     unsafe {
         let s = (*(this as *const DefaultsObj)).suite;
+        let reg = (*(this as *const DefaultsObj)).registered;
         objc_class::release(s);
+        objc_class::release(reg);
         sys::object_dispose(this);
+    }
+}
+
+extern "C" fn iud_register_defaults(this: u64, _cmd: u64, dict: u64) {
+    if this == 0 || dict == 0 {
+        return;
+    }
+    // SAFETY: valid `DefaultsObj`; merge `dict` into mutable registration dictionary.
+    let obj = unsafe { &mut *(this as *mut DefaultsObj) };
+    if obj.registered == 0 {
+        // SAFETY: create mutable dictionary with standard CFType callbacks.
+        let m = unsafe {
+            sys::CFDictionaryCreateMutable(
+                core::ptr::null(),
+                0,
+                &raw const sys::kCFTypeDictionaryKeyCallBacks,
+                &raw const sys::kCFTypeDictionaryValueCallBacks,
+            )
+        };
+        obj.registered = m as u64;
+    }
+    if obj.registered == 0 {
+        return;
+    }
+    let keys = objc_class::send0(dict, objc_class::sel(b"allKeys\0"));
+    if keys == 0 {
+        return;
+    }
+    let n = objc_class::send0(keys, objc_class::sel(b"count\0"));
+    for i in 0..n {
+        let k = objc_class::send1(keys, objc_class::sel(b"objectAtIndex:\0"), i);
+        let v = objc_class::send1(dict, objc_class::sel(b"objectForKey:\0"), k);
+        if k != 0 && v != 0 {
+            // SAFETY: valid mutable CFDictionary and non-null key/value.
+            unsafe { sys::CFDictionarySetValue(obj.registered as Ref, k as Ref, v as Ref) };
+        }
     }
 }
 
@@ -954,7 +1208,30 @@ extern "C" fn iud_object_for_key(this: u64, _cmd: u64, key: u64) -> u64 {
     }
     // SAFETY: `CFPreferencesCopyAppValue` returns a +1 object or NULL.
     let cf = unsafe { sys::CFPreferencesCopyAppValue(key as Ref, defaults_app_id(this)) };
-    objc_class::autorelease(cf as u64)
+    if !cf.is_null() {
+        return objc_class::autorelease(cf as u64);
+    }
+    // Fall back to `NSRegistrationDomain` registered defaults.
+    // SAFETY: valid `DefaultsObj`.
+    let reg = unsafe { (*(this as *const DefaultsObj)).registered };
+    if reg != 0 {
+        let v = objc_class::send1(reg, objc_class::sel(b"objectForKey:\0"), key);
+        if v != 0 {
+            return v;
+        }
+    }
+    // macOS accessibility default: `mouseDriverCursorSize` in `com.apple.universalaccess` is 1.0.
+    let ks = string::to_rust_string(key);
+    if ks == "mouseDriverCursorSize" {
+        let f: unsafe extern "C" fn(u64, u64, f64) -> u64 =
+            // SAFETY: `numberWithDouble:` takes `f64` in `xmm0`.
+            unsafe { core::mem::transmute(sys::objc_msgSend as *const ()) };
+        // SAFETY: valid message send.
+        return unsafe {
+            f((&raw const crate::number::NUMBER_CLASS.0) as u64, objc_class::sel(b"numberWithDouble:\0"), 1.0)
+        };
+    }
+    0
 }
 
 extern "C" fn iud_set_object(this: u64, _cmd: u64, val: u64, key: u64) {
@@ -1087,6 +1364,72 @@ extern "C" fn iud_remove_domain(_this: u64, _cmd: u64, domain: u64) {
     unsafe { sys::CFRelease(keys) };
 }
 
+extern "C" fn iud_set_integer(this: u64, _cmd: u64, val: isize, key: u64) {
+    let n = objc_class::send1(
+        (&raw const crate::number::NUMBER_CLASS.0) as u64,
+        objc_class::sel(b"numberWithInteger:\0"),
+        val as u64,
+    );
+    iud_set_object(this, _cmd, n, key);
+}
+
+extern "C" fn iud_set_float(this: u64, _cmd: u64, val: f32, key: u64) {
+    let f: unsafe extern "C" fn(u64, u64, f64) -> u64 =
+        // SAFETY: `numberWithDouble:` takes `f64` in `xmm0`.
+        unsafe { core::mem::transmute(sys::objc_msgSend as *const ()) };
+    // SAFETY: valid message send.
+    let n = unsafe {
+        f((&raw const crate::number::NUMBER_CLASS.0) as u64, objc_class::sel(b"numberWithDouble:\0"), f64::from(val))
+    };
+    iud_set_object(this, _cmd, n, key);
+}
+
+extern "C" fn iud_set_double(this: u64, _cmd: u64, val: f64, key: u64) {
+    let f: unsafe extern "C" fn(u64, u64, f64) -> u64 =
+        // SAFETY: `numberWithDouble:` takes `f64` in `xmm0`.
+        unsafe { core::mem::transmute(sys::objc_msgSend as *const ()) };
+    // SAFETY: valid message send.
+    let n =
+        unsafe { f((&raw const crate::number::NUMBER_CLASS.0) as u64, objc_class::sel(b"numberWithDouble:\0"), val) };
+    iud_set_object(this, _cmd, n, key);
+}
+
+extern "C" fn iud_float(this: u64, _cmd: u64, key: u64) -> f32 {
+    iud_double(this, _cmd, key) as f32
+}
+
+extern "C" fn iud_object_is_forced(_this: u64, _cmd: u64, _key: u64) -> i8 {
+    0
+}
+
+extern "C" fn iud_noop1(_this: u64, _cmd: u64, _arg: u64) {}
+
+extern "C" fn iud_noop2(_this: u64, _cmd: u64, _a1: u64, _a2: u64) {}
+
+extern "C" fn iud_persistent_domain(_this: u64, _cmd: u64, domain: u64) -> u64 {
+    if domain == 0 {
+        return 0;
+    }
+    let ds = string::to_rust_string(domain);
+    if ds == "com.apple.universalaccess" {
+        let k = string::from_rust_str("mouseDriverCursorSize");
+        let f: unsafe extern "C" fn(u64, u64, f64) -> u64 =
+            // SAFETY: `numberWithDouble:` takes `f64` in `xmm0`.
+            unsafe { core::mem::transmute(sys::objc_msgSend as *const ()) };
+        // SAFETY: valid message send.
+        let v = unsafe {
+            f((&raw const crate::number::NUMBER_CLASS.0) as u64, objc_class::sel(b"numberWithDouble:\0"), 1.0)
+        };
+        return collections::dict_from_pairs(&[(k, v)]);
+    }
+    if ds == "com.apple.dock" {
+        let k = string::from_rust_str("persistent-apps");
+        let v = collections::array_from_slice(&[]);
+        return collections::dict_from_pairs(&[(k, v)]);
+    }
+    0
+}
+
 pub mod user_defaults {
     use super::*;
     define_class! {
@@ -1097,23 +1440,37 @@ pub mod user_defaults {
         meta_ident: META,
         super_class: &raw const sys::OBJC_CLASS_NSOBJECT,
         super_meta: &raw const sys::OBJC_METACLASS_NSOBJECT,
-        instance_size: 16,
+        instance_size: 24,
         instance_methods: [
             m!("initWithSuiteName:", "@24@0:8@16", iud_init_suite),
             m!("dealloc", "v16@0:8", iud_dealloc),
+            m!("registerDefaults:", "v24@0:8@16", iud_register_defaults),
             m!("objectForKey:", "@24@0:8@16", iud_object_for_key),
+            m!("valueForKey:", "@24@0:8@16", iud_object_for_key),
+            m!("valueForKeyPath:", "@24@0:8@16", iud_object_for_key),
             m!("setObject:forKey:", "v32@0:8@16@24", iud_set_object),
             m!("setBool:forKey:", "v28@0:8c16@20", iud_set_bool),
+            m!("setInteger:forKey:", "v32@0:8q16@24", iud_set_integer),
+            m!("setFloat:forKey:", "v28@0:8f16@20", iud_set_float),
+            m!("setDouble:forKey:", "v32@0:8d16@24", iud_set_double),
             m!("removeObjectForKey:", "v24@0:8@16", iud_remove),
             m!("integerForKey:", "q24@0:8@16", iud_integer),
             m!("boolForKey:", "c24@0:8@16", iud_bool),
+            m!("floatForKey:", "f24@0:8@16", iud_float),
             m!("doubleForKey:", "d24@0:8@16", iud_double),
             m!("stringForKey:", "@24@0:8@16", iud_string),
             m!("arrayForKey:", "@24@0:8@16", iud_array),
+            m!("stringArrayForKey:", "@24@0:8@16", iud_array),
             m!("dictionaryForKey:", "@24@0:8@16", iud_dict),
             m!("dataForKey:", "@24@0:8@16", iud_data),
             m!("dictionaryRepresentation", "@16@0:8", iud_dict_rep),
             m!("synchronize", "c16@0:8", iud_sync),
+            m!("objectIsForcedForKey:", "c24@0:8@16", iud_object_is_forced),
+            m!("persistentDomainForName:", "@24@0:8@16", iud_persistent_domain),
+            m!("setPersistentDomain:forName:", "v32@0:8@16@24", iud_noop2),
+            m!("volatileDomainForName:", "@24@0:8@16", iud_persistent_domain),
+            m!("addSuiteNamed:", "v24@0:8@16", iud_noop1),
+            m!("removeSuiteNamed:", "v24@0:8@16", iud_noop1),
             m!("removePersistentDomainForName:", "v24@0:8@16", iud_remove_domain),
         ],
         class_methods: [

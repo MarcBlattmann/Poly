@@ -588,8 +588,9 @@ pub extern "C" fn IONotificationPortGetRunLoopSource(notify: *mut c_void) -> CFR
     // SAFETY: caller passed a live `IONotificationPortRef`.
     let port = unsafe { &mut *(notify as *mut NotificationPort) };
     if port.run_loop_source.is_null() {
-        // SAFETY: creating a minimal run loop source with null context.
-        port.run_loop_source = unsafe { cf::CFRunLoopSourceCreate(core::ptr::null(), 0, core::ptr::null_mut()) };
+        let mut ctx = [0usize; 10];
+        // SAFETY: valid zeroed version-0 `CFRunLoopSourceContext` (10 words).
+        port.run_loop_source = unsafe { cf::CFRunLoopSourceCreate(core::ptr::null(), 0, ctx.as_mut_ptr().cast()) };
     }
     port.run_loop_source
 }

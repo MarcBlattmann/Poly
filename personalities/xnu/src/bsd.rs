@@ -756,12 +756,17 @@ fn ioctl(k: &mut dyn BsdKernel, fd: i32, request: u32, arg: u64) -> Result<Ret, 
 }
 
 /// fcntl commands of `<sys/fcntl.h>` beyond the descriptor ones.
+pub const F_GETLK: u32 = 7;
+pub const F_SETLK: u32 = 8;
+pub const F_SETLKW: u32 = 9;
+pub const F_SETLKWTIMEOUT: u32 = 10;
 pub const F_RDAHEAD: u32 = 45;
 pub const F_NOCACHE: u32 = 48;
 pub const F_FULLFSYNC: u32 = 51;
 pub const F_GLOBAL_NOCACHE: u32 = 55;
 pub const F_BARRIERFSYNC: u32 = 85;
 pub const F_GETPATH_NOFIRMLINK: u32 = 102;
+const F_UNLCK: i16 = 2;
 const S_IFIFO: u32 = 0o010000;
 const S_IFCHR: u32 = 0o020000;
 const S_IFSOCK: u32 = 0o140000;
@@ -793,6 +798,18 @@ fn fcntl(k: &mut dyn BsdKernel, fd: i32, cmd: u32, arg: u64) -> Result<Ret, u32>
                 S_IFCHR if matches!(cmd, F_FULLFSYNC | F_BARRIERFSYNC) => Err(ENODEV),
                 _ => ok(0),
             }
+        }
+        F_GETLK => {
+            k.status(fd)?;
+            if arg != 0 {
+                // Darwin `struct flock` has `l_type` (`i16`) at offset 20.
+                put(k, arg.wrapping_add(20), &F_UNLCK.to_ne_bytes())?;
+            }
+            ok(0)
+        }
+        F_SETLK | F_SETLKW | F_SETLKWTIMEOUT => {
+            k.status(fd)?;
+            ok(0)
         }
         f::GETPATH | F_GETPATH_NOFIRMLINK => {
             if k.stat(StatOf::Fd(fd)).is_ok_and(|st| matches!(st.mode & file::S_IFMT, S_IFIFO | S_IFSOCK)) {

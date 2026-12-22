@@ -393,7 +393,12 @@ simple_nsobject_class!(
     "NSAppleEventManager",
     "OBJC_CLASS_$_NSAppleEventManager",
     "OBJC_METACLASS_$_NSAppleEventManager",
-    [m!("removeEventHandlerForEventClass:andEventID:", "v24@0:8I16I20", stub_noop)],
+    [
+        m!("setEventHandler:andSelector:forEventClass:andEventID:", "v40@0:8@16:24I32I36", stub_noop),
+        m!("removeEventHandlerForEventClass:andEventID:", "v24@0:8I16I20", stub_noop),
+        m!("currentAppleEvent", "@16@0:8", stub_zero),
+        m!("currentReplyAppleEvent", "@16@0:8", stub_zero),
+    ],
     [m!("sharedAppleEventManager", "@16@0:8", stub_singleton)]
 );
 simple_nsobject_class!(
@@ -404,6 +409,53 @@ simple_nsobject_class!(
     [m!("init", "@16@0:8", stub_init)],
     [m!("currentHandler", "@16@0:8", stub_singleton)]
 );
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NSSize {
+    width: f64,
+    height: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NSRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+extern "C" fn attr_size(this: u64, _cmd: u64) -> NSSize {
+    let len = attr_length(this, 0);
+    NSSize { width: (len as f64) * 7.0, height: 16.0 }
+}
+
+extern "C" fn attr_bounding_rect(this: u64, _cmd: u64, _size: NSSize, _opts: u64) -> NSRect {
+    let sz = attr_size(this, 0);
+    NSRect { x: 0.0, y: 0.0, w: sz.width, h: sz.height }
+}
+
+extern "C" fn attr_bounding_rect_ctx(this: u64, _cmd: u64, _size: NSSize, _opts: u64, _ctx: u64) -> NSRect {
+    let sz = attr_size(this, 0);
+    NSRect { x: 0.0, y: 0.0, w: sz.width, h: sz.height }
+}
+
+extern "C" fn attr_init_with_attr(this: u64, _cmd: u64, other: u64) -> u64 {
+    let s = if other != 0 { attr_string(other, 0) } else { 0 };
+    attr_init_with_string(this, 0, s)
+}
+
+extern "C" fn attr_copy(this: u64, _cmd: u64, _zone: u64) -> u64 {
+    objc_class::retain(this)
+}
+
+extern "C" fn attr_noop_point(_this: u64, _cmd: u64, _pt: NSSize) {}
+extern "C" fn attr_noop_rect(_this: u64, _cmd: u64, _r: NSRect) {}
+extern "C" fn attr_noop0(_this: u64, _cmd: u64) {}
+extern "C" fn attr_noop1(_this: u64, _cmd: u64, _a: u64) {}
+extern "C" fn attr_noop_range2(_this: u64, _cmd: u64, _a: u64, _b: u64, _loc: usize, _len: usize) {}
+extern "C" fn attr_noop_range1(_this: u64, _cmd: u64, _a: u64, _loc: usize, _len: usize) {}
 
 pub mod attributed_string {
     use super::*;
@@ -419,9 +471,17 @@ pub mod attributed_string {
         instance_methods: [
             m!("initWithString:", "@24@0:8@16", attr_init_with_string),
             m!("initWithString:attributes:", "@32@0:8@16@24", attr_init_with_string_attrs),
+            m!("initWithAttributedString:", "@24@0:8@16", attr_init_with_attr),
             m!("string", "@16@0:8", attr_string),
             m!("length", "Q16@0:8", attr_length),
             m!("attributesAtIndex:effectiveRange:", "@32@0:8Q16^{_NSRange=QQ}24", attr_attrs),
+            m!("size", "{CGSize=dd}16@0:8", attr_size),
+            m!("boundingRectWithSize:options:", "{CGRect={CGPoint=dd}{CGSize=dd}}40@0:8{CGSize=dd}16q32", attr_bounding_rect),
+            m!("boundingRectWithSize:options:context:", "{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGSize=dd}16q32@40", attr_bounding_rect_ctx),
+            m!("drawAtPoint:", "v32@0:8{CGPoint=dd}16", attr_noop_point),
+            m!("drawInRect:", "v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16", attr_noop_rect),
+            m!("copyWithZone:", "@24@0:8^{_NSZone=}16", attr_copy),
+            m!("mutableCopyWithZone:", "@24@0:8^{_NSZone=}16", attr_copy),
             m!("dealloc", "v16@0:8", attr_dealloc),
         ],
         class_methods: []
@@ -439,7 +499,15 @@ pub mod mutable_attributed_string {
         super_class: &raw const attributed_string::CLASS.0,
         super_meta: &raw const attributed_string::META.0,
         instance_size: 24,
-        instance_methods: [],
+        instance_methods: [
+            m!("addAttribute:value:range:", "v48@0:8@16@24{_NSRange=QQ}32", attr_noop_range2),
+            m!("addAttributes:range:", "v40@0:8@16{_NSRange=QQ}24", attr_noop_range1),
+            m!("setAttributes:range:", "v40@0:8@16{_NSRange=QQ}24", attr_noop_range1),
+            m!("removeAttribute:range:", "v40@0:8@16{_NSRange=QQ}24", attr_noop_range1),
+            m!("appendAttributedString:", "v24@0:8@16", attr_noop1),
+            m!("beginEditing", "v16@0:8", attr_noop0),
+            m!("endEditing", "v16@0:8", attr_noop0),
+        ],
         class_methods: []
     }
 }
@@ -502,6 +570,35 @@ simple_nsobject_class!(
 
 pub mod distributed_notification_center {
     use super::*;
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    static DIST_DEFAULT_CENTER: AtomicU64 = AtomicU64::new(0);
+
+    extern "C" fn dnc_default(_cls: u64, _cmd: u64) -> u64 {
+        let cur = DIST_DEFAULT_CENTER.load(Ordering::Acquire);
+        if cur != 0 {
+            return cur;
+        }
+        // SAFETY: allocate and initialize singleton `NSDistributedNotificationCenter`.
+        let inst = unsafe { sys::class_createInstance((&raw const CLASS.0) as u64, 0) };
+        let inst = objc_class::send0(inst, objc_class::sel(b"init\0"));
+        match DIST_DEFAULT_CENTER.compare_exchange(0, inst, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => inst,
+            Err(existing) => {
+                objc_class::release(inst);
+                existing
+            }
+        }
+    }
+    extern "C" fn dnc_for_type(cls: u64, cmd: u64, _ty: u64) -> u64 {
+        dnc_default(cls, cmd)
+    }
+    extern "C" fn dnc_add_susp(_this: u64, _cmd: u64, _obs: u64, _sel: u64, _name: u64, _obj: u64, _susp: u64) {}
+    extern "C" fn dnc_post_opts(_this: u64, _cmd: u64, _name: u64, _obj: u64, _info: u64, _opts: u64) {}
+    extern "C" fn dnc_set_susp(_this: u64, _cmd: u64, _susp: i8) {}
+    extern "C" fn dnc_susp(_this: u64, _cmd: u64) -> i8 {
+        0
+    }
     define_class! {
         name: "NSDistributedNotificationCenter",
         class_sym: "OBJC_CLASS_$_NSDistributedNotificationCenter",
@@ -511,8 +608,17 @@ pub mod distributed_notification_center {
         super_class: &raw const crate::runtime::notification_center::CLASS.0,
         super_meta: &raw const crate::runtime::notification_center::META.0,
         instance_size: 16,
-        instance_methods: [],
-        class_methods: []
+        instance_methods: [
+            m!("addObserver:selector:name:object:suspensionBehavior:", "v56@0:8@16:24@32@40Q48", dnc_add_susp),
+            m!("postNotificationName:object:userInfo:deliverImmediately:", "v44@0:8@16@24@32c40", dnc_post_opts),
+            m!("postNotificationName:object:userInfo:options:", "v48@0:8@16@24@32Q40", dnc_post_opts),
+            m!("setSuspended:", "v20@0:8c16", dnc_set_susp),
+            m!("suspended", "c16@0:8", dnc_susp),
+        ],
+        class_methods: [
+            m!("defaultCenter", "@16@0:8", dnc_default),
+            m!("notificationCenterForType:", "@24@0:8@16", dnc_for_type),
+        ]
     }
 }
 
@@ -743,7 +849,27 @@ simple_nsobject_class!(
     "NSUserNotification",
     "OBJC_CLASS_$_NSUserNotification",
     "OBJC_METACLASS_$_NSUserNotification",
-    [m!("init", "@16@0:8", stub_init)],
+    [
+        m!("init", "@16@0:8", stub_init),
+        m!("title", "@16@0:8", stub_zero),
+        m!("setTitle:", "v24@0:8@16", stub_noop),
+        m!("subtitle", "@16@0:8", stub_zero),
+        m!("setSubtitle:", "v24@0:8@16", stub_noop),
+        m!("informativeText", "@16@0:8", stub_zero),
+        m!("setInformativeText:", "v24@0:8@16", stub_noop),
+        m!("identifier", "@16@0:8", stub_zero),
+        m!("setIdentifier:", "v24@0:8@16", stub_noop),
+        m!("userInfo", "@16@0:8", stub_empty_dict),
+        m!("setUserInfo:", "v24@0:8@16", stub_noop),
+        m!("soundName", "@16@0:8", stub_zero),
+        m!("setSoundName:", "v24@0:8@16", stub_noop),
+        m!("hasActionButton", "c16@0:8", stub_zero),
+        m!("setHasActionButton:", "v20@0:8c16", stub_noop),
+        m!("actionButtonTitle", "@16@0:8", stub_zero),
+        m!("setActionButtonTitle:", "v24@0:8@16", stub_noop),
+        m!("otherButtonTitle", "@16@0:8", stub_zero),
+        m!("setOtherButtonTitle:", "v24@0:8@16", stub_noop),
+    ],
     []
 );
 simple_nsobject_class!(
@@ -752,7 +878,14 @@ simple_nsobject_class!(
     "OBJC_CLASS_$_NSUserNotificationCenter",
     "OBJC_METACLASS_$_NSUserNotificationCenter",
     [
+        m!("delegate", "@16@0:8", stub_zero),
+        m!("setDelegate:", "v24@0:8@16", stub_noop),
         m!("deliveredNotifications", "@16@0:8", stub_empty_array),
+        m!("scheduledNotifications", "@16@0:8", stub_empty_array),
+        m!("deliverNotification:", "v24@0:8@16", stub_noop),
+        m!("scheduleNotification:", "v24@0:8@16", stub_noop),
+        m!("removeDeliveredNotification:", "v24@0:8@16", stub_noop),
+        m!("removeScheduledNotification:", "v24@0:8@16", stub_noop),
         m!("removeAllDeliveredNotifications", "v16@0:8", stub_noop),
     ],
     [m!("defaultUserNotificationCenter", "@16@0:8", stub_singleton)]

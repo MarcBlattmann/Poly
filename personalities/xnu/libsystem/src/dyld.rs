@@ -58,6 +58,12 @@ static TLV_DTORS: crate::Global<[TlvDtor; MAX_TLV_ATEXIT]> =
     crate::Global::new([const { TlvDtor { dtor: None, arg: core::ptr::null_mut() } }; MAX_TLV_ATEXIT]);
 static TLV_DTOR_COUNT: crate::Global<usize> = crate::Global::new(0);
 
+const MAX_ADD_IMAGE_HOOKS: usize = 32;
+type AddImageFn = unsafe extern "C" fn(*const c_void, isize);
+static ADD_IMAGE_HOOKS: crate::Global<[Option<AddImageFn>; MAX_ADD_IMAGE_HOOKS]> =
+    crate::Global::new([None; MAX_ADD_IMAGE_HOOKS]);
+static ADD_IMAGE_HOOK_COUNT: crate::Global<usize> = crate::Global::new(0);
+
 /// "PolyImgs" (`poly_dyld::start::IMAGES_MAGIC`).
 const IMAGES_MAGIC: u64 = u64::from_le_bytes(*b"PolyImgs");
 /// "PolyDlOp" (`poly_dyld::start::DLOPEN_MAGIC`).
@@ -161,6 +167,30 @@ extern "C" fn _dyld_get_image_name(i: u32) -> *const c_char {
 #[unsafe(no_mangle)]
 extern "C" fn _dyld_get_prog_image_header() -> *const c_void {
     _dyld_get_image_header(0)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn _dyld_register_func_for_add_image(func: Option<AddImageFn>) {
+    let Some(f) = func else {
+        return;
+    };
+    // SAFETY: single-threaded hook registration at startup/dlopen.
+    unsafe {
+        let count = ADD_IMAGE_HOOK_COUNT.get();
+        if *count < MAX_ADD_IMAGE_HOOKS {
+            ADD_IMAGE_HOOKS.get()[*count] = Some(f);
+            *count += 1;
+        }
+    }
+    let n = image_count();
+    for i in 0..n {
+        if let Some(im) = image(i)
+            && im.header != 0
+        {
+            // SAFETY: caller registered `f` for every loaded image.
+            unsafe { f(im.header as *const c_void, im.slide as isize) };
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -283,6 +313,23 @@ unsafe fn apply_dlopen_block(block_addr: u64) {
         if new_total > IMAGE_COUNT {
             IMAGE_COUNT = new_total;
         }
+        // Notify `_dyld_register_func_for_add_image` hooks (such as `libobjc`)
+        // in reverse load order (dependencies before root) before running
+        // `__mod_init_func` initializers.
+        let hook_count = *ADD_IMAGE_HOOK_COUNT.get();
+        for h in 0..hook_count {
+            if let Some(f) = ADD_IMAGE_HOOKS.get()[h] {
+                for k in (0..new_count).rev() {
+                    let slot = first_index + k;
+                    if slot < MAX_IMAGES {
+                        let im = IMAGE_LIST[slot];
+                        if im.header != 0 {
+                            f(im.header as *const c_void, im.slide as isize);
+                        }
+                    }
+                }
+            }
+        }
         for k in 0..init_count {
             let addr = *inits.add(k);
             if addr != 0 {
@@ -362,10 +409,12 @@ unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c
     };
     match found {
         Some(addr) => {
+            crate::flight::record(b"libdyld\0", b"dlsym\0", h as u64, symbol as u64, 0, addr as u64);
             dl_err().clear();
             addr as *mut c_void
         }
         None => {
+            crate::flight::record(b"libdyld\0", b"dlsym:MISS\0", h as u64, symbol as u64, 0, 0);
             dyld_rt::format_dlsym_not_found(dl_err(), h, name);
             core::ptr::null_mut()
         }

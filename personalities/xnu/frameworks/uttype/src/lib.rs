@@ -13,6 +13,7 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_void};
 use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
 use poly_mac_syslibs::uttype::*;
 
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
@@ -188,7 +189,17 @@ ut_const!(UTTypePNG, I_PNG, UT_TYPE_PNG);
 ut_const!(UTTypeSVG, I_SVG, UT_TYPE_SVG);
 ut_const!(UTTypeUTF8PlainText, I_UTF8, UT_TYPE_UTF8_PLAIN_TEXT);
 
+static TYPES_LOCK: AtomicBool = AtomicBool::new(false);
 static TYPES: Global<BTreeMap<u64, String>> = Global::new(BTreeMap::new());
+
+fn with_types<R>(f: impl FnOnce(&mut BTreeMap<u64, String>) -> R) -> R {
+    while TYPES_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+    let r = f(TYPES.get());
+    TYPES_LOCK.store(false, Ordering::Release);
+    r
+}
 
 fn cfstr(s: &str) -> *const c_void {
     // SAFETY: `s` is valid UTF-8 for the duration of the copy.
@@ -218,8 +229,8 @@ fn id_of(obj: u64) -> Option<String> {
     if obj == 0 {
         return None;
     }
-    if let Some(s) = TYPES.get().get(&obj) {
-        return Some(s.clone());
+    if let Some(s) = with_types(|m| m.get(&obj).cloned()) {
+        return Some(s);
     }
     // Check if `obj` points to one of the static singletons.
     let consts = [
@@ -250,7 +261,9 @@ fn alloc_type(id: &str) -> u64 {
         }
         *p = &raw const UTTYPE_CLASS.0;
         let addr = p as u64;
-        TYPES.get().insert(addr, normalize_identifier(id));
+        with_types(|m| {
+            m.insert(addr, normalize_identifier(id));
+        });
         addr
     }
 }
@@ -277,9 +290,44 @@ extern "C" fn ut_pref_mime(this: u64, _cmd: u64) -> *const c_void {
     let Some(id) = id_of(this) else { return ptr::null() };
     lookup_by_identifier(&id).and_then(|r| r.preferred_mime).map_or(ptr::null(), cfstr)
 }
+extern "C" fn ut_with_ext_conf(_cls: u64, _cmd: u64, ext: *const c_void, _super_t: u64) -> u64 {
+    ut_with_ext(_cls, _cmd, ext)
+}
+extern "C" fn ut_with_mime_conf(_cls: u64, _cmd: u64, mime: *const c_void, _super_t: u64) -> u64 {
+    ut_with_mime(_cls, _cmd, mime)
+}
+extern "C" fn ut_with_tag(_cls: u64, _cmd: u64, tag: *const c_void, tag_cls: *const c_void, _super_t: u64) -> u64 {
+    let Some(t) = from_cfstr(tag) else { return 0 };
+    let tc = from_cfstr(tag_cls).unwrap_or_default();
+    if tc == UT_TAG_CLASS_MIME_TYPE {
+        lookup_by_mime(&t).map_or(0, |r| alloc_type(r.identifier))
+    } else {
+        lookup_by_extension(&t).map_or(0, |r| alloc_type(r.identifier))
+    }
+}
 extern "C" fn ut_conforms(this: u64, _cmd: u64, other: u64) -> i8 {
     let (Some(a), Some(b)) = (id_of(this), id_of(other)) else { return 0 };
     i8::from(conforms_to(&a, &b))
+}
+extern "C" fn ut_is_dynamic(this: u64, _cmd: u64) -> i8 {
+    i8::from(id_of(this).is_some_and(|s| s.starts_with("dyn.")))
+}
+extern "C" fn ut_is_declared(this: u64, _cmd: u64) -> i8 {
+    i8::from(id_of(this).is_some_and(|s| !s.starts_with("dyn.")))
+}
+extern "C" fn ut_is_public(this: u64, _cmd: u64) -> i8 {
+    i8::from(id_of(this).is_some_and(|s| s.starts_with("public.")))
+}
+extern "C" fn ut_is_subtype(this: u64, _cmd: u64, other: u64) -> i8 {
+    let (Some(a), Some(b)) = (id_of(this), id_of(other)) else { return 0 };
+    i8::from(a != b && conforms_to(&a, &b))
+}
+extern "C" fn ut_is_supertype(this: u64, _cmd: u64, other: u64) -> i8 {
+    let (Some(a), Some(b)) = (id_of(this), id_of(other)) else { return 0 };
+    i8::from(a != b && conforms_to(&b, &a))
+}
+extern "C" fn ut_localized_desc(this: u64, _cmd: u64) -> *const c_void {
+    id_of(this).map_or(ptr::null(), |s| cfstr(&s))
 }
 
 macro_rules! m {
@@ -288,28 +336,39 @@ macro_rules! m {
     };
 }
 
-static UTTYPE_CLS_M: Shared<List<3>> = Shared(List {
+static UTTYPE_CLS_M: Shared<List<8>> = Shared(List {
     entsize: 24,
-    count: 3,
+    count: 8,
     entries: [
         m!("typeWithIdentifier:", "@24@0:8@16", ut_with_id),
+        m!("exportedTypeWithIdentifier:", "@24@0:8@16", ut_with_id),
+        m!("importedTypeWithIdentifier:", "@24@0:8@16", ut_with_id),
         m!("typeWithFilenameExtension:", "@24@0:8@16", ut_with_ext),
+        m!("typeWithFilenameExtension:conformingToType:", "@32@0:8@16@24", ut_with_ext_conf),
         m!("typeWithMIMEType:", "@24@0:8@16", ut_with_mime),
+        m!("typeWithMIMEType:conformingToType:", "@32@0:8@16@24", ut_with_mime_conf),
+        m!("typeWithTag:tagClass:conformingToType:", "@40@0:8@16@24@32", ut_with_tag),
     ],
 });
-static UTTYPE_INST_M: Shared<List<4>> = Shared(List {
+static UTTYPE_INST_M: Shared<List<10>> = Shared(List {
     entsize: 24,
-    count: 4,
+    count: 10,
     entries: [
         m!("identifier", "@16@0:8", ut_identifier),
         m!("preferredFilenameExtension", "@16@0:8", ut_pref_ext),
         m!("preferredMIMEType", "@16@0:8", ut_pref_mime),
         m!("conformsToType:", "c24@0:8@16", ut_conforms),
+        m!("isDynamic", "c16@0:8", ut_is_dynamic),
+        m!("isDeclared", "c16@0:8", ut_is_declared),
+        m!("isPublicType", "c16@0:8", ut_is_public),
+        m!("isSubtypeOfType:", "c24@0:8@16", ut_is_subtype),
+        m!("isSupertypeOfType:", "c24@0:8@16", ut_is_supertype),
+        m!("localizedDescription", "@16@0:8", ut_localized_desc),
     ],
 });
 
 static UTTYPE_RO: Shared<Ro> = Shared(Ro {
-    flags: 0,
+    flags: 0x0080_0000, // RO_POLY_STUB fallback for rare properties
     instance_start: 8,
     instance_size: 8,
     reserved: 0,
@@ -322,7 +381,7 @@ static UTTYPE_RO: Shared<Ro> = Shared(Ro {
     properties: 0,
 });
 static UTTYPE_META_RO: Shared<Ro> = Shared(Ro {
-    flags: 1,
+    flags: 0x0080_0001, // RO_META | RO_POLY_STUB
     instance_start: 40,
     instance_size: 40,
     reserved: 0,

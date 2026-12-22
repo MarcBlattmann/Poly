@@ -16,23 +16,285 @@ unsafe extern "C" {
 static OBJC_RETAIN: AtomicUsize = AtomicUsize::new(0);
 static OBJC_RELEASE: AtomicUsize = AtomicUsize::new(0);
 
-/// Class-sized placeholder for the compiler-referenced `_NSConcrete*Block`
-/// symbols (room for an ObjC class structure if bridged later).
-#[repr(C, align(8))]
-struct BlockClass([usize; 32]);
+#[repr(transparent)]
+struct Shared<T>(T);
+// SAFETY: static Objective-C class metadata is immutable once loaded by dyld.
+unsafe impl<T> Sync for Shared<T> {}
 
-#[unsafe(no_mangle)]
-static _NSConcreteStackBlock: BlockClass = BlockClass([0; 32]);
-#[unsafe(no_mangle)]
-static _NSConcreteMallocBlock: BlockClass = BlockClass([0; 32]);
-#[unsafe(no_mangle)]
-static _NSConcreteAutoBlock: BlockClass = BlockClass([0; 32]);
-#[unsafe(no_mangle)]
-static _NSConcreteFinalizingBlock: BlockClass = BlockClass([0; 32]);
-#[unsafe(no_mangle)]
-static _NSConcreteGlobalBlock: BlockClass = BlockClass([0; 32]);
-#[unsafe(no_mangle)]
-static _NSConcreteWeakBlockVariable: BlockClass = BlockClass([0; 32]);
+#[repr(C)]
+struct ObjcClass {
+    isa: *const ObjcClass,
+    superclass: *const ObjcClass,
+    cache: *const u64,
+    vtable: usize,
+    data: *const ObjcRo,
+}
+
+#[repr(C)]
+struct ObjcRo {
+    flags: u32,
+    instance_start: u32,
+    instance_size: u32,
+    reserved: u32,
+    ivar_layout: usize,
+    name: *const u8,
+    methods: *const u8,
+    protocols: usize,
+    ivars: usize,
+    weak_ivar_layout: usize,
+    properties: usize,
+}
+
+#[repr(C)]
+struct ObjcMethod {
+    name: *const u8,
+    types: *const u8,
+    imp: *const (),
+}
+
+#[repr(C)]
+struct ObjcMethodList<const N: usize> {
+    entsize: u32,
+    count: u32,
+    entries: [ObjcMethod; N],
+}
+
+static EMPTY_CACHE: u64 = 0;
+
+extern "C" fn blk_initialize(_cls: u64, _cmd: u64) {}
+
+extern "C" fn blk_copy(this: *const c_void, _cmd: u64) -> *mut c_void {
+    // SAFETY: `this` is a valid Block object.
+    unsafe { _Block_copy(this) }
+}
+
+extern "C" fn blk_copy_zone(this: *const c_void, _cmd: u64, _zone: *const c_void) -> *mut c_void {
+    // SAFETY: `this` is a valid Block object.
+    unsafe { _Block_copy(this) }
+}
+
+extern "C" fn blk_retain_noop(this: *mut c_void, _cmd: u64) -> *mut c_void {
+    this
+}
+
+extern "C" fn blk_retain_malloc(this: *const c_void, _cmd: u64) -> *mut c_void {
+    // SAFETY: `_Block_copy` increments the refcount of a malloc block and returns it.
+    unsafe { _Block_copy(this) }
+}
+
+extern "C" fn blk_release(this: *const c_void, _cmd: u64) {
+    // SAFETY: `_Block_release` safely ignores stack/global blocks and decrements malloc blocks.
+    unsafe { _Block_release(this) }
+}
+
+extern "C" fn blk_autorelease(this: *mut c_void, _cmd: u64) -> *mut c_void {
+    this
+}
+
+extern "C" fn blk_retain_count(_this: u64, _cmd: u64) -> usize {
+    1
+}
+
+extern "C" fn blk_self(this: u64, _cmd: u64) -> u64 {
+    this
+}
+
+extern "C" fn blk_class(this: *const u64, _cmd: u64) -> u64 {
+    if this.is_null() {
+        0
+    } else {
+        // SAFETY: first word of a Block object is its `isa` class pointer.
+        unsafe { *this }
+    }
+}
+
+extern "C" fn blk_is_equal(this: u64, _cmd: u64, other: u64) -> i8 {
+    i8::from(this == other)
+}
+
+extern "C" fn blk_hash(this: u64, _cmd: u64) -> usize {
+    this as usize
+}
+
+extern "C" fn blk_responds(_this: u64, _cmd: u64, _sel: u64) -> i8 {
+    0
+}
+
+static BLOCK_CLS_METHODS: Shared<ObjcMethodList<1>> = Shared(ObjcMethodList {
+    entsize: 24,
+    count: 1,
+    entries: [ObjcMethod {
+        name: b"initialize\0".as_ptr(),
+        types: b"v16@0:8\0".as_ptr(),
+        imp: blk_initialize as *const (),
+    }],
+});
+
+static BLOCK_NONHEAP_METHODS: Shared<ObjcMethodList<11>> = Shared(ObjcMethodList {
+    entsize: 24,
+    count: 11,
+    entries: [
+        ObjcMethod { name: b"copy\0".as_ptr(), types: b"@16@0:8\0".as_ptr(), imp: blk_copy as *const () },
+        ObjcMethod {
+            name: b"copyWithZone:\0".as_ptr(),
+            types: b"@24@0:8^{_NSZone=}16\0".as_ptr(),
+            imp: blk_copy_zone as *const (),
+        },
+        ObjcMethod { name: b"retain\0".as_ptr(), types: b"@16@0:8\0".as_ptr(), imp: blk_retain_noop as *const () },
+        ObjcMethod { name: b"release\0".as_ptr(), types: b"v16@0:8\0".as_ptr(), imp: blk_release as *const () },
+        ObjcMethod { name: b"autorelease\0".as_ptr(), types: b"@16@0:8\0".as_ptr(), imp: blk_autorelease as *const () },
+        ObjcMethod {
+            name: b"retainCount\0".as_ptr(),
+            types: b"Q16@0:8\0".as_ptr(),
+            imp: blk_retain_count as *const (),
+        },
+        ObjcMethod { name: b"self\0".as_ptr(), types: b"@16@0:8\0".as_ptr(), imp: blk_self as *const () },
+        ObjcMethod { name: b"class\0".as_ptr(), types: b"#16@0:8\0".as_ptr(), imp: blk_class as *const () },
+        ObjcMethod { name: b"isEqual:\0".as_ptr(), types: b"B24@0:8@16\0".as_ptr(), imp: blk_is_equal as *const () },
+        ObjcMethod { name: b"hash\0".as_ptr(), types: b"Q16@0:8\0".as_ptr(), imp: blk_hash as *const () },
+        ObjcMethod {
+            name: b"respondsToSelector:\0".as_ptr(),
+            types: b"B24@0:8:16\0".as_ptr(),
+            imp: blk_responds as *const (),
+        },
+    ],
+});
+
+static BLOCK_MALLOC_METHODS: Shared<ObjcMethodList<11>> = Shared(ObjcMethodList {
+    entsize: 24,
+    count: 11,
+    entries: [
+        ObjcMethod { name: b"copy\0".as_ptr(), types: b"@16@0:8\0".as_ptr(), imp: blk_copy as *const () },
+        ObjcMethod {
+            name: b"copyWithZone:\0".as_ptr(),
+            types: b"@24@0:8^{_NSZone=}16\0".as_ptr(),
+            imp: blk_copy_zone as *const (),
+        },
+        ObjcMethod { name: b"retain\0".as_ptr(), types: b"@16@0:8\0".as_ptr(), imp: blk_retain_malloc as *const () },
+        ObjcMethod { name: b"release\0".as_ptr(), types: b"v16@0:8\0".as_ptr(), imp: blk_release as *const () },
+        ObjcMethod { name: b"autorelease\0".as_ptr(), types: b"@16@0:8\0".as_ptr(), imp: blk_autorelease as *const () },
+        ObjcMethod {
+            name: b"retainCount\0".as_ptr(),
+            types: b"Q16@0:8\0".as_ptr(),
+            imp: blk_retain_count as *const (),
+        },
+        ObjcMethod { name: b"self\0".as_ptr(), types: b"@16@0:8\0".as_ptr(), imp: blk_self as *const () },
+        ObjcMethod { name: b"class\0".as_ptr(), types: b"#16@0:8\0".as_ptr(), imp: blk_class as *const () },
+        ObjcMethod { name: b"isEqual:\0".as_ptr(), types: b"B24@0:8@16\0".as_ptr(), imp: blk_is_equal as *const () },
+        ObjcMethod { name: b"hash\0".as_ptr(), types: b"Q16@0:8\0".as_ptr(), imp: blk_hash as *const () },
+        ObjcMethod {
+            name: b"respondsToSelector:\0".as_ptr(),
+            types: b"B24@0:8:16\0".as_ptr(),
+            imp: blk_responds as *const (),
+        },
+    ],
+});
+
+macro_rules! define_block_class {
+    ($sym:ident, $meta:ident, $ro:ident, $mro:ident, $name:literal, $methods:ident) => {
+        static $ro: Shared<ObjcRo> = Shared(ObjcRo {
+            flags: 2,
+            instance_start: 8,
+            instance_size: 32,
+            reserved: 0,
+            ivar_layout: 0,
+            name: concat!($name, "\0").as_ptr(),
+            methods: (&raw const $methods.0).cast(),
+            protocols: 0,
+            ivars: 0,
+            weak_ivar_layout: 0,
+            properties: 0,
+        });
+        static $mro: Shared<ObjcRo> = Shared(ObjcRo {
+            flags: 3,
+            instance_start: 40,
+            instance_size: 40,
+            reserved: 0,
+            ivar_layout: 0,
+            name: concat!($name, "\0").as_ptr(),
+            methods: (&raw const BLOCK_CLS_METHODS.0).cast(),
+            protocols: 0,
+            ivars: 0,
+            weak_ivar_layout: 0,
+            properties: 0,
+        });
+        static $meta: Shared<ObjcClass> = Shared(ObjcClass {
+            isa: &raw const $meta.0,
+            superclass: &raw const $sym.0,
+            cache: &raw const EMPTY_CACHE,
+            vtable: 0,
+            data: &raw const $mro.0,
+        });
+        #[unsafe(no_mangle)]
+        static $sym: Shared<ObjcClass> = Shared(ObjcClass {
+            isa: &raw const $meta.0,
+            superclass: core::ptr::null(),
+            cache: &raw const EMPTY_CACHE,
+            vtable: 0,
+            data: &raw const $ro.0,
+        });
+    };
+}
+
+define_block_class!(
+    _NSConcreteStackBlock,
+    META_STACK_BLOCK,
+    RO_STACK_BLOCK,
+    MRO_STACK_BLOCK,
+    "__NSStackBlock__",
+    BLOCK_NONHEAP_METHODS
+);
+define_block_class!(
+    _NSConcreteMallocBlock,
+    META_MALLOC_BLOCK,
+    RO_MALLOC_BLOCK,
+    MRO_MALLOC_BLOCK,
+    "__NSMallocBlock__",
+    BLOCK_MALLOC_METHODS
+);
+define_block_class!(
+    _NSConcreteAutoBlock,
+    META_AUTO_BLOCK,
+    RO_AUTO_BLOCK,
+    MRO_AUTO_BLOCK,
+    "__NSAutoBlock__",
+    BLOCK_NONHEAP_METHODS
+);
+define_block_class!(
+    _NSConcreteFinalizingBlock,
+    META_FINALIZING_BLOCK,
+    RO_FINALIZING_BLOCK,
+    MRO_FINALIZING_BLOCK,
+    "__NSFinalizingBlock__",
+    BLOCK_NONHEAP_METHODS
+);
+define_block_class!(
+    _NSConcreteGlobalBlock,
+    META_GLOBAL_BLOCK,
+    RO_GLOBAL_BLOCK,
+    MRO_GLOBAL_BLOCK,
+    "__NSGlobalBlock__",
+    BLOCK_NONHEAP_METHODS
+);
+define_block_class!(
+    _NSConcreteWeakBlockVariable,
+    META_WEAK_BLOCK,
+    RO_WEAK_BLOCK,
+    MRO_WEAK_BLOCK,
+    "__NSWeakBlockVariable__",
+    BLOCK_NONHEAP_METHODS
+);
+
+#[used]
+#[unsafe(link_section = "__DATA,__objc_classlist,regular,no_dead_strip")]
+static BLOCK_CLASSLIST: Shared<[*const ObjcClass; 6]> = Shared([
+    &raw const _NSConcreteStackBlock.0,
+    &raw const _NSConcreteMallocBlock.0,
+    &raw const _NSConcreteAutoBlock.0,
+    &raw const _NSConcreteFinalizingBlock.0,
+    &raw const _NSConcreteGlobalBlock.0,
+    &raw const _NSConcreteWeakBlockVariable.0,
+]);
 
 struct SysBlocks;
 

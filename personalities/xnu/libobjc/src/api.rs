@@ -43,7 +43,18 @@ pub extern "C" fn objc_getClass(name: *const c_char) -> u64 {
     if name.is_null() {
         return 0;
     }
-    lock().rt.class_named(&cstr(name)).unwrap_or(0)
+    let s = cstr(name);
+    let cls = lock().rt.class_named(&s).unwrap_or(0);
+    let mut b0 = [0u8; 8];
+    let mut b1 = [0u8; 8];
+    let n0 = s.len().min(8);
+    b0[..n0].copy_from_slice(&s[..n0]);
+    if s.len() > 8 {
+        let n1 = (s.len() - 8).min(8);
+        b1[..n1].copy_from_slice(&s[8..8 + n1]);
+    }
+    crate::flight::record(b"objc_getClass\0", u64::from_le_bytes(b0), u64::from_le_bytes(b1), s.len() as u64, cls);
+    cls
 }
 
 #[unsafe(no_mangle)]
@@ -121,13 +132,39 @@ pub extern "C" fn class_getInstanceMethod(cls: u64, s: u64) -> u64 {
     if cls == 0 || s == 0 {
         return 0;
     }
-    if let Some(m) = lock().rt.find_method(cls, s) {
-        return m;
+    let m = if let Some(m) = lock().rt.find_method(cls, s) {
+        m
+    } else if resolve(cls, s) {
+        lock().rt.find_method(cls, s).unwrap_or(0)
+    } else {
+        0
+    };
+    if m == 0 {
+        let mut s0 = 0u64;
+        let mut s1 = 0u64;
+        let mut s2 = 0u64;
+        // SAFETY: `s` is a registered NUL-terminated selector name pointer.
+        unsafe {
+            let p = s as *const u8;
+            for i in 0..24 {
+                let b = *p.add(i);
+                if b == 0 {
+                    break;
+                }
+                if i < 8 {
+                    s0 |= u64::from(b) << (i * 8);
+                } else if i < 16 {
+                    s1 |= u64::from(b) << ((i - 8) * 8);
+                } else {
+                    s2 |= u64::from(b) << ((i - 16) * 8);
+                }
+            }
+        }
+        crate::flight::record(b"class_getInstMethod:MISS\0", s0, s1, s2, cls);
+    } else {
+        crate::flight::record(b"class_getInstanceMethod\0", cls, s, 0, m);
     }
-    if resolve(cls, s) {
-        return lock().rt.find_method(cls, s).unwrap_or(0);
-    }
-    0
+    m
 }
 
 #[unsafe(no_mangle)]
@@ -136,7 +173,9 @@ pub extern "C" fn class_getClassMethod(cls: u64, s: u64) -> u64 {
         return 0;
     }
     let meta = lock().rt.class(cls).map_or(0, |c| if c.meta { cls } else { c.isa });
-    class_getInstanceMethod(meta, s)
+    let m = class_getInstanceMethod(meta, s);
+    crate::flight::record(b"class_getClassMethod\0", cls, s, meta, m);
+    m
 }
 
 #[unsafe(no_mangle)]
@@ -426,11 +465,14 @@ pub extern "C" fn method_getTypeEncoding(m: u64) -> *const c_char {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn method_setImplementation(m: u64, imp: u64) -> u64 {
-    lock().rt.set_imp(m, imp)
+    let old = lock().rt.set_imp(m, imp);
+    crate::flight::record(b"method_setImplementation\0", m, imp, 0, old);
+    old
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn method_exchangeImplementations(a: u64, b: u64) {
+    crate::flight::record(b"method_exchangeImplementations\0", a, b, 0, 0);
     lock().rt.exchange(a, b);
 }
 

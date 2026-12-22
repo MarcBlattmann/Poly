@@ -53,6 +53,7 @@ mod sys {
         pub fn _dyld_image_count() -> u32;
         pub fn _dyld_get_image_header(i: u32) -> *const c_void;
         pub fn _dyld_get_image_name(i: u32) -> *const c_char;
+        pub fn _dyld_register_func_for_add_image(func: unsafe extern "C" fn(*const c_void, isize));
     }
 }
 
@@ -93,6 +94,74 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     unsafe { sys::abort() }
 }
 
+/// Lock-free 64-entry flight recorder for libobjc (registers with XNU via `SYS_POLY_SET_TRACE_RING`).
+pub(crate) mod flight {
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    const CAP: usize = 64;
+    const SYS_POLY_SET_TRACE_RING: u64 = 0x5000_0003;
+    const LIB_TAG: &[u8] = b"libobjc\0";
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Entry {
+        tag_ptr: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        ret: u64,
+    }
+
+    #[repr(C)]
+    struct Ring {
+        head: AtomicU32,
+        capacity: u32,
+        name_ptr: u64,
+        entries: UnsafeCell<[Entry; CAP]>,
+    }
+
+    // SAFETY: diagnostic ring read by kernel only on fault.
+    unsafe impl Sync for Ring {}
+
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    static RING: Ring = Ring {
+        head: AtomicU32::new(0),
+        capacity: CAP as u32,
+        name_ptr: 0,
+        entries: UnsafeCell::new([Entry { tag_ptr: 0, a0: 0, a1: 0, a2: 0, ret: 0 }; CAP]),
+    };
+
+    #[inline]
+    pub(crate) fn record(tag: &'static [u8], a0: u64, a1: u64, a2: u64, ret: u64) {
+        if !REGISTERED.swap(true, Ordering::AcqRel) {
+            let ptr = &raw const RING as *mut Ring;
+            // SAFETY: one-time init before kernel reads ring.
+            unsafe { (*ptr).name_ptr = LIB_TAG.as_ptr() as u64 };
+            #[cfg(target_arch = "x86_64")]
+            {
+                let _r: u64;
+                // SAFETY: Poly-private XNU syscall `SYS_POLY_SET_TRACE_RING`.
+                unsafe {
+                    core::arch::asm!(
+                        "syscall",
+                        inlateout("rax") SYS_POLY_SET_TRACE_RING => _r,
+                        in("rdi") ptr as u64,
+                        lateout("rcx") _,
+                        lateout("r11") _,
+                        options(nostack),
+                    );
+                }
+            }
+        }
+        let idx = RING.head.fetch_add(1, Ordering::Relaxed) as usize % CAP;
+        // SAFETY: diagnostic ring buffer.
+        unsafe {
+            (*RING.entries.get())[idx] = Entry { tag_ptr: tag.as_ptr() as u64, a0, a1, a2, ret };
+        }
+    }
+}
+
 /// Write bytes to standard error.
 pub(crate) fn write_err(b: &[u8]) {
     // SAFETY: a plain write of a valid buffer.
@@ -128,6 +197,10 @@ impl Mem for Raw {
         }
         // SAFETY: see the type's documentation.
         unsafe { core::ptr::read_unaligned(addr as *const u64) }
+    }
+    fn write_u32(&mut self, addr: u64, value: u32) {
+        // SAFETY: non-fragile ivar offset globals live in writable `__DATA`.
+        unsafe { core::ptr::write_unaligned(addr as *mut u32, value) }
     }
     fn write_u64(&mut self, addr: u64, value: u64) {
         // SAFETY: selector references and class objects the runtime made:
@@ -258,26 +331,52 @@ pub(crate) fn sel(name: &[u8]) -> u64 {
     lock().rt.sel(&mut Raw, name)
 }
 
+fn map_one_image(header: u64, name: u64) {
+    if header == 0 {
+        return;
+    }
+    let load = sel(b"load");
+    let plan = lock().rt.map_image(&mut Raw, header, name).0;
+    for (cls, imp) in plan {
+        // SAFETY: a +load method: (self, _cmd).
+        let f: extern "C" fn(u64, u64) = unsafe { core::mem::transmute(imp as usize) };
+        f(cls, load);
+    }
+}
+
+unsafe extern "C" fn on_add_image(header: *const core::ffi::c_void, _slide: isize) {
+    if header.is_null() {
+        return;
+    }
+    // SAFETY: libdyld's image table (ADR 0258).
+    let count = unsafe { sys::_dyld_image_count() };
+    let mut name = 0u64;
+    for i in 0..count {
+        // SAFETY: `i < count`.
+        if unsafe { sys::_dyld_get_image_header(i) } == header {
+            // SAFETY: `i < count`.
+            name = unsafe { sys::_dyld_get_image_name(i) } as u64;
+            break;
+        }
+    }
+    map_one_image(header as u64, name);
+}
+
 /// Map every image dyld loaded (libraries before the program: the reverse
 /// of the load order; this library's own image brings NSObject), then run
-/// their `+load` methods, image by image.
+/// their `+load` methods, image by image, and register an add-image hook
+/// so `dlopen`'d frameworks (such as `Foundation`, `AppKit`, and app
+/// frameworks) are also mapped before their initializers run.
 fn start() {
     // SAFETY: libdyld's image table (ADR 0258).
     let count = unsafe { sys::_dyld_image_count() };
-    let load = sel(b"load");
     for i in (0..count).rev() {
         // SAFETY: as above.
         let (header, name) = unsafe { (sys::_dyld_get_image_header(i) as u64, sys::_dyld_get_image_name(i) as u64) };
-        if header == 0 {
-            continue;
-        }
-        let plan = lock().rt.map_image(&mut Raw, header, name).0;
-        for (cls, imp) in plan {
-            // SAFETY: a +load method: (self, _cmd).
-            let f: extern "C" fn(u64, u64) = unsafe { core::mem::transmute(imp as usize) };
-            f(cls, load);
-        }
+        map_one_image(header, name);
     }
+    // SAFETY: `on_add_image` has the exact dyld callback signature.
+    unsafe { sys::_dyld_register_func_for_add_image(on_add_image) };
 }
 
 /// The initializer dyld runs for this library.

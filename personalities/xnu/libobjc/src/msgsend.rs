@@ -226,10 +226,15 @@ pub(crate) fn initialize(cls: u64) {
     };
     initialize(sup);
     let s = sel(b"initialize");
-    let imp = lock().rt.lookup(meta, s);
+    let (imp, is_stub) = {
+        let mut g = lock();
+        let stub = g.rt.class(cls).is_some_and(|c| c.stub) || g.rt.class(meta).is_some_and(|c| c.stub);
+        (g.rt.lookup(meta, s), stub)
+    };
     match imp {
         // SAFETY: +initialize is (self, _cmd).
         Some(imp) => unsafe { core::mem::transmute::<usize, extern "C" fn(u64, u64)>(imp as usize)(cls, s) },
+        None if is_stub => {}
         None => unrecognized(cls, s, meta),
     }
     if let Some(c) = lock().rt.class_mut(cls) {
@@ -262,6 +267,97 @@ pub(crate) fn resolve(cls: u64, s: u64) -> bool {
     f(target, resolver, s) != 0
 }
 
+extern "C" fn stub_nil_imp(_this: u64, _cmd: u64) -> u64 {
+    0
+}
+
+const CF_IMMORTAL: u64 = 1 << 16;
+
+extern "C" fn cf_type_retain(this: u64, _cmd: u64) -> u64 {
+    if this != 0 {
+        let info = Raw.u64(this + 8);
+        if info & CF_IMMORTAL == 0 {
+            // SAFETY: unbridged CF-layout object has `AtomicU64` retain count at offset 16.
+            let rc = unsafe { &*((this + 16) as *const core::sync::atomic::AtomicU64) };
+            rc.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    this
+}
+
+extern "C" fn cf_type_release(this: u64, _cmd: u64) {
+    if this != 0 {
+        let info = Raw.u64(this + 8);
+        if info & CF_IMMORTAL == 0 {
+            // SAFETY: unbridged CF-layout object has `AtomicU64` retain count at offset 16.
+            let rc = unsafe { &*((this + 16) as *const core::sync::atomic::AtomicU64) };
+            let cur = rc.load(core::sync::atomic::Ordering::Acquire);
+            if cur > 1 {
+                rc.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+            }
+        }
+    }
+}
+
+extern "C" fn cf_type_autorelease(this: u64, _cmd: u64) -> u64 {
+    crate::memory::autorelease_obj(this)
+}
+
+extern "C" fn cf_type_retain_count(this: u64, _cmd: u64) -> u64 {
+    if this == 0 {
+        return 0;
+    }
+    let info = Raw.u64(this + 8);
+    if info & CF_IMMORTAL != 0 { 0x0FFF_FFFF_FFFF_FFFF } else { Raw.u64(this + 16) }
+}
+
+extern "C" fn cf_type_self(this: u64, _cmd: u64) -> u64 {
+    this
+}
+
+extern "C" fn cf_type_hash(this: u64, _cmd: u64) -> u64 {
+    this
+}
+
+extern "C" fn cf_type_is_equal(this: u64, _cmd: u64, other: u64) -> i8 {
+    i8::from(this == other)
+}
+
+/// Fallback IMP lookup for CoreFoundation / CoreGraphics / CoreText / IOSurface
+/// objects whose `isa` is a static CF `Class { objc: [0; 10], type_id }`.
+fn cf_type_fallback(cls: u64, s: u64) -> Option<u64> {
+    if cls == 0 || Raw.u64(cls) != 0 {
+        return None;
+    }
+    let type_id = Raw.u64(cls + 80);
+    if type_id == 0 || type_id >= 1024 {
+        return None;
+    }
+    let sn = Raw.cstr(s);
+    match sn.as_slice() {
+        b"retain" => return Some(cf_type_retain as *const () as u64),
+        b"release" => return Some(cf_type_release as *const () as u64),
+        b"autorelease" => return Some(cf_type_autorelease as *const () as u64),
+        b"retainCount" => return Some(cf_type_retain_count as *const () as u64),
+        b"self" => return Some(cf_type_self as *const () as u64),
+        b"hash" => return Some(cf_type_hash as *const () as u64),
+        b"isEqual:" => return Some(cf_type_is_equal as *const () as u64),
+        b"copyWithZone:" => return Some(cf_type_retain as *const () as u64),
+        _ => {}
+    }
+    let bridged_name: &[u8] = match type_id {
+        320 => b"NSFont",
+        321 => b"NSFontDescriptor",
+        56 => b"NSAttributedString",
+        27 => b"NSError",
+        55 => b"NSLocale",
+        _ => b"NSObject",
+    };
+    let mut g = lock();
+    let target = g.rt.class_named(bridged_name).or_else(|| g.rt.class_named(b"NSObject"))?;
+    g.rt.lookup(target, s)
+}
+
 /// The IMP for `s` sent to `receiver`, searching from `cls`.
 fn lookup_imp(cls: u64, s: u64, receiver: u64, init: bool) -> u64 {
     if init {
@@ -275,6 +371,26 @@ fn lookup_imp(cls: u64, s: u64, receiver: u64, init: bool) -> u64 {
         if !resolve(cls, s) {
             if let Some(imp) = lock().rt.lookup(cls, s) {
                 return imp;
+            }
+            if lock().rt.class(cls).is_none()
+                && let Some(imp) = cf_type_fallback(cls, s)
+            {
+                return imp;
+            }
+            if lock().rt.class(cls).is_some_and(|c| c.stub) {
+                let mut b0 = [0u8; 8];
+                let mut b1 = [0u8; 8];
+                if s != 0 {
+                    let sn = Raw.cstr(s);
+                    let n0 = sn.len().min(8);
+                    b0[..n0].copy_from_slice(&sn[..n0]);
+                    if sn.len() > 8 {
+                        let n1 = (sn.len() - 8).min(8);
+                        b1[..n1].copy_from_slice(&sn[8..8 + n1]);
+                    }
+                }
+                crate::flight::record(b"stub_nil\0", u64::from_le_bytes(b0), u64::from_le_bytes(b1), cls, receiver);
+                return stub_nil_imp as *const () as u64;
             }
             unrecognized(cls, s, receiver);
         }
@@ -358,5 +474,5 @@ pub(crate) fn unrecognized(cls: u64, s: u64, receiver: u64) -> ! {
     });
     push_hex(&mut m, receiver);
     m.extend_from_slice(b" (no message forward handler is installed)\n");
-    fatal(&m)
+    fatal(&m);
 }

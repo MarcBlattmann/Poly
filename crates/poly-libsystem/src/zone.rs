@@ -56,7 +56,7 @@ pub struct MallocStatistics {
     pub size_allocated: usize,
 }
 
-/// Darwin's `struct malloc_introspection_t` (`<malloc/malloc.h>`): 128 bytes on x86-64.
+/// Darwin's `struct malloc_introspection_t` (`<malloc/malloc.h>`): 136 bytes on x86-64.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct MallocIntrospection {
@@ -76,10 +76,11 @@ pub struct MallocIntrospection {
     pub reinit_lock: Option<IntrospectZoneVoidFn>,                    // 104
     pub print_task: Option<IntrospectPrintTaskFn>,                    // 112
     pub task_statistics: Option<IntrospectTaskStatisticsFn>,          // 120
+    pub zone_in_use: Option<IntrospectZoneBoolFn>,                    // 128
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<MallocIntrospection>() == 128);
+const _: () = assert!(core::mem::size_of::<MallocIntrospection>() == 136);
 
 /// Darwin's `struct malloc_zone_t` (`<malloc/malloc.h>`): 200 bytes on x86-64.
 #[repr(C)]

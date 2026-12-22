@@ -423,8 +423,58 @@ pub fn generate_stub_ir(framework: &str, symbols: &[String]) -> String {
         );
     }
 
+    let mut objc_classes: Vec<String> = Vec::new();
+    let mut objc_metaclasses: BTreeSet<String> = BTreeSet::new();
+    for sym in symbols {
+        if let Some(name) = sym.strip_prefix("_OBJC_METACLASS_$_") {
+            objc_metaclasses.insert(name.to_string());
+        }
+    }
+    let has_objc_class = symbols.iter().any(|s| s.starts_with("_OBJC_CLASS_$_"));
+    if has_objc_class {
+        let _ = writeln!(ir, "%objc_ro = type {{ i32, i32, i32, i32, ptr, ptr, ptr, ptr, ptr, ptr, ptr }}");
+        let _ = writeln!(ir, "%objc_cls = type {{ ptr, ptr, ptr, ptr, ptr }}\n");
+    }
+
+    let mut emitted_metas: BTreeSet<String> = BTreeSet::new();
     for (idx, sym) in symbols.iter().enumerate() {
         let escaped_sym = llvm_escape(sym.as_bytes());
+        if let Some(cls_name) = sym.strip_prefix("_OBJC_CLASS_$_") {
+            let name_bytes = [cls_name.as_bytes(), b"\0"].concat();
+            let name_len = name_bytes.len();
+            let name_esc = llvm_escape(&name_bytes);
+            let meta_sym = if objc_metaclasses.contains(cls_name) {
+                emitted_metas.insert(cls_name.to_string());
+                format!("@\"\\01_OBJC_METACLASS_$_{}\"", llvm_escape(cls_name.as_bytes()))
+            } else {
+                format!("@objc_meta_{idx}")
+            };
+            let meta_linkage = if objc_metaclasses.contains(cls_name) { "" } else { "internal " };
+            let _ = writeln!(ir, "@objc_name_{idx} = private unnamed_addr constant [{name_len} x i8] c\"{name_esc}\"");
+            let _ = writeln!(
+                ir,
+                "@objc_ro_{idx} = internal constant %objc_ro {{ i32 8388608, i32 8, i32 8, i32 0, ptr null, ptr @objc_name_{idx}, ptr null, ptr null, ptr null, ptr null, ptr null }}, align 8"
+            );
+            let _ = writeln!(
+                ir,
+                "@objc_mro_{idx} = internal constant %objc_ro {{ i32 8388609, i32 40, i32 40, i32 0, ptr null, ptr @objc_name_{idx}, ptr null, ptr null, ptr null, ptr null, ptr null }}, align 8"
+            );
+            let _ = writeln!(
+                ir,
+                "{meta_sym} = {meta_linkage}global %objc_cls {{ ptr {meta_sym}, ptr null, ptr null, ptr null, ptr @objc_mro_{idx} }}, align 8"
+            );
+            let _ = writeln!(
+                ir,
+                "@\"\\01{escaped_sym}\" = global %objc_cls {{ ptr {meta_sym}, ptr null, ptr null, ptr null, ptr @objc_ro_{idx} }}, align 8"
+            );
+            objc_classes.push(format!("ptr @\"\\01{escaped_sym}\""));
+            continue;
+        }
+        if let Some(cls_name) = sym.strip_prefix("_OBJC_METACLASS_$_")
+            && emitted_metas.contains(cls_name)
+        {
+            continue;
+        }
         if is_data_symbol(sym) {
             let _ = writeln!(ir, "@\"\\01{escaped_sym}\" = global [64 x i8] zeroinitializer, align 8");
             continue;
@@ -447,6 +497,19 @@ pub fn generate_stub_ir(framework: &str, symbols: &[String]) -> String {
              done:\n\
                ret i64 0\n\
              }}\n"
+        );
+    }
+
+    if !objc_classes.is_empty() {
+        let n = objc_classes.len();
+        let list = objc_classes.join(", ");
+        let _ = writeln!(
+            ir,
+            "@stub_objc_classlist = internal global [{n} x ptr] [{list}], section \"__DATA,__objc_classlist,regular,no_dead_strip\", align 8"
+        );
+        let _ = writeln!(
+            ir,
+            "@llvm.used = appending global [1 x ptr] [ptr @stub_objc_classlist], section \"llvm.metadata\""
         );
     }
 
@@ -590,6 +653,51 @@ pub fn patch_install_name(bytes: &mut [u8], new_name: &str) -> Result {
         off += cmdsize;
     }
     Err("no LC_ID_DYLIB found".into())
+}
+
+/// Patch a matching `LC_LOAD_DYLIB` / `LC_REEXPORT_DYLIB` dependency path in a
+/// thin 64-bit Mach-O binary in place, provided `new_dep.len() <= old_dep.len()`.
+fn patch_dylib_dep(bytes: &mut [u8], old_dep: &str, new_dep: &str) -> Result {
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const LC_LOAD_DYLIB: u32 = 0x0c;
+    const LC_REEXPORT_DYLIB: u32 = 0x8000_001f;
+    if bytes.len() < 32 {
+        return Err("Mach-O too short".into());
+    }
+    let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    if magic != MH_MAGIC_64 {
+        return Err(format!("expected MH_MAGIC_64, got {magic:#x}"));
+    }
+    let ncmds = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+    let sizeofcmds = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
+    let mut off = 32usize;
+    let end = off.checked_add(sizeofcmds).filter(|&e| e <= bytes.len()).ok_or("load commands out of bounds")?;
+    for _ in 0..ncmds {
+        if off + 8 > end {
+            return Err("truncated load command".into());
+        }
+        let cmd = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let cmdsize = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+        if cmdsize < 8 || off + cmdsize > end {
+            return Err("invalid load command size".into());
+        }
+        if (cmd == LC_LOAD_DYLIB || cmd == LC_REEXPORT_DYLIB) && cmdsize >= 24 {
+            let name_off = u32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap()) as usize;
+            if name_off < cmdsize {
+                let field = &mut bytes[off + name_off..off + cmdsize];
+                let old_len = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+                if &field[..old_len] == old_dep.as_bytes() {
+                    if new_dep.len() > old_len {
+                        return Err(format!("new dep {new_dep:?} exceeds {old_dep:?}"));
+                    }
+                    field.fill(0);
+                    field[..new_dep.len()].copy_from_slice(new_dep.as_bytes());
+                }
+            }
+        }
+        off += cmdsize;
+    }
+    Ok(())
 }
 
 /// A staged macOS system library or framework.
@@ -786,6 +894,22 @@ pub fn stage_system_for(specs: &BTreeMap<String, LibSpec>, work_dir: &Path) -> R
             real_frameworks.push(load_real_framework(&stem, &install, &real_install, (rel, bytes))?);
         }
     }
+    // When CoreFoundation is wrapped (because real macOS places bridged
+    // Foundation ObjC classes like `NSArray`, `NSDictionary`, `NSUserDefaults`
+    // in CoreFoundation while Poly defines them in Foundation), retarget
+    // Foundation's CoreFoundation dependency to `CFReal` so `CoreFoundation`
+    // can cleanly `-reexport_library` both `CFReal` and `Foundation` with a
+    // strict acyclic DAG (`CoreFoundation -> Foundation -> CFReal`).
+    let cf_needs_wrap = real_frameworks.iter().find(|fw| fw.install == crate::corefoundation::INSTALL).and_then(|cf| {
+        let spec = specs.get(crate::corefoundation::INSTALL)?;
+        spec.symbols.iter().any(|s| !cf.exports.contains(s)).then(|| cf.real_install.clone())
+    });
+    if let Some(cf_real) = cf_needs_wrap
+        && let Some(found) = real_frameworks.iter_mut().find(|fw| fw.install == crate::foundation::INSTALL)
+    {
+        patch_dylib_dep(&mut found.bytes, crate::corefoundation::INSTALL, &cf_real)?;
+    }
+
     real_libs += real_frameworks.len();
     let real_by_install: BTreeMap<&str, &RealFramework> =
         real_frameworks.iter().map(|fw| (fw.install.as_str(), fw)).collect();
@@ -826,11 +950,36 @@ pub fn stage_system_for(specs: &BTreeMap<String, LibSpec>, work_dir: &Path) -> R
         }
 
         if let Some(fw) = real_by_install.get(install.as_str()) {
-            let missing: Vec<String> = spec.symbols.iter().filter(|s| !fw.exports.contains(*s)).cloned().collect();
+            // Real macOS places bridged Foundation ObjC classes (`NSArray`,
+            // `NSDictionary`, `NSUserDefaults`, `NSURL`, ...) in CoreFoundation;
+            // Poly implements them in `Foundation`. Re-export `Foundation` from
+            // `CoreFoundation`'s wrapper so binaries importing those classes from
+            // CoreFoundation bind to the real ObjC classes instead of zero stubs.
+            let mut extra_reexports: Vec<PathBuf> = Vec::new();
+            let mut extra_exports: BTreeSet<&str> = BTreeSet::new();
+            if install == crate::corefoundation::INSTALL
+                && let Some(found) = real_by_install.get(crate::foundation::INSTALL)
+            {
+                let found_path = sysroot.join(&found.rel);
+                if let Some(p) = found_path.parent() {
+                    std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+                }
+                std::fs::write(&found_path, &found.bytes).map_err(|e| format!("{}: {e}", found_path.display()))?;
+                extra_reexports.push(found_path);
+                for sym in &found.exports {
+                    extra_exports.insert(sym.as_str());
+                }
+            }
+            let missing: Vec<String> = spec
+                .symbols
+                .iter()
+                .filter(|s| !fw.exports.contains(*s) && !extra_exports.contains(s.as_str()))
+                .cloned()
+                .collect();
             let provided = spec.symbols.len() - missing.len();
             real_symbols += provided;
             real_breakdown.push((fw.stem.clone(), provided, spec.symbols.len()));
-            if missing.is_empty() {
+            if missing.is_empty() && extra_reexports.is_empty() {
                 files.push(StagedLib { path: fw.rel.clone(), bytes: fw.bytes.clone() });
             } else {
                 let mut patched = fw.bytes.clone();
@@ -843,9 +992,11 @@ pub fn stage_system_for(specs: &BTreeMap<String, LibSpec>, work_dir: &Path) -> R
                 std::fs::write(&real_path, &patched).map_err(|e| format!("{}: {e}", real_path.display()))?;
                 files.push(StagedLib { path: real_rel.to_string(), bytes: patched });
 
+                let mut reexports = vec![real_path];
+                reexports.extend(extra_reexports);
                 let out = sysroot.join(rel);
                 let stem = format!("wrap_{}", fw.stem);
-                compile_and_link_stub(&tools, &stem, install, &missing, &[real_path], &out)?;
+                compile_and_link_stub(&tools, &stem, install, &missing, &reexports, &out)?;
                 let bytes = std::fs::read(&out).map_err(|e| format!("{}: {e}", out.display()))?;
                 files.push(StagedLib { path: rel.to_string(), bytes });
                 wrapped_libs += 1;
@@ -871,6 +1022,8 @@ pub fn stage_system_for(specs: &BTreeMap<String, LibSpec>, work_dir: &Path) -> R
             files.push(StagedLib { path: fw.rel.clone(), bytes: fw.bytes.clone() });
         }
     }
+
+    symlinks.push(("usr/lib/libSystem.dylib".into(), "libSystem.B.dylib".into()));
 
     Ok(StagedSystem { files, symlinks, real_libs, stub_libs, wrapped_libs, real_symbols, stub_symbols, real_breakdown })
 }
@@ -1504,7 +1657,8 @@ mod tests {
         assert!(ir.contains("atomicrmw xchg"));
         assert!(ir.contains("33554436")); // 0x2000000 | SYS_write(4)
         assert!(ir.contains("define i64 @\"\\01_MIDIClientCreate\""));
-        assert!(ir.contains("@\"\\01_OBJC_CLASS_$_Foo\" = global [64 x i8] zeroinitializer"));
+        assert!(ir.contains("@\"\\01_OBJC_CLASS_$_Foo\" = global %objc_cls"));
+        assert!(ir.contains("__DATA,__objc_classlist"));
     }
 
     #[test]

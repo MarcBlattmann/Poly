@@ -126,7 +126,7 @@ unsafe fn create_queue(label: *const c_char, attr: *const QueueAttr, target: *co
     state.ensure_init();
     let id = state.alloc_id();
     let obj = Box::new(QueueObj {
-        header: DispatchHeader { isa: 0, kind: kind::QUEUE, _pad: 0, id },
+        header: DispatchHeader::new(kind::QUEUE, id),
         meta: ObjectMeta { target_queue: target_id, ..ObjectMeta::new() },
         queue: Queue::new(id, qkind, label_bytes, qos_class, rel_prio, target_id),
     });
@@ -739,7 +739,7 @@ pub extern "C" fn dispatch_group_create() -> *mut c_void {
     let mut state = STATE.lock();
     let id = state.alloc_id();
     let obj = Box::new(GroupObj {
-        header: DispatchHeader { isa: 0, kind: kind::GROUP, _pad: 0, id },
+        header: DispatchHeader::new(kind::GROUP, id),
         meta: ObjectMeta::new(),
         group: Group::new(),
     });
@@ -934,7 +934,7 @@ pub extern "C" fn dispatch_semaphore_create(value: isize) -> *mut c_void {
     let mut state = STATE.lock();
     let id = state.alloc_id();
     let obj = Box::new(SemaphoreObj {
-        header: DispatchHeader { isa: 0, kind: kind::SEMAPHORE, _pad: 0, id },
+        header: DispatchHeader::new(kind::SEMAPHORE, id),
         meta: ObjectMeta::new(),
         semaphore: sem,
     });
@@ -1050,7 +1050,7 @@ pub unsafe extern "C" fn dispatch_source_create(
     state.ensure_init();
     let id = state.alloc_id();
     let obj = Box::new(SourceObj {
-        header: DispatchHeader { isa: 0, kind: kind::SOURCE, _pad: 0, id },
+        header: DispatchHeader::new(kind::SOURCE, id),
         // Sources start suspended (suspend_count == 1).
         meta: ObjectMeta::new_suspended(),
         source,
@@ -1262,11 +1262,7 @@ pub unsafe extern "C" fn dispatch_source_get_data(source: *const c_void) -> usiz
 fn alloc_data_obj(data: DispatchData) -> *mut c_void {
     let mut state = STATE.lock();
     let id = state.alloc_id();
-    let obj = Box::new(DataObj {
-        header: DispatchHeader { isa: 0, kind: kind::DATA, _pad: 0, id },
-        meta: ObjectMeta::new(),
-        data,
-    });
+    let obj = Box::new(DataObj { header: DispatchHeader::new(kind::DATA, id), meta: ObjectMeta::new(), data });
     Box::into_raw(obj) as *mut c_void
 }
 

@@ -193,6 +193,73 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     crash("internal error")
 }
 
+mod flight {
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    const CAP: usize = 64;
+    const SYS_POLY_SET_TRACE_RING: u64 = 0x5000_0003;
+    const LIB_TAG: &[u8] = b"CoreGraphics\0";
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Entry {
+        tag_ptr: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        ret: u64,
+    }
+
+    #[repr(C)]
+    struct Ring {
+        head: AtomicU32,
+        capacity: u32,
+        name_ptr: u64,
+        entries: UnsafeCell<[Entry; CAP]>,
+    }
+
+    // SAFETY: diagnostic ring read by kernel only on fault.
+    unsafe impl Sync for Ring {}
+
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    static RING: Ring = Ring {
+        head: AtomicU32::new(0),
+        capacity: CAP as u32,
+        name_ptr: 0,
+        entries: UnsafeCell::new([Entry { tag_ptr: 0, a0: 0, a1: 0, a2: 0, ret: 0 }; CAP]),
+    };
+
+    #[inline]
+    pub(crate) fn record(tag: &'static [u8], a0: u64, a1: u64, a2: u64, ret: u64) {
+        if !REGISTERED.swap(true, Ordering::AcqRel) {
+            let ptr = &raw const RING as *mut Ring;
+            // SAFETY: one-time init before kernel reads ring.
+            unsafe { (*ptr).name_ptr = LIB_TAG.as_ptr() as u64 };
+            #[cfg(target_arch = "x86_64")]
+            {
+                let _r: u64;
+                // SAFETY: Poly-private XNU syscall `SYS_POLY_SET_TRACE_RING`.
+                unsafe {
+                    core::arch::asm!(
+                        "syscall",
+                        inlateout("rax") SYS_POLY_SET_TRACE_RING => _r,
+                        in("rdi") ptr as u64,
+                        lateout("rcx") _,
+                        lateout("r11") _,
+                        options(nostack),
+                    );
+                }
+            }
+        }
+        let idx = (RING.head.fetch_add(1, Ordering::Relaxed) as usize) % CAP;
+        // SAFETY: diagnostic ring slot.
+        unsafe {
+            (*RING.entries.get())[idx] = Entry { tag_ptr: tag.as_ptr() as u64, a0, a1, a2, ret };
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn __atomic_load_16(_p: *const u8, _order: i32) -> u128 {
     crash("16-byte atomics are not supported")
@@ -462,53 +529,75 @@ fn cs_kind(space: Ref) -> Option<ColorSpaceKind> {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CGColorSpaceGetTypeID() -> CFTypeID {
+    flight::record(b"CGColorSpaceGetTypeID\0", 0, 0, 0, TYPE_COLOR_SPACE as u64);
     TYPE_COLOR_SPACE
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn CGColorSpaceCreateDeviceGray() -> Ref {
-    cs_singleton(ColorSpaceKind::DeviceGray)
+    let r = cs_singleton(ColorSpaceKind::DeviceGray);
+    flight::record(b"CGCSCreateDevGray\0", 0, 0, 0, r as u64);
+    r
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn CGColorSpaceCreateDeviceRGB() -> Ref {
-    cs_singleton(ColorSpaceKind::DeviceRgb)
+    let r = cs_singleton(ColorSpaceKind::DeviceRgb);
+    flight::record(b"CGCSCreateDevRGB\0", 0, 0, 0, r as u64);
+    r
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn CGColorSpaceCreateDeviceCMYK() -> Ref {
-    cs_singleton(ColorSpaceKind::DeviceCmyk)
+    let r = cs_singleton(ColorSpaceKind::DeviceCmyk);
+    flight::record(b"CGCSCreateDevCMYK\0", 0, 0, 0, r as u64);
+    r
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn CGColorSpaceCreateWithName(name: Ref) -> Ref {
     let Some(s) = cf_str_to_rust(name) else {
+        flight::record(b"CGColorSpaceCreateWithName\0", name as u64, 0, 0, 0);
         return core::ptr::null();
     };
-    ColorSpaceKind::from_name(&s).map_or(core::ptr::null(), cs_singleton)
+    let r = ColorSpaceKind::from_name(&s).map_or(core::ptr::null(), cs_singleton);
+    flight::record(b"CGColorSpaceCreateWithName\0", name as u64, s.len() as u64, 0, r as u64);
+    r
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn CGColorSpaceCopyName(space: Ref) -> Ref {
-    cs_kind(space).map_or(core::ptr::null(), |k| rust_to_cf_str(k.name()))
+    let r = cs_kind(space).map_or(core::ptr::null(), |k| rust_to_cf_str(k.name()));
+    flight::record(b"CGColorSpaceCopyName\0", space as u64, 0, 0, r as u64);
+    r
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn CGColorSpaceGetModel(space: Ref) -> i32 {
-    cs_kind(space).map_or(-1, |k| k.model() as i32)
+    let r = cs_kind(space).map_or(-1, |k| k.model() as i32);
+    flight::record(b"CGColorSpaceGetModel\0", space as u64, 0, 0, r as u64);
+    r
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn CGColorSpaceGetNumberOfComponents(space: Ref) -> usize {
-    cs_kind(space).map_or(0, ColorSpaceKind::components)
+    let r = cs_kind(space).map_or(0, ColorSpaceKind::components);
+    flight::record(b"CGColorSpaceGetNumComp\0", space as u64, 0, 0, r as u64);
+    r
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn CGColorSpaceSupportsOutput(space: Ref) -> bool {
-    cs_kind(space).is_some()
+    let r = cs_kind(space).is_some();
+    flight::record(b"CGColorSpaceSupportsOutput\0", space as u64, 0, 0, u64::from(r));
+    r
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn CGColorSpaceIsWideGamutRGB(space: Ref) -> bool {
-    cs_kind(space).is_some_and(ColorSpaceKind::is_wide_gamut)
+    let r = cs_kind(space).is_some_and(ColorSpaceKind::is_wide_gamut);
+    flight::record(b"CGColorSpaceIsWideGamut\0", space as u64, 0, 0, u64::from(r));
+    r
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn CGColorSpaceRetain(space: Ref) -> Ref {
+    flight::record(b"CGColorSpaceRetain\0", space as u64, 0, 0, space as u64);
     retain(space)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn CGColorSpaceRelease(space: Ref) {
+    flight::record(b"CGColorSpaceRelease\0", space as u64, 0, 0, 0);
     // SAFETY: singletons are immortal.
     unsafe { release_as::<ColorSpaceObj>(space) };
 }
@@ -541,39 +630,51 @@ pub extern "C" fn CGColorGetTypeID() -> CFTypeID {
 #[unsafe(no_mangle)]
 pub extern "C" fn CGColorCreate(space: Ref, components: *const f64) -> Ref {
     let Some(kind) = cs_kind(space) else {
+        flight::record(b"CGColorCreate:NULL\0", space as u64, components as u64, 0, 0);
         return core::ptr::null();
     };
     if components.is_null() {
+        flight::record(b"CGColorCreate:NULL2\0", space as u64, 0, 0, 0);
         return core::ptr::null();
     }
     let n = kind.components() + 1;
     // SAFETY: caller provides `n` doubles.
     let slice = unsafe { core::slice::from_raw_parts(components, n) };
-    make_color(kind, slice)
+    let r = make_color(kind, slice);
+    flight::record(b"CGColorCreate\0", space as u64, n as u64, 0, r as u64);
+    r
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn CGColorCreateGenericRGB(r: f64, g: f64, b: f64, a: f64) -> Ref {
-    make_color(ColorSpaceKind::GenericRgb, &[r, g, b, a])
+    let out = make_color(ColorSpaceKind::GenericRgb, &[r, g, b, a]);
+    flight::record(b"CGColorCreateGenRGB\0", 0, 0, 0, out as u64);
+    out
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn CGColorCreateGenericGray(gray: f64, a: f64) -> Ref {
-    make_color(ColorSpaceKind::GenericGray, &[gray, a])
+    let out = make_color(ColorSpaceKind::GenericGray, &[gray, a]);
+    flight::record(b"CGColorCreateGenGray\0", 0, 0, 0, out as u64);
+    out
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn CGColorGetConstantColor(name: Ref) -> Ref {
     let Some(s) = cf_str_to_rust(name) else {
+        flight::record(b"CGColorGetConst:NULL\0", name as u64, 0, 0, 0);
         return core::ptr::null();
     };
-    match s.as_str() {
+    let out = match s.as_str() {
         "kCGColorBlack" => make_color(ColorSpaceKind::DeviceGray, &BLACK_COMPS),
         "kCGColorWhite" => make_color(ColorSpaceKind::DeviceGray, &WHITE_COMPS),
         "kCGColorClear" => make_color(ColorSpaceKind::DeviceGray, &CLEAR_COMPS),
         _ => core::ptr::null(),
-    }
+    };
+    flight::record(b"CGColorGetConst\0", name as u64, s.len() as u64, 0, out as u64);
+    out
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn CGColorCreateCopyWithAlpha(color: Ref, alpha: f64) -> Ref {
     if color.is_null() {
+        flight::record(b"CGColorCopyAlpha:NULL\0", 0, 0, 0, 0);
         return core::ptr::null();
     }
     // SAFETY: valid CGColorRef.
@@ -582,23 +683,30 @@ pub extern "C" fn CGColorCreateCopyWithAlpha(color: Ref, alpha: f64) -> Ref {
     if let Some(last) = comps.last_mut() {
         *last = alpha;
     }
-    make_color(c.space, &comps)
+    let out = make_color(c.space, &comps);
+    flight::record(b"CGColorCopyAlpha\0", color as u64, 0, 0, out as u64);
+    out
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn CGColorCreateCopyByMatchingToColorSpace(space: Ref, _intent: i32, color: Ref, _options: Ref) -> Ref {
     let (Some(dst), false) = (cs_kind(space), color.is_null()) else {
+        flight::record(b"CGColorMatchCS:NULL\0", space as u64, color as u64, 0, 0);
         return core::ptr::null();
     };
     // SAFETY: valid CGColorRef.
     let c = unsafe { &*(color as *const ColorObj) };
     if c.space == dst {
-        return make_color(dst, &c.components);
+        let out = make_color(dst, &c.components);
+        flight::record(b"CGColorMatchCS:SAME\0", space as u64, color as u64, 0, out as u64);
+        return out;
     }
     let lin = poly_cg::color::to_linear_srgb(c.space, &c.components);
     let mut out = alloc::vec![0.0; dst.components() + 1];
     poly_cg::color::from_linear_srgb(dst, lin, &mut out[..dst.components()]);
     out[dst.components()] = c.components.last().copied().unwrap_or(1.0);
-    make_color(dst, &out)
+    let r = make_color(dst, &out);
+    flight::record(b"CGColorMatchCS:CONV\0", space as u64, color as u64, 0, r as u64);
+    r
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn CGColorGetColorSpace(color: Ref) -> Ref {
@@ -673,6 +781,7 @@ pub extern "C" fn CGDataProviderCreateWithData(
     _release_data: Option<extern "C" fn(*mut c_void, *const c_void, usize)>,
 ) -> Ref {
     if data.is_null() && size > 0 {
+        flight::record(b"CGDPCreateWithData:NULL\0", data as u64, size as u64, 0, 0);
         return core::ptr::null();
     }
     let slice = if size == 0 {
@@ -681,10 +790,12 @@ pub extern "C" fn CGDataProviderCreateWithData(
         // SAFETY: caller provides `size` readable bytes.
         unsafe { core::slice::from_raw_parts(data as *const u8, size) }
     };
-    Box::into_raw(Box::new(DataProviderObj {
+    let r = Box::into_raw(Box::new(DataProviderObj {
         header: Header::new(&DP_CLASS, TYPE_DATA_PROVIDER),
         data: slice.to_vec(),
-    })) as Ref
+    })) as Ref;
+    flight::record(b"CGDPCreateWithData\0", data as u64, size as u64, 0, r as u64);
+    r
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn CGDataProviderCreateWithCFData(cf_data: Ref) -> Ref {
@@ -751,16 +862,20 @@ pub extern "C" fn CGImageCreate(
     _intent: i32,
 ) -> Ref {
     if width == 0 || height == 0 || bits_per_component == 0 || provider.is_null() || space.is_null() {
+        flight::record(b"CGImageCreate:FAIL1\0", width as u64, height as u64, provider as u64, space as u64);
         return core::ptr::null();
     }
     if bits_per_pixel == 0 || !bits_per_pixel.is_multiple_of(bits_per_component) {
+        flight::record(b"CGImageCreate:FAIL2\0", bits_per_pixel as u64, bits_per_component as u64, 0, 0);
         return core::ptr::null();
     }
     let min_bpr = width.saturating_mul(bits_per_pixel).div_ceil(8);
     if bytes_per_row < min_bpr {
+        flight::record(b"CGImageCreate:FAIL3\0", bytes_per_row as u64, min_bpr as u64, 0, 0);
         return core::ptr::null();
     }
     let Some(kind) = cs_kind(space) else {
+        flight::record(b"CGImageCreate:FAIL4\0", space as u64, 0, 0, 0);
         return core::ptr::null();
     };
     // SAFETY: valid provider ref.
@@ -1201,9 +1316,46 @@ pub extern "C" fn CGBitmapContextCreate(
     bitmap_info: u32,
 ) -> Ref {
     let kind = cs_kind(space);
+    // Apple `CGBitmapContextCreate` spec: when `data == NULL` and `bytesPerRow == 0`,
+    // CoreGraphics calculates `bytesPerRow` automatically.
+    let bytes_per_row = if bytes_per_row == 0 && data.is_null() && width > 0 {
+        let alpha = bitmap_info & 0x1F;
+        let bpp = if alpha == 7 {
+            bits_per_component
+        } else if let Some(sp) = kind {
+            match sp.model() {
+                poly_cg::ColorSpaceModel::Monochrome => {
+                    if alpha == 0 {
+                        bits_per_component
+                    } else {
+                        bits_per_component * 2
+                    }
+                }
+                _ => {
+                    if bits_per_component == 5 {
+                        16
+                    } else {
+                        bits_per_component * 4
+                    }
+                }
+            }
+        } else {
+            bits_per_component * 4
+        };
+        width.saturating_mul(bpp).div_ceil(8).next_multiple_of(16)
+    } else {
+        bytes_per_row
+    };
     let Some(format) =
         PixelFormat::validate_bitmap_context(width, height, bits_per_component, bytes_per_row, kind, bitmap_info)
     else {
+        flight::record(
+            b"CGBitmapContextCreate:FAIL\0",
+            ((width as u64) << 32) | (height as u64 & 0xffff_ffff),
+            ((bits_per_component as u64) << 32) | (bytes_per_row as u64 & 0xffff_ffff),
+            ((bitmap_info as u64) << 32) | (space as u64 & 0xffff_ffff),
+            data as u64,
+        );
         return core::ptr::null();
     };
     let (ptr, owns) = if data.is_null() {
@@ -1710,9 +1862,82 @@ struct RegionObj {
 }
 
 // ColorSpace
+/// Minimal valid ICC v4.2 sRGB profile (IEC 61966-2-1 primaries adapted to D50 + parametric sRGB TRC).
+fn build_srgb_icc_profile() -> Vec<u8> {
+    const HDR_LEN: usize = 128;
+    const TAG_COUNT: usize = 7;
+    const TAG_TABLE_LEN: usize = 4 + TAG_COUNT * 12;
+    let mut out = alloc::vec![0u8; HDR_LEN + TAG_TABLE_LEN];
+
+    let push_xyz = |buf: &mut Vec<u8>, x: u32, y: u32, z: u32| -> (u32, u32) {
+        let off = buf.len() as u32;
+        buf.extend_from_slice(b"XYZ ");
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&x.to_be_bytes());
+        buf.extend_from_slice(&y.to_be_bytes());
+        buf.extend_from_slice(&z.to_be_bytes());
+        (off, 20)
+    };
+
+    let (r_off, r_len) = push_xyz(&mut out, 0x0000_6FA2, 0x0000_38F5, 0x0000_0390);
+    let (g_off, g_len) = push_xyz(&mut out, 0x0000_6299, 0x0000_B787, 0x0000_18DA);
+    let (b_off, b_len) = push_xyz(&mut out, 0x0000_249B, 0x0000_0F84, 0x0000_B6C3);
+    let (w_off, w_len) = push_xyz(&mut out, 0x0000_F6D6, 0x0001_0000, 0x0000_D32D);
+
+    // Parametric curve type 3: sRGB transfer function (g=2.4, a=1/1.055, b=0.055/1.055, c=1/12.92, d=0.04045).
+    let trc_off = out.len() as u32;
+    out.extend_from_slice(b"para");
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&3u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    for param in [0x0002_6666u32, 0x0000_F2A7, 0x0000_0D59, 0x0000_13D0, 0x0000_0A5B] {
+        out.extend_from_slice(&param.to_be_bytes());
+    }
+    let trc_len = 32u32;
+
+    // Header (128 bytes)
+    let total = out.len() as u32;
+    out[0..4].copy_from_slice(&total.to_be_bytes());
+    out[8..12].copy_from_slice(&0x0420_0000u32.to_be_bytes()); // ICC v4.2.0
+    out[12..16].copy_from_slice(b"mntr");
+    out[16..20].copy_from_slice(b"RGB ");
+    out[20..24].copy_from_slice(b"XYZ ");
+    out[36..40].copy_from_slice(b"acsp");
+    out[68..72].copy_from_slice(&0x0000_F6D6u32.to_be_bytes()); // D50 X
+    out[72..76].copy_from_slice(&0x0001_0000u32.to_be_bytes()); // D50 Y
+    out[76..80].copy_from_slice(&0x0000_D32Du32.to_be_bytes()); // D50 Z
+
+    // Tag table
+    out[HDR_LEN..HDR_LEN + 4].copy_from_slice(&(TAG_COUNT as u32).to_be_bytes());
+    let tags: [(&[u8; 4], u32, u32); TAG_COUNT] = [
+        (b"rXYZ", r_off, r_len),
+        (b"gXYZ", g_off, g_len),
+        (b"bXYZ", b_off, b_len),
+        (b"wtpt", w_off, w_len),
+        (b"rTRC", trc_off, trc_len),
+        (b"gTRC", trc_off, trc_len),
+        (b"bTRC", trc_off, trc_len),
+    ];
+    for (i, (sig, off, len)) in tags.iter().enumerate() {
+        let p = HDR_LEN + 4 + i * 12;
+        out[p..p + 4].copy_from_slice(*sig);
+        out[p + 4..p + 8].copy_from_slice(&off.to_be_bytes());
+        out[p + 8..p + 12].copy_from_slice(&len.to_be_bytes());
+    }
+    out
+}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn CGColorSpaceCopyICCData(_space: Ref) -> Ref {
-    core::ptr::null()
+pub extern "C" fn CGColorSpaceCopyICCData(space: Ref) -> Ref {
+    if space.is_null() {
+        flight::record(b"CGColorSpaceCopyICCData\0", 0, 0, 0, 0);
+        return core::ptr::null();
+    }
+    let icc = build_srgb_icc_profile();
+    // SAFETY: copies ICC profile bytes into a new owned CFDataRef.
+    let r = unsafe { CFDataCreate(core::ptr::null(), icc.as_ptr(), icc.len() as CFIndex) };
+    flight::record(b"CGColorSpaceCopyICCData\0", space as u64, icc.len() as u64, 0, r as u64);
+    r
 }
 
 #[unsafe(no_mangle)]
@@ -1727,7 +1952,9 @@ pub extern "C" fn CGColorSpaceCreateICCBased(
         4 => ColorSpaceKind::DeviceCmyk,
         _ => ColorSpaceKind::SRgb,
     };
-    cs_singleton(kind)
+    let r = cs_singleton(kind);
+    flight::record(b"CGCSCreateICCBased\0", n_components as u64, 0, 0, r as u64);
+    r
 }
 
 // Context text, font, PDF & page helpers
@@ -1820,11 +2047,13 @@ pub extern "C" fn CGFontRenderingGetFontSmoothingDisabled() -> Boolean {
 // Displays, modes & streams
 #[unsafe(no_mangle)]
 pub extern "C" fn CGMainDisplayID() -> u32 {
+    flight::record(b"CGMainDisplayID\0", 0, 0, 0, poly_cg::display::MAIN_DISPLAY_ID as u64);
     poly_cg::display::MAIN_DISPLAY_ID
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CGGetActiveDisplayList(max_displays: u32, active: *mut u32, count: *mut u32) -> i32 {
+    flight::record(b"CGGetActiveDisplayList\0", max_displays as u64, active as u64, count as u64, 0);
     if !active.is_null() && max_displays > 0 {
         // SAFETY: caller provides room for `max_displays` u32 entries.
         unsafe { *active = poly_cg::display::MAIN_DISPLAY_ID };
@@ -1842,25 +2071,31 @@ pub extern "C" fn CGGetOnlineDisplayList(max_displays: u32, online: *mut u32, co
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn CGDirectDisplayCopyCurrentMetalDevice(_display: u32) -> Ref {
+pub extern "C" fn CGDirectDisplayCopyCurrentMetalDevice(display: u32) -> Ref {
+    flight::record(b"CGDirectDisplayMetalDev\0", display as u64, 0, 0, 0);
     core::ptr::null()
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn CGDisplayCopyColorSpace(_display: u32) -> Ref {
-    cs_singleton(ColorSpaceKind::SRgb)
+pub extern "C" fn CGDisplayCopyColorSpace(display: u32) -> Ref {
+    let r = cs_singleton(ColorSpaceKind::SRgb);
+    flight::record(b"CGDisplayCopyColorSpace\0", display as u64, 0, 0, r as u64);
+    r
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn CGDisplayCopyDisplayMode(_display: u32) -> Ref {
-    Box::into_raw(Box::new(DisplayModeObj {
+pub extern "C" fn CGDisplayCopyDisplayMode(display: u32) -> Ref {
+    let r = Box::into_raw(Box::new(DisplayModeObj {
         header: Header::new(&DISPLAY_MODE_CLASS, TYPE_DISPLAY_MODE),
         mode: poly_cg::display::DisplayMode::DEFAULT,
-    })) as Ref
+    })) as Ref;
+    flight::record(b"CGDisplayCopyDisplayMode\0", display as u64, 0, 0, r as u64);
+    r
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn CGDisplayCreateImage(_display: u32) -> Ref {
+pub extern "C" fn CGDisplayCreateImage(display: u32) -> Ref {
+    flight::record(b"CGDisplayCreateImage\0", display as u64, 0, 0, 0);
     core::ptr::null()
 }
 
@@ -1929,6 +2164,7 @@ pub extern "C" fn CGDisplayStreamCreate(
     _properties: Ref,
     _handler: u64,
 ) -> Ref {
+    flight::record(b"CGDisplayStreamCreate\0", _display as u64, _output_width as u64, _output_height as u64, 0);
     core::ptr::null()
 }
 
@@ -2181,6 +2417,7 @@ pub extern "C" fn _CGSDefaultConnection() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CGSMainConnectionID() -> u32 {
+    flight::record(b"CGSMainConnectionID\0", 0, 0, 0, 1);
     1
 }
 

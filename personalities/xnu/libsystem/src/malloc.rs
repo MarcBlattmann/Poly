@@ -59,7 +59,14 @@ static HEAP: crate::Global<Heap> = crate::Global::new(Heap::new());
 static ZONES: crate::Global<ZoneRegistry> = crate::Global::new(ZoneRegistry::new());
 static ZONE_LIST: crate::Global<[*mut MallocZone; MAX_ZONES]> = crate::Global::new([core::ptr::null_mut(); MAX_ZONES]);
 static INIT_DONE: crate::Global<bool> = crate::Global::new(false);
-static PURGEABLE_ADDED: crate::Global<bool> = crate::Global::new(false);
+static PURGEABLE_PTR: crate::Global<*mut MallocZone> = crate::Global::new(core::ptr::null_mut());
+
+const LIB_TAG: &[u8] = b"libsystem_malloc\0";
+
+#[inline]
+fn trace(tag: &'static [u8], a0: u64, a1: u64, a2: u64, ret: u64) {
+    crate::flight::record(LIB_TAG, tag, a0, a1, a2, ret);
+}
 
 fn heap() -> &'static mut Heap {
     // SAFETY: single-threaded (v0); every entry point takes the heap once.
@@ -73,8 +80,8 @@ fn registry() -> &'static mut ZoneRegistry {
     let done = unsafe { INIT_DONE.get() };
     if !*done {
         *done = true;
-        // SAFETY: `DEFAULT_ZONE` is a valid `'static` `MallocZone`.
-        let dz = unsafe { DEFAULT_ZONE.get() as *mut MallocZone };
+        // SAFETY: `DEFAULT_ZONE` is a valid `'static` `MallocZone` on its own page.
+        let dz = unsafe { &raw mut (*DEFAULT_ZONE.get()).zone };
         reg.register(dz);
     }
     reg
@@ -267,6 +274,27 @@ static DEFAULT_INTROSPECT: crate::Global<MallocIntrospection> = crate::Global::n
     reinit_lock: Some(introspect_noop),
     print_task: Some(introspect_print_task),
     task_statistics: Some(introspect_task_statistics),
+    zone_in_use: Some(introspect_false),
+});
+
+static PURGEABLE_INTROSPECT: crate::Global<MallocIntrospection> = crate::Global::new(MallocIntrospection {
+    enumerator: Some(introspect_enumerator),
+    good_size: Some(introspect_good_size),
+    check: Some(introspect_check),
+    print: Some(introspect_print),
+    log: Some(introspect_log),
+    force_lock: Some(introspect_noop),
+    force_unlock: Some(introspect_noop),
+    statistics: Some(introspect_statistics),
+    zone_locked: Some(introspect_false),
+    enable_discharge_checking: Some(introspect_false),
+    disable_discharge_checking: Some(introspect_noop),
+    discharge: Some(introspect_discharge),
+    enumerate_discharged_pointers: Some(introspect_discharge),
+    reinit_lock: Some(introspect_noop),
+    print_task: Some(introspect_print_task),
+    task_statistics: Some(introspect_task_statistics),
+    zone_in_use: Some(introspect_false),
 });
 
 const fn make_zone(version: u32, name: *const u8) -> MallocZone {
@@ -289,7 +317,7 @@ const fn make_zone(version: u32, name: *const u8) -> MallocZone {
         free_definite_size: Some(zone_free_definite_size_cb),
         pressure_relief: Some(zone_pressure_relief_cb),
         claimed_address: Some(zone_claimed_address_cb),
-        try_free_default: Some(zone_try_free_default_cb),
+        try_free_default: if version >= 13 { Some(zone_try_free_default_cb) } else { None },
         reserved3: core::ptr::null_mut(),
         reserved4: core::ptr::null_mut(),
         reserved5: core::ptr::null_mut(),
@@ -301,31 +329,37 @@ const fn make_zone(version: u32, name: *const u8) -> MallocZone {
 
 #[inline(never)]
 unsafe extern "C" fn pzone_size_cb(z: *mut MallocZone, p: *const c_void) -> usize {
+    core::hint::black_box(1u32);
     // SAFETY: delegates to default zone implementation.
     unsafe { zone_size_cb(z, p) }
 }
 #[inline(never)]
 unsafe extern "C" fn pzone_malloc_cb(z: *mut MallocZone, size: usize) -> *mut c_void {
+    core::hint::black_box(2u32);
     // SAFETY: delegates to default zone implementation.
     unsafe { zone_malloc_cb(z, size) }
 }
 #[inline(never)]
 unsafe extern "C" fn pzone_calloc_cb(z: *mut MallocZone, n: usize, size: usize) -> *mut c_void {
+    core::hint::black_box(3u32);
     // SAFETY: delegates to default zone implementation.
     unsafe { zone_calloc_cb(z, n, size) }
 }
 #[inline(never)]
 unsafe extern "C" fn pzone_valloc_cb(z: *mut MallocZone, size: usize) -> *mut c_void {
+    core::hint::black_box(4u32);
     // SAFETY: delegates to default zone implementation.
     unsafe { zone_valloc_cb(z, size) }
 }
 #[inline(never)]
 unsafe extern "C" fn pzone_free_cb(z: *mut MallocZone, p: *mut c_void) {
+    core::hint::black_box(5u32);
     // SAFETY: delegates to default zone implementation.
     unsafe { zone_free_cb(z, p) }
 }
 #[inline(never)]
 unsafe extern "C" fn pzone_realloc_cb(z: *mut MallocZone, p: *mut c_void, size: usize) -> *mut c_void {
+    core::hint::black_box(6u32);
     // SAFETY: delegates to default zone implementation.
     unsafe { zone_realloc_cb(z, p, size) }
 }
@@ -336,50 +370,93 @@ unsafe extern "C" fn pzone_batch_malloc_cb(
     results: *mut *mut c_void,
     num_requested: u32,
 ) -> u32 {
+    core::hint::black_box(7u32);
     // SAFETY: delegates to default zone implementation.
     unsafe { zone_batch_malloc_cb(z, size, results, num_requested) }
 }
 #[inline(never)]
 unsafe extern "C" fn pzone_batch_free_cb(z: *mut MallocZone, to_be_freed: *mut *mut c_void, num_to_be_freed: u32) {
+    core::hint::black_box(8u32);
     // SAFETY: delegates to default zone implementation.
     unsafe { zone_batch_free_cb(z, to_be_freed, num_to_be_freed) }
 }
 #[inline(never)]
 unsafe extern "C" fn pzone_memalign_cb(z: *mut MallocZone, align: usize, size: usize) -> *mut c_void {
+    core::hint::black_box(9u32);
     // SAFETY: delegates to default zone implementation.
     unsafe { zone_memalign_cb(z, align, size) }
 }
 #[inline(never)]
 unsafe extern "C" fn pzone_free_definite_size_cb(z: *mut MallocZone, p: *mut c_void, size: usize) {
+    core::hint::black_box(10u32);
     // SAFETY: delegates to default zone implementation.
     unsafe { zone_free_definite_size_cb(z, p, size) }
 }
 #[inline(never)]
+unsafe extern "C" fn pzone_destroy_cb(z: *mut MallocZone) {
+    core::hint::black_box(11u32);
+    // SAFETY: delegates to default zone implementation.
+    unsafe { zone_destroy_cb(z) }
+}
+#[inline(never)]
+unsafe extern "C" fn pzone_pressure_relief_cb(z: *mut MallocZone, goal: usize) -> usize {
+    core::hint::black_box(12u32);
+    // SAFETY: delegates to default zone implementation.
+    unsafe { zone_pressure_relief_cb(z, goal) }
+}
+#[inline(never)]
 unsafe extern "C" fn pzone_claimed_address_cb(z: *mut MallocZone, p: *mut c_void) -> u32 {
+    core::hint::black_box(13u32);
     // SAFETY: delegates to default zone implementation.
     unsafe { zone_claimed_address_cb(z, p) }
+}
+#[inline(never)]
+unsafe extern "C" fn pzone_try_free_default_cb(z: *mut MallocZone, p: *mut c_void) {
+    // Distinct marker prevents LLVM/LLD from folding this callback onto `zone_free_cb`
+    // or `pzone_free_cb` (real macOS keeps `try_free_default` strictly distinct).
+    core::hint::black_box(14u32);
+    // SAFETY: delegates to default zone implementation.
+    unsafe { zone_free_cb(z, p) }
 }
 
 const fn make_purgeable_zone(version: u32, name: *const u8) -> MallocZone {
     let mut z = make_zone(version, name);
+    z.introspect = (&raw const PURGEABLE_INTROSPECT).cast_mut().cast();
     z.size = Some(pzone_size_cb);
     z.malloc = Some(pzone_malloc_cb);
     z.calloc = Some(pzone_calloc_cb);
     z.valloc = Some(pzone_valloc_cb);
     z.free = Some(pzone_free_cb);
     z.realloc = Some(pzone_realloc_cb);
+    z.destroy = Some(pzone_destroy_cb);
     z.batch_malloc = Some(pzone_batch_malloc_cb);
     z.batch_free = Some(pzone_batch_free_cb);
     z.memalign = Some(pzone_memalign_cb);
     z.free_definite_size = Some(pzone_free_definite_size_cb);
+    z.pressure_relief = Some(pzone_pressure_relief_cb);
     z.claimed_address = Some(pzone_claimed_address_cb);
-    z.try_free_default = None;
+    z.try_free_default = Some(pzone_try_free_default_cb);
     z
 }
 
-static DEFAULT_ZONE: crate::Global<MallocZone> = crate::Global::new(make_zone(10, b"DefaultMallocZone\0".as_ptr()));
-static PURGEABLE_ZONE: crate::Global<MallocZone> =
-    crate::Global::new(make_purgeable_zone(10, b"DefaultPurgeableMallocZone\0".as_ptr()));
+/// Page-isolated zone container so `vm_protect` on a zone page never alters
+/// permissions of `HEAP`, `ZONES`, or other `libsystem_malloc` globals.
+#[repr(C, align(4096))]
+struct ZonePage {
+    zone: MallocZone,
+    _pad: [u8; 4096 - core::mem::size_of::<MallocZone>()],
+}
+
+impl ZonePage {
+    const fn new(zone: MallocZone) -> Self {
+        Self { zone, _pad: [0; 4096 - core::mem::size_of::<MallocZone>()] }
+    }
+}
+
+static DEFAULT_ZONE: crate::Global<ZonePage> =
+    crate::Global::new(ZonePage::new(make_zone(10, b"DefaultMallocZone\0".as_ptr())));
+static PURGEABLE_ZONE_FALLBACK: crate::Global<ZonePage> =
+    crate::Global::new(ZonePage::new(make_purgeable_zone(16, b"DefaultPurgeableMallocZone\0".as_ptr())));
 
 // ------------------------------------------------ standard C allocator
 
@@ -517,21 +594,45 @@ extern "C" fn malloc_good_size(size: usize) -> usize {
 #[unsafe(no_mangle)]
 extern "C" fn malloc_default_zone() -> *mut MallocZone {
     // SAFETY: `DEFAULT_ZONE` is a valid static fallback.
-    registry().first().unwrap_or_else(|| unsafe { DEFAULT_ZONE.get() as *mut MallocZone })
+    let z = registry().first().unwrap_or_else(|| unsafe { &raw mut (*DEFAULT_ZONE.get()).zone });
+    z
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn malloc_default_purgeable_zone() -> *mut MallocZone {
     let reg = registry();
-    // SAFETY: static zone initialized once.
-    let pz = unsafe { PURGEABLE_ZONE.get() as *mut MallocZone };
-    // SAFETY: single-threaded v0.
-    let added = unsafe { PURGEABLE_ADDED.get() };
-    if !*added {
-        *added = true;
+    // SAFETY: single-threaded v0 initialization of the purgeable zone.
+    let slot = unsafe { PURGEABLE_PTR.get() };
+    if slot.is_null() {
+        // Allocate on its own anonymous page so `vm_region_64` reports RW-/RWX
+        // (matching real macOS) and `vm_protect` never touches `__DATA`.
+        // SAFETY: anonymous private mapping of one 4 KiB page.
+        let p = unsafe {
+            mmap(
+                core::ptr::null_mut(),
+                4096,
+                mman::PROT_READ | mman::PROT_WRITE,
+                mman::MAP_PRIVATE | mman::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        let pz = if p as usize != mman::FAILED && !p.is_null() {
+            let z = p.cast::<MallocZone>();
+            // SAFETY: fresh 4 KiB RW page holds `MallocZone`.
+            unsafe { z.write(make_purgeable_zone(16, b"DefaultPurgeableMallocZone\0".as_ptr())) };
+            z
+        } else {
+            // SAFETY: static page-isolated fallback when `mmap` is unavailable.
+            unsafe { &raw mut (*PURGEABLE_ZONE_FALLBACK.get()).zone }
+        };
+        *slot = pz;
         reg.register(pz);
+        trace(b"malloc_default_purgeable_zone:init\0", pz as u64, reg.len() as u64, 0, pz as u64);
+    } else {
+        trace(b"malloc_default_purgeable_zone\0", 0, 0, 0, *slot as u64);
     }
-    pz
+    *slot
 }
 
 #[unsafe(no_mangle)]
@@ -544,6 +645,7 @@ extern "C" fn malloc_create_zone(_start_size: usize, _flags: u32) -> *mut Malloc
     // SAFETY: newly allocated buffer holds a full `MallocZone`.
     unsafe { z.write(make_zone(16, core::ptr::null())) };
     registry().register(z);
+    trace(b"malloc_create_zone\0", 0, 0, 0, z as u64);
     z
 }
 
@@ -553,32 +655,32 @@ unsafe extern "C" fn malloc_destroy_zone(zone: *mut MallocZone) {
         return;
     }
     // SAFETY: never free the static default or purgeable zones.
-    if zone == unsafe { DEFAULT_ZONE.get() as *mut MallocZone }
-        || zone == unsafe { PURGEABLE_ZONE.get() as *mut MallocZone }
-    {
+    if zone == unsafe { &raw mut (*DEFAULT_ZONE.get()).zone } || zone == unsafe { *PURGEABLE_PTR.get() } {
         return;
     }
     registry().unregister(zone);
     // SAFETY: dynamically created zone came from `heap().alloc`.
     let _ = unsafe { heap().free(zone.cast()) };
+    trace(b"malloc_destroy_zone\0", zone as u64, 0, 0, 0);
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn malloc_zone_register(zone: *mut MallocZone) {
-    registry().register(zone);
+    let ok = registry().register(zone);
+    trace(b"malloc_zone_register\0", zone as u64, registry().len() as u64, 0, u64::from(ok));
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn malloc_zone_unregister(zone: *mut MallocZone) {
-    registry().unregister(zone);
+    let ok = registry().unregister(zone);
+    trace(b"malloc_zone_unregister\0", zone as u64, registry().len() as u64, 0, u64::from(ok));
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn malloc_set_zone_name(zone: *mut MallocZone, name: *const u8) {
     // SAFETY: caller provides a valid registered zone and NUL-terminated or null name.
-    unsafe {
-        registry().set_name(zone, name);
-    }
+    let ok = unsafe { registry().set_name(zone, name) };
+    trace(b"malloc_set_zone_name\0", zone as u64, name as u64, 0, u64::from(ok));
 }
 
 #[unsafe(no_mangle)]
@@ -587,7 +689,8 @@ unsafe extern "C" fn malloc_get_zone_name(zone: *mut MallocZone) -> *const u8 {
         return core::ptr::null();
     }
     // SAFETY: caller provides a valid zone pointer.
-    unsafe { (*zone).zone_name }
+    let r = unsafe { (*zone).zone_name };
+    r
 }
 
 #[unsafe(no_mangle)]
@@ -610,6 +713,7 @@ unsafe extern "C" fn malloc_get_all_zones(
             *count = n as u32;
         }
     }
+    trace(b"malloc_get_all_zones\0", n as u64, list[0] as u64, if n > 1 { list[1] as u64 } else { 0 }, 0);
     0 // KERN_SUCCESS
 }
 
@@ -617,7 +721,8 @@ unsafe extern "C" fn malloc_get_all_zones(
 unsafe extern "C" fn malloc_zone_malloc(zone: *mut MallocZone, size: usize) -> *mut c_void {
     let z = if zone.is_null() { malloc_default_zone() } else { zone };
     // SAFETY: invoke zone's `malloc` callback.
-    unsafe { (*z).malloc.map_or(core::ptr::null_mut(), |f| f(z, size)) }
+    let p = unsafe { (*z).malloc.map_or(core::ptr::null_mut(), |f| f(z, size)) };
+    p
 }
 
 #[unsafe(no_mangle)]
@@ -679,7 +784,7 @@ unsafe extern "C" fn malloc_zone_from_ptr(p: *const c_void) -> *mut MallocZone {
     // SAFETY: fallback check on our internal heap.
     if unsafe { heap().usable_size(p as *mut u8) }.is_ok() {
         // SAFETY: static default zone pointer.
-        unsafe { DEFAULT_ZONE.get() as *mut MallocZone }
+        unsafe { &raw mut (*DEFAULT_ZONE.get()).zone }
     } else {
         core::ptr::null_mut()
     }

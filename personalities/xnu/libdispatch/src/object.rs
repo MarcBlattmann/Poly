@@ -42,11 +42,194 @@ pub mod kind {
 /// Common header at offset 0 of every dispatch object (both static and heap).
 #[repr(C)]
 pub struct DispatchHeader {
-    pub isa: usize,
+    pub isa: *const c_void,
     pub kind: u32,
     pub _pad: u32,
     pub id: u64,
 }
+
+// SAFETY: `DispatchHeader` is read-only static metadata or protected by `STATE`.
+unsafe impl Sync for DispatchHeader {}
+// SAFETY: `isa` points to an immutable static ObjC class descriptor.
+unsafe impl Send for DispatchHeader {}
+
+impl DispatchHeader {
+    pub const fn new(kind: u32, id: u64) -> Self {
+        Self { isa: (&raw const OS_DISPATCH_OBJECT_CLASS.0).cast(), kind, _pad: 0, id }
+    }
+}
+
+#[repr(transparent)]
+struct Shared<T>(T);
+// SAFETY: static Objective-C class metadata is immutable once loaded by dyld.
+unsafe impl<T> Sync for Shared<T> {}
+
+#[repr(C)]
+struct ObjcClass {
+    isa: *const ObjcClass,
+    superclass: *const ObjcClass,
+    cache: *const u64,
+    vtable: usize,
+    data: *const ObjcRo,
+}
+
+#[repr(C)]
+struct ObjcRo {
+    flags: u32,
+    instance_start: u32,
+    instance_size: u32,
+    reserved: u32,
+    ivar_layout: usize,
+    name: *const u8,
+    methods: *const u8,
+    protocols: usize,
+    ivars: usize,
+    weak_ivar_layout: usize,
+    properties: usize,
+}
+
+#[repr(C)]
+struct ObjcMethod {
+    name: *const u8,
+    types: *const u8,
+    imp: *const (),
+}
+
+#[repr(C)]
+struct ObjcMethodList<const N: usize> {
+    entsize: u32,
+    count: u32,
+    entries: [ObjcMethod; N],
+}
+
+static EMPTY_CACHE: u64 = 0;
+
+extern "C" fn os_obj_initialize(_cls: u64, _cmd: u64) {}
+
+extern "C" fn os_obj_retain(this: *mut c_void, _cmd: u64) -> *mut c_void {
+    // SAFETY: `this` is a dispatch object whose header starts with `DispatchHeader`.
+    unsafe { crate::api::dispatch_retain(this) };
+    this
+}
+
+extern "C" fn os_obj_release(this: *mut c_void, _cmd: u64) {
+    // SAFETY: `this` is a dispatch object whose header starts with `DispatchHeader`.
+    unsafe { crate::api::dispatch_release(this) };
+}
+
+extern "C" fn os_obj_autorelease(this: *mut c_void, _cmd: u64) -> *mut c_void {
+    this
+}
+
+extern "C" fn os_obj_retain_count(_this: u64, _cmd: u64) -> usize {
+    1
+}
+
+extern "C" fn os_obj_self(this: u64, _cmd: u64) -> u64 {
+    this
+}
+
+extern "C" fn os_obj_class(_this: u64, _cmd: u64) -> u64 {
+    (&raw const OS_DISPATCH_OBJECT_CLASS.0) as u64
+}
+
+extern "C" fn os_obj_is_equal(this: u64, _cmd: u64, other: u64) -> i8 {
+    i8::from(this == other)
+}
+
+extern "C" fn os_obj_hash(this: u64, _cmd: u64) -> usize {
+    this as usize
+}
+
+extern "C" fn os_obj_responds(_this: u64, _cmd: u64, _sel: u64) -> i8 {
+    0
+}
+
+static OS_DISPATCH_INST_METHODS: Shared<ObjcMethodList<9>> = Shared(ObjcMethodList {
+    entsize: 24,
+    count: 9,
+    entries: [
+        ObjcMethod { name: b"retain\0".as_ptr(), types: b"@16@0:8\0".as_ptr(), imp: os_obj_retain as *const () },
+        ObjcMethod { name: b"release\0".as_ptr(), types: b"v16@0:8\0".as_ptr(), imp: os_obj_release as *const () },
+        ObjcMethod {
+            name: b"autorelease\0".as_ptr(),
+            types: b"@16@0:8\0".as_ptr(),
+            imp: os_obj_autorelease as *const (),
+        },
+        ObjcMethod {
+            name: b"retainCount\0".as_ptr(),
+            types: b"Q16@0:8\0".as_ptr(),
+            imp: os_obj_retain_count as *const (),
+        },
+        ObjcMethod { name: b"self\0".as_ptr(), types: b"@16@0:8\0".as_ptr(), imp: os_obj_self as *const () },
+        ObjcMethod { name: b"class\0".as_ptr(), types: b"#16@0:8\0".as_ptr(), imp: os_obj_class as *const () },
+        ObjcMethod { name: b"isEqual:\0".as_ptr(), types: b"B24@0:8@16\0".as_ptr(), imp: os_obj_is_equal as *const () },
+        ObjcMethod { name: b"hash\0".as_ptr(), types: b"Q16@0:8\0".as_ptr(), imp: os_obj_hash as *const () },
+        ObjcMethod {
+            name: b"respondsToSelector:\0".as_ptr(),
+            types: b"B24@0:8:16\0".as_ptr(),
+            imp: os_obj_responds as *const (),
+        },
+    ],
+});
+
+static OS_DISPATCH_CLS_METHODS: Shared<ObjcMethodList<1>> = Shared(ObjcMethodList {
+    entsize: 24,
+    count: 1,
+    entries: [ObjcMethod {
+        name: b"initialize\0".as_ptr(),
+        types: b"v16@0:8\0".as_ptr(),
+        imp: os_obj_initialize as *const (),
+    }],
+});
+
+static OS_DISPATCH_RO: Shared<ObjcRo> = Shared(ObjcRo {
+    flags: 2, // RO_ROOT
+    instance_start: 8,
+    instance_size: 24,
+    reserved: 0,
+    ivar_layout: 0,
+    name: b"OS_dispatch_object\0".as_ptr(),
+    methods: (&raw const OS_DISPATCH_INST_METHODS.0).cast(),
+    protocols: 0,
+    ivars: 0,
+    weak_ivar_layout: 0,
+    properties: 0,
+});
+
+static OS_DISPATCH_META_RO: Shared<ObjcRo> = Shared(ObjcRo {
+    flags: 3, // RO_META | RO_ROOT
+    instance_start: 40,
+    instance_size: 40,
+    reserved: 0,
+    ivar_layout: 0,
+    name: b"OS_dispatch_object\0".as_ptr(),
+    methods: (&raw const OS_DISPATCH_CLS_METHODS.0).cast(),
+    protocols: 0,
+    ivars: 0,
+    weak_ivar_layout: 0,
+    properties: 0,
+});
+
+static OS_DISPATCH_META_CLASS: Shared<ObjcClass> = Shared(ObjcClass {
+    isa: &raw const OS_DISPATCH_META_CLASS.0,
+    superclass: &raw const OS_DISPATCH_OBJECT_CLASS.0,
+    cache: &raw const EMPTY_CACHE,
+    vtable: 0,
+    data: &raw const OS_DISPATCH_META_RO.0,
+});
+
+static OS_DISPATCH_OBJECT_CLASS: Shared<ObjcClass> = Shared(ObjcClass {
+    isa: &raw const OS_DISPATCH_META_CLASS.0,
+    superclass: core::ptr::null(),
+    cache: &raw const EMPTY_CACHE,
+    vtable: 0,
+    data: &raw const OS_DISPATCH_RO.0,
+});
+
+#[used]
+#[unsafe(link_section = "__DATA,__objc_classlist,regular,no_dead_strip")]
+static OS_DISPATCH_CLASSLIST: Shared<*const ObjcClass> = Shared(&raw const OS_DISPATCH_OBJECT_CLASS.0);
 
 /// Descriptor stored in each exported `_dispatch_source_type_*` symbol.
 #[repr(C)]
@@ -99,21 +282,15 @@ pub struct DataObj {
 
 /// Static header for the main queue (`_dispatch_main_q`).
 #[unsafe(no_mangle)]
-pub static _dispatch_main_q: DispatchHeader = DispatchHeader { isa: 0, kind: kind::QUEUE, _pad: 0, id: MAIN_QUEUE_ID };
+pub static _dispatch_main_q: DispatchHeader = DispatchHeader::new(kind::QUEUE, MAIN_QUEUE_ID);
 
 /// Static headers for the global concurrent queues.
-pub static GLOBAL_USER_INTERACTIVE_Q: DispatchHeader =
-    DispatchHeader { isa: 0, kind: kind::QUEUE, _pad: 0, id: GLOBAL_USER_INTERACTIVE_ID };
-pub static GLOBAL_USER_INITIATED_Q: DispatchHeader =
-    DispatchHeader { isa: 0, kind: kind::QUEUE, _pad: 0, id: GLOBAL_USER_INITIATED_ID };
-pub static GLOBAL_DEFAULT_Q: DispatchHeader =
-    DispatchHeader { isa: 0, kind: kind::QUEUE, _pad: 0, id: GLOBAL_DEFAULT_ID };
-pub static GLOBAL_UTILITY_Q: DispatchHeader =
-    DispatchHeader { isa: 0, kind: kind::QUEUE, _pad: 0, id: GLOBAL_UTILITY_ID };
-pub static GLOBAL_BACKGROUND_Q: DispatchHeader =
-    DispatchHeader { isa: 0, kind: kind::QUEUE, _pad: 0, id: GLOBAL_BACKGROUND_ID };
-pub static GLOBAL_DEFAULT_OVERCOMMIT_Q: DispatchHeader =
-    DispatchHeader { isa: 0, kind: kind::QUEUE, _pad: 0, id: GLOBAL_DEFAULT_OVERCOMMIT_ID };
+pub static GLOBAL_USER_INTERACTIVE_Q: DispatchHeader = DispatchHeader::new(kind::QUEUE, GLOBAL_USER_INTERACTIVE_ID);
+pub static GLOBAL_USER_INITIATED_Q: DispatchHeader = DispatchHeader::new(kind::QUEUE, GLOBAL_USER_INITIATED_ID);
+pub static GLOBAL_DEFAULT_Q: DispatchHeader = DispatchHeader::new(kind::QUEUE, GLOBAL_DEFAULT_ID);
+pub static GLOBAL_UTILITY_Q: DispatchHeader = DispatchHeader::new(kind::QUEUE, GLOBAL_UTILITY_ID);
+pub static GLOBAL_BACKGROUND_Q: DispatchHeader = DispatchHeader::new(kind::QUEUE, GLOBAL_BACKGROUND_ID);
+pub static GLOBAL_DEFAULT_OVERCOMMIT_Q: DispatchHeader = DispatchHeader::new(kind::QUEUE, GLOBAL_DEFAULT_OVERCOMMIT_ID);
 
 pub const fn global_queue_id(kind: GlobalQueueKind) -> u64 {
     match kind {

@@ -14,8 +14,10 @@
 
 use crate::base::{self, Boolean, CFIndex, Header, Ref, Shared, id};
 use crate::string::{self, ConstStr, cfstr};
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub const RUN_FINISHED: i32 = 1;
 pub const RUN_STOPPED: i32 = 2;
@@ -145,13 +147,52 @@ pub struct RunLoop {
 }
 
 static MAIN: crate::Global<Ref> = crate::Global::new(core::ptr::null());
+static MAIN_TID: AtomicU64 = AtomicU64::new(0);
+static LOOPS_LOCK: AtomicBool = AtomicBool::new(false);
+static THREAD_LOOPS: crate::Global<Option<BTreeMap<u64, Ref>>> = crate::Global::new(None);
+
+fn lock_loops() {
+    while LOOPS_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+}
+
+fn unlock_loops() {
+    LOOPS_LOCK.store(false, Ordering::Release);
+}
+
+fn make_run_loop(own_source: bool) -> Ref {
+    let mode_name = default_mode();
+    let rl = base::make(core::ptr::null(), id::RUN_LOOP, false, |mut h| {
+        h.info |= base::IMMORTAL;
+        RunLoop {
+            h,
+            modes: alloc::vec![Mode {
+                name: mode_name,
+                sources: Vec::new(),
+                timers: Vec::new(),
+                observers: Vec::new(),
+                blocks: Vec::new(),
+                own_source,
+            }],
+            common: alloc::vec![mode_name],
+            common_items: Vec::new(),
+            current: core::ptr::null(),
+            stopped: false,
+            waiting: false,
+            wake_pending: false,
+            port: crate::sys::new_port(),
+        }
+    });
+    rl as Ref
+}
 
 fn rl_mut<'a>(cf: Ref) -> &'a mut RunLoop {
     if base::type_of(cf) != id::RUN_LOOP {
         base::crash("not a CFRunLoop");
     }
-    // SAFETY: a run loop object; one thread; callers never hold it across a
-    // callback into the program.
+    // SAFETY: a run loop object; callers never hold it across a callback into
+    // the program.
     unsafe { &mut *(cf as *mut RunLoop) }
 }
 
@@ -159,7 +200,7 @@ fn source<'a>(cf: Ref) -> &'a mut Source {
     if base::type_of(cf) != id::SOURCE {
         base::crash("not a CFRunLoopSource");
     }
-    // SAFETY: a source object; one thread.
+    // SAFETY: a source object.
     unsafe { &mut *(cf as *mut Source) }
 }
 
@@ -167,7 +208,7 @@ fn timer<'a>(cf: Ref) -> &'a mut Timer {
     if base::type_of(cf) != id::TIMER {
         base::crash("not a CFRunLoopTimer");
     }
-    // SAFETY: a timer object; one thread.
+    // SAFETY: a timer object.
     unsafe { &mut *(cf as *mut Timer) }
 }
 
@@ -175,39 +216,43 @@ fn observer<'a>(cf: Ref) -> &'a mut Observer {
     if base::type_of(cf) != id::OBSERVER {
         base::crash("not a CFRunLoopObserver");
     }
-    // SAFETY: an observer object; one thread.
+    // SAFETY: an observer object.
     unsafe { &mut *(cf as *mut Observer) }
 }
 
 fn main_loop() -> Ref {
-    // SAFETY: one thread (v0).
+    lock_loops();
+    // SAFETY: protected by `LOOPS_LOCK`.
     let m = unsafe { MAIN.get() };
-    if m.is_null() {
-        let mode_name = default_mode();
-        let rl = base::make(core::ptr::null(), id::RUN_LOOP, false, |mut h| {
-            h.info |= base::IMMORTAL;
-            RunLoop {
-                h,
-                modes: alloc::vec![Mode {
-                    name: mode_name,
-                    sources: Vec::new(),
-                    timers: Vec::new(),
-                    observers: Vec::new(),
-                    blocks: Vec::new(),
-                    own_source: true,
-                }],
-                common: alloc::vec![mode_name],
-                common_items: Vec::new(),
-                current: core::ptr::null(),
-                stopped: false,
-                waiting: false,
-                wake_pending: false,
-                port: crate::sys::new_port(),
-            }
-        });
-        *m = rl as Ref;
+    let res = if m.is_null() {
+        let rl = make_run_loop(true);
+        *m = rl;
+        if MAIN_TID.load(Ordering::Acquire) == 0 {
+            MAIN_TID.store(crate::sys::thread_id(), Ordering::Release);
+        }
+        rl
+    } else {
+        *m
+    };
+    unlock_loops();
+    res
+}
+
+fn current_loop() -> Ref {
+    let tid = crate::sys::thread_id();
+    let main_tid = MAIN_TID.load(Ordering::Acquire);
+    if main_tid == 0 || main_tid == tid {
+        let _ = MAIN_TID.compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire);
+        if MAIN_TID.load(Ordering::Acquire) == tid {
+            return main_loop();
+        }
     }
-    *m
+    lock_loops();
+    // SAFETY: protected by `LOOPS_LOCK`.
+    let map = unsafe { THREAD_LOOPS.get().get_or_insert_with(BTreeMap::new) };
+    let rl = *map.entry(tid).or_insert_with(|| make_run_loop(false));
+    unlock_loops();
+    rl
 }
 
 fn same_name(a: Ref, b: Ref) -> bool {
@@ -458,7 +503,7 @@ fn wait(rl: Ref, until: f64) {
 
 /// Run the current thread's loop in mode `name`.
 fn run(name: Ref, seconds: f64, return_after: bool) -> i32 {
-    let rl = main_loop();
+    let rl = current_loop();
     if name.is_null() || same_name(name, common_modes()) {
         crate::sys::stderr(
             alloc::format!(
@@ -569,7 +614,7 @@ pub extern "C" fn CFRunLoopGetTypeID() -> usize {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CFRunLoopGetCurrent() -> Ref {
-    main_loop()
+    current_loop()
 }
 
 #[unsafe(no_mangle)]
@@ -597,16 +642,17 @@ pub extern "C" fn CFRunLoopStop(rl: Ref) {
     let l = rl_mut(rl);
     if !l.current.is_null() {
         l.stopped = true;
+        CFRunLoopWakeUp(rl);
     }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CFRunLoopWakeUp(rl: Ref) {
-    // v0 has one thread, so the call comes from the loop's own thread and
-    // the loop is not waiting now: its next wait returns at once. From
-    // another thread this becomes a message to the loop's port, once the
-    // kernel can send (mach_msg2_trap, ADR 0238).
-    rl_mut(rl).wake_pending = true;
+    let l = rl_mut(rl);
+    l.wake_pending = true;
+    if let Some(p) = l.port {
+        crate::sys::wake_port(p);
+    }
 }
 
 #[unsafe(no_mangle)]

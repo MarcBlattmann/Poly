@@ -144,6 +144,10 @@ macro_rules! define_class {
                 vtable: 0,
                 data: &raw const CLASS_RO.0,
             });
+
+            #[used]
+            #[unsafe(link_section = "__DATA,__objc_classlist,regular,no_dead_strip")]
+            static CLASSLIST_ENTRY: Shared<*const ClassObj> = Shared(&raw const $cls.0);
         }
         #[allow(unused_imports)]
         pub use self::__cls_def::{$cls, $meta};

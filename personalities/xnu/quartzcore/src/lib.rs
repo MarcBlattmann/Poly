@@ -33,6 +33,9 @@ unsafe extern "C" {
     fn write(fd: i32, buf: *const c_void, n: usize) -> isize;
     fn abort() -> !;
     fn CFAbsoluteTimeGetCurrent() -> f64;
+    fn class_createInstance(cls: u64, extra_bytes: usize) -> u64;
+    fn sel_registerName(name: *const u8) -> u64;
+    fn objc_msgSend(obj: u64, sel: u64) -> u64;
     static __CFConstantStringClassReference: u8;
     #[link_name = "OBJC_CLASS_$_NSObject"]
     static OBJC_CLASS_NSOBJECT: ClassObj;
@@ -531,9 +534,16 @@ extern "C" fn ca_layer_remove_from_superlayer(this: u64, _cmd: u64) {
     st.layers.remove_from_superlayer(id);
 }
 
-extern "C" fn ca_layer_new_cls(this: u64, _cmd: u64) -> u64 {
-    // Minimal alloc+init helper handled via libobjc's NSObject alloc/init path.
-    this
+extern "C" fn ca_layer_new_cls(cls: u64, _cmd: u64) -> u64 {
+    // SAFETY: `+[CALayer layer]` returns `[[[self alloc] init] autorelease]`.
+    unsafe {
+        let obj = class_createInstance(cls, 0);
+        if obj == 0 {
+            return 0;
+        }
+        let obj = objc_msgSend(obj, sel_registerName(b"init\0".as_ptr()));
+        objc_msgSend(obj, sel_registerName(b"autorelease\0".as_ptr()))
+    }
 }
 
 // --- CAMetalLayer methods ---
@@ -783,6 +793,78 @@ extern "C" fn ca_tx_disable_actions(_cls: u64, _cmd: u64) -> i8 {
 extern "C" fn ca_tx_set_disable_actions(_cls: u64, _cmd: u64, d: i8) {
     lock().layers.transactions.set_disable_actions(d != 0);
 }
+extern "C" fn ca_ret_nil(_this: u64, _cmd: u64) -> u64 {
+    0
+}
+extern "C" fn ca_ret_nil1(_this: u64, _cmd: u64, _a: u64) -> u64 {
+    0
+}
+extern "C" fn ca_ret_no(_this: u64, _cmd: u64) -> i8 {
+    0
+}
+extern "C" fn ca_ret_zero_u32(_this: u64, _cmd: u64) -> u32 {
+    0
+}
+extern "C" fn ca_ret_zero_u64(_this: u64, _cmd: u64) -> u64 {
+    0
+}
+extern "C" fn ca_ret_zero_f32(_this: u64, _cmd: u64) -> f32 {
+    0.0
+}
+extern "C" fn ca_ret_zero_f64(_this: u64, _cmd: u64) -> f64 {
+    0.0
+}
+extern "C" fn ca_ret_one_f64(_this: u64, _cmd: u64) -> f64 {
+    1.0
+}
+extern "C" fn ca_ret_zero_size(_this: u64, _cmd: u64) -> Size {
+    Size { width: 0.0, height: 0.0 }
+}
+extern "C" fn ca_ret_unit_rect(_this: u64, _cmd: u64) -> Rect {
+    Rect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: 1.0, height: 1.0 } }
+}
+extern "C" fn ca_ret_ident_xform(_this: u64, _cmd: u64) -> Transform3D {
+    Transform3D::IDENTITY
+}
+extern "C" fn ca_noop0(_this: u64, _cmd: u64) {}
+extern "C" fn ca_noop1(_this: u64, _cmd: u64, _a: u64) {}
+extern "C" fn ca_noop2(_this: u64, _cmd: u64, _a: u64, _b: u64) {}
+extern "C" fn ca_noop_f32(_this: u64, _cmd: u64, _v: f32) {}
+extern "C" fn ca_noop_f64(_this: u64, _cmd: u64, _v: f64) {}
+extern "C" fn ca_noop_size(_this: u64, _cmd: u64, _s: Size) {}
+extern "C" fn ca_noop_rect(_this: u64, _cmd: u64, _r: Rect) {}
+extern "C" fn ca_noop_xform(_this: u64, _cmd: u64, _t: Transform3D) {}
+extern "C" fn ca_id_point(_this: u64, _cmd: u64, p: Point, _l: u64) -> Point {
+    p
+}
+extern "C" fn ca_id_rect(_this: u64, _cmd: u64, r: Rect, _l: u64) -> Rect {
+    r
+}
+extern "C" fn ca_layer_insert_sublayer(this: u64, cmd: u64, sub: u64, _arg: u64) {
+    ca_layer_add_sublayer(this, cmd, sub);
+}
+extern "C" fn ca_layer_replace_sublayer(this: u64, cmd: u64, old: u64, new: u64) {
+    if old != 0 {
+        ca_layer_remove_from_superlayer(old, cmd);
+    }
+    if new != 0 {
+        ca_layer_add_sublayer(this, cmd, new);
+    }
+}
+extern "C" fn ca_context_remote(_cls: u64, _cmd: u64, _opts: u64) -> u64 {
+    // SAFETY: allocate an autoreleased `CAContext` instance via `libobjc`.
+    unsafe {
+        let obj = class_createInstance((&raw const CACONTEXT_CLASS.0) as u64, 0);
+        if obj == 0 {
+            return 0;
+        }
+        ensure_context(&mut lock(), obj);
+        objc_msgSend(obj, sel_registerName(b"autorelease\0".as_ptr()))
+    }
+}
+extern "C" fn ca_context_cgs(cls: u64, cmd: u64, _conn: u32, opts: u64) -> u64 {
+    ca_context_remote(cls, cmd, opts)
+}
 
 macro_rules! m {
     ($name:literal, $types:literal, $f:expr) => {
@@ -790,9 +872,9 @@ macro_rules! m {
     };
 }
 
-static CALAYER_INSTANCE_METHODS: Shared<List<34>> = Shared(List {
+static CALAYER_INSTANCE_METHODS: Shared<List<94>> = Shared(List {
     entsize: 24,
-    count: 34,
+    count: 94,
     entries: [
         m!("init", "@16@0:8", ca_layer_init),
         m!("frame", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", ca_layer_frame),
@@ -824,10 +906,85 @@ static CALAYER_INSTANCE_METHODS: Shared<List<34>> = Shared(List {
         m!("masksToBounds", "c16@0:8", ca_layer_masks_to_bounds),
         m!("setMasksToBounds:", "v20@0:8c16", ca_layer_set_masks_to_bounds),
         m!("setNeedsDisplay", "v16@0:8", ca_layer_set_needs_display),
+        m!("setNeedsDisplayInRect:", "v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16", ca_noop_rect),
+        m!("needsDisplay", "c16@0:8", ca_ret_no),
+        m!("display", "v16@0:8", ca_layer_display_if_needed),
         m!("displayIfNeeded", "v16@0:8", ca_layer_display_if_needed),
         m!("superlayer", "@16@0:8", ca_layer_superlayer),
+        m!("sublayers", "@16@0:8", ca_ret_nil),
+        m!("setSublayers:", "v24@0:8@16", ca_noop1),
         m!("addSublayer:", "v24@0:8@16", ca_layer_add_sublayer),
+        m!("insertSublayer:atIndex:", "v28@0:8@16I24", ca_layer_insert_sublayer),
+        m!("insertSublayer:below:", "v32@0:8@16@24", ca_layer_insert_sublayer),
+        m!("insertSublayer:above:", "v32@0:8@16@24", ca_layer_insert_sublayer),
+        m!("replaceSublayer:with:", "v32@0:8@16@24", ca_layer_replace_sublayer),
         m!("removeFromSuperlayer", "v16@0:8", ca_layer_remove_from_superlayer),
+        m!("isGeometryFlipped", "c16@0:8", ca_ret_no),
+        m!("setGeometryFlipped:", "v20@0:8c16", ca_noop1),
+        m!("autoresizingMask", "I16@0:8", ca_ret_zero_u32),
+        m!("setAutoresizingMask:", "v20@0:8I16", ca_noop1),
+        m!("contentsGravity", "@16@0:8", ca_ret_nil),
+        m!("setContentsGravity:", "v24@0:8@16", ca_noop1),
+        m!("minificationFilter", "@16@0:8", ca_ret_nil),
+        m!("setMinificationFilter:", "v24@0:8@16", ca_noop1),
+        m!("magnificationFilter", "@16@0:8", ca_ret_nil),
+        m!("setMagnificationFilter:", "v24@0:8@16", ca_noop1),
+        m!("transform", "{CATransform3D=dddddddddddddddd}16@0:8", ca_ret_ident_xform),
+        m!("setTransform:", "v144@0:8{CATransform3D=dddddddddddddddd}16", ca_noop_xform),
+        m!("sublayerTransform", "{CATransform3D=dddddddddddddddd}16@0:8", ca_ret_ident_xform),
+        m!("setSublayerTransform:", "v144@0:8{CATransform3D=dddddddddddddddd}16", ca_noop_xform),
+        m!("actions", "@16@0:8", ca_ret_nil),
+        m!("setActions:", "v24@0:8@16", ca_noop1),
+        m!("actionForKey:", "@24@0:8@16", ca_ret_nil1),
+        m!("addAnimation:forKey:", "v32@0:8@16@24", ca_noop2),
+        m!("removeAnimationForKey:", "v24@0:8@16", ca_noop1),
+        m!("removeAllAnimations", "v16@0:8", ca_noop0),
+        m!("animationForKey:", "@24@0:8@16", ca_ret_nil1),
+        m!("delegate", "@16@0:8", ca_ret_nil),
+        m!("setDelegate:", "v24@0:8@16", ca_noop1),
+        m!("mask", "@16@0:8", ca_ret_nil),
+        m!("setMask:", "v24@0:8@16", ca_noop1),
+        m!("borderColor", "^{CGColor=}16@0:8", ca_ret_nil),
+        m!("setBorderColor:", "v24@0:8^{CGColor=}16", ca_noop1),
+        m!("shadowOpacity", "f16@0:8", ca_ret_zero_f32),
+        m!("setShadowOpacity:", "v20@0:8f16", ca_noop_f32),
+        m!("shadowRadius", "d16@0:8", ca_ret_zero_f64),
+        m!("setShadowRadius:", "v24@0:8d16", ca_noop_f64),
+        m!("shadowColor", "^{CGColor=}16@0:8", ca_ret_nil),
+        m!("setShadowColor:", "v24@0:8^{CGColor=}16", ca_noop1),
+        m!("shadowOffset", "{CGSize=dd}16@0:8", ca_ret_zero_size),
+        m!("setShadowOffset:", "v32@0:8{CGSize=dd}16", ca_noop_size),
+        m!("edgeAntialiasingMask", "I16@0:8", ca_ret_zero_u32),
+        m!("setEdgeAntialiasingMask:", "v20@0:8I16", ca_noop1),
+        m!("needsDisplayOnBoundsChange", "c16@0:8", ca_ret_no),
+        m!("setNeedsDisplayOnBoundsChange:", "v20@0:8c16", ca_noop1),
+        m!("setNeedsLayout", "v16@0:8", ca_noop0),
+        m!("layoutIfNeeded", "v16@0:8", ca_noop0),
+        m!("name", "@16@0:8", ca_ret_nil),
+        m!("setName:", "v24@0:8@16", ca_noop1),
+        m!("contentsRect", "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8", ca_ret_unit_rect),
+        m!("setContentsRect:", "v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16", ca_noop_rect),
+        m!("rasterizationScale", "d16@0:8", ca_ret_one_f64),
+        m!("setRasterizationScale:", "v24@0:8d16", ca_noop_f64),
+        m!("maskedCorners", "Q16@0:8", ca_ret_zero_u64),
+        m!("setMaskedCorners:", "v24@0:8Q16", ca_noop1),
+        m!("convertPoint:fromLayer:", "{CGPoint=dd}40@0:8{CGPoint=dd}16@32", ca_id_point),
+        m!(
+            "convertRect:fromLayer:",
+            "{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48",
+            ca_id_rect
+        ),
+    ],
+});
+
+static CALAYERHOST_INSTANCE_METHODS: Shared<List<4>> = Shared(List {
+    entsize: 24,
+    count: 4,
+    entries: [
+        m!("contextId", "I16@0:8", ca_ret_zero_u32),
+        m!("setContextId:", "v20@0:8I16", ca_noop1),
+        m!("preservesFlip", "c16@0:8", ca_ret_no),
+        m!("setPreservesFlip:", "v20@0:8c16", ca_noop1),
     ],
 });
 
@@ -888,12 +1045,24 @@ static CAMETALDISPLAYLINK_INSTANCE_METHODS: Shared<List<7>> = Shared(List {
     ],
 });
 
-static CALAYER_CLASS_METHODS: Shared<List<1>> =
-    Shared(List { entsize: 24, count: 1, entries: [m!("layer", "@16@0:8", ca_layer_new_cls)] });
-
-static CATX_CLASS_METHODS: Shared<List<9>> = Shared(List {
+static CALAYER_CLASS_METHODS: Shared<List<2>> = Shared(List {
     entsize: 24,
-    count: 9,
+    count: 2,
+    entries: [m!("layer", "@16@0:8", ca_layer_new_cls), m!("defaultActionForKey:", "@24@0:8@16", ca_ret_nil1)],
+});
+
+static CACONTEXT_CLASS_METHODS: Shared<List<2>> = Shared(List {
+    entsize: 24,
+    count: 2,
+    entries: [
+        m!("remoteContextWithOptions:", "@24@0:8@16", ca_context_remote),
+        m!("contextWithCGSConnection:options:", "@28@0:8I16@20", ca_context_cgs),
+    ],
+});
+
+static CATX_CLASS_METHODS: Shared<List<13>> = Shared(List {
+    entsize: 24,
+    count: 13,
     entries: [
         m!("begin", "v16@0:8", ca_tx_begin),
         m!("commit", "v16@0:8", ca_tx_commit),
@@ -904,6 +1073,10 @@ static CATX_CLASS_METHODS: Shared<List<9>> = Shared(List {
         m!("setAnimationDuration:", "v24@0:8d16", ca_tx_set_anim_duration),
         m!("disableActions", "c16@0:8", ca_tx_disable_actions),
         m!("setDisableActions:", "v20@0:8c16", ca_tx_set_disable_actions),
+        m!("valueForKey:", "@24@0:8@16", ca_ret_nil1),
+        m!("setValue:forKey:", "v32@0:8@16@24", ca_noop2),
+        m!("completionBlock", "@?16@0:8", ca_ret_nil),
+        m!("setCompletionBlock:", "v24@0:8@?16", ca_noop1),
     ],
 });
 
@@ -979,7 +1152,7 @@ define_class!(
     CALAYERHOST_META_RO,
     &raw const CALAYER_CLASS.0,
     &raw const CALAYER_META.0,
-    core::ptr::null(),
+    &raw const CALAYERHOST_INSTANCE_METHODS.0 as *const u8,
     core::ptr::null()
 );
 
@@ -1106,7 +1279,7 @@ define_class!(
     &raw const OBJC_CLASS_NSOBJECT,
     &raw const OBJC_METACLASS_NSOBJECT,
     &raw const CACONTEXT_INSTANCE_METHODS.0 as *const u8,
-    core::ptr::null()
+    &raw const CACONTEXT_CLASS_METHODS.0 as *const u8
 );
 
 define_class!(

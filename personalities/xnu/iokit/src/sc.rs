@@ -56,8 +56,9 @@ pub extern "C" fn SCDynamicStoreCreateRunLoopSource(
         return core::ptr::null();
     }
     with_state(|s| s.dynstore.last_error = 0);
-    // SAFETY: creating a minimal run loop source with null context.
-    unsafe { cf::CFRunLoopSourceCreate(allocator, order, core::ptr::null_mut()) }
+    let mut ctx = [0usize; 10];
+    // SAFETY: valid zeroed version-0 `CFRunLoopSourceContext` (10 words).
+    unsafe { cf::CFRunLoopSourceCreate(allocator, order, ctx.as_mut_ptr().cast()) }
 }
 
 #[unsafe(no_mangle)]
