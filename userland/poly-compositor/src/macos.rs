@@ -188,11 +188,12 @@ impl MacOsSurfaces {
                 let tag = OWNER_TAG | (u64::from(client) << 32) | u64::from(*surface);
                 let window = scene.add_window(tag, *framed);
                 // Titled macOS full-size-content-view windows draw their own
-                // integrated titlebar/tab strip with 14pt Tahoe rounded corners
-                // and rely on the window server for their drop shadow.
+                // integrated titlebar/tab strip with 16pt Tahoe rounded corners
+                // (measured on real macOS Chrome 157) and rely on the window
+                // server for their drop shadow.
                 const MACOS_TITLED_FULLSIZE: u64 = 1 | (1 << 15);
                 if !*framed && (*style_mask & MACOS_TITLED_FULLSIZE) == MACOS_TITLED_FULLSIZE {
-                    scene.set_own_frame_shadow(window, 14);
+                    scene.set_own_frame_shadow(window, 16);
                 }
                 scene.set_hidden(window, true);
                 self.surfaces.insert(
@@ -1529,7 +1530,7 @@ mod tests {
             &bufs,
         );
         let win = mac.window(1, 1).unwrap();
-        assert_eq!(scene.window(win).unwrap().own_frame_shadow_radius(), 14);
+        assert_eq!(scene.window(win).unwrap().own_frame_shadow_radius(), 16);
         assert!(scene.window(win).unwrap().glass_regions().is_empty());
 
         let region = WsGlassRegion::preset(0, 0, 400, 40, WsGlassStyle::Titlebar, 14, false);

@@ -1581,11 +1581,16 @@ pub fn command(args: &[String]) -> Result {
 }
 
 /// Compile a native x86_64 Mach-O Cocoa `.app` binary (`PolyCocoaDemo`)
-/// using `llc` + `rust-lld -flavor darwin`. Opens a macOS 26 Tahoe
-/// full-size-content-view `NSWindow` showcasing live behind-window
-/// `NSVisualEffectView` (sidebar vibrancy) and `NSGlassEffectView` (Regular +
-/// Clear Liquid Glass cards with specular rims and bevel refraction) plus
-/// crisp `CALayer` foreground accents over the live Poly desktop wallpaper.
+/// using `llc` + `rust-lld -flavor darwin`. Opens two native AppKit windows:
+/// 1. A vibrant Tahoe colorful geometric + crisp-stripe artwork canvas window
+///    (`CALayer` circles, vivid color bands, and high-contrast refraction bars).
+/// 2. A transparent floating Liquid Glass showcase window straddling BOTH the
+///    vibrant colorful canvas AND the live Poly Desktop wallpaper, featuring
+///    floating `NSGlassEffectView` (`Regular`, `Clear`, and tinted) toolbar
+///    capsules, sidebar, and cards alongside an `NSVisualEffectView` card so
+///    live optical clarity, Snell bevel refraction, chromatic RGB dispersion,
+///    dual-corner Fresnel specular rims, and floating drop shadows are
+///    unmistakably visible.
 pub fn build_cocoa_demo_macho(work_dir: &Path, staged: &StagedSystem) -> Result<Vec<u8>> {
     let llc = rust_tool("llc")?;
     let lld = rust_tool("rust-lld")?;
@@ -1628,7 +1633,8 @@ pub fn build_cocoa_demo_macho(work_dir: &Path, staged: &StagedSystem) -> Result<
         ("s_addSublayer", "addSublayer:"),
         ("s_makeKey", "makeKeyAndOrderFront:"),
         ("s_run", "run"),
-        ("s_title", "Poly Liquid Glass"),
+        ("s_title_bg", "Poly Optical Canvas"),
+        ("s_title_fg", "Poly Liquid Glass"),
     ];
     let mut consts = String::new();
     for &(sym, val) in strings {
@@ -1636,8 +1642,55 @@ pub fn build_cocoa_demo_macho(work_dir: &Path, staged: &StagedSystem) -> Result<
     }
     consts.push_str("@s_log = private unnamed_addr constant [29 x i8] c\"PolyCocoaDemo: window shown\\0A\\00\"\n");
 
+    // Helper to emit a colored rounded CALayer sublayer onto `%bg_root`.
+    type CanvasLayer = (&'static str, [f64; 4], [f64; 4], f64);
+    let mut layer_ir = String::new();
+    let layers: &[CanvasLayer] = &[
+        // Deep ocean-blue base fill + vivid Tahoe color bands & glowing spheres
+        ("base_band", [0.0, 40.0, 740.0, 500.0], [0.05, 0.16, 0.40, 1.0], 0.0),
+        ("ocean_panel", [0.0, 40.0, 380.0, 250.0], [0.12, 0.55, 0.78, 0.96], 0.0),
+        ("coral_panel", [380.0, 40.0, 360.0, 250.0], [0.95, 0.35, 0.25, 0.96], 0.0),
+        ("indigo_panel", [0.0, 290.0, 380.0, 250.0], [0.28, 0.20, 0.76, 0.96], 0.0),
+        ("gold_panel", [380.0, 290.0, 360.0, 250.0], [0.97, 0.68, 0.16, 0.96], 0.0),
+        // Vivid circular discs so curvature bends cleanly under curved glass bevels
+        ("teal_orb", [42.0, 96.0, 250.0, 250.0], [0.08, 0.84, 0.72, 0.95], 125.0),
+        ("magenta_orb", [275.0, 74.0, 270.0, 270.0], [0.96, 0.18, 0.46, 0.94], 135.0),
+        ("amber_orb", [160.0, 292.0, 240.0, 240.0], [1.00, 0.84, 0.14, 0.95], 120.0),
+        ("cobalt_orb", [435.0, 270.0, 240.0, 240.0], [0.14, 0.46, 0.98, 0.94], 120.0),
+        // Crisp high-contrast white & dark geometric stripes crossing behind glass edges
+        // (makes Snell refraction bend + RGB chromatic dispersion immediately visible!)
+        ("wbar_h1", [0.0, 98.0, 740.0, 10.0], [1.0, 1.0, 1.0, 0.95], 0.0),
+        ("wbar_h2", [0.0, 168.0, 740.0, 10.0], [1.0, 1.0, 1.0, 0.95], 0.0),
+        ("wbar_h3", [0.0, 244.0, 740.0, 10.0], [1.0, 1.0, 1.0, 0.95], 0.0),
+        ("wbar_h4", [0.0, 326.0, 740.0, 10.0], [1.0, 1.0, 1.0, 0.95], 0.0),
+        ("wbar_h5", [0.0, 412.0, 740.0, 10.0], [1.0, 1.0, 1.0, 0.95], 0.0),
+        ("wbar_h6", [0.0, 486.0, 740.0, 10.0], [1.0, 1.0, 1.0, 0.95], 0.0),
+        ("dbar_h1", [0.0, 368.0, 740.0, 12.0], [0.06, 0.08, 0.14, 0.95], 0.0),
+        ("dbar_h2", [0.0, 448.0, 740.0, 12.0], [0.06, 0.08, 0.14, 0.95], 0.0),
+        ("wbar_v1", [92.0, 40.0, 10.0, 500.0], [1.0, 1.0, 1.0, 0.92], 0.0),
+        ("wbar_v2", [216.0, 40.0, 10.0, 500.0], [1.0, 1.0, 1.0, 0.92], 0.0),
+        ("wbar_v3", [342.0, 40.0, 10.0, 500.0], [1.0, 1.0, 1.0, 0.92], 0.0),
+        ("wbar_v4", [472.0, 40.0, 10.0, 500.0], [1.0, 1.0, 1.0, 0.92], 0.0),
+        ("wbar_v5", [596.0, 40.0, 10.0, 500.0], [1.0, 1.0, 1.0, 0.92], 0.0),
+        ("wbar_v6", [704.0, 40.0, 10.0, 500.0], [1.0, 1.0, 1.0, 0.92], 0.0),
+    ];
+    for &(name, [x, y, w, h], [r, g, b, a], cr) in layers {
+        let _ = write!(
+            layer_ir,
+            "  %{name}_r = alloca %CGRect, align 8\n\
+             \x20 store %CGRect {{ double {x:.1}, double {y:.1}, double {w:.1}, double {h:.1} }}, ptr %{name}_r, align 8\n\
+             \x20 %{name}_l = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_layer, i64 %sel_layer)\n\
+             \x20 %_f_{name} = call i64 (i64, i64, ...) @objc_msgSend(i64 %{name}_l, i64 %sel_frame, ptr byval(%CGRect) align 8 %{name}_r)\n\
+             \x20 %{name}_c = call ptr @CGColorCreateGenericRGB(double {r:.3}, double {g:.3}, double {b:.3}, double {a:.3})\n\
+             \x20 %_b_{name} = call i64 (i64, i64, ...) @objc_msgSend(i64 %{name}_l, i64 %sel_bg, ptr %{name}_c)\n\
+             \x20 %_cr_{name} = call i64 (i64, i64, ...) @objc_msgSend(i64 %{name}_l, i64 %sel_cr, double {cr:.1})\n\
+             \x20 %_m_{name} = call i64 (i64, i64, ...) @objc_msgSend(i64 %{name}_l, i64 %sel_masks, i8 1)\n\
+             \x20 %_a_{name} = call i64 (i64, i64, ...) @objc_msgSend(i64 %bg_root, i64 %sel_add_subl, i64 %{name}_l)\n"
+        );
+    }
+
     let ir = format!(
-        r#"; Native x86_64 Mach-O AppKit + QuartzCore Liquid Glass showcase for Poly Desktop
+        r#"; Native x86_64 Mach-O AppKit + QuartzCore 1:1 Optical Liquid Glass Showcase
 target datalayout = "{LLVM_DATALAYOUT}"
 target triple = "{LLVM_TRIPLE}"
 
@@ -1653,59 +1706,73 @@ declare i64 @write(i32, ptr, i64)
 
 define i32 @main(i32 %argc, ptr %argv) {{
 entry:
-  %win_rect = alloca %CGRect, align 8
-  store %CGRect {{ double 260.0, double 340.0, double 760.0, double 460.0 }}, ptr %win_rect, align 8
-  %root_rect = alloca %CGRect, align 8
-  store %CGRect {{ double 0.0, double 0.0, double 760.0, double 460.0 }}, ptr %root_rect, align 8
-  ; AppKit bottom-left coordinates (content height = 460):
-  ; Sidebar: x=0..220, y=0..460 (full left edge)
-  %sidebar_rect = alloca %CGRect, align 8
-  store %CGRect {{ double 0.0, double 0.0, double 220.0, double 460.0 }}, ptr %sidebar_rect, align 8
-  ; Regular NSGlassEffectView card: top-down y=58..266 -> bottom-left y=194..402
-  %reg_glass_rect = alloca %CGRect, align 8
-  store %CGRect {{ double 240.0, double 194.0, double 246.0, double 208.0 }}, ptr %reg_glass_rect, align 8
-  ; Clear NSGlassEffectView card: top-down y=58..266 -> bottom-left y=194..402
-  %clear_glass_rect = alloca %CGRect, align 8
-  store %CGRect {{ double 502.0, double 194.0, double 240.0, double 208.0 }}, ptr %clear_glass_rect, align 8
-  ; Bottom-right CALayer cards (top-down CALayer coordinates y=284..438):
-  %ocean_rect = alloca %CGRect, align 8
-  store %CGRect {{ double 240.0, double 284.0, double 246.0, double 154.0 }}, ptr %ocean_rect, align 8
-  %coral_rect = alloca %CGRect, align 8
-  store %CGRect {{ double 502.0, double 284.0, double 240.0, double 154.0 }}, ptr %coral_rect, align 8
+  ; Window 1 (Lower artwork canvas): x=70, top_y=122 (982 - (320 + 540)), 740x540 -> x=70..810, y=122..662
+  %bg_win_rect = alloca %CGRect, align 8
+  store %CGRect {{ double 70.0, double 320.0, double 740.0, double 540.0 }}, ptr %bg_win_rect, align 8
+  %bg_root_rect = alloca %CGRect, align 8
+  store %CGRect {{ double 0.0, double 0.0, double 740.0, double 540.0 }}, ptr %bg_root_rect, align 8
+
+  ; Window 2 (Upper floating Liquid Glass overlay): x=120, top_y=104 (982 - (298 + 580)), 1060x580 -> x=120..1180, y=104..684
+  ; Left 690px overlaps the vibrant colorful canvas; right 370px floats over live Poly Desktop wallpaper!
+  %fg_win_rect = alloca %CGRect, align 8
+  store %CGRect {{ double 120.0, double 298.0, double 1060.0, double 580.0 }}, ptr %fg_win_rect, align 8
+
+  ; Floating glass regions in AppKit bottom-left coordinates (window height = 580):
+  ; 1. Floating Tahoe Sidebar (Regular Glass, r=24): top-down (20, 24, 210, 532) -> bl y=24
+  %sb_rect = alloca %CGRect, align 8
+  store %CGRect {{ double 20.0, double 24.0, double 210.0, double 532.0 }}, ptr %sb_rect, align 8
+  ; 2. Top Toolbar Pill 1 (Regular Glass capsule, r=26): top-down (256, 26, 266, 52) -> bl y=502
+  %pill1_rect = alloca %CGRect, align 8
+  store %CGRect {{ double 256.0, double 502.0, double 266.0, double 52.0 }}, ptr %pill1_rect, align 8
+  ; 3. Top Toolbar Pill 2 (Clear Glass capsule, r=26): top-down (546, 26, 266, 52) -> bl y=502
+  %pill2_rect = alloca %CGRect, align 8
+  store %CGRect {{ double 546.0, double 502.0, double 266.0, double 52.0 }}, ptr %pill2_rect, align 8
+  ; 4. Top Toolbar Pill 3 (Aqua-tinted Glass capsule, r=26): top-down (836, 26, 198, 52) -> bl y=502
+  %pill3_rect = alloca %CGRect, align 8
+  store %CGRect {{ double 836.0, double 502.0, double 198.0, double 52.0 }}, ptr %pill3_rect, align 8
+  ; 5. Row 1 Left Card (Regular Glass, r=28): top-down (256, 108, 366, 206) -> bl y=266
+  %card1_rect = alloca %CGRect, align 8
+  store %CGRect {{ double 256.0, double 266.0, double 366.0, double 206.0 }}, ptr %card1_rect, align 8
+  ; 6. Row 1 Right Card (Clear Glass, r=28, straddling canvas edge + desktop wallpaper!): top-down (650, 108, 384, 206) -> bl y=266
+  %card2_rect = alloca %CGRect, align 8
+  store %CGRect {{ double 650.0, double 266.0, double 384.0, double 206.0 }}, ptr %card2_rect, align 8
+  ; 7. Row 2 Left Card (Clear Glass, r=28, over crisp high-contrast stripes & orbs): top-down (256, 344, 366, 208) -> bl y=28
+  %card3_rect = alloca %CGRect, align 8
+  store %CGRect {{ double 256.0, double 28.0, double 366.0, double 208.0 }}, ptr %card3_rect, align 8
+  ; 8. Row 2 Right Card (NSVisualEffectView Popover vibrancy comparison over wallpaper): top-down (650, 344, 384, 208) -> bl y=28
+  %card4_rect = alloca %CGRect, align 8
+  store %CGRect {{ double 650.0, double 28.0, double 384.0, double 208.0 }}, ptr %card4_rect, align 8
 
   %cls_app = call i64 @objc_getClass(ptr @s_NSApplication)
   %sel_shared = call i64 @sel_registerName(ptr @s_sharedApp)
   %app = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_app, i64 %sel_shared)
-
   %sel_pol = call i64 @sel_registerName(ptr @s_setActPol)
   %r_pol = call i64 (i64, i64, ...) @objc_msgSend(i64 %app, i64 %sel_pol, i64 0)
 
-  ; Full-size-content-view titled window (styleMask = 15 | (1 << 15) = 32783)
   %cls_win = call i64 @objc_getClass(ptr @s_NSWindow)
   %sel_alloc = call i64 @sel_registerName(ptr @s_alloc)
-  %win_raw = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_win, i64 %sel_alloc)
   %sel_init = call i64 @sel_registerName(ptr @s_initWin)
-  %win = call i64 (i64, i64, ...) @objc_msgSend(i64 %win_raw, i64 %sel_init, ptr byval(%CGRect) align 8 %win_rect, i64 32783, i64 2, i8 0)
-
-  %title_cf = call ptr @CFStringCreateWithCString(ptr null, ptr @s_title, i32 134217984)
   %sel_title = call i64 @sel_registerName(ptr @s_setTitle)
-  %r_title = call i64 (i64, i64, ...) @objc_msgSend(i64 %win, i64 %sel_title, ptr %title_cf)
-
-  ; Translucent frosted window base so glass panels float cleanly over wallpaper
   %sel_opaque = call i64 @sel_registerName(ptr @s_setOpaque)
-  %r_op = call i64 (i64, i64, ...) @objc_msgSend(i64 %win, i64 %sel_opaque, i8 0)
+  %sel_bg = call i64 @sel_registerName(ptr @s_setBg)
+  %sel_cv = call i64 @sel_registerName(ptr @s_contentView)
+  %sel_wl = call i64 @sel_registerName(ptr @s_setWantsLayer)
+  %sel_front = call i64 @sel_registerName(ptr @s_makeKey)
   %cls_col = call i64 @objc_getClass(ptr @s_NSColor)
   %sel_srgb = call i64 @sel_registerName(ptr @s_colorSrgb)
-  %bg_col = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_col, i64 %sel_srgb, double 0.94, double 0.96, double 0.99, double 0.55)
-  %sel_bg = call i64 @sel_registerName(ptr @s_setBg)
-  %r_bg = call i64 (i64, i64, ...) @objc_msgSend(i64 %win, i64 %sel_bg, i64 %bg_col)
+  %sel_clear = call i64 @sel_registerName(ptr @s_clearColor)
 
-  %sel_cv = call i64 @sel_registerName(ptr @s_contentView)
-  %cv = call i64 (i64, i64, ...) @objc_msgSend(i64 %win, i64 %sel_cv)
-  %sel_wl = call i64 @sel_registerName(ptr @s_setWantsLayer)
-  %r_wl = call i64 (i64, i64, ...) @objc_msgSend(i64 %cv, i64 %sel_wl, i8 1)
+  ; --- Window 1: Vibrant colorful geometric canvas (titled full-size content view) ---
+  %bg_raw = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_win, i64 %sel_alloc)
+  %bg_win = call i64 (i64, i64, ...) @objc_msgSend(i64 %bg_raw, i64 %sel_init, ptr byval(%CGRect) align 8 %bg_win_rect, i64 32783, i64 2, i8 0)
+  %t1 = call ptr @CFStringCreateWithCString(ptr null, ptr @s_title_bg, i32 134217984)
+  %_t1 = call i64 (i64, i64, ...) @objc_msgSend(i64 %bg_win, i64 %sel_title, ptr %t1)
+  %bg_base_col = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_col, i64 %sel_srgb, double 0.90, double 0.93, double 0.98, double 1.0)
+  %_bgc = call i64 (i64, i64, ...) @objc_msgSend(i64 %bg_win, i64 %sel_bg, i64 %bg_base_col)
 
-  ; Root CALayer on contentView with crisp ocean-blue & coral-red rounded cards
+  %bg_cv = call i64 (i64, i64, ...) @objc_msgSend(i64 %bg_win, i64 %sel_cv)
+  %_bw = call i64 (i64, i64, ...) @objc_msgSend(i64 %bg_cv, i64 %sel_wl, i8 1)
+
   %cls_layer = call i64 @objc_getClass(ptr @s_CALayer)
   %sel_layer = call i64 @sel_registerName(ptr @s_layer)
   %sel_frame = call i64 @sel_registerName(ptr @s_setFrame)
@@ -1714,61 +1781,91 @@ entry:
   %sel_masks = call i64 @sel_registerName(ptr @s_setMasks)
   %sel_add_subl = call i64 @sel_registerName(ptr @s_addSublayer)
 
-  %root_layer = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_layer, i64 %sel_layer)
-  %r_rf = call i64 (i64, i64, ...) @objc_msgSend(i64 %root_layer, i64 %sel_frame, ptr byval(%CGRect) align 8 %root_rect)
-  %r_sl = call i64 (i64, i64, ...) @objc_msgSend(i64 %cv, i64 %sel_set_layer, i64 %root_layer)
+  %bg_root = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_layer, i64 %sel_layer)
+  %_brf = call i64 (i64, i64, ...) @objc_msgSend(i64 %bg_root, i64 %sel_frame, ptr byval(%CGRect) align 8 %bg_root_rect)
+  %_bsl = call i64 (i64, i64, ...) @objc_msgSend(i64 %bg_cv, i64 %sel_set_layer, i64 %bg_root)
 
-  %ocean_card = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_layer, i64 %sel_layer)
-  %r_of = call i64 (i64, i64, ...) @objc_msgSend(i64 %ocean_card, i64 %sel_frame, ptr byval(%CGRect) align 8 %ocean_rect)
-  %ocean_cg = call ptr @CGColorCreateGenericRGB(double 0.12, double 0.55, double 0.78, double 0.94)
-  %r_obg = call i64 (i64, i64, ...) @objc_msgSend(i64 %ocean_card, i64 %sel_bg, ptr %ocean_cg)
-  %r_ocr = call i64 (i64, i64, ...) @objc_msgSend(i64 %ocean_card, i64 %sel_cr, double 16.0)
-  %r_om = call i64 (i64, i64, ...) @objc_msgSend(i64 %ocean_card, i64 %sel_masks, i8 1)
-  %r_oadd = call i64 (i64, i64, ...) @objc_msgSend(i64 %root_layer, i64 %sel_add_subl, i64 %ocean_card)
+{layer_ir}
+  %_bf = call i64 (i64, i64, ...) @objc_msgSend(i64 %bg_win, i64 %sel_front, i64 0)
 
-  %coral_card = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_layer, i64 %sel_layer)
-  %r_cf = call i64 (i64, i64, ...) @objc_msgSend(i64 %coral_card, i64 %sel_frame, ptr byval(%CGRect) align 8 %coral_rect)
-  %coral_cg = call ptr @CGColorCreateGenericRGB(double 0.95, double 0.35, double 0.25, double 0.94)
-  %r_cbg = call i64 (i64, i64, ...) @objc_msgSend(i64 %coral_card, i64 %sel_bg, ptr %coral_cg)
-  %r_ccr = call i64 (i64, i64, ...) @objc_msgSend(i64 %coral_card, i64 %sel_cr, double 16.0)
-  %r_cm = call i64 (i64, i64, ...) @objc_msgSend(i64 %coral_card, i64 %sel_masks, i8 1)
-  %r_cadd = call i64 (i64, i64, ...) @objc_msgSend(i64 %root_layer, i64 %sel_add_subl, i64 %coral_card)
+  ; --- Window 2: Borderless transparent floating Liquid Glass showcase window ---
+  %fg_raw = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_win, i64 %sel_alloc)
+  %fg_win = call i64 (i64, i64, ...) @objc_msgSend(i64 %fg_raw, i64 %sel_init, ptr byval(%CGRect) align 8 %fg_win_rect, i64 0, i64 2, i8 0)
+  %t2 = call ptr @CFStringCreateWithCString(ptr null, ptr @s_title_fg, i32 134217984)
+  %_t2 = call i64 (i64, i64, ...) @objc_msgSend(i64 %fg_win, i64 %sel_title, ptr %t2)
+  %_fop = call i64 (i64, i64, ...) @objc_msgSend(i64 %fg_win, i64 %sel_opaque, i8 0)
+  %clear_col = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_col, i64 %sel_clear)
+  %_fbg = call i64 (i64, i64, ...) @objc_msgSend(i64 %fg_win, i64 %sel_bg, i64 %clear_col)
 
+  %fg_cv = call i64 (i64, i64, ...) @objc_msgSend(i64 %fg_win, i64 %sel_cv)
   %sel_init_frame = call i64 @sel_registerName(ptr @s_initFrame)
   %sel_add_sub = call i64 @sel_registerName(ptr @s_addSubview)
-
-  ; 1. Left Sidebar NSVisualEffectView (material = 7 Sidebar, blendingMode = 0 BehindWindow)
-  %cls_ve = call i64 @objc_getClass(ptr @s_NSVisualEffectView)
-  %ve_raw = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_ve, i64 %sel_alloc)
-  %ve = call i64 (i64, i64, ...) @objc_msgSend(i64 %ve_raw, i64 %sel_init_frame, ptr byval(%CGRect) align 8 %sidebar_rect)
-  %sel_mat = call i64 @sel_registerName(ptr @s_setMaterial)
-  %r_mat = call i64 (i64, i64, ...) @objc_msgSend(i64 %ve, i64 %sel_mat, i64 7)
-  %sel_bm = call i64 @sel_registerName(ptr @s_setBlendingMode)
-  %r_bm = call i64 (i64, i64, ...) @objc_msgSend(i64 %ve, i64 %sel_bm, i64 0)
-  %r_add_ve = call i64 (i64, i64, ...) @objc_msgSend(i64 %cv, i64 %sel_add_sub, i64 %ve)
-
-  ; 2. Regular NSGlassEffectView card (style = 0 Regular, cornerRadius = 20.0)
   %cls_gv = call i64 @objc_getClass(ptr @s_NSGlassEffectView)
   %sel_style = call i64 @sel_registerName(ptr @s_setStyle)
   %sel_tint = call i64 @sel_registerName(ptr @s_setTintColor)
 
-  %gv1_raw = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_gv, i64 %sel_alloc)
-  %gv1 = call i64 (i64, i64, ...) @objc_msgSend(i64 %gv1_raw, i64 %sel_init_frame, ptr byval(%CGRect) align 8 %reg_glass_rect)
-  %r_st1 = call i64 (i64, i64, ...) @objc_msgSend(i64 %gv1, i64 %sel_style, i64 0)
-  %r_cr1 = call i64 (i64, i64, ...) @objc_msgSend(i64 %gv1, i64 %sel_cr, double 20.0)
-  %r_add_gv1 = call i64 (i64, i64, ...) @objc_msgSend(i64 %cv, i64 %sel_add_sub, i64 %gv1)
+  ; 1. Floating Tahoe Sidebar (Regular Liquid Glass, r=24)
+  %sb_raw = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_gv, i64 %sel_alloc)
+  %sb = call i64 (i64, i64, ...) @objc_msgSend(i64 %sb_raw, i64 %sel_init_frame, ptr byval(%CGRect) align 8 %sb_rect)
+  %_sb_st = call i64 (i64, i64, ...) @objc_msgSend(i64 %sb, i64 %sel_style, i64 0)
+  %_sb_cr = call i64 (i64, i64, ...) @objc_msgSend(i64 %sb, i64 %sel_cr, double 24.0)
+  %_sb_add = call i64 (i64, i64, ...) @objc_msgSend(i64 %fg_cv, i64 %sel_add_sub, i64 %sb)
 
-  ; 3. Clear Liquid Glass capsule (style = 1 Clear, cornerRadius = 24.0, subtle aqua tint)
-  %gv2_raw = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_gv, i64 %sel_alloc)
-  %gv2 = call i64 (i64, i64, ...) @objc_msgSend(i64 %gv2_raw, i64 %sel_init_frame, ptr byval(%CGRect) align 8 %clear_glass_rect)
-  %r_st2 = call i64 (i64, i64, ...) @objc_msgSend(i64 %gv2, i64 %sel_style, i64 1)
-  %r_cr2 = call i64 (i64, i64, ...) @objc_msgSend(i64 %gv2, i64 %sel_cr, double 24.0)
-  %tint_col = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_col, i64 %sel_srgb, double 0.85, double 0.94, double 1.0, double 0.18)
-  %r_t2 = call i64 (i64, i64, ...) @objc_msgSend(i64 %gv2, i64 %sel_tint, i64 %tint_col)
-  %r_add_gv2 = call i64 (i64, i64, ...) @objc_msgSend(i64 %cv, i64 %sel_add_sub, i64 %gv2)
+  ; 2. Floating Regular Liquid Glass Toolbar Pill (r=26)
+  %p1_raw = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_gv, i64 %sel_alloc)
+  %p1 = call i64 (i64, i64, ...) @objc_msgSend(i64 %p1_raw, i64 %sel_init_frame, ptr byval(%CGRect) align 8 %pill1_rect)
+  %_p1_st = call i64 (i64, i64, ...) @objc_msgSend(i64 %p1, i64 %sel_style, i64 0)
+  %_p1_cr = call i64 (i64, i64, ...) @objc_msgSend(i64 %p1, i64 %sel_cr, double 26.0)
+  %_p1_add = call i64 (i64, i64, ...) @objc_msgSend(i64 %fg_cv, i64 %sel_add_sub, i64 %p1)
 
-  %sel_front = call i64 @sel_registerName(ptr @s_makeKey)
-  %r_front = call i64 (i64, i64, ...) @objc_msgSend(i64 %win, i64 %sel_front, i64 0)
+  ; 3. Floating Clear Liquid Glass Toolbar Pill (r=26)
+  %p2_raw = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_gv, i64 %sel_alloc)
+  %p2 = call i64 (i64, i64, ...) @objc_msgSend(i64 %p2_raw, i64 %sel_init_frame, ptr byval(%CGRect) align 8 %pill2_rect)
+  %_p2_st = call i64 (i64, i64, ...) @objc_msgSend(i64 %p2, i64 %sel_style, i64 1)
+  %_p2_cr = call i64 (i64, i64, ...) @objc_msgSend(i64 %p2, i64 %sel_cr, double 26.0)
+  %_p2_add = call i64 (i64, i64, ...) @objc_msgSend(i64 %fg_cv, i64 %sel_add_sub, i64 %p2)
+
+  ; 4. Floating Blue-Tinted Liquid Glass Toolbar Pill (r=26)
+  %p3_raw = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_gv, i64 %sel_alloc)
+  %p3 = call i64 (i64, i64, ...) @objc_msgSend(i64 %p3_raw, i64 %sel_init_frame, ptr byval(%CGRect) align 8 %pill3_rect)
+  %_p3_st = call i64 (i64, i64, ...) @objc_msgSend(i64 %p3, i64 %sel_style, i64 0)
+  %_p3_cr = call i64 (i64, i64, ...) @objc_msgSend(i64 %p3, i64 %sel_cr, double 26.0)
+  %tint_col = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_col, i64 %sel_srgb, double 0.16, double 0.56, double 1.0, double 0.24)
+  %_p3_t = call i64 (i64, i64, ...) @objc_msgSend(i64 %p3, i64 %sel_tint, i64 %tint_col)
+  %_p3_add = call i64 (i64, i64, ...) @objc_msgSend(i64 %fg_cv, i64 %sel_add_sub, i64 %p3)
+
+  ; 5. Floating Regular Liquid Glass Card (r=28) over colorful orbs & stripes
+  %c1_raw = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_gv, i64 %sel_alloc)
+  %c1 = call i64 (i64, i64, ...) @objc_msgSend(i64 %c1_raw, i64 %sel_init_frame, ptr byval(%CGRect) align 8 %card1_rect)
+  %_c1_st = call i64 (i64, i64, ...) @objc_msgSend(i64 %c1, i64 %sel_style, i64 0)
+  %_c1_cr = call i64 (i64, i64, ...) @objc_msgSend(i64 %c1, i64 %sel_cr, double 28.0)
+  %_c1_add = call i64 (i64, i64, ...) @objc_msgSend(i64 %fg_cv, i64 %sel_add_sub, i64 %c1)
+
+  ; 6. Floating Clear Liquid Glass Card (r=28) straddling canvas edge + live desktop wallpaper
+  %c2_raw = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_gv, i64 %sel_alloc)
+  %c2 = call i64 (i64, i64, ...) @objc_msgSend(i64 %c2_raw, i64 %sel_init_frame, ptr byval(%CGRect) align 8 %card2_rect)
+  %_c2_st = call i64 (i64, i64, ...) @objc_msgSend(i64 %c2, i64 %sel_style, i64 1)
+  %_c2_cr = call i64 (i64, i64, ...) @objc_msgSend(i64 %c2, i64 %sel_cr, double 28.0)
+  %_c2_add = call i64 (i64, i64, ...) @objc_msgSend(i64 %fg_cv, i64 %sel_add_sub, i64 %c2)
+
+  ; 7. Floating Clear Liquid Glass Card (r=28) over crisp white/dark refraction bars
+  %c3_raw = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_gv, i64 %sel_alloc)
+  %c3 = call i64 (i64, i64, ...) @objc_msgSend(i64 %c3_raw, i64 %sel_init_frame, ptr byval(%CGRect) align 8 %card3_rect)
+  %_c3_st = call i64 (i64, i64, ...) @objc_msgSend(i64 %c3, i64 %sel_style, i64 1)
+  %_c3_cr = call i64 (i64, i64, ...) @objc_msgSend(i64 %c3, i64 %sel_cr, double 28.0)
+  %_c3_add = call i64 (i64, i64, ...) @objc_msgSend(i64 %fg_cv, i64 %sel_add_sub, i64 %c3)
+
+  ; 8. Classic NSVisualEffectView Popover Vibrancy Card over live wallpaper (for contrast)
+  %cls_ve = call i64 @objc_getClass(ptr @s_NSVisualEffectView)
+  %ve_raw = call i64 (i64, i64, ...) @objc_msgSend(i64 %cls_ve, i64 %sel_alloc)
+  %ve = call i64 (i64, i64, ...) @objc_msgSend(i64 %ve_raw, i64 %sel_init_frame, ptr byval(%CGRect) align 8 %card4_rect)
+  %sel_mat = call i64 @sel_registerName(ptr @s_setMaterial)
+  %_ve_m = call i64 (i64, i64, ...) @objc_msgSend(i64 %ve, i64 %sel_mat, i64 6)
+  %sel_bm = call i64 @sel_registerName(ptr @s_setBlendingMode)
+  %_ve_b = call i64 (i64, i64, ...) @objc_msgSend(i64 %ve, i64 %sel_bm, i64 0)
+  %_ve_add = call i64 (i64, i64, ...) @objc_msgSend(i64 %fg_cv, i64 %sel_add_sub, i64 %ve)
+
+  %_ff = call i64 (i64, i64, ...) @objc_msgSend(i64 %fg_win, i64 %sel_front, i64 0)
 
   %r_wr = call i64 @write(i32 2, ptr @s_log, i64 28)
 
