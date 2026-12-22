@@ -995,6 +995,7 @@ impl Desktop {
             buf: Vec::new(),
             percent: 0,
             stage: stage.to_string(),
+            tracker: desktop_job::AptProgressTracker::new(kind),
             last_error: None,
             cancelled: false,
             pipe_eof: false,
@@ -1036,7 +1037,7 @@ impl Desktop {
         }
         for line in desktop_job::take_lines(&mut job.buf) {
             println!("poly-compositor: apt: {line}");
-            if let Some(progress) = desktop_job::parse_apt_line(&line, job.kind, job.percent) {
+            if let Some(progress) = job.tracker.feed(&line) {
                 if let Some(err) = progress.error {
                     job.last_error = Some(err);
                 }
@@ -1068,7 +1069,7 @@ impl Desktop {
             let tail = String::from_utf8_lossy(&job.buf).trim().to_string();
             if !tail.is_empty() {
                 println!("poly-compositor: apt: {tail}");
-                if let Some(progress) = desktop_job::parse_apt_line(&tail, job.kind, job.percent)
+                if let Some(progress) = job.tracker.feed(&tail)
                     && let Some(err) = progress.error
                 {
                     job.last_error = Some(err);
@@ -1082,6 +1083,8 @@ impl Desktop {
             return;
         }
         if status == 0 {
+            // Flush newly installed/removed packages and session files to disk immediately.
+            poly_rt::sys::sync();
             self.refresh_desktops();
             match job.kind {
                 JobKind::Install => {
@@ -1157,6 +1160,7 @@ impl Desktop {
                 }
             }
         }
+        poly_rt::sys::sync();
         self.pending_switch = Some(PendingSwitch {
             target_id: desc.id.clone(),
             target_name: desc.name.clone(),

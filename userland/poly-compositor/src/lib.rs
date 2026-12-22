@@ -689,8 +689,11 @@ fn run(args: &[String]) -> Result<u8, String> {
     let _ = fs::remove_file(&path);
     let listener = UnixListener::bind(&path).map_err(|e| format!("{path}: {e}"))?;
     let dump_path = o.dump.clone().unwrap_or_else(|| fs::join(&dir, "poly-compositor.ppm"));
-    // Requests for a picture (what SIGUSR1 was on Linux).
-    let control = os::Control::open(&control_path(&dir)).map_err(|e| format!("the control pipe: {e}"))?;
+    // Requests for a picture (what SIGUSR1 was on Linux). Temporarily closed
+    // while a foreign desktop owns the display so `poly-installer` opens its
+    // own Wayland window directly inside that desktop instead of handing off to
+    // the paused `poly-compositor` FIFO.
+    let mut control = Some(os::Control::open(&control_path(&dir)).map_err(|e| format!("the control pipe: {e}"))?);
 
     // The screen: KMS if the card has an output, else fbdev for the
     // desktop (ADR 0116).
@@ -817,8 +820,11 @@ fn run(args: &[String]) -> Result<u8, String> {
         // A child ended (launched apps, Xwayland, the client to run), a
         // request for a picture.
         fds.extend(os::child_poll_fds());
-        let control_at = fds.len();
-        fds.push(os::PollFd::readable(control.fd()));
+        let control_at = control.as_ref().map(|c| {
+            let at = fds.len();
+            fds.push(os::PollFd::readable(c.fd()));
+            at
+        });
         // The card's events: flips and display changes.
         let card_fd = screen.kms().and_then(|k| k.fd());
         let card_at = fds.len();
@@ -866,8 +872,10 @@ fn run(args: &[String]) -> Result<u8, String> {
         let mut to_install: Vec<String> = Vec::new();
         let mut to_uninstall: Vec<String> = Vec::new();
         let mut rescan = false;
-        if fds[control_at].revents != 0 {
-            for line in control.take_lines() {
+        if let (Some(at), Some(ctl)) = (control_at, control.as_ref())
+            && fds[at].revents != 0
+        {
+            for line in ctl.take_lines() {
                 if line.trim() == "dump" {
                     dump = true;
                 } else if let Some(c) = launch::Control::parse(&line) {
@@ -1045,6 +1053,11 @@ fn run(args: &[String]) -> Result<u8, String> {
                     let _ = fs::remove_file(&path);
                     return Ok(0);
                 }
+                // Close and unlink the control FIFO while the foreign desktop owns
+                // the display so `poly-installer` opens its own Wayland window inside
+                // the active desktop instead of writing to our paused FIFO.
+                control.take();
+                let _ = fs::remove_file("/run/user/1000/poly-compositor.ctl");
                 execute_direct_switch(
                     &switch,
                     &mut screen,
@@ -1054,6 +1067,9 @@ fn run(args: &[String]) -> Result<u8, String> {
                     bus_address.as_deref(),
                     xw.as_ref().map(|x| x.display_env()),
                 );
+                control = os::Control::open(&control_path(&dir))
+                    .inspect_err(|e| eprintln!("poly-compositor: reopen control pipe: {e}"))
+                    .ok();
             }
         }
 
@@ -1321,7 +1337,7 @@ fn execute_direct_switch(
     d: &mut desk::Desktop,
     server: &mut Server,
     runtime_dir: &str,
-    bus_address: Option<&str>,
+    _bus_address: Option<&str>,
     x_display: Option<String>,
 ) {
     struct LiveHooks<'a> {
@@ -1366,6 +1382,7 @@ fn execute_direct_switch(
 
     struct LiveRunner {
         env: Vec<String>,
+        system_bus: Option<session::SystemBus>,
     }
     impl session::DirectSwitchRunner for LiveRunner {
         fn start_bridge(&mut self) -> Option<os::Pid> {
@@ -1391,28 +1408,94 @@ fn execute_direct_switch(
             if argv.is_empty() {
                 return Err(io::Error::other("empty session Exec command"));
             }
-            let pid = os::spawn(argv, &self.env)?;
+            // Start a real session D-Bus daemon for the foreign desktop when
+            // `dbus-run-session` is installed and the Exec line doesn't already
+            // wrap itself (e.g. `plasma-dbus-run-session-if-needed`).
+            let launch_argv: Vec<String> =
+                if !argv[0].contains("dbus-run-session") && fs::metadata("/usr/bin/dbus-run-session").is_ok() {
+                    let mut wrapped = Vec::with_capacity(argv.len() + 2);
+                    wrapped.push(String::from("/usr/bin/dbus-run-session"));
+                    wrapped.push(String::from("--"));
+                    wrapped.extend(argv.iter().cloned());
+                    wrapped
+                } else {
+                    argv.to_vec()
+                };
+            let pid = os::spawn(&launch_argv, &self.env)?;
             println!("poly-compositor: switched to {target_id} (pid {pid})");
             Ok(pid)
         }
         fn wait_session(&mut self, pid: os::Pid) -> io::Result<i32> {
-            os::wait(pid)
+            if self.system_bus.is_none() {
+                return os::wait(pid);
+            }
+            loop {
+                if let Some(code) = os::try_wait(pid) {
+                    return Ok(code);
+                }
+                if let Some(sb) = self.system_bus.as_mut() {
+                    sb.service_once(20);
+                }
+            }
         }
     }
 
+    let seeded = session::seed_udev_database(&d.input.devices);
+    if seeded > 0 {
+        println!("poly-compositor: seeded {seeded} udev db record(s) in {}", session::UDEV_DATA_DIR);
+    }
+
+    let (system_bus, session_id) =
+        match session::SystemBus::open_for_session(os::getuid(), &switch.user, &switch.target_id, switch.kind) {
+            Ok((sb, sid)) => {
+                println!(
+                    "poly-compositor: system bus (org.freedesktop.login1) listening on {} for session {sid}",
+                    sb.address()
+                );
+                (Some(sb), sid)
+            }
+            Err(e) => {
+                eprintln!("poly-compositor: system bus login1 unavailable: {e}");
+                (None, String::from("1"))
+            }
+        };
+
+    // Deliberately omit `DBUS_SESSION_BUS_ADDRESS`: while `poly-compositor` is
+    // blocked inside `wait_session`, its in-process `poly-dbus` socket is not
+    // polled, so pointing the target desktop back at it would deadlock startup.
     let mut target_env = vec![
         format!("XDG_RUNTIME_DIR={runtime_dir}"),
         format!("HOME={}", switch.home),
         format!("USER={}", switch.user),
         format!("LOGNAME={}", switch.user),
+        format!("XDG_SESSION_ID={session_id}"),
         format!("XDG_SESSION_TYPE={}", switch.kind.xdg_session_type()),
         format!("XDG_SESSION_DESKTOP={}", switch.target_id),
         format!("XDG_CURRENT_DESKTOP={}", switch.desktop_names),
+        String::from("XDG_SEAT=seat0"),
+        String::from("XDG_VTNR=1"),
+        String::from("LANG=C.UTF-8"),
+        String::from("LC_ALL=C.UTF-8"),
         String::from("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
         String::from("TERM=xterm-256color"),
+        // Software-rendering hints for foreign compositors on Poly's DRM virtio-gpu.
+        // Omit `KWIN_COMPOSE=Q`: KWin 6's deprecated QPainter backend leaves software-cursor
+        // trails across swapchain buffers; `LIBGL_ALWAYS_SOFTWARE=1` uses Mesa's `llvmpipe`
+        // (`kms_swrast`) OpenGL/GBM backend (with automatic fallback if EGL is absent).
+        String::from("LIBGL_ALWAYS_SOFTWARE=1"),
+        String::from("QT_QUICK_BACKEND=software"),
+        String::from("KWIN_DRM_NO_AMS=1"),
+        String::from("KWIN_FORCE_SW_CURSOR=1"),
+        String::from("KWIN_USE_BUFFER_AGE=0"),
+        String::from("KWIN_DRM_NO_DIRECT_SCANOUT=1"),
+        String::from("KWIN_DRM_USE_MODIFIERS=0"),
+        String::from("WLR_RENDERER=pixman"),
+        String::from("WLR_NO_HARDWARE_CURSORS=1"),
+        String::from("GSK_RENDERER=cairo"),
+        String::from("MUTTER_DEBUG_FORCE_KMS_MODE=simple"),
     ];
-    if let Some(addr) = bus_address {
-        target_env.push(format!("DBUS_SESSION_BUS_ADDRESS={addr}"));
+    if let Some(sb) = &system_bus {
+        target_env.push(format!("DBUS_SYSTEM_BUS_ADDRESS={}", sb.address()));
     }
     if let Some(disp) = x_display
         && switch.kind == poly_session::SessionKind::X11
@@ -1421,7 +1504,7 @@ fn execute_direct_switch(
     }
 
     let mut hooks = LiveHooks { screen, input: &mut d.input };
-    let mut runner = LiveRunner { env: target_env };
+    let mut runner = LiveRunner { env: target_env, system_bus };
     let outcome = session::run_direct_switch(&switch.target_id, &switch.exec, &mut hooks, &mut runner);
     let _ = fs::remove_file(&switch.handoff_path);
     server.scene_mut().damage_all();

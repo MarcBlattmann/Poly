@@ -208,6 +208,7 @@ pub fn classify(types: &[u8], keys: &[u8], rels: &[u8], abs: &[u8]) -> Option<bo
 /// An opened event device.
 #[derive(Debug)]
 pub struct Device {
+    pub index: u32,
     pub fd: RawFd,
     pub name: String,
     pub translator: Translator,
@@ -220,8 +221,9 @@ fn ioctl_buf(fd: RawFd, request: u32, buf: &mut [u8]) -> bool {
 }
 
 impl Device {
-    /// Open and describe `path`; `None` if it is nothing the seat uses.
-    pub fn open(path: &str) -> Option<Device> {
+    /// Open and describe `path` (`/dev/input/event<index>`); `None` if it is
+    /// nothing the seat uses.
+    pub fn open(index: u32, path: &str) -> Option<Device> {
         let fd = os::open_device(path, false, true).ok()?;
         let mut types = [0u8; 4];
         let mut keys = [0u8; 96];
@@ -257,7 +259,7 @@ impl Device {
         // Our events alone (the kernel console would read keys too).
         // SAFETY: EVIOCGRAB takes its argument by value.
         let _ = unsafe { os::control(fd, EVIOCGRAB, 1) };
-        Some(Device { fd, name, translator: Translator::new(kind) })
+        Some(Device { index, fd, name, translator: Translator::new(kind) })
     }
 }
 
@@ -277,7 +279,7 @@ pub struct Evdev {
 impl Evdev {
     /// Open `/dev/input/event0` to `event31`.
     pub fn open_all() -> Evdev {
-        let devices = (0..32).filter_map(|n| Device::open(&format!("/dev/input/event{n}"))).collect();
+        let devices = (0..32u32).filter_map(|n| Device::open(n, &format!("/dev/input/event{n}"))).collect();
         Evdev { devices, queue: InputEventQueue::default() }
     }
 

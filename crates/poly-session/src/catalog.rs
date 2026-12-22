@@ -56,8 +56,10 @@ const GNOME_MINIMAL_PACKAGES: &[PinnedPackage] = &[
 
 /// Pinned minimal KDE Plasma Wayland session packages (Debian 13 trixie).
 const PLASMA_MINIMAL_PACKAGES: &[PinnedPackage] = &[
+    PinnedPackage { name: "plasma-desktop", version: "6.3.*" },
     PinnedPackage { name: "plasma-workspace", version: "6.3.*" },
     PinnedPackage { name: "kwin-wayland", version: "6.3.*" },
+    PinnedPackage { name: "qt6-svg-plugins", version: "6.8.*" },
     PinnedPackage { name: "dolphin", version: "25.*" },
     PinnedPackage { name: "konsole", version: "25.*" },
     PinnedPackage { name: "xdg-desktop-portal-kde", version: "6.3.*" },
